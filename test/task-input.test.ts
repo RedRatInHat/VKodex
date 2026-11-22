@@ -15,7 +15,8 @@ test("VK prompt leads with the user's request and bounds recurring technical ove
   assert.ok(result.text.length - request.text.length - JSON.stringify(outboxDir).length < 600);
   assert.ok(result.text.includes(JSON.stringify(outboxDir)));
   assert.match(result.text, /секреты.*логи.*проект/u);
-  assert.match(result.text, /Архивы.*без просьбы/u);
+  assert.match(result.text, /В эту папку для выдачи в VK/u);
+  assert.doesNotMatch(result.text, /Архивы.*без просьбы|не распаковывай/u);
   assert.match(result.text, /Автор VK \(атрибуция\): "Автор", id=42/u);
   assert.deepEqual(result.input, [{ type: "text", text: result.text, text_elements: [] }]);
 });
