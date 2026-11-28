@@ -11,6 +11,15 @@ export interface View {
 
 export const VK_MAX_INLINE_BUTTONS = 10;
 export const MENU_BUTTON: Button = { label: "Меню", action: "menu" };
+export function suggestionCallback(action: string | undefined): { kind: "show" | "send"; id: string } | null {
+  const match = action && /^suggest-(show|send):([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/u.exec(action);
+  return match ? { kind: match[1] as "show" | "send", id: match[2]! } : null;
+}
+
+export function isSharedTaskCallback(input: BridgeInput): boolean {
+  return isTaskMenuRequest(input) || !!suggestionCallback(input.action) && input.editOfMessageId === undefined
+    && input.conversationTitle === undefined && !input.hasAttachments && !input.attachments?.length;
+}
 /** Only a standalone menu request is safe to handle without prompt preparation. */
 export function isTaskMenuRequest(input: BridgeInput): boolean {
   if (input.editOfMessageId !== undefined || input.conversationTitle !== undefined

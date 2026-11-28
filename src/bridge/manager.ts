@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { InputBatcher } from "./input-batcher.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
-import { isTaskMenuRequest, MENU_BUTTON, taskChatTitle } from "./contracts.js";
+import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle } from "./contracts.js";
+import { TaskSuggestions } from "./suggestions.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore } from "./store.js";
 import { TaskPanels } from "./panels.js";
@@ -48,6 +49,7 @@ const taskHelp = [
   "VKodex · команды задачи",
   "",
   "/menu, /status — карточка задачи",
+  "/suggest — показать готовую подсказку следующего промта",
   "/help — эта справка",
   "/limits — лимиты аккаунта Codex",
   "/limits reset [каталог] — открыть подтверждение сброса",
@@ -106,6 +108,7 @@ export interface TaskInputScope {
 }
 
 export class TaskManager {
+  private readonly suggestions: TaskSuggestions;
   private readonly inputBatcher: InputBatcher;
   private readonly activeInputs = new Set<string>();
   private readonly tails = new Map<number, Promise<void>>();
@@ -126,6 +129,7 @@ export class TaskManager {
     private readonly watchdogMs = 45_000,
     private readonly beforeTaskInput?: (binding: Binding) => Promise<TaskInputScope>,
   ) {
+    this.suggestions = new TaskSuggestions(store);
     this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => input.peerId !== access.ownerId
       && ![access.groupId, -access.groupId].includes(input.senderId) && !!store.byPeer(input.peerId)?.attached,
       1500, 3000, store);
@@ -137,7 +141,7 @@ export class TaskManager {
     const managerPeer = input.peerId === this.access.ownerId;
     if (managerPeer && input.senderId !== this.access.ownerId) return Promise.resolve();
     if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return Promise.resolve();
-    if (input.action && input.senderId !== this.access.ownerId && !isTaskMenuRequest(input)) return Promise.resolve();
+    if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input)) return Promise.resolve();
     const key = JSON.stringify([input.peerId, input.eventId]);
     if (this.activeInputs.has(key) || !this.store.receiveInput(input)) return Promise.resolve();
     diagnosticEvent("input.received", { peerId: input.peerId, eventId: input.eventId });
@@ -229,7 +233,7 @@ export class TaskManager {
     // itself is accepted, regardless of its VK user ID.
     if (managerPeer && input.senderId !== this.access.ownerId) return;
     if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return;
-    if (input.action && input.senderId !== this.access.ownerId && !isTaskMenuRequest(input)) return;
+    if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input)) return;
     const inboxKey = JSON.stringify([input.peerId, input.eventId]);
     if (!this.store.claimInput(inboxKey)) return;
     const mergedKeys = (input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]));
@@ -239,7 +243,7 @@ export class TaskManager {
     let taskInputScope: TaskInputScope | undefined;
     let preparedTask: { binding: Binding; generation: number } | undefined;
     let preparationRefused = false;
-    const handleTask = (): Promise<void> => {
+    const assertInputReady = (): void => {
       if (preparedTask) {
         const current = this.store.byPeer(input.peerId);
         if (!current?.attached || current.id !== preparedTask.binding.id || !sameTask(current, preparedTask.binding)
@@ -249,8 +253,8 @@ export class TaskManager {
       }
       try { taskInputScope?.assertReady(); }
       catch (error) { preparationRefused = true; diagnosticEvent("input.prepare", { stage: "verify", outcome: "failure", ...diagnosticError(error) }); throw error; }
-      return this.handleTask(input, queuePrefix, () => taskInputScope?.assertReady());
     };
+    const handleTask = (): Promise<void> => { assertInputReady(); return this.handleTask(input, queuePrefix, assertInputReady); };
     try {
       if (!managerPeer) {
         let binding = this.store.byPeer(input.peerId);
@@ -262,11 +266,25 @@ export class TaskManager {
           this.inactiveInput(input, binding); finish(); return;
         }
         if (!await this.gate.check(input.peerId)) { finish(); return; }
+        const buttonCode = input.senderId === this.access.ownerId ? /^\/button (\S+)$/u.exec(text)?.[1] : undefined;
+        const suggestion = suggestionCallback(input.action ?? buttonCode);
+        const suggestionInput = input.conversationTitle === undefined && input.editOfMessageId === undefined
+          && (suggestion || !input.action && text === "/suggest");
+        if (suggestionInput) {
+          if (input.hasAttachments || input.attachments?.length) throw new ActionRejectedError("Пришли /suggest отдельным сообщением.");
+          if (suggestion?.kind !== "send") {
+            this.suggestions.preview(binding, input, suggestion?.id);
+            finish(); return;
+          }
+          if (this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Задача переносится. Дождись завершения переноса.");
+          this.suggestions.require(binding, suggestion.id);
+        }
         try { diagnosticUpdate({ bindingId: binding.id, threadId: binding.threadId, sourceId: binding.sourceId ?? "",
           streamGeneration: this.store.streamGeneration(binding.id) }); } catch { /* trace metadata only */ }
         // Local/help/recovery commands must remain usable when the owner is
         // unavailable. Only prompt-bearing input requires an observed writer.
-        const needsTaskInput = !isTaskMenuRequest(input) && !input.action && input.conversationTitle === undefined
+        const confirmSuggestion = !!suggestionInput && suggestion?.kind === "send";
+        const needsTaskInput = confirmSuggestion || !isTaskMenuRequest(input) && !input.action && input.conversationTitle === undefined
           && (input.editOfMessageId !== undefined || !!input.attachments?.length
             || input.senderId !== this.access.ownerId || !text.startsWith("/") || queuePrefix !== undefined);
         if (needsTaskInput && this.beforeTaskInput) {
@@ -282,6 +300,12 @@ export class TaskManager {
               ...diagnosticError(error) });
             throw error;
           }
+        }
+        if (confirmSuggestion) {
+          assertInputReady();
+          const current = this.suggestions.require(binding, suggestion.id);
+          await this.submitPrompt(binding, input, current.text, false, assertInputReady, suggestion.id);
+          finish(); return;
         }
       }
       if (!managerPeer && input.conversationTitle !== undefined) {
@@ -378,10 +402,12 @@ export class TaskManager {
 
   private describeButtons(input: BridgeInput): void {
     if (!input.replyToMessageId) throw new ActionRejectedError("Отправь /buttons ответом на сообщение VKodex с кнопками.");
-    const buttons = this.store.deliveredButtons(input.peerId, input.replyToMessageId)
-      .filter(button => button.action === MENU_BUTTON.action || this.store.scopedAction(button.action, input.peerId, input.peerId === this.access.ownerId));
-    if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     const binding = this.store.byPeer(input.peerId);
+    const available = binding ? this.suggestions.availableId(binding) : undefined;
+    const buttons = this.store.deliveredButtons(input.peerId, input.replyToMessageId)
+      .filter(button => button.action === MENU_BUTTON.action || available && suggestionCallback(button.action)?.id === available
+        || this.store.scopedAction(button.action, input.peerId, input.peerId === this.access.ownerId));
+    if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
       { text: buttons.map(button => `${button.label}\n/button ${button.action}`).join("\n\n"), silent: true }, binding?.id ?? null);
   }
@@ -956,16 +982,29 @@ export class TaskManager {
       this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: unknownCommand(taskHelp), buttons: [MENU_BUTTON] }, binding.id);
       return;
     }
+    return this.submitPrompt(binding, input, text, queued, assertReady);
+  }
+
+  private async submitPrompt(binding: Binding, input: BridgeInput, text: string, queued: boolean, assertReady: () => void,
+    suggestionId?: string): Promise<void> {
     const operationId = randomUUID();
     diagnosticOperation(operationId);
     const generation = this.store.streamGeneration(binding.id);
     const inboxKeys = [JSON.stringify([input.peerId, input.eventId]), ...(input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]))];
+    const previousSuggestion = this.suggestions.availableId(binding);
+    const accepted = () => this.store.atomic(() => {
+      this.store.settlePromptDispatch(operationId, "accepted");
+      if (previousSuggestion) this.suggestions.retireAccepted(binding, previousSuggestion, operationId);
+    });
     this.store.markInputPreparing(inboxKeys);
     let prepared: Awaited<ReturnType<TaskFiles["prepare"]>> | undefined;
     try { prepared = await this.files?.prepare(binding, operationId, input.attachments ?? []); }
     catch (error) { diagnosticEvent("input.result", { outcome: "not-dispatched", dispatched: false,
       ...diagnosticError(error) }); throw error; }
-    this.store.beginPromptDispatch(operationId, binding, inboxKeys, binding.id);
+    this.store.atomic(() => {
+      if (suggestionId) this.suggestions.claim(binding, suggestionId, operationId);
+      this.store.beginPromptDispatch(operationId, binding, inboxKeys, binding.id);
+    });
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
     try {
       const author = this.sharedAuthor(binding, input);
@@ -973,6 +1012,7 @@ export class TaskManager {
         assertReady();
         if (this.store.transferBlocksInput(binding.id) || generation !== this.store.streamGeneration(binding.id) || !await this.gate.check(input.peerId, true) || generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
         assertReady();
+        if (suggestionId) this.suggestions.require(binding, suggestionId, operationId);
       } };
       // A single edited VK fragment must never replace the complete merged turn.
       if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);
@@ -982,7 +1022,7 @@ export class TaskManager {
         diagnosticEvent("input.adapter", { stage: "queue", outcome: "start" });
         const queuedId = await this.desktop.queue(request);
         this.store.rememberQueuedInput(binding.id, operationId, queuedId);
-        this.store.settlePromptDispatch(operationId, "accepted");
+        accepted();
         this.store.setValue(`route-failure:${binding.id}`, null);
         this.files?.finish(binding.id, operationId, "accepted");
         diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: queuedId });
@@ -996,7 +1036,7 @@ export class TaskManager {
       if (receipt?.mode === "queue") {
         this.store.atomic(() => {
           this.store.rememberQueuedInput(binding.id, operationId, receipt.submissionId);
-          this.store.settlePromptDispatch(operationId, "accepted");
+          accepted();
           this.store.setValue(`route-failure:${binding.id}`, null);
           this.files?.markQueued(binding.id, operationId);
           this.files?.finish(binding.id, operationId, "accepted");
@@ -1006,7 +1046,7 @@ export class TaskManager {
         return;
       }
       if (receipt?.turnId) this.store.rememberAcceptedTurn(binding.id, receipt.turnId, operationId);
-      this.store.settlePromptDispatch(operationId, "accepted");
+      accepted();
       this.store.setValue(`route-failure:${binding.id}`, null);
       this.files?.finish(binding.id, operationId, "accepted", receipt?.turnId ?? undefined);
       diagnosticEvent("input.result", { outcome: receipt?.turnId ? "accepted" : "adapter-returned", stage: "receipt",
@@ -1038,7 +1078,7 @@ export class TaskManager {
         const acceptedTurn = await this.desktop.findAcceptedInput(binding, operationId).catch(() => null);
         if (acceptedTurn) {
           this.store.rememberAcceptedTurn(binding.id, acceptedTurn, operationId);
-          this.store.settlePromptDispatch(operationId, "accepted");
+          accepted();
           this.store.setValue(`route-failure:${binding.id}`, null);
           this.files?.finish(binding.id, operationId, "accepted", acceptedTurn);
           diagnosticEvent("input.result", { outcome: "accepted", stage: "history-reconciled", turnId: acceptedTurn });
@@ -1051,7 +1091,10 @@ export class TaskManager {
           (this.desktop.findQueuedSubmissionOutcome || this.desktop.findQueuedSubmission)) {
         const outcome = await this.desktop.findQueuedSubmissionOutcome?.(binding, operationId).catch(() => null) ?? null;
         if (outcome?.state === "rejected") {
-          this.store.settlePromptDispatch(operationId, "rejected");
+          this.store.atomic(() => {
+            this.store.settlePromptDispatch(operationId, "rejected");
+            if (suggestionId) this.suggestions.releaseRejected(binding, suggestionId, operationId);
+          });
           this.files?.finish(binding.id, operationId, "rejected");
           diagnosticEvent("input.result", { outcome: "rejected", stage: "history-reconciled" });
           throw new ActionRejectedError("Codex подтвердил отказ ранее неопределённого запроса. Повторной отправки не было.");
@@ -1062,7 +1105,7 @@ export class TaskManager {
         if (submissionId) {
           this.store.atomic(() => {
             this.store.rememberQueuedInput(binding.id, operationId, submissionId);
-            this.store.settlePromptDispatch(operationId, "accepted");
+            accepted();
             this.store.setValue(`route-failure:${binding.id}`, null);
             this.files?.markQueued(binding.id, operationId);
             this.files?.finish(binding.id, operationId, "accepted");
@@ -1084,7 +1127,10 @@ export class TaskManager {
           this.store.noteRouteFailure(binding.id, Date.now(), "command");
       }
       const state = reported instanceof ActionRejectedError || reported instanceof TaskNotOpenError ? "rejected" : "uncertain";
-      this.store.settlePromptDispatch(operationId, state);
+      this.store.atomic(() => {
+        this.store.settlePromptDispatch(operationId, state);
+        if (suggestionId && state === "rejected") this.suggestions.releaseRejected(binding, suggestionId, operationId);
+      });
       this.files?.finish(binding.id, operationId, state);
       diagnosticEvent("input.result", { outcome: state === "rejected" ? "rejected" : "unknown", ...diagnosticError(reported) });
       throw reported;

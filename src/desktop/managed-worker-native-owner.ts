@@ -5,6 +5,7 @@ import { compileNativeRequestResponse } from '../codex/native-request-response.j
 import type { NativeStartIntent, NativeStartIntentRecord, NativeStartIntentStore } from '../codex/native-start-intent-store.js';
 import { projectNativeStartIntents } from '../codex/native-start-intent-projection.js';
 import type { NativeProjectionState } from '../codex/managed-native-projection.js';
+import { readPredictionUpdate, type ComposerPrediction } from '../core/composer-prediction.js';
 import { applyNotification, projectNativeServerRequest } from '../codex/managed-native-projection.js';
 import { DesktopIpcClient } from './ipc-client.js';
 import type { IpcComposerIngressMethod, IpcComposerIngressOutcome, IpcIncomingRequest,
@@ -164,6 +165,7 @@ export interface ManagedWorkerBridgeStateEvent {
   readonly seq: number;
   readonly generation: number;
   readonly state: NativeProjectionState;
+  readonly prediction?: ComposerPrediction;
 }
 export interface ManagedWorkerBridgeStateSubscription {
   readonly initial: ManagedWorkerBridgeStateEvent;
@@ -192,6 +194,7 @@ export class ManagedWorkerNativeOwner implements IpcRequestHandler {
   #authoritySnapshot: NativeStartAuthority['snapshot'] | null = null;
   #revision = 0;
   #bridgeStateSeq = 0;
+  #prediction: ComposerPrediction | undefined;
   readonly #bridgeStateSubscribers = new Set<BridgeStateSubscriber>();
   #authorityRevision = 0;
   #semanticRevision = 0;
@@ -349,8 +352,7 @@ export class ManagedWorkerNativeOwner implements IpcRequestHandler {
     const subscriber = { listener, onFailure };
     this.#bridgeStateSubscribers.add(subscriber);
     try {
-      const initial = Object.freeze({ seq: this.#bridgeStateSeq, generation: this.#generation,
-        state: freezeTree(copy(this.#projection)) });
+      const initial = this.#bridgeEvent(this.#projection, this.#generation);
       const current = () => this.#bridgeStateSubscribers.has(subscriber) &&
         this.#generation === initial.generation && this.#bridgeStateSeq >= initial.seq &&
         this.#projection !== null && this.#ownerCurrent() &&
@@ -364,15 +366,21 @@ export class ManagedWorkerNativeOwner implements IpcRequestHandler {
     }
   }
 
+  #bridgeEvent(state: NativeProjectionState, generation: number): ManagedWorkerBridgeStateEvent {
+    const prediction = this.#prediction;
+    return Object.freeze({ seq: this.#bridgeStateSeq, generation, state: freezeTree(copy(state)),
+      ...(prediction && prediction.sourceTurnId === state.turns.at(-1)?.turnId ? { prediction } : {}) });
+  }
+
   #bridgeStateChanged(): void {
+    if (this.#prediction && this.#projection?.turns.at(-1)?.turnId !== this.#prediction.sourceTurnId) this.#prediction = undefined;
     if (this.#bridgeStateSeq >= Number.MAX_SAFE_INTEGER) {
       this.#failBridgeStateSubscribers('projection-failed'); return;
     }
     this.#bridgeStateSeq++;
     if (this.#bridgeStateSubscribers.size === 0 || !this.#projection || this.#generation === null) return;
     let event: ManagedWorkerBridgeStateEvent;
-    try { event = Object.freeze({ seq: this.#bridgeStateSeq, generation: this.#generation,
-      state: freezeTree(copy(this.#projection)) }); }
+    try { event = this.#bridgeEvent(this.#projection, this.#generation); }
     catch { this.#failBridgeStateSubscribers('projection-failed'); return; }
     for (const subscriber of [...this.#bridgeStateSubscribers]) {
       if (!this.#bridgeStateSubscribers.has(subscriber)) continue;
@@ -516,6 +524,24 @@ export class ManagedWorkerNativeOwner implements IpcRequestHandler {
   }
 
   #observe(event: ManagedWorkerNotification): void {
+    // Prediction updates are for bridge readers only. They have no effect on
+    // writer grants, queue admission or the stock Desktop's native snapshot.
+    if (event.notification.method === 'thread/prediction/updated') {
+      const params = event.notification.params;
+      if (event.taskId !== this.#options.taskId || event.generation !== this.#generation ||
+          !object(params) || params.threadId !== this.#options.taskId) return;
+      const publish = () => {
+        if (!['bootstrapping', 'connected', 'disconnected'].includes(this.#state) || event.generation !== this.#generation) return;
+        const head = this.#projection?.turns.at(-1)?.turnId ?? (this.#state === 'bootstrapping' ? params.sourceTurnId : null);
+        const prediction = readPredictionUpdate(params, head);
+        if (!prediction || isDeepStrictEqual(this.#prediction, prediction)) return;
+        this.#prediction = Object.freeze(prediction);
+        if (this.#projection) this.#bridgeStateChanged();
+      };
+      if (this.#pendingEvents) this.#eventTail = this.#eventTail.then(publish);
+      else publish();
+      return;
+    }
     if (this.#state === 'bootstrapping') {
       const category = bootstrapCategory(event.notification.method);
       this.#bootstrapNotifications[category] = Math.min(this.#bootstrapNotifications[category] + 1, diagnosticCap);

@@ -3,11 +3,13 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import { projectManagedNativeBridgeState, type ManagedNativeBridgeState } from '../codex/managed-native-bridge-projection.js';
 import type { NativeProjectionState } from '../codex/managed-native-projection.js';
+import type { ComposerPrediction } from '../core/composer-prediction.js';
 
 export interface ManagedWorkerTaskStateEvent {
   readonly seq: number;
   readonly generation: number;
   readonly state: NativeProjectionState;
+  readonly prediction?: ComposerPrediction;
 }
 export interface ManagedWorkerTaskStateSource {
   /** Registers before capturing initial. All later events have contiguous seq.
@@ -94,7 +96,7 @@ export class ManagedWorkerTaskStateServer {
         throw new Error('Task-state source unavailable');
       const initial = source.initial;
       if (!this.#validEvent(initial)) throw new Error('Task-state source scope invalid');
-      this.#initial = this.#project(initial.state);
+      this.#initial = this.#project(initial);
       this.#seq = initial.seq;
       this.#subscribing = false;
       for (const event of this.#early.splice(0)) {
@@ -130,8 +132,9 @@ export class ManagedWorkerTaskStateServer {
       event.state.id === this.#options.taskId && event.state.hostId === 'local';
   }
 
-  #project(state: NativeProjectionState): ManagedNativeBridgeState {
-    const projected = projectManagedNativeBridgeState(state);
+  #project(event: ManagedWorkerTaskStateEvent): ManagedNativeBridgeState {
+    const projected = { ...projectManagedNativeBridgeState(event.state),
+      ...(event.prediction ? { prediction: event.prediction } : {}) };
     if (projected.threadId !== this.#options.taskId) throw new Error('Task-state projection scope changed');
     // Fail before publication if even a complete initial state cannot fit a
     // bounded frame. Never truncate turns and silently lose an accepted input.
@@ -161,7 +164,7 @@ export class ManagedWorkerTaskStateServer {
   #acceptEvent(event: ManagedWorkerTaskStateEvent): void {
     if (!this.#validEvent(event) || event.seq !== this.#seq + 1 ||
       this.#source?.current() !== true || this.#closed) throw new Error('Task-state sequence unavailable');
-    const projected = this.#project(event.state);
+    const projected = this.#project(event);
     this.#seq = event.seq;
     this.#initial = projected;
     for (const peer of this.#peers.values()) if (peer.stage === 'stream') {

@@ -1631,6 +1631,22 @@ export class BridgeStore {
   hasEvent(bindingId: string, eventId: string): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM bridge_events WHERE binding_id = ? AND event_id = ?").get(bindingId, eventId));
   }
+  /** Change just the keyboard on the existing last final chunk. Its original
+   * VK random_id, first_view and handle also survive an edit during delivery. */
+  setFinalSuggestionButton(binding: Binding, turnId: string, button: Button | null): void {
+    const row = this.db.prepare(`SELECT key, view FROM bridge_delivery
+      WHERE binding_id = ? AND peer_id = ? AND turn_id = ? AND kind = 'send' AND key GLOB ?
+        AND json_array_length(view, '$.buttons') > 0 ORDER BY id DESC LIMIT 1`)
+      .get(binding.id, binding.peerId, turnId, `event:${binding.id}:*`) as { key: string; view: string } | undefined;
+    if (!row) return;
+    const view = JSON.parse(row.view) as View;
+    if (!view.buttons?.some(b => b.action === "menu")) return;
+    const buttons = view.buttons.filter(b => !b.action.startsWith("suggest-show:"));
+    if (button) buttons.push(button);
+    const serialized = JSON.stringify({ ...view, buttons });
+    if (serialized !== row.view) this.db.prepare("UPDATE bridge_delivery SET view = ?, revision = revision + 1 WHERE key = ?")
+      .run(serialized, row.key);
+  }
   deliveryOrder(key: string): number { return (this.db.prepare("SELECT id FROM bridge_delivery WHERE key = ?").get(key) as { id: number } | undefined)?.id ?? 0; }
   latestPeerDeliveryOrder(peerId: number): number {
     return (this.db.prepare("SELECT MAX(id) AS id FROM bridge_delivery WHERE peer_id = ? AND kind IN ('send', 'commentary', 'panel', 'activity')").get(peerId) as { id: number | null }).id ?? 0;

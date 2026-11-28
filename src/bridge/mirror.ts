@@ -4,6 +4,8 @@ import { comparablePath } from "../core/paths.js";
 import { chunkText } from "../lib/text.js";
 import { BridgeStore } from "./store.js";
 import { MENU_BUTTON, type Binding } from "./contracts.js";
+import type { TaskObservation } from "../core/task-observation.js";
+import { TaskSuggestions } from "./suggestions.js";
 
 const USER_REQUEST_PREFIX = "## user request\n\n";
 const LATE_USER_REQUEST_PREFIX = "Вход этого хода:\n\n";
@@ -14,7 +16,9 @@ interface DeferredMirror extends MirrorEpoch { firstSeenAt: number; events: Task
 interface ReadyMirror extends MirrorEpoch { withoutInput: boolean; }
 
 export class TaskMirror {
+  private readonly suggestions: TaskSuggestions;
   constructor(private readonly store: BridgeStore, private readonly chunkSize = 3_500, private readonly now: () => number = Date.now) {
+    this.suggestions = new TaskSuggestions(store);
     if (!Number.isInteger(chunkSize) || chunkSize <= Math.max(USER_REQUEST_PREFIX.length, LATE_USER_REQUEST_PREFIX.length)) {
       throw new RangeError("Mirror chunk size must leave room for the user request label and text");
     }
@@ -29,9 +33,17 @@ export class TaskMirror {
 
   /** Reorder near-simultaneous input/output only. An input, goal, or recognized
    * initiation source is never required to publish visible assistant progress. */
-  acceptObservation(bindingId: string, events: readonly TaskEvent[], inputTurnIds: readonly string[], activeTurnIds: readonly string[] = []): void {
+  acceptObservation(bindingId: string, events: readonly TaskEvent[], inputTurnIds: readonly string[], activeTurnIds: readonly string[] = [],
+    head?: Pick<TaskObservation, "latestTurnId" | "activeTurnId" | "prediction">): void {
     const binding = this.store.getBinding(bindingId);
     if (!binding?.attached || binding.peerId === null) return;
+    if (head) this.suggestions.observe(binding, head);
+    else {
+      // A live input from the rollout can precede the next owner snapshot.
+      const newest = events.findLast(event => event.type === "user" && !this.store.hasEvent(binding.id, event.id)
+        || event.type === "status" && event.status === "running");
+      if (newest) this.suggestions.observe(binding, { latestTurnId: newest.turnId, activeTurnId: newest.turnId });
+    }
     // Upgrade legacy held events only after fresh evidence of this active turn.
     for (const turnId of activeTurnIds) {
       const pending = this.store.getValue<DeferredMirror | TaskEvent[]>(this.deferredKey(bindingId, turnId));
@@ -212,6 +224,7 @@ export class TaskMirror {
       const prefix = event.type === "user" ? this.ready(binding, event.turnId)?.withoutInput
         ? LATE_USER_REQUEST_PREFIX : USER_REQUEST_PREFIX : "";
       const showMenu = event.type === "final" && event.showMenu !== false;
+      const suggestion = showMenu ? this.suggestions.finalButton(binding, event.turnId) : null;
       const footer = showMenu ? MENU_FOOTER : "";
       // Reserve room for the footer so it cannot become a separate VK message.
       const chunks = chunkText(event.text, this.chunkSize - prefix.length - footer.length);
@@ -220,7 +233,7 @@ export class TaskMirror {
         this.store.enqueue(`${deliveryType}:${binding.id}:${event.id}:${index}`, peerId, {
           text: `${prefix}${chunk}${index === chunks.length - 1 ? footer : ""}`,
           ...(event.type === "user" ? { silent: true } : {}),
-          ...(showMenu && index === chunks.length - 1 ? { buttons: [MENU_BUTTON] } : {}),
+          ...(showMenu && index === chunks.length - 1 ? { buttons: suggestion ? [MENU_BUTTON, suggestion] : [MENU_BUTTON] } : {}),
         }, binding.id, false, event.turnId);
       });
     });

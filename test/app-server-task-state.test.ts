@@ -41,6 +41,33 @@ const resume = (turns: JsonObject[], nextCursor: string | null = null) => ({
 });
 const unsubscribed = { status: "unsubscribed" };
 
+test("a ready prediction is projected separately from the transcript on the existing subscription", async () => {
+  const rpc = new FakeRpc();
+  rpc.responses.set("thread/resume", [resume([turn("one", "completed", [item("answer", "Done")])])]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const transport = new AppServerTaskStateTransport(rpc);
+  const states: TaskState[] = [];
+  const stream = transport.subscribe({ hostId: "local", threadId: "task" }, state => states.push(state), assert.fail);
+  try {
+    await stream.start();
+    const observe = () => observeAppServerTaskState(states.at(-1)!, null);
+    const update = (threadId: string, sourceTurnId: string, result: JsonObject) =>
+      rpc.notify("thread/prediction/updated", { threadId, sourceTurnId, result });
+    update("elsewhere", "one", { type: "completed", text: "Foreign" });
+    assert.equal(observe().prediction, undefined);
+    update("task", "one", { type: "completed", text: "Check the result" });
+    assert.deepEqual(observe().prediction, { sourceTurnId: "one", text: "Check the result" });
+    assert.deepEqual(observe().events, []);
+    const malformed = { ...states.at(-1)!, prediction: { sourceTurnId: "one", text: { unexpected: true } } };
+    assert.equal(observeAppServerTaskState(malformed, null).prediction, undefined);
+    update("task", "older", { type: "completed", text: "Old" });
+    assert.equal(observe().prediction?.text, "Check the result");
+    update("task", "one", { type: "failed" });
+    assert.deepEqual(observe().prediction, { sourceTurnId: "one", text: null });
+    assert.ok(rpc.calls.every(call => call.method === "thread/resume"));
+  } finally { stream.close(); transport.close(); }
+});
+
 test("subscription proof revisions are task-scoped and retain same-task consumer ABA", async () => {
   const rpc = new FakeRpc();
   const other = { ...resume([]), thread: { ...resume([]).thread, id: "other-task" } };

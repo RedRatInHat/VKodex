@@ -15,7 +15,7 @@ import { BridgeHealthMonitor, HISTORICAL_QUEUE_ACK_AGE_MS, QUEUE_OBSERVATION_INT
 import { predecessorExitObservationSummary } from "../desktop/predecessor-exit-observation.js";
 import { predecessorMaintenanceRestorationSummary } from "../desktop/predecessor-maintenance.js";
 import type { BridgeHealthSnapshot } from "./contracts.js";
-import { isTaskMenuRequest, MENU_BUTTON } from "./contracts.js";
+import { isSharedTaskCallback, MENU_BUTTON } from "./contracts.js";
 import { taskFailureText } from "./panels.js";
 import { systemLoadText } from "./system-load.js";
 import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type RestartIntent, type RestartTaskSnapshot } from "../desktop/restart-intent.js";
@@ -700,7 +700,7 @@ export class BridgeRuntime {
       // A duplicate retains the original durable payload and event identity.
       if (input.peerId === this.access.ownerId && input.senderId !== this.access.ownerId
         || input.peerId !== this.access.ownerId && [this.access.groupId, -this.access.groupId].includes(input.senderId)
-        || input.action && input.senderId !== this.access.ownerId && !isTaskMenuRequest(input)) return;
+        || input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input)) return;
       this.store.receiveInput(input, this.now());
       return;
     }
@@ -1537,7 +1537,7 @@ export class BridgeRuntime {
                 finalRecorded: eventId => this.store.hasEvent(binding.id, eventId),
               });
               this.mirror.acceptObservation(binding.id, observation.events, observation.inputTurnIds,
-                observation.activeTurnId ? [observation.activeTurnId] : []);
+                observation.activeTurnId ? [observation.activeTurnId] : [], observation);
               this.store.setValue(checkpointKey, observation.checkpoint);
               this.store.setValue(`task-details:${binding.id}`, observation.details);
               this.activity.connected(binding.id);
@@ -1581,7 +1581,7 @@ export class BridgeRuntime {
             this.mirror.acceptObservation(binding.id, observation.events, [
               ...observation.inputTurnIds,
               ...this.store.acceptedTurns(binding.id).map(turn => turn.turnId),
-            ], observation.activeTurnId ? [observation.activeTurnId] : []);
+            ], observation.activeTurnId ? [observation.activeTurnId] : [], observation);
             for (const event of observation.events) {
               if (event.type === "final") {
                 this.store.settleAcceptedTurn(binding.id, event.turnId);

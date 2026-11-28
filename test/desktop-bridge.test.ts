@@ -3057,6 +3057,137 @@ test("linked non-owner messages are attributed prompts while the manager stays p
   assert.match(s.chat.sent[0]!.view.text, /не связана/u);
 });
 
+test("a late composer suggestion edits the delivered final and participants can preview and submit it only once", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  const member = (text: string, action?: string) => ({ ...s.input(text, peerId, action), senderId: 303, senderName: "Участник" });
+  const head = { latestTurnId: "turn-one", activeTurnId: null };
+  s.mirror.acceptObservation(binding.id, [{ type: "final", id: "answer", turnId: "turn-one", text: "Ответ" }], [], [], head);
+  await s.worker.flush();
+  const final = s.chat.sent.at(-1)!;
+  assert.deepEqual(final.view.buttons, [MENU_BUTTON]);
+  await s.manager.handle(member("/suggest")); await s.worker.flush();
+  assert.match(s.chat.sent.at(-1)!.view.text, /подсказки пока нет/i);
+  assert.equal(s.desktop.submissions.length, 0);
+
+  const prediction = { sourceTurnId: "turn-one", text: "/stop" };
+  s.mirror.acceptObservation(binding.id, [], [], [], { ...head, prediction });
+  await s.worker.flush();
+  const edit = s.chat.edits.at(-1)!;
+  assert.deepEqual(edit.handle, final.handle);
+  assert.equal(edit.view.text, final.view.text);
+  assert.deepEqual(edit.view.buttons?.map(button => button.label), ["Меню", "Следующий промт"]);
+  const show = edit.view.buttons![1]!.action;
+  await s.manager.handle(member("", show)); await s.worker.flush();
+  const preview = s.chat.sent.at(-1)!.view;
+  assert.ok(preview.text.includes(prediction.text));
+  const send = preview.buttons!.find(button => button.label === "Отправить")!.action;
+  await s.manager.handle(member("/suggest")); await s.worker.flush();
+  assert.deepEqual(s.chat.sent.at(-1)!.view, preview);
+  assert.equal(s.desktop.submissions.length, 0);
+  await Promise.all([s.manager.handle(member("", send)), s.manager.handle(member("", send))]);
+  assert.equal(s.desktop.submissions.length, 1);
+  assert.equal(s.desktop.submissions[0]!.text, "/stop");
+  assert.equal(s.desktop.submissions[0]!.author?.id, 303);
+  s.mirror.acceptObservation(binding.id, [], [], [], { ...head, prediction });
+  const restarted = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
+  await restarted.handle(member("", send));
+  assert.equal(s.desktop.submissions.length, 1);
+});
+
+test("a prediction before VK delivery joins the final, and a new source turn expires its buttons", async t => {
+  const s = setup(t); const binding = s.attach();
+  const prediction = { sourceTurnId: "one", text: "Продолжи проверку" };
+  const head = { latestTurnId: "one", activeTurnId: null, prediction };
+  s.mirror.acceptObservation(binding.id, [], [], [], head);
+  s.mirror.acceptObservation(binding.id, [{ type: "final", id: "result", turnId: "one", text: "Готово" }], [], [], head);
+  await s.worker.flush();
+  const final = s.chat.sent.at(-1)!;
+  assert.equal(final.view.buttons?.[1]?.label, "Следующий промт");
+  await s.handle("", peerId, final.view.buttons![1]!.action);
+  const send = s.chat.sent.at(-1)!.view.buttons![0]!.action;
+  const next = { latestTurnId: "two", activeTurnId: "two", prediction };
+  s.mirror.acceptObservation(binding.id, [], [], ["two"], next);
+  await s.worker.flush();
+  assert.deepEqual(s.chat.edits.at(-1)?.view.buttons, [MENU_BUTTON]);
+  await s.handle("", peerId, send);
+  assert.equal(s.desktop.submissions.length, 0);
+  await s.handle("/suggest", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /подсказки пока нет/i);
+});
+
+test("suggestion confirmation rejects foreign buttons and rechecks the source turn at dispatch", async t => {
+  const s = setup(t); const binding = s.attach();
+  s.mirror.acceptObservation(binding.id, [], [], [], { latestTurnId: "one", activeTurnId: null,
+    prediction: { sourceTurnId: "one", text: "Original suggestion" } });
+  await s.handle("/suggest", peerId);
+  const send = s.chat.sent.at(-1)!.view.buttons![0]!.action;
+  const other = s.store.ensureBinding({ ...task, threadId: "elsewhere" });
+  s.store.setChat(other.id, peerId + 1, 18);
+  await s.handle("", peerId + 1, send);
+  assert.match(s.chat.sent.at(-1)!.view.text, /устарела/u);
+  let writes = 0;
+  s.desktop.submitWithReceipt = async request => {
+    s.mirror.acceptObservation(binding.id, [], [], ["two"], { latestTurnId: "two", activeTurnId: "two" });
+    await request.beforeSend!();
+    writes++;
+    return { mode: "start", turnId: "three" };
+  };
+  await s.handle("", peerId, send);
+  assert.equal(writes, 0);
+  assert.match(s.chat.sent.at(-1)!.view.text, /устарела/u);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("confirming a definitively rejected suggestion can be retried, and a manually edited prompt retires it", async t => {
+  const s = setup(t); const binding = s.attach();
+  const head = { latestTurnId: "one", activeTurnId: null, prediction: { sourceTurnId: "one", text: "Suggested" } };
+  s.mirror.acceptObservation(binding.id, [], [], [], head);
+  await s.handle("/suggest", peerId);
+  const send = s.chat.sent.at(-1)!.view.buttons![0]!.action;
+  s.desktop.submitError = new ActionRejectedError("rejected");
+  await s.handle("", peerId, send);
+  await s.handle("/suggest", peerId);
+  assert.equal(s.chat.sent.at(-1)!.view.buttons![0]!.action, send);
+  s.desktop.submitError = null;
+  await s.handle("My own edited prompt", peerId);
+  s.mirror.acceptObservation(binding.id, [], [], [], head);
+  await s.handle("", peerId, send);
+  assert.deepEqual(s.desktop.submissions.map(request => request.text), ["Suggested", "My own edited prompt"]);
+});
+
+test("VK participant callbacks preserve the author, and an uncertain suggestion stays consumed across a rebind", async t => {
+  const s = setup(t); const binding = s.attach();
+  const vk = new VK({ token: "fixture-token" });
+  t.mock.method(vk.updates, "startPolling", async () => {});
+  t.mock.method(vk.updates, "stop", async () => {});
+  t.mock.method(vk.api, "callWithRequest", async () => 1);
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" });
+  const gateway = new DesktopVkGateway(config, vk, undefined, undefined, async () => "Имя участника");
+  await gateway.start(input => s.manager.handle(input));
+  t.after(() => gateway.stop());
+  const click = (eventId: string, action: string) => vk.updates.handleWebhookUpdate({
+    type: "message_event", group_id: access.groupId, event_id: eventId, v: "5.199", object: {
+      user_id: 999, peer_id: peerId, event_id: eventId, conversation_message_id: 52, payload: { action },
+    },
+  });
+  const head = { latestTurnId: "one", activeTurnId: null, prediction: { sourceTurnId: "one", text: "Предложение" } };
+  s.mirror.acceptObservation(binding.id, [{ type: "final", id: "reply", turnId: "one", text: "Ответ" }], [], [], head);
+  await s.worker.flush();
+  const show = s.chat.sent.at(-1)!.view.buttons![1]!.action;
+  await click("open", show); await s.worker.flush();
+  const send = s.chat.sent.at(-1)!.view.buttons![0]!.action;
+  s.desktop.submitError = new UncertainActionError();
+  await click("first", send); await click("retry", send);
+  assert.deepEqual(s.desktop.submissions.map(req => req.author), [{ id: 999, name: "Имя участника" }]);
+  s.store.stopStreaming(binding.id);
+  s.store.setAttached(binding.id, true);
+  s.mirror.acceptObservation(binding.id, [], [], [], head);
+  await click("old-binding", send); await s.worker.flush();
+  assert.match(s.chat.sent.at(-1)!.view.text, /устарела/u);
+  assert.equal(s.desktop.submissions.length, 1);
+});
+
 test("shared task menu text is local and read-only even without a prompt connection", async t => {
   const s = setup(t); s.attach();
   let preparations = 0;

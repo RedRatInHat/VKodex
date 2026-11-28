@@ -1,6 +1,7 @@
 import type { CodexQuestions } from "./codex-questions.js";
 import type { TaskDetails, TaskEvent } from "./codex-tasks.js";
 import type { TaskState } from "./task-state.js";
+import type { ComposerPrediction } from "./composer-prediction.js";
 
 /** Last complete LF-terminated rollout record committed with projected events. */
 export interface RolloutCursorCheckpoint {
@@ -50,6 +51,7 @@ export interface TaskObservation {
   /** Turns whose user input is present in this snapshot, even if it was part of the baseline. */
   readonly inputTurnIds: readonly string[];
   readonly latestTurnId: string;
+  readonly prediction?: ComposerPrediction;
   readonly activeTurnId: string | null;
 }
 

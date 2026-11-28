@@ -5,6 +5,7 @@ import type { TaskObservation, TaskObservationCheckpoint, TaskObservationOptions
 import type { TaskState, TaskStateStream, TaskStateTransport } from "../core/task-state.js";
 import { AppServerRejectedError, AppServerUnavailableError, type AppServerEnvelope, type AppServerRpc } from "./app-server-connection.js";
 import { isAutomationHeartbeatInput, visibleAutomationHeartbeatOutput } from "../core/automation-heartbeat.js";
+import { readComposerPrediction, readPredictionUpdate, type ComposerPrediction } from "../core/composer-prediction.js";
 
 type JsonObject = Record<string, unknown>;
 const isObject = (value: unknown): value is JsonObject => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -30,6 +31,7 @@ interface NativeTurn {
 }
 
 interface NativeSnapshot extends TaskState {
+  readonly prediction?: ComposerPrediction;
   readonly kind: "app-server";
   readonly threadId: string;
   readonly title: string | null;
@@ -146,6 +148,8 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
     }
   }
   const latest = turns.at(-1);
+  const prediction = latest?.status === "completed" && !active.length && !quietTurns.has(latest.id)
+    ? readComposerPrediction(snapshot.prediction, latest.id) : undefined;
   const failureInfo = latest?.error?.codexErrorInfo ?? latest?.error?.codex_error_info ?? latest?.error?.errorInfo;
   const failure = failureInfo === "usageLimitExceeded" ? "usageLimit" as const
     : failureInfo === "server_overloaded" || failureInfo === "serverOverloaded" ? "serverOverloaded" as const : "systemError" as const;
@@ -163,6 +167,7 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
       ...(quietTurns.size ? { quietTurnIds: [...quietTurns].slice(-256) } : {}) }, events, details,
     questions: Array.isArray(snapshot.questions) ? snapshot.questions : [], inputs, inputTurnIds,
     latestTurnId: latest?.id ?? "runtime", activeTurnId: active.at(-1) ?? null,
+    ...(prediction ? { prediction } : {}),
   };
 }
 
@@ -314,7 +319,11 @@ class AppServerTaskStream implements TaskStateStream {
       context = typeof window === "number" && window > 0 && typeof used === "number" && used >= 0
         ? { used: Math.min(used, window), window, percent: Math.min(100, used / window * 100) } : null;
     }
-    this.snapshot = { ...current, title, model, effort, cwd, runtimeStatus, context, turns };
+    const { prediction: previousPrediction, ...snapshot } = current;
+    const latestTurnId = turns.at(-1)?.id;
+    const update = notification.method === "thread/prediction/updated" ? readPredictionUpdate(notification.params, latestTurnId) : undefined;
+    const prediction = update ?? (previousPrediction?.sourceTurnId === latestTurnId ? previousPrediction : undefined);
+    this.snapshot = { ...snapshot, title, model, effort, cwd, runtimeStatus, context, turns, ...(prediction ? { prediction } : {}) };
   }
 
   refreshQuestions(): void {

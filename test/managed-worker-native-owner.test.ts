@@ -168,6 +168,30 @@ test('managed bridge observation snapshots one native generation and fails close
   } finally { f.owner.close(); await f.host.stop('test-cleanup'); }
 });
 
+test('published composer prediction reaches the bridge without changing the native writer or its grants', async () => {
+  const f = await fixture();
+  try {
+    await f.owner.start();
+    const predictions: unknown[] = [];
+    const observed = f.owner.subscribeBridgeState(event => predictions.push(event.prediction), assert.fail);
+    f.child.send('turn/started', { threadId: taskId, turn: {
+      id: 'ready', status: 'inProgress', startedAt: 1780000000, items: [] } });
+    f.child.send('turn/completed', { threadId: taskId, turn: {
+      id: 'ready', status: 'completed', startedAt: 1780000000, completedAt: 1780000001, items: [] } });
+    await waitUntil(() => predictions.length === 2);
+    const revision = f.owner.metadata.semanticRevision;
+    f.child.send('thread/prediction/updated', { threadId: taskId, sourceTurnId: 'ready', result: { type: 'completed', text: 'What next?' } });
+    await waitUntil(() => predictions.length === 3);
+    assert.deepEqual(predictions[2], { sourceTurnId: 'ready', text: 'What next?' });
+    assert.equal(f.owner.metadata.semanticRevision, revision);
+    const reconnect = f.owner.subscribeBridgeState(() => {}, assert.fail);
+    assert.deepEqual(reconnect.initial.prediction, predictions[2]);
+    assert.equal(Object.hasOwn(reconnect.initial.state, 'prediction'), false);
+    assert.ok(observed.current());
+    reconnect.detach(); observed.detach();
+  } finally { f.owner.close(); await f.host.stop('test-cleanup'); }
+});
+
 test('native goal changes fence stale Composer state without retiring the turn observer', async () => {
   const f = await fixture();
   try {
