@@ -1360,12 +1360,19 @@ export class TaskPanels {
   private async renderLimits(peerId: number, state: PanelState, note?: string): Promise<void> {
     if (!this.desktop.capabilities.accountUsage || !this.desktop.accountUsage) throw new ActionRejectedError("Данные о лимитах недоступны в этом подключении.");
     const task = state.bindingId ? this.bound(peerId, state.bindingId) : undefined;
-    const usages = await this.desktop.accountUsage(task);
+    let usages: readonly AccountUsage[] = [];
+    let failure: string | undefined;
+    try { usages = await this.desktop.accountUsage(task); }
+    catch (error) {
+      const reason = error instanceof DesktopUnavailableError || error instanceof ActionRejectedError
+        ? error.message : "Не удалось получить свежие данные о лимитах.";
+      failure = `Лимиты Codex\n\n${reason}`;
+    }
     const resettable = this.desktop.capabilities.usageReset && this.desktop.consumeUsageReset
       ? usages.filter(usage => (usage.resetCredits ?? 0) > 0 && usage.sourceId !== undefined).slice(0, 8) : [];
     const buttons = resettable.map(usage => this.button(peerId, state, usages.length === 1 ? "Сбросить лимит" : `Сбросить · ${usage.sourceLabel ?? "каталог"}`, "limitsReset", { sourceId: usage.sourceId! }));
     buttons.push(this.button(peerId, state, "Обновить лимиты", "limits"), this.button(peerId, state, "Меню", "home"));
-    this.show(peerId, state, { text: [note, accountUsageText(usages)].filter(Boolean).join("\n\n"), buttons });
+    this.show(peerId, state, { text: [note, failure ?? accountUsageText(usages)].filter(Boolean).join("\n\n"), buttons });
   }
   private async home(peerId: number, note?: string, fresh = false): Promise<void> {
     const binding = this.store.byPeer(peerId); const state = this.newState(peerId, binding?.id ?? null, "home", fresh);

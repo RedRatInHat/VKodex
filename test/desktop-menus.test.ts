@@ -345,6 +345,38 @@ test("account reads are read-only and time out as unavailable rather than uncert
   await assert.rejects(new MetadataRpc("fixture-home", () => child.asChild(), 10).call("thread/goal/get", { threadId: "fixture" }), DesktopUnavailableError);
 });
 
+test("account limits recover a timed-out read on the same profile and only retry once", async () => {
+  for (const outcome of ["recover", "timeout", "rejected"] as const) {
+    const calls: string[] = [];
+    let attempts = 0;
+    const rpc = new MetadataRpc("selected-home", () => {
+      const child = new MetadataChild();
+      child.respond = ({ id, method }) => {
+        if (id === 1) return { id, result: {} };
+        calls.push(String(method));
+        if (method === "account/read") return { id, result: { account: { type: "chatgpt" } } };
+        assert.equal(method, "account/rateLimits/read");
+        attempts++;
+        if (outcome === "rejected") return { id, error: { code: -32600, message: "PRIVATE_SENTINEL" } };
+        if (outcome === "timeout" || attempts === 1) return null;
+        return { id, result: { rateLimits: { limitId: "codex", primary: {
+          usedPercent: 17, windowDurationMins: 300, resetsAt: 1_900_000_000,
+        } } } };
+      };
+      return child.asChild();
+    }, 25);
+    const result = new NativeAccountUsage(rpc).read();
+    if (outcome === "recover") {
+      const usage = await result;
+      assert.equal(usage.limits[0]?.primary?.usedPercent, 17);
+      assert.equal(usage.accountLabel, "ChatGPT");
+    } else if (outcome === "timeout") await assert.rejects(result, DesktopUnavailableError);
+    else await assert.rejects(result, ActionRejectedError);
+    assert.equal(attempts, outcome === "rejected" ? 1 : 2);
+    assert.equal(calls.filter(method => method === "account/read").length, 1);
+  }
+});
+
 test("metadata timeouts and raw API failures are sanitized and never retried", async () => {
   for (const mutating of [false, true]) {
     const child = new MetadataChild(); child.respond = message => message.id === 1 ? { id: 1, result: {} } : null;

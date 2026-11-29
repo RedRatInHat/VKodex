@@ -4,6 +4,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import DatabaseConstructor from "better-sqlite3";
 import { buildCodexEnvironment } from "../agents/codex/codex-environment.js";
+import { diagnosticEvent } from "../bridge/diagnostics.js";
 import { ActionRejectedError, ArchiveOwnerRequiredError, DesktopUnavailableError, TransferPageTooLargeError, UncertainActionError, TransferConflictError, type AccountRateLimit, type AccountRateLimitWindow, type AccountUsage, type AccountUsageProvider, type DesktopGoals, type DesktopMetadata, type TaskGoal, type TaskGoalUpdate, type TaskRef, type SubmitTaskRequest, type TransferCheckpoint, type UsageResetOutcome } from "./contracts.js";
 import { normalizeTaskGoalUpdate, parseTaskGoal } from "../core/task-goals.js";
 export { parseTaskGoal } from "../core/task-goals.js";
@@ -23,6 +24,10 @@ import { nativeCodexPath } from "../codex/native-cli.js";
 
 export type LocalAppServerMethod = "model/list" | "project/create" | "thread/queue/add" | "thread/queue/list" | "thread/read" | "thread/turns/list" | "thread/name/set" | "thread/archive" | "thread/metadata/update" | "thread/goal/get" | "thread/goal/set" | "thread/goal/clear" | "account/read" | "account/rateLimits/read" | "account/rateLimitResetCredit/consume";
 const methods = new Set<LocalAppServerMethod>(["model/list","project/create","thread/queue/add","thread/queue/list","thread/read", "thread/turns/list", "thread/name/set", "thread/archive", "thread/metadata/update", "thread/goal/get", "thread/goal/set", "thread/goal/clear", "account/read", "account/rateLimits/read", "account/rateLimitResetCredit/consume"]);
+
+class AccountLimitsTimeoutError extends DesktopUnavailableError {
+  constructor() { super("Codex не успел вернуть свежие лимиты аккаунта."); }
+}
 
 function rejectedMetadata(method: LocalAppServerMethod, error: unknown): ActionRejectedError {
   if (method === "thread/queue/add") return new ActionRejectedError("Codex отклонил добавление в штатную очередь. Проверь версию Codex и состояние задачи. В текущий ход запрос не отправлялся.");
@@ -51,7 +56,7 @@ export class MetadataRpc {
     private readonly timeoutMs = 30_000,
   ) {}
 
-  async call(method: LocalAppServerMethod, params: IpcObject): Promise<IpcObject> {
+  async call(method: LocalAppServerMethod, params: IpcObject, maxWaitMs = this.timeoutMs): Promise<IpcObject> {
     if (!methods.has(method)) throw new ActionRejectedError("Операция не относится к метаданным Codex.");
     const child = this.launch();
     const mutating = !["model/list", "thread/read", "thread/turns/list", "thread/queue/list", "thread/goal/get", "account/read", "account/rateLimits/read"].includes(method);
@@ -65,7 +70,13 @@ export class MetadataRpc {
           () => reject(submitted && mutating ? new UncertainActionError() : new DesktopUnavailableError("Процесс метаданных Codex не завершился вовремя.")));
       };
       const failed = () => close(submitted && mutating ? new UncertainActionError() : new DesktopUnavailableError("Локальный API метаданных Codex не ответил."));
-      const timer = setTimeout(failed, this.timeoutMs);
+      const started = performance.now();
+      const timer = setTimeout(() => {
+        if (method !== "account/rateLimits/read") return failed();
+        diagnosticEvent("rpc.stage", { method, stage: submitted ? "response" : "initialize", outcome: "failure",
+          reason: "timeout", elapsedMs: performance.now() - started, mutating: false });
+        close(new AccountLimitsTimeoutError());
+      }, Math.min(maxWaitMs, this.timeoutMs));
       const send = (message: IpcObject) => child.stdin.write(`${JSON.stringify(message)}\n`);
       child.stderr.resume();
       child.on("error", failed); child.on("close", failed); child.stdin.on("error", failed);
@@ -148,10 +159,18 @@ export function parseAccountLabel(response: IpcObject): string | null {
 
 export class NativeAccountUsage {
   constructor(private readonly rpc: Pick<MetadataRpc, "call">) {}
+  private async readLimits(): Promise<IpcObject> {
+    try { return await this.rpc.call("account/rateLimits/read", {}); }
+    catch (error) { if (!(error instanceof AccountLimitsTimeoutError)) throw error; }
+    // Keep the full deadline on the first read. A second short read can recover
+    // a network interruption without spending another 30 seconds in the VK menu.
+    return this.rpc.call("account/rateLimits/read", {}, 8_000);
+  }
+
   async read(): Promise<AccountUsage> {
     const [account, limits] = await Promise.allSettled([
       this.rpc.call("account/read", { refreshToken: false }),
-      this.rpc.call("account/rateLimits/read", {}),
+      this.readLimits(),
     ]);
     if (limits.status === "rejected") throw limits.reason;
     return parseAccountUsage(limits.value, account.status === "fulfilled" ? parseAccountLabel(account.value) : null);

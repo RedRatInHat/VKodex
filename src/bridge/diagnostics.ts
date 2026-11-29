@@ -74,7 +74,7 @@ const words = new Set(["start", "success", "failure", "accepted", "rejected", "u
   "checking", "blocked", "released", "waiting-unload", "predecessor-unverified"]);
 const methods = new Set(["initialize", "thread/read", "thread/fork", "thread/sample", "thread/archive", "thread/resume", "turn/start", "turn/steer", "turn/interrupt",
   "thread/queue/add", "thread/queue/list", "thread/settings/update", "thread-owner-discovery", "thread-stream-subscribe",
-  "thread-stream-unsubscribe", "thread-stream-state", "model/list", "thread/turns/list", "thread/goal/get"]);
+  "thread-stream-unsubscribe", "thread-stream-state", "model/list", "thread/turns/list", "thread/goal/get", "account/rateLimits/read"]);
 const errors = new Set(["Error", "TypeError", "ActionRejectedError", "TaskNotOpenError", "TaskOwnedByClientError",
   "TaskConnectionLostError", "DesktopUnavailableError", "DesktopRequestRejectedError", "UncertainActionError",
   "AppServerUnavailableError", "AppServerRejectedError", "AppServerUncertainError", "ModelUnavailableForAccountError"]);

@@ -660,6 +660,39 @@ test("task limits keep the VK menu within ten buttons during transfer recovery",
   assert.ok(labels.includes("Повторить для VK"));
 });
 
+test("an unavailable limits read settles the VK command and Refresh recovers without consuming credit", async t => {
+  const s = setup(t); s.attach();
+  s.desktop.capabilities.usageReset = true;
+  s.desktop.usage = { ...s.desktop.usage, resetCredits: 1 };
+  const read = s.desktop.accountUsage.bind(s.desktop);
+  s.desktop.accountUsage = async () => { throw new DesktopUnavailableError("Codex не вернул свежие лимиты."); };
+  const input = s.input("/limits", peerId);
+  await s.manager.handle(input);
+  await s.worker.flush();
+  assert.equal(s.store.inputState(JSON.stringify([peerId, input.eventId])), "done");
+  assert.match(panelView(s).text, /свежие лимиты/u);
+  assert.deepEqual(panelView(s).buttons?.map(button => button.label), ["Обновить лимиты", "Меню"]);
+  s.desktop.accountUsage = read;
+  await clickPanel(s, "Обновить лимиты");
+  assert.match(panelView(s).text, /использовано 9\.0%/u);
+  assert.equal(s.desktop.usageResets.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
+  assert.equal(s.desktop.usageTasks.at(-1)?.threadId, task.threadId);
+});
+
+test("a confirmed credit reset keeps its receipt when the following limits read fails", async t => {
+  const s = setup(t); s.attach();
+  s.desktop.capabilities.usageReset = true;
+  s.desktop.usage = { ...s.desktop.usage, resetCredits: 1 };
+  await s.handle("/limits", peerId);
+  await clickPanel(s, "Сбросить лимит");
+  s.desktop.accountUsage = async () => { throw new DesktopUnavailableError("Codex не вернул свежие лимиты."); };
+  await clickPanel(s, "Сбросить лимит");
+  assert.match(panelView(s).text, /Использован один кредит[\s\S]*свежие лимиты/u);
+  assert.deepEqual(panelView(s).buttons?.map(button => button.label), ["Обновить лимиты", "Меню"]);
+  assert.equal(s.desktop.usageResets.length, 1);
+});
+
 test("usage reset requires confirmation and safely retries an uncertain response", async t => {
   const s = setup(t); s.attach();
   s.desktop.capabilities.usageReset = true;
