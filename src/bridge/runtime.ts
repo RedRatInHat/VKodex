@@ -7,6 +7,7 @@ import type { Binding, BridgeChat, BridgeInput, OwnerAccess } from "./contracts.
 import { AccessGate, DeliveryWorker } from "./delivery.js";
 import { TaskManager, type TaskInputScope } from "./manager.js";
 import { TaskMirror } from "./mirror.js";
+import { TaskSuggestions, type SuggestionSampling } from "./suggestions.js";
 import { BridgeStore } from "./store.js";
 import { ActionRejectedError, DesktopUnavailableError, TaskNotOpenError, sameTask, taskKey, type CodexTasks, type TaskCreationUpdate, type TaskDetails, type TaskRef } from "../core/codex-tasks.js";
 import { TaskActivity } from "./activity.js";
@@ -29,6 +30,7 @@ function sameRolloutPath(a: string, b: string): boolean {
 }
 
 export interface BridgeRuntimeAdapters {
+  readonly suggestionSampling?: SuggestionSampling;
   /** Trusted startup gate, installed before any command callback. No unlock API. */
   readonly startupAdmission?: Readonly<{ readonly kind: "predecessor-maintenance"; readonly fenceId: string;
     readonly snapshotSha256: string }>;
@@ -349,9 +351,10 @@ export class BridgeRuntime {
     this.files = fileRoot ? new TaskFiles(fileRoot, store, chat, this.gate, inboundFileLimits, stagedFilePilot) : undefined;
     this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now);
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
+    const suggestions = new TaskSuggestions(store, adapters.suggestionSampling);
     this.manager = new TaskManager(access, desktop, chat, store, this.gate, this.files, () => this.checkHealth(true), () => systemLoadText(fileRoot), projectlessRoot,
-      binding => this.releaseForExternalClient(binding), undefined, binding => this.prepareTaskInput(binding));
-    this.mirror = new TaskMirror(store, 3_500, now);
+      binding => this.releaseForExternalClient(binding), undefined, binding => this.prepareTaskInput(binding), suggestions);
+    this.mirror = new TaskMirror(store, 3_500, now, suggestions);
     this.activity = new TaskActivity(store, now);
     if (!this.startupAdmission) this.unsubscribeCreation = desktop.onCreationUpdate?.(update => this.acceptCreation(update)) ?? null;
   }

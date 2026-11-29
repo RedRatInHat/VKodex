@@ -49,7 +49,7 @@ const taskHelp = [
   "VKodex · команды задачи",
   "",
   "/menu, /status — карточка задачи",
-  "/suggest — показать готовую подсказку следующего промта",
+  "/suggest — получить подсказку для следующего сообщения",
   "/help — эта справка",
   "/limits — лимиты аккаунта Codex",
   "/limits reset [каталог] — открыть подтверждение сброса",
@@ -108,10 +108,9 @@ export interface TaskInputScope {
 }
 
 export class TaskManager {
-  private readonly suggestions: TaskSuggestions;
   private readonly inputBatcher: InputBatcher;
   private readonly activeInputs = new Set<string>();
-  private readonly tails = new Map<number, Promise<void>>();
+  private readonly tails = new Map<string, Promise<void>>();
   readonly panels: TaskPanels;
   readonly questions: TaskQuestions;
 
@@ -128,12 +127,12 @@ export class TaskManager {
     beforeReveal?: (binding: Binding) => Promise<void>,
     private readonly watchdogMs = 45_000,
     private readonly beforeTaskInput?: (binding: Binding) => Promise<TaskInputScope>,
+    private readonly suggestions = new TaskSuggestions(store),
   ) {
-    this.suggestions = new TaskSuggestions(store);
     this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => input.peerId !== access.ownerId
       && ![access.groupId, -access.groupId].includes(input.senderId) && !!store.byPeer(input.peerId)?.attached,
       1500, 3000, store);
-    this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal);
+    this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions);
     this.questions = new TaskQuestions(desktop, store, gate, access.ownerId);
   }
 
@@ -177,7 +176,13 @@ export class TaskManager {
   private enqueueTracedInput(input: BridgeInput): Promise<void> {
     // Each VK conversation is ordered independently. A disconnected Codex task
     // must never hold the manager or another linked conversation behind it.
-    const previous = this.tails.get(input.peerId) ?? Promise.resolve();
+    // Model sampling is read-only. A slow preview must not hold up a real prompt or a stop.
+    const previewAction = input.action ?? (input.senderId === this.access.ownerId ? /^\/button (\S+)$/u.exec(input.text.trim())?.[1] : undefined);
+    const preview = input.conversationTitle === undefined && input.editOfMessageId === undefined
+      && !input.hasAttachments && !input.attachments?.length
+      && (!input.action && input.text.trim() === "/suggest" || suggestionCallback(previewAction)?.kind === "show");
+    const lane = `${input.peerId}:${preview ? "preview" : "input"}`;
+    const previous = this.tails.get(lane) ?? Promise.resolve();
     const queuedAt = performance.now();
     diagnosticEvent("input.queued", { mergedCount: input.mergedEventIds?.length ?? 0 });
     for (const eventId of input.mergedEventIds ?? []) diagnosticEvent("input.associated", { eventId });
@@ -186,8 +191,8 @@ export class TaskManager {
       return this.watch(input);
     });
     const settled = work.catch(() => {});
-    this.tails.set(input.peerId, settled);
-    void settled.finally(() => { if (this.tails.get(input.peerId) === settled) this.tails.delete(input.peerId); });
+    this.tails.set(lane, settled);
+    void settled.finally(() => { if (this.tails.get(lane) === settled) this.tails.delete(lane); });
     return work;
   }
 
@@ -273,11 +278,11 @@ export class TaskManager {
         if (suggestionInput) {
           if (input.hasAttachments || input.attachments?.length) throw new ActionRejectedError("Пришли /suggest отдельным сообщением.");
           if (suggestion?.kind !== "send") {
-            this.suggestions.preview(binding, input, suggestion?.id);
+            await this.suggestions.preview(binding, input, suggestion?.id);
             finish(); return;
           }
           if (this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Задача переносится. Дождись завершения переноса.");
-          this.suggestions.require(binding, suggestion.id);
+          await this.suggestions.verifyGeneratedTurn(binding, suggestion.id);
         }
         try { diagnosticUpdate({ bindingId: binding.id, threadId: binding.threadId, sourceId: binding.sourceId ?? "",
           streamGeneration: this.store.streamGeneration(binding.id) }); } catch { /* trace metadata only */ }
@@ -1012,7 +1017,7 @@ export class TaskManager {
         assertReady();
         if (this.store.transferBlocksInput(binding.id) || generation !== this.store.streamGeneration(binding.id) || !await this.gate.check(input.peerId, true) || generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
         assertReady();
-        if (suggestionId) this.suggestions.require(binding, suggestionId, operationId);
+        if (suggestionId) await this.suggestions.verifyGeneratedTurn(binding, suggestionId, operationId);
       } };
       // A single edited VK fragment must never replace the complete merged turn.
       if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);

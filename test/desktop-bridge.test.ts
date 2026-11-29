@@ -13,6 +13,7 @@ import { TaskTransfers, transferStatus } from "../src/bridge/transfers.js";
 import { ArchiveOwnerRequiredError, DesktopUnavailableError, TransferConflictError } from "../src/desktop/contracts.js";
 import { TaskNotOpenError } from "../src/desktop/contracts.js";
 import { TaskMirror } from "../src/bridge/mirror.js";
+import { TaskSuggestions, type SuggestionSampling } from "../src/bridge/suggestions.js";
 import { TaskActivity } from "../src/bridge/activity.js";
 import { TaskFiles, captureStageIdentity, sameStageIdentity, downloadVkFileToPath } from "../src/bridge/files.js";
 import { STAGED_FILE_PILOT_DISABLED } from "../src/bridge/config.js";
@@ -349,7 +350,7 @@ class Desktop implements DesktopTasks {
   async revealTask(ref: TaskRef): Promise<void> { this.opened.push(ref); }
 }
 
-function setup(t: { after(fn: () => void): void }, enableHealth = false) {
+function setup(t: { after(fn: () => void): void }, enableHealth = false, sampling?: SuggestionSampling) {
   const store = new BridgeStore(); t.after(() => store.close());
   const chat = new Chat(); const desktop = new Desktop();
   let time = 100_000;
@@ -363,11 +364,13 @@ function setup(t: { after(fn: () => void): void }, enableHealth = false) {
     store.setValue("health:latest", report); return report;
   } : undefined;
   const loadReport = async () => { loadChecks++; return "Нагрузка ПК\nCPU: 12.5%\nRAM: 8.0 ГБ из 32.0 ГБ"; };
-  const manager = new TaskManager(access, desktop, chat, store, gate, undefined, healthCheck, loadReport);
+  const suggestions = new TaskSuggestions(store, sampling);
+  const manager = new TaskManager(access, desktop, chat, store, gate, undefined, healthCheck, loadReport,
+    undefined, undefined, undefined, undefined, suggestions);
   // Most unit tests assert a completely drained fixture queue. Production uses
   // the default bounded batch, covered by a dedicated backlog test below.
   const worker = new DeliveryWorker(chat, store, gate, 3_000, () => time, 100);
-  const mirror = new TaskMirror(store, 3_500, () => time);
+  const mirror = new TaskMirror(store, 3_500, () => time, suggestions);
   let sequence = 0;
   const input = (text: string, peer = access.ownerId, action?: string): BridgeInput => ({ eventId: `e${sequence++}`, senderId: access.ownerId, peerId: peer, text, ...(action ? { action } : {}) });
   const handle = async (text: string, peer = access.ownerId, action?: string) => { await manager.handle(input(text, peer, action)); await worker.flush(); };
@@ -3055,6 +3058,106 @@ test("linked non-owner messages are attributed prompts while the manager stays p
   assert.equal(s.chat.sent.length, 1);
   assert.equal(s.chat.sent[0]!.peerId, access.ownerId);
   assert.match(s.chat.sent[0]!.view.text, /не связана/u);
+});
+
+test("on-demand composer suggestion joins the final, is shared with /suggest, and only sends the confirmed text", async t => {
+  let calls = 0;
+  const s = setup(t, false, {
+    latestCompleted: async () => "one",
+    generate: async (task, turnId) => { calls++; assert.equal(task.threadId, "task-a"); assert.equal(turnId, "one"); return "Напиши письмо участникам."; },
+  });
+  const binding = s.attach();
+  s.mirror.acceptObservation(binding.id, [{ type: "final", id: "answer", turnId: "one", text: "Две темы письма" }],
+    [], [], { latestTurnId: "one", activeTurnId: null });
+  await s.worker.flush();
+  const show = s.chat.sent.at(-1)!.view.buttons?.find(button => button.label === "Следующий промт");
+  assert.ok(show);
+  assert.equal(calls, 0);
+  const member = (text: string, action?: string) => ({ ...s.input(text, peerId, action), senderId: 303 });
+  await s.manager.handle(member("/menu")); await s.worker.flush();
+  assert.ok(s.chat.sent.at(-1)!.view.buttons?.some(button => button.action === show.action));
+  assert.equal(calls, 0);
+  await Promise.all([s.manager.handle(member("", show.action)), s.manager.handle(member("/suggest"))]);
+  await s.worker.flush();
+  const preview = s.chat.sent.at(-1)!.view;
+  assert.match(preview.text, /Подсказка VKodex/u);
+  assert.match(preview.text, /Напиши письмо участникам/u);
+  assert.deepEqual(s.chat.sent.at(-2)!.view, preview);
+  assert.equal(calls, 1);
+  assert.equal(s.desktop.submissions.length, 0);
+  await s.manager.handle(member("", preview.buttons![0]!.action));
+  assert.deepEqual(s.desktop.submissions.map(request => request.text), ["Напиши письмо участникам."]);
+  await s.handle("/suggest", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /уже выбрана/u);
+  assert.equal(calls, 1);
+});
+
+test("a cold /suggest discards a late sample when the source advances, and prefers a native prediction arriving during sampling", async t => {
+  let head = "one";
+  let entered!: () => void;
+  let finish!: (value: string) => void;
+  let started = new Promise<void>(resolve => { entered = resolve; });
+  const s = setup(t, false, { latestCompleted: async () => head, generate: async () => {
+    entered(); return new Promise<string>(resolve => { finish = resolve; });
+  } });
+  const binding = s.attach();
+  const first = s.manager.handle(s.input("/suggest", peerId));
+  await started;
+  head = "two";
+  finish("Старый результат");
+  await first; await s.worker.flush();
+  assert.doesNotMatch(s.chat.sent.at(-1)!.view.text, /Старый результат/u);
+  assert.equal(s.chat.sent.at(-1)!.view.buttons?.some(button => button.action.startsWith("suggest-send:")) ?? false, false);
+  started = new Promise<void>(resolve => { entered = resolve; });
+  const second = s.manager.handle(s.input("/suggest", peerId));
+  await started;
+  s.mirror.acceptObservation(binding.id, [], [], [], { latestTurnId: head, activeTurnId: null,
+    prediction: { sourceTurnId: head, text: "Подлинная строка Codex" } });
+  finish("Независимый результат");
+  await second; await s.worker.flush();
+  assert.equal(s.chat.sent.at(-1)!.view.text, "Подлинная строка Codex");
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("a slow suggestion preview allows ordinary prompts through and discards its result after rebind", async t => {
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let finish!: (value: string) => void;
+  const s = setup(t, false, { latestCompleted: async () => "one", generate: async () => {
+    entered(); return new Promise<string>(resolve => { finish = resolve; });
+  } });
+  const binding = s.attach();
+  const pending = s.manager.handle(s.input("/suggest", peerId));
+  await started;
+  await s.manager.handle(s.input("Мой собственный запрос", peerId));
+  assert.deepEqual(s.desktop.submissions.map(request => request.text), ["Мой собственный запрос"]);
+  s.store.stopStreaming(binding.id); s.store.setAttached(binding.id, true);
+  finish("Текст прежней привязки");
+  await pending; await s.worker.flush();
+  assert.equal(s.chat.sent.some(msg => msg.view.text.includes("Текст прежней привязки")), false);
+});
+
+test("a live turn fences a lagging persisted suggestion head; old confirmation cannot start a new turn", async t => {
+  let latest = "one";
+  let calls = 0;
+  const s = setup(t, false, { latestCompleted: async () => latest, generate: async () => { calls++; return "Продолжи"; } });
+  const binding = s.attach();
+  await s.handle("/suggest", peerId);
+  const send = s.chat.sent.at(-1)!.view.buttons![0]!.action;
+  s.mirror.acceptObservation(binding.id, [], [], ["two"], { latestTurnId: "two", activeTurnId: "two" });
+  await s.handle("/suggest", peerId);
+  assert.equal(calls, 1);
+  assert.match(s.chat.sent.at(-1)!.view.text, /после завершения/u);
+  latest = "two";
+  await s.handle("", peerId, send);
+  assert.equal(s.desktop.submissions.length, 0);
+  await s.handle("/suggest", peerId);
+  assert.equal(calls, 2);
+  const currentSend = s.chat.sent.at(-1)!.view.buttons![0]!.action;
+  latest = "three"; // The owner advanced without another bridge snapshot.
+  await s.handle("", peerId, currentSend);
+  assert.match(s.chat.sent.at(-1)!.view.text, /устарела/u);
+  assert.equal(s.desktop.submissions.length, 0);
 });
 
 test("a late composer suggestion edits the delivered final and participants can preview and submit it only once", async t => {

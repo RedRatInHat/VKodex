@@ -72,7 +72,7 @@ const words = new Set(["start", "success", "failure", "accepted", "rejected", "u
   "execution-drain", "active-local", "unknown-local", "generation-mismatch", "family-pagination-incomplete",
   "child-active", "goal-active", "queue-pending", "receipt-unknown", "unload-retention-window", "read-failure",
   "checking", "blocked", "released", "waiting-unload", "predecessor-unverified"]);
-const methods = new Set(["initialize", "thread/read", "thread/resume", "turn/start", "turn/steer", "turn/interrupt",
+const methods = new Set(["initialize", "thread/read", "thread/fork", "thread/sample", "thread/archive", "thread/resume", "turn/start", "turn/steer", "turn/interrupt",
   "thread/queue/add", "thread/queue/list", "thread/settings/update", "thread-owner-discovery", "thread-stream-subscribe",
   "thread-stream-unsubscribe", "thread-stream-state", "model/list", "thread/turns/list", "thread/goal/get"]);
 const errors = new Set(["Error", "TypeError", "ActionRejectedError", "TaskNotOpenError", "TaskOwnedByClientError",

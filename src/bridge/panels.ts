@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { TaskSuggestions } from "./suggestions.js";
 import path from "node:path";
 import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskKey, type AccountUsage, type CodexTasks, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
@@ -185,7 +186,8 @@ export class TaskPanels {
 
   constructor(private readonly access: OwnerAccess, private readonly desktop: CodexTasks, private readonly chat: BridgeChat, private readonly store: BridgeStore,
     private readonly gate: AccessGate, private readonly healthCheck?: () => Promise<BridgeHealthSnapshot>,
-    private readonly beforeReveal?: (binding: Binding) => Promise<void>) {
+    private readonly beforeReveal?: (binding: Binding) => Promise<void>,
+    private readonly suggestions = new TaskSuggestions(store)) {
     this.transfers = new TaskTransfers(store, desktop);
   }
 
@@ -260,11 +262,12 @@ export class TaskPanels {
     const current = this.bound(input.peerId, binding.id);
     if (!sameTask(current, binding) || current.rolloutPath !== binding.rolloutPath)
       throw new ActionRejectedError("Привязка задачи изменилась. Открой /menu заново.");
+    const suggestion = this.suggestions.menuButton(current);
     this.store.enqueue(`shared-menu:${input.peerId}:${input.eventId}`, input.peerId,
       boundedInteractiveView({
         text: [taskCardText(current, this.details(binding.id)), note,
           "Режим просмотра. Управление задачей доступно владельцу VKodex."].filter(Boolean).join("\n\n"),
-        buttons: [{ label: "Обновить", action: MENU_BUTTON.action }], silent: true,
+        buttons: [{ label: "Обновить", action: MENU_BUTTON.action }, ...(suggestion ? [suggestion] : [])], silent: true,
       }), binding.id, "panel");
   }
 
@@ -1315,7 +1318,10 @@ export class TaskPanels {
       rename.vkTitleUpdated ? `VK: ${taskChatTitle(rename.title)}` : "VK: переименование не подтверждено. «Повторить для VK» проверит название и повторит только этот шаг.",
     ].join("\n") : "";
     const transferNote = transfer && !["complete", "cancelled"].includes(transfer.phase) ? transferStatus(transfer) : "";
-    this.show(binding.peerId, state, { text: [taskCardText(binding, this.details(binding.id)), renameStatus, transferNote, state.note].filter(Boolean).join("\n\n"), buttons });
+    const suggestion = this.suggestions.menuButton(binding);
+    const shortcut = suggestion && buttons.length >= 10 ? "/suggest — следующий промт" : "";
+    if (suggestion && !shortcut) buttons.push(suggestion);
+    this.show(binding.peerId, state, { text: [taskCardText(binding, this.details(binding.id)), renameStatus, transferNote, state.note, shortcut].filter(Boolean).join("\n\n"), buttons });
   }
   private renderManager(state: PanelState): void {
     const bindings = this.store.bindings(); const active = bindings.filter(binding => binding.attached && binding.peerId !== null);

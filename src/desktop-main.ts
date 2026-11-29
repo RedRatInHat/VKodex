@@ -9,6 +9,7 @@ import { BridgeStore } from "./bridge/store.js";
 import { MultiDesktopCatalog } from "./desktop/multi-catalog.js";
 import { LocalDesktopCatalog } from "./desktop/catalog.js";
 import { ConnectedDesktopTasks } from "./desktop/desktop-tasks.js";
+import { LocalComposerSampling } from "./desktop/composer-sampling.js";
 import { AppServerTaskCreator } from "./desktop/app-server-creator.js";
 import { AppServerTaskTransfer } from "./desktop/app-server-transfer.js";
 import { SourceTaskLauncher } from "./desktop/launcher.js";
@@ -88,6 +89,14 @@ store.assertPrimaryHome(config.codexHome);
 const gateway = new DesktopVkGateway(config, undefined, undefined, logger);
 const catalog = new MultiDesktopCatalog(config.codexHomes,
   home => new LocalDesktopCatalog(home, config.projectCatalogMode));
+const suggestionSampling = new LocalComposerSampling(task => catalog.sourceHome(task), store);
+let suggestionCleanupTimer: ReturnType<typeof setInterval> | undefined;
+let suggestionCleanup: Promise<void> | undefined;
+function recoverSuggestionCopies(): void {
+  suggestionCleanup ??= suggestionSampling.recover()
+    .catch(() => logger.warn("Composer suggestion copy cleanup is pending"))
+    .finally(() => { suggestionCleanup = undefined; });
+}
 const metadata = new ProfileDesktopMetadata(task => catalog.sourceHome(task), undefined, undefined, config.projectCatalogMode);
 const launcher = new SourceTaskLauncher(config.codexSources, task => catalog.sourceHome(task));
 const creator = new AppServerTaskCreator(catalog, metadata);
@@ -138,7 +147,7 @@ const observe = (state: import("./core/task-state.js").TaskState,
   options?: import("./core/task-observation.js").TaskObservationOptions) => state.kind === "app-server"
     ? observeAppServerTaskState(state, previous, now, options) : observeTaskState(state, previous, now, options);
 const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
-  { states, ...(passiveStates ? { passiveStates } : {}), observe, history: new RolloutTaskHistoryRecovery(),
+  { states, ...(passiveStates ? { passiveStates } : {}), observe, history: new RolloutTaskHistoryRecovery(), suggestionSampling,
     ...(startupAdmission ? { startupAdmission } : {}),
     inspectExternalOwner: task => inspectThroughOwner(catalog.sourceHome(task), task.threadId),
     inspectManagedRestartTurn: (task, snapshot) => managedResolver.owns(task)
@@ -153,9 +162,11 @@ const shutdown = async (): Promise<void> => {
   if (stopping) return;
   stopping = true;
   clearInterval(diagnosticStatusTimer);
+  clearInterval(suggestionCleanupTimer);
   logger.info({ reason: exitReason }, "VKodex desktop bridge is stopping");
   await gateway.stop().catch(() => {});
   await runtime.stop().catch(() => {});
+  await suggestionCleanup;
   await Promise.allSettled(appServerOwners.map(owner => owner.close()));
   try { store.close(); } catch { /* Process is already stopping. */ }
   let diagnosticFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -190,6 +201,11 @@ try {
   await gateway.start(input => runtime.handle(input));
   gateway.startReconciliation(store);
   runtime.start();
+  if (!startupAdmission) {
+    recoverSuggestionCopies();
+    suggestionCleanupTimer = setInterval(recoverSuggestionCopies, 60_000);
+    suggestionCleanupTimer.unref();
+  }
   // A controlled bridge restart leaves a one-shot intent next to the private
   // database. Recover it only after VK and the task streams are live; the
   // durable inbox event ID makes a second startup idempotent.

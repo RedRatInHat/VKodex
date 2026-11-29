@@ -16,9 +16,8 @@ interface DeferredMirror extends MirrorEpoch { firstSeenAt: number; events: Task
 interface ReadyMirror extends MirrorEpoch { withoutInput: boolean; }
 
 export class TaskMirror {
-  private readonly suggestions: TaskSuggestions;
-  constructor(private readonly store: BridgeStore, private readonly chunkSize = 3_500, private readonly now: () => number = Date.now) {
-    this.suggestions = new TaskSuggestions(store);
+  constructor(private readonly store: BridgeStore, private readonly chunkSize = 3_500,
+    private readonly now: () => number = Date.now, private readonly suggestions = new TaskSuggestions(store)) {
     if (!Number.isInteger(chunkSize) || chunkSize <= Math.max(USER_REQUEST_PREFIX.length, LATE_USER_REQUEST_PREFIX.length)) {
       throw new RangeError("Mirror chunk size must leave room for the user request label and text");
     }
@@ -34,15 +33,17 @@ export class TaskMirror {
   /** Reorder near-simultaneous input/output only. An input, goal, or recognized
    * initiation source is never required to publish visible assistant progress. */
   acceptObservation(bindingId: string, events: readonly TaskEvent[], inputTurnIds: readonly string[], activeTurnIds: readonly string[] = [],
-    head?: Pick<TaskObservation, "latestTurnId" | "activeTurnId" | "prediction">): void {
+    head?: Pick<TaskObservation, "latestTurnId" | "activeTurnId" | "prediction"> & Partial<Pick<TaskObservation, "details">>): void {
     const binding = this.store.getBinding(bindingId);
     if (!binding?.attached || binding.peerId === null) return;
-    if (head) this.suggestions.observe(binding, head);
+    if (head) this.suggestions.observe(binding, head, head.latestTurnId !== "runtime" &&
+      (head.details?.status === "idle" || events.some(event => event.type === "final" && event.showMenu !== false && event.turnId === head.latestTurnId)));
     else {
       // A live input from the rollout can precede the next owner snapshot.
-      const newest = events.findLast(event => event.type === "user" && !this.store.hasEvent(binding.id, event.id)
+      const newest = events.findLast(event => (event.type === "user" || event.type === "final" && event.showMenu !== false) && !this.store.hasEvent(binding.id, event.id)
         || event.type === "status" && event.status === "running");
-      if (newest) this.suggestions.observe(binding, { latestTurnId: newest.turnId, activeTurnId: newest.turnId });
+      if (newest) this.suggestions.observe(binding, { latestTurnId: newest.turnId,
+        activeTurnId: newest.type === "final" ? null : newest.turnId }, newest.type === "final");
     }
     // Upgrade legacy held events only after fresh evidence of this active turn.
     for (const turnId of activeTurnIds) {
