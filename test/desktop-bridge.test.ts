@@ -3067,7 +3067,10 @@ test("a late composer suggestion edits the delivered final and participants can 
   const final = s.chat.sent.at(-1)!;
   assert.deepEqual(final.view.buttons, [MENU_BUTTON]);
   await s.manager.handle(member("/suggest")); await s.worker.flush();
-  assert.match(s.chat.sent.at(-1)!.view.text, /подсказки пока нет/i);
+  const empty = s.chat.sent.at(-1)!.view;
+  assert.match(empty.text, /VKodex не получил подсказку для этого хода/u);
+  assert.match(empty.text, /поле ввода Desktop/u);
+  assert.equal(empty.buttons?.some(button => button.action.startsWith("suggest-send:")) ?? false, false);
   assert.equal(s.desktop.submissions.length, 0);
 
   const prediction = { sourceTurnId: "turn-one", text: "/stop" };
@@ -3089,6 +3092,8 @@ test("a late composer suggestion edits the delivered final and participants can 
   assert.equal(s.desktop.submissions.length, 1);
   assert.equal(s.desktop.submissions[0]!.text, "/stop");
   assert.equal(s.desktop.submissions[0]!.author?.id, 303);
+  await s.manager.handle(member("/suggest")); await s.worker.flush();
+  assert.match(s.chat.sent.at(-1)!.view.text, /уже выбрана для отправки/u);
   s.mirror.acceptObservation(binding.id, [], [], [], { ...head, prediction });
   const restarted = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
   await restarted.handle(member("", send));
@@ -3113,7 +3118,7 @@ test("a prediction before VK delivery joins the final, and a new source turn exp
   await s.handle("", peerId, send);
   assert.equal(s.desktop.submissions.length, 0);
   await s.handle("/suggest", peerId);
-  assert.match(s.chat.sent.at(-1)!.view.text, /подсказки пока нет/i);
+  assert.match(s.chat.sent.at(-1)!.view.text, /VKodex не получил подсказку для этого хода/u);
 });
 
 test("suggestion confirmation rejects foreign buttons and rechecks the source turn at dispatch", async t => {

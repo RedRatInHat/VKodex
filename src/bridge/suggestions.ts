@@ -70,7 +70,10 @@ export class TaskSuggestions {
     const saved = this.current(binding);
     const key = `reply:${input.peerId}:${input.eventId}`;
     if (!saved || saved.usedBy || expectedId && expectedId !== saved.id) {
-      this.store.enqueue(key, input.peerId, { text: expectedId ? "Эта подсказка устарела." : "Подсказки пока нет." }, binding.id);
+      let text = "VKodex не получил подсказку для этого хода. Она может быть видна только в поле ввода Desktop.";
+      if (expectedId) text = "Эта подсказка устарела.";
+      else if (saved?.usedBy) text = "Подсказка для этого хода уже выбрана для отправки.";
+      this.store.enqueue(key, input.peerId, { text }, binding.id);
       return;
     }
     const parts = chunkText(saved.text, 3500);
