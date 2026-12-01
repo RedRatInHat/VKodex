@@ -16,6 +16,8 @@ test("VK prompt leads with the user's request and bounds recurring technical ove
   assert.ok(result.text.includes(JSON.stringify(outboxDir)));
   assert.match(result.text, /секреты.*логи.*проект/u);
   assert.match(result.text, /В эту папку для выдачи в VK/u);
+  assert.match(result.text, /Отчёты и черновики по умолчанию пиши в чат/u);
+  assert.match(result.text, /Файлы \.txt отправляй в VK только по явной просьбе прислать файл/u);
   assert.doesNotMatch(result.text, /Архивы.*без просьбы|не распаковывай/u);
   assert.match(result.text, /Автор VK \(атрибуция\): "Автор", id=42/u);
   assert.deepEqual(result.input, [{ type: "text", text: result.text, text_elements: [] }]);
@@ -27,6 +29,7 @@ test("VK presentation is scoped to VK and never changes requested artifact forma
   assert.match(result, /без Markdown\/HTML/u);
   assert.match(result, /До следующего прямого запроса из Codex/u);
   assert.match(result, /Формат файлов.*не меняй/u);
+  assert.match(result, /Файлы \.txt отправляй в VK только по явной просьбе прислать файл/u);
   assert.doesNotMatch(result, /outbox|Выдача файлов/u);
 });
 

@@ -20,6 +20,7 @@ export function withVkResponseFormat(prompt: string): string {
 function withVkContext(prompt: string, context: readonly string[]): string {
   return [prompt, "", "[VKodex · служебное]",
     "До следующего прямого запроса из Codex (Desktop/VS Code/CLI) отвечай для VK: простой текст без Markdown/HTML, короткие абзацы и списки. Формат файлов и кода не меняй.",
+    "Отчёты и черновики по умолчанию пиши в чат. Файлы .txt отправляй в VK только по явной просьбе прислать файл.",
     ...context,
   ].join("\n");
 }
