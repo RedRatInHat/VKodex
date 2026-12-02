@@ -353,7 +353,7 @@ export class BridgeRuntime {
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
     const suggestions = new TaskSuggestions(store, adapters.suggestionSampling);
     this.manager = new TaskManager(access, desktop, chat, store, this.gate, this.files, () => this.checkHealth(true), () => systemLoadText(fileRoot), projectlessRoot,
-      binding => this.releaseForExternalClient(binding), undefined, binding => this.prepareTaskInput(binding), suggestions);
+      binding => this.releaseForExternalClient(binding), undefined, (binding, mode) => this.prepareTaskInput(binding, mode), suggestions);
     this.mirror = new TaskMirror(store, 3_500, now, suggestions);
     this.activity = new TaskActivity(store, now);
     if (!this.startupAdmission) this.unsubscribeCreation = desktop.onCreationUpdate?.(update => this.acceptCreation(update)) ?? null;
@@ -713,7 +713,7 @@ export class BridgeRuntime {
   }
 
   /** Runs inside the manager's durable inbox and per-peer dispatch scope. */
-  private async prepareTaskInput(binding: Binding): Promise<TaskInputScope> {
+  private async prepareTaskInput(binding: Binding, mode: "prompt" | "queue"): Promise<TaskInputScope> {
     if (this.stopped) throw new TaskNotOpenError();
     const lifecycle = this.executionLifecycle(binding);
     const nativeOnly = this.nativeExecutionRequired(binding) || !!this.store.observationHandoff(binding)
@@ -727,6 +727,12 @@ export class BridgeRuntime {
       return !!current?.attached && current.id === binding.id && sameTask(current, binding)
         && this.store.streamGeneration(binding.id) === generation;
     };
+    if (mode === "queue" && this.desktop.canQueueWithoutLiveConnection?.(binding)) {
+      return { close() {}, assertReady: () => {
+        if (this.stopped || !matches() || !this.desktop.canQueueWithoutLiveConnection?.(binding))
+          throw new ActionRejectedError("Привязка или исполнитель задачи изменились. Запрос в очередь не отправлен.");
+      } };
+    }
     this.releasedIdle.delete(binding.id);
     this.demanded.add(binding.id);
     this.pendingReacquire.add(binding.id);

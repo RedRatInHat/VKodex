@@ -335,6 +335,8 @@ export interface CodexTasks {
   pendingQuestions?(task: TaskRef): Promise<readonly import("./codex-questions.js").CodexQuestions[]>;
   answerQuestions?(task: TaskRef, question: import("./codex-questions.js").CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: () => Promise<void>): Promise<void>;
   queue?(request: SubmitTaskRequest): Promise<string>;
+  /** Explicit queue writes can use a local durable queue without attaching to a turn owner. */
+  canQueueWithoutLiveConnection?(task: TaskRef): boolean;
   readonly capabilities: DesktopCapabilities;
   listTasks(): Promise<readonly DesktopTask[]>;
   listSources?(): readonly DesktopSource[];

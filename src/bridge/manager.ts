@@ -126,7 +126,7 @@ export class TaskManager {
     private readonly projectlessRoot: string = path.join(os.tmpdir(), "VKodex", "workspaces"),
     beforeReveal?: (binding: Binding) => Promise<void>,
     private readonly watchdogMs = 45_000,
-    private readonly beforeTaskInput?: (binding: Binding) => Promise<TaskInputScope>,
+    private readonly beforeTaskInput?: (binding: Binding, mode: "prompt" | "queue") => Promise<TaskInputScope>,
     private readonly suggestions = new TaskSuggestions(store),
   ) {
     this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => input.peerId !== access.ownerId
@@ -297,7 +297,8 @@ export class TaskManager {
           diagnosticEvent("input.prepare", { stage: "prepare", outcome: "start" });
           const started = performance.now();
           try {
-            taskInputScope = await this.beforeTaskInput(binding);
+            const explicitQueue = !confirmSuggestion && queuePrefix !== undefined && input.editOfMessageId === undefined;
+            taskInputScope = await this.beforeTaskInput(binding, explicitQueue ? "queue" : "prompt");
             diagnosticEvent("input.prepare", { stage: "prepare", outcome: "success", elapsedMs: performance.now() - started });
           } catch (error) {
             preparationRefused = true;
@@ -1028,7 +1029,6 @@ export class TaskManager {
         const queuedId = await this.desktop.queue(request);
         this.store.rememberQueuedInput(binding.id, operationId, queuedId);
         accepted();
-        this.store.setValue(`route-failure:${binding.id}`, null);
         this.files?.finish(binding.id, operationId, "accepted");
         diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: queuedId });
         this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });

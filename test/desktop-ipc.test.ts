@@ -352,7 +352,8 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
     snapshot: import("../src/desktop/restart-intent.js").RestartTaskSnapshot) =>
     Promise<"unclaimed" | "active" | "settled" | "unknown">,
   passiveStates?: TaskStateTransport,
-  prepareRuntime?: (store: BridgeStore, binding: Binding, desktop: ConnectedDesktopTasks) => void,
+  prepareRuntime?: (store: BridgeStore, binding: Binding, desktop: ConnectedDesktopTasks) =>
+    void | import("../src/core/codex-tasks.js").CodexTasks,
   startupAdmission?: { readonly kind: "predecessor-maintenance"; readonly fenceId: string; readonly snapshotSha256: string }) {
   const access = { ownerId: 101, groupId: 202 }; const peerId = 2_000_000_017;
   const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
@@ -372,7 +373,7 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
   };
   const desktop = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] }, () => client,
     undefined, undefined, goals);
-  prepareRuntime?.(store, binding, desktop);
+  const tasks = prepareRuntime?.(store, binding, desktop) ?? desktop;
   let now = 100_000;
   const adapters = {
     ...runtimeAdapters(streamTransport ?? new DesktopTaskStateTransport(client)), ...(history ? { history } : {}),
@@ -381,12 +382,52 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
     ...(inspectExternalOwner ? { inspectExternalOwner } : {}),
     ...(inspectManagedRestartTurn ? { inspectManagedRestartTurn } : {}),
   };
-  const runtime = new DesktopBridgeRuntime(access, desktop, chat, store, adapters,
+  const runtime = new DesktopBridgeRuntime(access, tasks, chat, store, adapters,
     () => now, fileRoot, undefined, 60_000, healthCheckOverride);
   t.after(async () => { await runtime.stop(); store.close(); });
   const follows = () => server.received.filter(message => message.method === "thread-stream-following-changed").map(message => (message.params as IpcObject).following);
   return { access, peerId, server, store, binding, desktop, chat, sent, edits, runtime, follows, advance: (ms = 30_001) => { now += ms; } };
 }
+
+test("an explicit VK queue works without Desktop IPC and an ordinary prompt still requires its owner", async t => {
+  const inputs: { threadId: string; operationId: string; input: readonly IpcObject[] }[] = [];
+  const unavailable: TaskStateTransport = {
+    subscribe(task) {
+      return { task, start: async () => { throw new DesktopUnavailableError("Missing Desktop pipe"); },
+        verifyOwner: async () => { throw new DesktopUnavailableError("Missing Desktop pipe"); }, close() {} };
+    },
+    close() {},
+  };
+  const s = runtimeSetup(t, undefined, unavailable, undefined, undefined, undefined, undefined, undefined, undefined,
+    (store, binding) => {
+      const current = store.getBinding(binding.id)!;
+      store.requireNativeExecution(current, 100_000, store.streamGeneration(current.id));
+      store.noteRouteFailure(current.id, 100_000, "command");
+      const native = new ConnectedDesktopTasks({
+        listTasks: async () => [{ ...current, workspace: "/fixture", updatedAt: 1 }], listProjects: async () => [],
+      }, () => { throw new DesktopUnavailableError("Missing Desktop pipe"); }, {
+        async queue(request, input) {
+          inputs.push({ threadId: request.task.threadId, operationId: request.operationId, input });
+          return "native-queue-id";
+        },
+        async rename() {}, async archive() {}, async markdown() { return ""; }, async assignProject() {},
+      });
+      return new RoutedCodexTasks(native, [], undefined, task => store.nativeExecutionRequired(task));
+    });
+  const prompt = { peerId: s.peerId, senderId: s.access.ownerId, eventId: "message:1", text: "/queue Следующий шаг" };
+  await s.runtime.handle(prompt);
+  await s.runtime.handle(prompt);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0]!.threadId, s.binding.threadId);
+  assert.match(String(inputs[0]!.input[0]!.text), /Следующий шаг/u);
+  assert.equal(s.store.queuedInputs(s.binding.id)[0]?.operationId, inputs[0]!.operationId);
+  assert.match(s.sent.at(-1)?.view.text ?? "", /добавлен в штатную очередь/u);
+  assert.equal(s.store.routeFailure(s.binding.id)?.origin, "command");
+
+  await s.runtime.handle({ ...prompt, eventId: "message:2", text: "Обычный запрос" });
+  assert.equal(inputs.length, 1);
+  assert.match(s.sent.at(-1)?.view.text ?? "", /нет активного подключения/u);
+});
 
 test("Publishing predecessor maintenance preserves MS idle ACK and Android running ACKs before ingress", async t => {
   for (const shape of [{ name: "MS idle with old queue ACK", status: "idle", ackCount: 1 },

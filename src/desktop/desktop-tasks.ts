@@ -639,15 +639,23 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     return this.metadata?.readNativeQueueEmpty?.(task, operationId) ?? Promise.resolve(null);
   }
 
+  canQueueWithoutLiveConnection(task: TaskRef): boolean {
+    return task.hostId === "local" && !!this.metadata?.queue;
+  }
+
   async queue(request: SubmitTaskRequest): Promise<string> {
-    if (!this.metadata?.queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
+    const queue = this.metadata?.queue?.bind(this.metadata);
+    if (!queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
     if ((!request.text.trim() && !request.inputFiles?.length) || request.text.length > 64_000) throw new ActionRejectedError("Пришли /queue и текст запроса (до 64000 символов) или вложение.");
     const prepared = taskInput(request);
-    // Check the selected live owner; never start/steer a turn or open a window.
-    return this.follow(request.task, async () => {
+    if (!this.canQueueWithoutLiveConnection(request.task)) return this.follow(request.task, async () => {
       await request.beforeSend?.();
-      return this.metadata!.queue!(request, prepared.input);
+      return queue(request, prepared.input);
     });
+    const task = await this.catalogTask(request.task);
+    if (!task || !sameTask(task, request.task)) throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex.");
+    await request.beforeSend?.();
+    return queue({ ...request, task }, prepared.input);
   }
 
   async submitWithReceipt(request: SubmitTaskRequest): Promise<SubmitTaskReceipt> {

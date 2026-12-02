@@ -187,6 +187,9 @@ export class RoutedCodexTasks implements CodexTasks {
     try { return await owner.interrupt(task); }
     catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.interrupt(task); }
   }
+  canQueueWithoutLiveConnection(task: TaskRef): boolean {
+    return !this.owner(task) && this.base.canQueueWithoutLiveConnection?.(task) === true;
+  }
   async queue(request: SubmitTaskRequest): Promise<string> {
     const owner = this.owner(request.task);
     diagnosticEvent("route.selected", { operationId: request.operationId, threadId: request.task.threadId,
