@@ -31,32 +31,59 @@ export function summarizeTurnState(state: IpcObject): {
   let finiteStartedCount = 0;
   let latestStarted = -Infinity;
   let latestTerminal = -Infinity;
+  const runtimeStatus = isObject(state.threadRuntimeStatus) ? state.threadRuntimeStatus.type : undefined;
+  const forEachTurn = (visit: (turn: unknown) => void): void => {
+    if (Array.isArray(state.turns)) for (const turn of state.turns) visit(turn);
+    const history = isObject(state.turnHistory) ? state.turnHistory.history : undefined;
+    const entities = isObject(history) ? history.entitiesByKey : undefined;
+    if (isObject(entities)) {
+      for (const key in entities) if (Object.hasOwn(entities, key)) visit(entities[key]);
+    }
+  };
+  const countInProgress = (turn: IpcObject): void => {
+    inProgressCount++;
+    const started = Number(turn.turnStartedAtMs);
+    if (Number.isFinite(started)) {
+      finiteStartedCount++;
+      latestStarted = Math.max(latestStarted, started);
+    }
+  };
+  const terminal = (turn: IpcObject): boolean =>
+    turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted";
+  let optimistic: { clientId: string; turn: IpcObject }[] | undefined;
   const visit = (value: unknown): void => {
     hasAnyTurn = true;
     if (!isObject(value)) return;
     const status = value.status;
     if (status === "inProgress") {
-      inProgressCount++;
-      const started = Number(value.turnStartedAtMs);
-      if (Number.isFinite(started)) {
-        finiteStartedCount++;
-        latestStarted = Math.max(latestStarted, started);
-      }
+      const params = value.params;
+      if (runtimeStatus === "idle" && value.turnId === null && Array.isArray(value.items) && value.items.length === 0
+        && isObject(params) && typeof state.id === "string" && params.threadId === state.id
+        && typeof params.clientUserMessageId === "string" && params.clientUserMessageId.length > 0) {
+        (optimistic ??= []).push({ clientId: params.clientUserMessageId, turn: value });
+      } else countInProgress(value);
     }
-    if (["completed", "failed", "interrupted"].includes(String(status))) {
+    if (terminal(value)) {
       hasTerminalTurn = true;
       const started = Number(value.turnStartedAtMs);
       if (Number.isFinite(started)) latestTerminal = Math.max(latestTerminal, started);
     }
   };
-  if (Array.isArray(state.turns)) for (const turn of state.turns) visit(turn);
-  const history = isObject(state.turnHistory) ? state.turnHistory.history : undefined;
-  const entities = isObject(history) ? history.entitiesByKey : undefined;
-  if (isObject(entities)) {
-    for (const key in entities) if (Object.hasOwn(entities, key)) visit(entities[key]);
+  forEachTurn(visit);
+  if (optimistic) {
+    // An owner can leave an optimistic start in history after its input was
+    // incorporated into a real turn. Its local timestamp may even be later.
+    const received = new Set<string>();
+    if (hasTerminalTurn) forEachTurn(turn => {
+      if (!isObject(turn) || !terminal(turn) || typeof turn.turnId !== "string" || !turn.turnId
+        || !Array.isArray(turn.items) || (isObject(turn.params) && turn.params.threadId !== undefined && turn.params.threadId !== state.id)) return;
+      for (const item of turn.items) {
+        if (isObject(item) && item.type === "userMessage" && typeof item.clientId === "string") received.add(item.clientId);
+      }
+    });
+    for (const entry of optimistic) if (!received.has(entry.clientId)) countInProgress(entry.turn);
   }
-  if (inProgressCount === 0) return { progress: "none", hasAnyTurn, hasTerminalTurn };
-  const runtimeStatus = isObject(state.threadRuntimeStatus) ? state.threadRuntimeStatus.type : undefined;
+  if (inProgressCount === 0) return { progress: optimistic ? "orphaned" : "none", hasAnyTurn, hasTerminalTurn };
   // A runtime error terminates activity even if restored history still contains
   // an old inProgress entry. It must never route a new prompt as a steer.
   if (runtimeStatus === "systemError") return { progress: "orphaned", hasAnyTurn, hasTerminalTurn };

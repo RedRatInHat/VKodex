@@ -6138,6 +6138,33 @@ test("an explicit idle runtime ignores an orphaned in-progress history turn", as
   assert.equal(projected.events.some(event => event.type === "status" && event.status === "running"), false);
 });
 
+test("an idle owner accepts one new start after a completed turn absorbed its optimistic user message", async () => {
+  const server = new Server();
+  const input = [{ type: "text", text: "Previous request" }];
+  const pending = { turnId: null, status: "inProgress", turnStartedAtMs: 102, items: [],
+    params: { threadId: ref.threadId, clientUserMessageId: "optimistic-id", input } };
+  const completed = { turnId: "finished-turn", status: "completed", turnStartedAtMs: 100,
+    params: { threadId: ref.threadId, clientUserMessageId: "native-start-id" },
+    items: [{ type: "userMessage", id: "server-item", clientId: "optimistic-id", content: input }] };
+  server.dataState = { ...state([], "completed"), resumeState: "resumed", threadRuntimeStatus: { type: "idle" },
+    turnHistory: { history: { entitiesByKey: { completed, optimistic: pending } } } };
+  const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+  const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+    () => new DesktopIpcClient(() => server, 100), undefined, undefined, undefined, { stateSettleMs: 5 });
+  assert.equal((await adapter.submitWithReceipt({ operationId: "next-vk-input", task, text: "Next request" })).mode, "start");
+  assert.equal(server.received.filter(m => m.method === "thread-follower-start-turn").length, 1);
+  assert.equal(server.received.some(m => m.method === "thread-follower-steer-turn"), false);
+  for (const unconfirmed of [
+    { ...pending, params: { ...pending.params, clientUserMessageId: "different-id" } },
+    { ...pending, turnId: "another-active-turn" },
+    { ...pending, items: [{ type: "reasoning", id: "new-work" }] },
+  ]) {
+    const snapshot = { ...server.dataState, turns: [unconfirmed] };
+    assert.equal(summarizeTurnState(snapshot).progress, "ambiguous");
+  }
+  assert.equal(summarizeTurnState({ ...server.dataState, threadRuntimeStatus: { type: "active" } }).progress, "live");
+});
+
 test("an idle runtime with a possibly current in-progress turn fails closed", async () => {
   const server = new Server();
   server.dataState = {
