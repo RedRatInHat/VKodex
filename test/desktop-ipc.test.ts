@@ -389,7 +389,7 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
   return { access, peerId, server, store, binding, desktop, chat, sent, edits, runtime, follows, advance: (ms = 30_001) => { now += ms; } };
 }
 
-test("an explicit VK queue works without Desktop IPC and an ordinary prompt still requires its owner", async t => {
+test("VK uses the durable queue for a plain prompt when Desktop IPC is unavailable", async t => {
   const inputs: { threadId: string; operationId: string; input: readonly IpcObject[] }[] = [];
   const unavailable: TaskStateTransport = {
     subscribe(task) {
@@ -408,7 +408,7 @@ test("an explicit VK queue works without Desktop IPC and an ordinary prompt stil
       }, () => { throw new DesktopUnavailableError("Missing Desktop pipe"); }, {
         async queue(request, input) {
           inputs.push({ threadId: request.task.threadId, operationId: request.operationId, input });
-          return "native-queue-id";
+        return `native-queue-id-${inputs.length}`;
         },
         async rename() {}, async archive() {}, async markdown() { return ""; }, async assignProject() {},
       });
@@ -424,8 +424,14 @@ test("an explicit VK queue works without Desktop IPC and an ordinary prompt stil
   assert.match(s.sent.at(-1)?.view.text ?? "", /добавлен в штатную очередь/u);
   assert.equal(s.store.routeFailure(s.binding.id)?.origin, "command");
 
-  await s.runtime.handle({ ...prompt, eventId: "message:2", text: "Обычный запрос" });
-  assert.equal(inputs.length, 1);
+  const plain = { ...prompt, eventId: "message:2", text: "Обычный запрос" };
+  await s.runtime.handle(plain);
+  await s.runtime.handle(plain);
+  assert.equal(inputs.length, 2);
+  assert.match(String(inputs[1]!.input[0]!.text), /Обычный запрос/u);
+  assert.match(s.sent.at(-1)?.view.text ?? "", /сохранён в штатной очереди/u);
+  await s.runtime.handle({ ...prompt, eventId: "message:3", text: "Правка", editOfMessageId: 2 });
+  assert.equal(inputs.length, 2);
   assert.match(s.sent.at(-1)?.view.text ?? "", /нет активного подключения/u);
 });
 
@@ -1747,6 +1753,73 @@ test("rollout fallback catches a final written between stream failure and the fi
   const details = s.store.getValue<{ status: string; failure?: string }>(`task-details:${binding.id}`);
   assert.equal(details?.status, "idle");
   assert.equal(details?.failure, undefined);
+});
+
+test("rollout start keeps the VK activity indicator alive during live reconnect attempts", async t => {
+  const s = runtimeSetup(t);
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-rollout-activity-"));
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  const binding = s.store.ensureBinding({ ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1, rolloutPath });
+  const record = (at: number, type: string) => JSON.stringify({
+    timestamp: new Date(at).toISOString(), type: "event_msg", payload: { type, turn_id: "current-turn" },
+  }) + "\n";
+  const fallback = s.runtime as unknown as {
+    enableRolloutFallback(binding: Binding): void;
+    mirrorRolloutFallback(binding: Binding): Promise<void>;
+    closeSubscription(bindingId: string): void;
+    activity: { tick(): void };
+  };
+  await writeFile(rolloutPath, record(100_100, "task_started"));
+  fallback.enableRolloutFallback(binding);
+  await fallback.mirrorRolloutFallback(binding);
+  const activity = () => s.store.getValue<{ status: string; turnId: string; key: string }>(`activity:${binding.id}`);
+  assert.equal(activity()?.status, "running");
+  assert.equal(activity()?.turnId, "current-turn");
+  const activityKey = activity()!.key;
+  const initial = s.store.pendingDeliveries().find(row => row.key === activityKey)?.view.text;
+  assert.match(initial ?? "", /думаю/u);
+
+  fallback.closeSubscription(binding.id);
+  s.advance(21_000);
+  fallback.activity.tick();
+  assert.equal(activity()?.status, "running");
+  const refreshed = s.store.pendingDeliveries().find(row => row.key === activityKey)?.view.text;
+  assert.match(refreshed ?? "", /думаю/u);
+  assert.notEqual(refreshed, initial);
+
+  await appendFile(rolloutPath, record(121_100, "task_complete"));
+  await fallback.mirrorRolloutFallback(binding);
+  assert.equal(activity()?.status, "idle");
+  s.advance(21_000);
+  fallback.activity.tick();
+  assert.equal(activity()?.status, "idle");
+});
+
+test("rollout activity recovers an unfinished turn at a saved cursor without repeating history", async t => {
+  const s = runtimeSetup(t);
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-rollout-active-restore-"));
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  const binding = s.store.ensureBinding({ ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1, rolloutPath });
+  await writeFile(rolloutPath, JSON.stringify({
+    timestamp: new Date(99_000).toISOString(), type: "event_msg", payload: { type: "task_started", turn_id: "current-turn" },
+  }) + "\n");
+  const old = new RolloutTailer();
+  await old.poll(binding, 0);
+  s.store.setValue(`projection:${binding.id}`, {
+    since: 90_000, lastObservedAt: 100_000, activeAtAttach: [], active: [], seen: {}, semanticByIdentity: {},
+    rolloutPath, rolloutCursor: old.durableCursor(binding),
+  });
+  const fallback = s.runtime as unknown as {
+    enableRolloutFallback(binding: Binding): void;
+    mirrorRolloutFallback(binding: Binding): Promise<void>;
+  };
+  fallback.enableRolloutFallback(binding);
+  await fallback.mirrorRolloutFallback(binding);
+  const messages = s.store.pendingDeliveries();
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.kind, "activity");
+  assert.equal(s.store.getValue<{ turnId: string }>(`activity:${binding.id}`)?.turnId, "current-turn");
+  assert.match(messages[0]?.view.text ?? "", /думаю/u);
 });
 
 test("rollout fallback recovers an accepted VK turn that finished before reconnection", async t => {

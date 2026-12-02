@@ -54,10 +54,13 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
         return { events: [], historyRebuilt, failure: "lineageUnverified" };
       }
       const path = task.rolloutPath ? comparablePath(task.rolloutPath) : "";
+      let restoredActivity: TaskEvent | null = null;
       if (this.restoredPath.get(id) !== path) {
         this.restoredPath.set(id, path);
         if (path && checkpoint?.rolloutCursor && checkpoint.rolloutPath
-          && comparablePath(checkpoint.rolloutPath) === path) await this.tailer.restore(task, checkpoint.rolloutCursor);
+          && comparablePath(checkpoint.rolloutPath) === path && await this.tailer.restore(task, checkpoint.rolloutCursor)) {
+          restoredActivity = await this.tailer.runningAtCursor(task, checkpoint.rolloutCursor, now);
+        }
       }
       // Quiet progress was not checkpointed by older versions. Do not pull its
       // completed backlog into VK when an old receipt widens final recovery.
@@ -67,7 +70,8 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
         ? checkpoint.heartbeatProgressWindow
         : { since: checkpoint?.lastObservedAt ?? checkpoint?.since ?? enabledSince,
           activeTurnIds: checkpoint?.active ?? [] };
-      const events = await this.tailer.poll(task, since, checkpoint?.quietTurnIds, heartbeatProgressWindow);
+      const appended = await this.tailer.poll(task, since, checkpoint?.quietTurnIds, heartbeatProgressWindow);
+      const events = restoredActivity ? [restoredActivity, ...appended] : appended;
       // A rebuilt rollout contains both the old branch and anything that was
       // written directly in Codex while VKodex was detached.  The old code
       // allowed only accepted VK turns through the first poll, which silently

@@ -101,6 +101,7 @@ export interface SubmitTaskRequest {
   readonly author?: { readonly id: number; readonly name: string };
   readonly inputFiles?: readonly LocalInputFile[];
   readonly outboxDir?: string;
+  readonly queueWithoutLiveConnection?: true;
   readonly beforeSend?: () => Promise<void>;
 }
 

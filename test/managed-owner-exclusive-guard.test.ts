@@ -784,8 +784,12 @@ test('exact non-retired claim dynamically takes exclusive route through every he
 
 test('production route composition fences both commands and state before a managed worker is ready', async () => {
   const store = new BridgeStore();
-  let baseWrites = 0, baseStreams = 0, profileWrites = 0, profileStreams = 0;
-  const base = { submitWithReceipt: async () => { baseWrites++; return { mode: 'start' as const, turnId: 'base' }; } } as unknown as CodexTasks;
+  let baseWrites = 0, baseStreams = 0, profileWrites = 0, profileStreams = 0, nativeQueueWrites = 0;
+  const base = {
+    submitWithReceipt: async () => { baseWrites++; return { mode: 'start' as const, turnId: 'base' }; },
+    canQueueWithoutLiveConnection: () => true,
+    queue: async () => { nativeQueueWrites++; return 'durable-receipt'; },
+  } as unknown as CodexTasks;
   const baseStates: TaskStateTransport = { subscribe: requested => {
     baseStreams++; return { task: requested, start: async () => {}, verifyOwner: async () => {}, close: () => {} };
   }, close: () => {} };
@@ -797,12 +801,17 @@ test('production route composition fences both commands and state before a manag
     import('../src/core/task-state.js').TaskStateOwnerRoute;
   const routed = createDesktopRouting(base, baseStates, [profile], store);
   const request = { operationId: randomUUID(), task: task(), text: 'test' };
+  const nativeQueue = { ...request, operationId: randomUUID(), queueWithoutLiveConnection: true as const };
   try {
     assert.deepEqual(await routed.tasks.submitWithReceipt!(request), { mode: 'start', turnId: 'profile' });
+    assert.equal(await routed.tasks.queue!(nativeQueue), 'durable-receipt');
     const binding = store.ensureBinding({ ...task(), title: 'Managed', workspace: 'C:\\ManagedFixture', updatedAt: 1 });
     store.claimManagedOwner(binding.id, { ownerEpoch: randomUUID(),
       canonicalHome: 'C:\\ManagedFixture', familyRoot: task().threadId });
     await assert.rejects(routed.tasks.submitWithReceipt!(request), ActionRejectedError);
+    assert.equal(routed.tasks.canQueueWithoutLiveConnection!(task()), false);
+    await assert.rejects(routed.tasks.queue!({ ...nativeQueue, operationId: randomUUID() }), ActionRejectedError);
+    assert.equal(nativeQueueWrites, 1);
     const stream = routed.states.subscribe(task(), () => {}, () => {});
     await assert.rejects(stream.start(), ActionRejectedError);
     stream.close();

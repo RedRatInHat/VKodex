@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { TaskDetails } from "../core/codex-tasks.js";
+import { ROLLOUT_ACTIVITY_MAX_AGE_MS } from "../core/task-history.js";
 import { BridgeStore } from "./store.js";
 import type { View } from "./contracts.js";
 
@@ -22,7 +23,7 @@ interface ActivityState {
 }
 
 export class TaskActivity {
-  private readonly running = new Map<string, { state: ActivityState; frame: number; nextAt: number }>();
+  private readonly running = new Map<string, { state: ActivityState; frame: number; nextAt: number; rolloutAt: number | null }>();
   private readonly observed = new Set<string>();
 
   constructor(
@@ -76,7 +77,17 @@ export class TaskActivity {
     this.store.setValue(key, { ...previous, status: "idle" } satisfies ActivityState);
   }
 
-  observe(bindingId: string, status: TaskDetails["status"], turnId: string | null = null): void {
+  observeRollout(bindingId: string, status: TaskDetails["status"], turnId: string): void {
+    const previous = this.store.getValue<ActivityState>(`activity:${bindingId}`);
+    if (previous?.generation === this.store.streamGeneration(bindingId) && previous.turnId) {
+      if (status === "running" && previous.turnId === turnId && terminal(previous.status)) return;
+      if (status !== "running" && previous.turnId !== turnId && this.running.has(bindingId)) return;
+    }
+    this.observe(bindingId, status, turnId, "rollout");
+  }
+
+  observe(bindingId: string, status: TaskDetails["status"], turnId: string | null = null,
+    source: "live" | "rollout" = "live"): void {
     const binding = this.store.getBinding(bindingId);
     const valueKey = `activity:${bindingId}`;
     const saved = this.store.getValue<ActivityState>(valueKey);
@@ -143,11 +154,13 @@ export class TaskActivity {
     if (previous && previous.key !== current.key && !terminal(previous.status)) this.settle(previous, binding.peerId, bindingId, sameTurn ? "running" : "idle");
     if (JSON.stringify(current) !== JSON.stringify(saved)) this.store.setValue(valueKey, current);
     const running = this.running.get(bindingId);
+    const rolloutAt = source === "rollout" ? this.now() : null;
     if (running?.state.key === current.key) {
       running.state = current;
+      running.rolloutAt = rolloutAt;
       this.render(current, binding.peerId, bindingId, FRAMES[running.frame]!); return;
     }
-    this.running.set(bindingId, { state: current, frame: 0, nextAt: this.now() + this.intervalMs });
+    this.running.set(bindingId, { state: current, frame: 0, nextAt: this.now() + this.intervalMs, rolloutAt });
     this.render(current, binding.peerId, bindingId, FRAMES[0]);
     this.store.activateActivity(current.key);
   }
@@ -162,11 +175,17 @@ export class TaskActivity {
       if (this.store.bindingDisplayMode(bindingId) === "final-only") {
         this.observe(bindingId, "idle", activity.state.turnId); continue;
       }
+      if (activity.rolloutAt !== null && this.now() - activity.rolloutAt >= ROLLOUT_ACTIVITY_MAX_AGE_MS) {
+        this.disconnected(bindingId); continue;
+      }
       const messageId = this.store.deliveryMessageId(activity.state.key);
       const deliveryOrder = this.store.deliveryOrder(activity.state.key);
       if ((messageId !== null && messageId < this.store.latestPeerMessage(binding.peerId))
         || (deliveryOrder > 0 && deliveryOrder < this.store.latestPeerDeliveryOrder(binding.peerId))) {
-        this.observe(bindingId, "running", activity.state.turnId); continue;
+        this.observe(bindingId, "running", activity.state.turnId, activity.rolloutAt === null ? "live" : "rollout");
+        const next = this.running.get(bindingId);
+        if (next) next.rolloutAt = activity.rolloutAt;
+        continue;
       }
       if (this.now() < activity.nextAt) continue;
       activity.frame = (activity.frame + 1) % FRAMES.length;
@@ -175,7 +194,14 @@ export class TaskActivity {
     }
   }
 
-  disconnected(bindingId: string): void { this.observe(bindingId, "unavailable"); this.observed.delete(bindingId); }
+  disconnected(bindingId: string, rolloutFailed = false): void {
+    const running = this.running.get(bindingId);
+    if (!rolloutFailed && running && running.rolloutAt !== null
+      && running.state.generation === this.store.streamGeneration(bindingId)
+      && this.store.getBinding(bindingId)?.attached
+      && this.now() - running.rolloutAt < ROLLOUT_ACTIVITY_MAX_AGE_MS) return;
+    this.observe(bindingId, "unavailable"); this.observed.delete(bindingId);
+  }
 
   stop(): void {
     for (const activity of this.running.values()) {

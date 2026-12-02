@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { normalize } from "node:path";
 import type { TaskEvent, TaskRef } from "./contracts.js";
 import type { RolloutCursorCheckpoint } from "../core/task-observation.js";
+import { ROLLOUT_ACTIVITY_MAX_AGE_MS } from "../core/task-history.js";
 import { isAutomationHeartbeatInput, visibleAutomationHeartbeatOutput } from "../core/automation-heartbeat.js";
 
 interface Cursor { readonly offset: number; readonly pending: Buffer; readonly anchor: Buffer;
@@ -60,6 +61,39 @@ export class RolloutTailer {
       this.cursors.set(key, { offset: token.offset, pending: Buffer.alloc(0), anchor, durable: token });
       return true;
     } catch { return false; }
+  }
+
+  /** Recover an unfinished turn at a verified cursor without replaying its transcript. */
+  async runningAtCursor(task: TaskRef, token: RolloutCursorCheckpoint, now: number): Promise<TaskEvent | null> {
+    if (!task.rolloutPath || !validToken(token)) return null;
+    const path = rolloutPath(task.rolloutPath);
+    const length = Math.min(token.offset, 4 * 1024 * 1024);
+    const start = token.offset - length;
+    const handle = await open(path, "r");
+    try {
+      const info = await handle.stat();
+      if (now - info.mtimeMs >= ROLLOUT_ACTIVITY_MAX_AGE_MS) return null;
+      const bytes = Buffer.allocUnsafe(length);
+      const { bytesRead } = await handle.read(bytes, 0, length, start);
+      if (bytesRead !== length || length < token.anchorLength
+        || digest(bytes.subarray(length - token.anchorLength)) !== token.anchorSha256) return null;
+      const lines = bytes.toString("utf8").trimEnd().split("\n");
+      if (start > 0) lines.shift();
+      const last = lines.at(-1);
+      if (!last) return null;
+      const latest: unknown = JSON.parse(last);
+      const timestamp = isObject(latest) && typeof latest.timestamp === "string" ? Date.parse(latest.timestamp) : NaN;
+      if (!Number.isFinite(timestamp) || timestamp > now || now - timestamp >= ROLLOUT_ACTIVITY_MAX_AGE_MS) return null;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]!;
+        if (!/"type"\s*:\s*"(?:task_started|task_complete|task_failed|task_aborted|turn_aborted)"|"phase"\s*:\s*"final(?:_answer)?"/u.test(line)) continue;
+        const event = parseRecord(line)?.event;
+        if (event?.type === "final") return null;
+        if (event?.type === "status") return event.status === "running" ? event : null;
+      }
+      return null;
+    } catch { return null; }
+    finally { await handle.close(); }
   }
 
   async poll(task: TaskRef, since: number, knownQuietTurns: readonly string[] = [],
@@ -240,9 +274,14 @@ function parseRecord(line: string): RolloutRecord | null {
       return { timestamp, event: { type: "user", id: event.item.id, turnId: event.turn_id, text,
         ...(clientId ? { operationId: clientId } : {}) } };
     }
-    if (event.type !== "task_complete" || typeof event.turn_id !== "string") return null;
-    const id = `status:${event.turn_id}`;
-    return { timestamp, event: { type: "status", id, turnId: event.turn_id, status: "completed" } };
+    if (typeof event.turn_id !== "string" || !event.turn_id) return null;
+    const status = event.type === "task_started" ? "running"
+      : event.type === "task_complete" ? "completed"
+      : event.type === "turn_aborted" || event.type === "task_aborted" ? "interrupted"
+      : event.type === "task_failed" ? "failed" : null;
+    if (!status) return null;
+    const id = status === "completed" ? `status:${event.turn_id}` : `status:${event.turn_id}:${status}`;
+    return { timestamp, event: { type: "status", id, turnId: event.turn_id, status } };
   }
   return null;
 }

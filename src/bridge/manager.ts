@@ -103,9 +103,12 @@ function enteredPath(text: string): string {
 }
 
 export interface TaskInputScope {
+  readonly nativeQueue?: true;
   assertReady(): void;
   close(): void;
 }
+export type TaskInputMode = "prompt" | "ordinary-prompt" | "queue";
+type PromptDeliveryMode = "send" | "queue" | "native-queue" | "queue-fallback";
 
 export class TaskManager {
   private readonly inputBatcher: InputBatcher;
@@ -126,7 +129,7 @@ export class TaskManager {
     private readonly projectlessRoot: string = path.join(os.tmpdir(), "VKodex", "workspaces"),
     beforeReveal?: (binding: Binding) => Promise<void>,
     private readonly watchdogMs = 45_000,
-    private readonly beforeTaskInput?: (binding: Binding, mode: "prompt" | "queue") => Promise<TaskInputScope>,
+    private readonly beforeTaskInput?: (binding: Binding, mode: TaskInputMode) => Promise<TaskInputScope>,
     private readonly suggestions = new TaskSuggestions(store),
   ) {
     this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => input.peerId !== access.ownerId
@@ -259,7 +262,10 @@ export class TaskManager {
       try { taskInputScope?.assertReady(); }
       catch (error) { preparationRefused = true; diagnosticEvent("input.prepare", { stage: "verify", outcome: "failure", ...diagnosticError(error) }); throw error; }
     };
-    const handleTask = (): Promise<void> => { assertInputReady(); return this.handleTask(input, queuePrefix, assertInputReady); };
+    const handleTask = (): Promise<void> => {
+      assertInputReady();
+      return this.handleTask(input, queuePrefix, assertInputReady, taskInputScope?.nativeQueue === true);
+    };
     try {
       if (!managerPeer) {
         let binding = this.store.byPeer(input.peerId);
@@ -298,7 +304,11 @@ export class TaskManager {
           const started = performance.now();
           try {
             const explicitQueue = !confirmSuggestion && queuePrefix !== undefined && input.editOfMessageId === undefined;
-            taskInputScope = await this.beforeTaskInput(binding, explicitQueue ? "queue" : "prompt");
+            const ordinaryPrompt = !confirmSuggestion && !input.action && !text.startsWith("/")
+              && input.editOfMessageId === undefined && input.replyToMessageId === undefined
+              && !this.store.getValue(`question-answer:${binding.id}`);
+            taskInputScope = await this.beforeTaskInput(binding,
+              explicitQueue ? "queue" : ordinaryPrompt ? "ordinary-prompt" : "prompt");
             diagnosticEvent("input.prepare", { stage: "prepare", outcome: "success", elapsedMs: performance.now() - started });
           } catch (error) {
             preparationRefused = true;
@@ -310,7 +320,7 @@ export class TaskManager {
         if (confirmSuggestion) {
           assertInputReady();
           const current = this.suggestions.require(binding, suggestion.id);
-          await this.submitPrompt(binding, input, current.text, false, assertInputReady, suggestion.id);
+          await this.submitPrompt(binding, input, current.text, "send", assertInputReady, suggestion.id);
           finish(); return;
         }
       }
@@ -892,7 +902,7 @@ export class TaskManager {
     this.reply(input, { text: `${task.title}\n${url}${handoffNote}`, buttons: [this.button("Отключить трансляцию", { type: "detach", bindingId: binding.id })] });
   }
 
-  private async handleTask(input: BridgeInput, queuePrefix: string | undefined, assertReady: () => void): Promise<void> {
+  private async handleTask(input: BridgeInput, queuePrefix: string | undefined, assertReady: () => void, nativeQueue: boolean): Promise<void> {
     const binding: Binding | null = this.store.byPeer(input.peerId);
     if (!binding || input.action) return;
     const queued = queuePrefix !== undefined;
@@ -988,11 +998,13 @@ export class TaskManager {
       this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: unknownCommand(taskHelp), buttons: [MENU_BUTTON] }, binding.id);
       return;
     }
-    return this.submitPrompt(binding, input, text, queued, assertReady);
+    const mode = queued ? nativeQueue ? "native-queue" : "queue" : nativeQueue ? "queue-fallback" : "send";
+    return this.submitPrompt(binding, input, text, mode, assertReady);
   }
 
-  private async submitPrompt(binding: Binding, input: BridgeInput, text: string, queued: boolean, assertReady: () => void,
+  private async submitPrompt(binding: Binding, input: BridgeInput, text: string, mode: PromptDeliveryMode, assertReady: () => void,
     suggestionId?: string): Promise<void> {
+    const nativeQueue = mode === "native-queue" || mode === "queue-fallback";
     const operationId = randomUUID();
     diagnosticOperation(operationId);
     const generation = this.store.streamGeneration(binding.id);
@@ -1009,12 +1021,13 @@ export class TaskManager {
       ...diagnosticError(error) }); throw error; }
     this.store.atomic(() => {
       if (suggestionId) this.suggestions.claim(binding, suggestionId, operationId);
-      this.store.beginPromptDispatch(operationId, binding, inboxKeys, binding.id);
+      this.store.beginPromptDispatch(operationId, binding, inboxKeys, binding.id, Date.now(), nativeQueue);
     });
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
     try {
       const author = this.sharedAuthor(binding, input);
-      const request = { task: binding, operationId, text, ...(author ? { author } : {}), ...prepared, beforeSend: async () => {
+      const request = { task: binding, operationId, text, ...(author ? { author } : {}), ...prepared,
+        ...(nativeQueue ? { queueWithoutLiveConnection: true as const } : {}), beforeSend: async () => {
         assertReady();
         if (this.store.transferBlocksInput(binding.id) || generation !== this.store.streamGeneration(binding.id) || !await this.gate.check(input.peerId, true) || generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
         assertReady();
@@ -1022,7 +1035,7 @@ export class TaskManager {
       } };
       // A single edited VK fragment must never replace the complete merged turn.
       if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);
-      if (queued) {
+      if (mode !== "send") {
         if (!this.desktop.queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
         this.files?.markQueued(binding.id, operationId);
         diagnosticEvent("input.adapter", { stage: "queue", outcome: "start" });
@@ -1031,7 +1044,10 @@ export class TaskManager {
         accepted();
         this.files?.finish(binding.id, operationId, "accepted");
         diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: queuedId });
-        this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });
+        const text = mode === "queue-fallback"
+          ? "Прямая отправка временно недоступна. Запрос сохранён в штатной очереди Codex. В свободном чате для запуска может понадобиться открыть очередь в Codex."
+          : "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.";
+        this.reply(input, { text, silent: true });
         return;
       }
       diagnosticEvent("input.adapter", { stage: "dispatch", outcome: "start" });

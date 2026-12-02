@@ -5,7 +5,7 @@ import type { TaskHistoryRecovery } from "../core/task-history.js";
 import type { TaskObservationCheckpoint, TaskStateObserver } from "../core/task-observation.js";
 import type { Binding, BridgeChat, BridgeInput, OwnerAccess } from "./contracts.js";
 import { AccessGate, DeliveryWorker } from "./delivery.js";
-import { TaskManager, type TaskInputScope } from "./manager.js";
+import { TaskManager, type TaskInputMode, type TaskInputScope } from "./manager.js";
 import { TaskMirror } from "./mirror.js";
 import { TaskSuggestions, type SuggestionSampling } from "./suggestions.js";
 import { BridgeStore } from "./store.js";
@@ -713,7 +713,7 @@ export class BridgeRuntime {
   }
 
   /** Runs inside the manager's durable inbox and per-peer dispatch scope. */
-  private async prepareTaskInput(binding: Binding, mode: "prompt" | "queue"): Promise<TaskInputScope> {
+  private async prepareTaskInput(binding: Binding, mode: TaskInputMode): Promise<TaskInputScope> {
     if (this.stopped) throw new TaskNotOpenError();
     const lifecycle = this.executionLifecycle(binding);
     const nativeOnly = this.nativeExecutionRequired(binding) || !!this.store.observationHandoff(binding)
@@ -727,12 +727,14 @@ export class BridgeRuntime {
       return !!current?.attached && current.id === binding.id && sameTask(current, binding)
         && this.store.streamGeneration(binding.id) === generation;
     };
-    if (mode === "queue" && this.desktop.canQueueWithoutLiveConnection?.(binding)) {
-      return { close() {}, assertReady: () => {
+    const nativeQueueScope = (): TaskInputScope => ({
+      nativeQueue: true, close() {}, assertReady: () => {
         if (this.stopped || !matches() || !this.desktop.canQueueWithoutLiveConnection?.(binding))
           throw new ActionRejectedError("Привязка или исполнитель задачи изменились. Запрос в очередь не отправлен.");
-      } };
-    }
+      },
+    });
+    if (mode === "queue" && !this.connections.connected(binding.id, Infinity)
+      && this.desktop.canQueueWithoutLiveConnection?.(binding)) return nativeQueueScope();
     this.releasedIdle.delete(binding.id);
     this.demanded.add(binding.id);
     this.pendingReacquire.add(binding.id);
@@ -789,7 +791,12 @@ export class BridgeRuntime {
           : !this.matchesConnection(binding) || !this.connections.connected(binding.id, Infinity)
             || this.connectionAttempts.get(binding.id) !== attempt) throw new TaskNotOpenError();
       } };
-    } catch (error) { finish(); throw error; }
+    } catch (error) {
+      finish();
+      if (error instanceof TaskNotOpenError && mode !== "prompt" && !this.stopped && matches()
+        && this.desktop.canQueueWithoutLiveConnection?.(binding)) return nativeQueueScope();
+      throw error;
+    }
   }
 
   private restartRecovery: Promise<void> | null = null;
@@ -974,6 +981,7 @@ export class BridgeRuntime {
     if (!current?.attached || !sameTask(current, binding) || !sameRollout(current)) return;
     if (result.failure) {
       this.store.setValue(`rollout-failure:${binding.id}`, { at: this.now(), kind: result.failure });
+      this.activity.disconnected(binding.id, true);
       return;
     }
     const events = result.events;
@@ -1003,32 +1011,21 @@ export class BridgeRuntime {
         events.filter(event => event.type === "progress").map(event => event.turnId));
       for (const event of events) {
         const details = this.store.getValue<TaskDetails>(`task-details:${binding.id}`);
-        if (details && event.type !== "user") {
-          if (event.type === "progress") {
+        const status = event.type === "status" ? event.status === "completed" ? "idle" : event.status
+          : event.type === "progress" ? "running" : event.type === "final" ? "idle" : null;
+        if (status) {
+          if (details) {
             const { failure: _failure, ...withoutFailure } = details;
-            this.store.setValue(`task-details:${binding.id}`, { ...withoutFailure, status: "running" });
-          } else if (event.type === "final" || event.type === "status" && event.status === "completed") {
-            const { failure: _failure, ...withoutFailure } = details;
-            this.store.setValue(`task-details:${binding.id}`, { ...withoutFailure, status: "idle" });
-          } else if (event.type === "status" && event.status === "interrupted") {
-            const { failure: _failure, ...withoutFailure } = details;
-            this.store.setValue(`task-details:${binding.id}`, { ...withoutFailure, status: "interrupted" });
-          } else if (event.type === "status" && event.status === "approval") {
-            const { failure: _failure, ...withoutFailure } = details;
-            this.store.setValue(`task-details:${binding.id}`, { ...withoutFailure, status: "approval" });
+            this.store.setValue(`task-details:${binding.id}`, { ...withoutFailure, status });
           }
+          this.activity.observeRollout(binding.id, status, event.turnId);
         }
-        if (this.startupAdmission) {
-          if (event.type === "status") this.activity.observe(binding.id,
-            event.status === "running" ? "running" : "idle", event.status === "running" ? event.turnId : null);
-          continue;
-        }
+        if (this.startupAdmission) continue;
         if (event.type === "final") {
           this.store.settleAcceptedTurn(binding.id, event.turnId);
           this.files?.observe(binding.id, "idle", event.turnId);
         } else if (event.type === "status") {
           this.files?.observe(binding.id, event.status === "running" ? "running" : "idle", event.turnId);
-          this.activity.observe(binding.id, event.status === "running" ? "running" : "idle", event.status === "running" ? event.turnId : null);
         }
       }
       if (result.checkpoint) this.store.setValue(`projection:${binding.id}`, result.checkpoint);

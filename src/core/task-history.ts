@@ -1,6 +1,8 @@
 import type { TaskEvent, TaskRef } from "./codex-tasks.js";
 import type { TaskObservationCheckpoint } from "./task-observation.js";
 
+export const ROLLOUT_ACTIVITY_MAX_AGE_MS = 10 * 60_000;
+
 export interface TaskHistoryRecoveryResult {
   readonly events: readonly TaskEvent[];
   readonly historyRebuilt: boolean;

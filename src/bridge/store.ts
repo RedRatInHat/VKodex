@@ -1373,9 +1373,10 @@ export class BridgeStore {
     });
   }
 
-  private recordNativeOperation(id: string, task: TaskRef, bindingId?: string): void {
+  private recordNativeOperation(id: string, task: TaskRef, bindingId?: string, nativeQueue = false): void {
     const binding = bindingId && this.getBinding(bindingId);
-    if (binding && taskKey(binding) === taskKey(task) && !this.managedOwner(binding) && this.nativeExecutionRequired(binding))
+    if (binding && taskKey(binding) === taskKey(task) && !this.managedOwner(binding)
+      && (nativeQueue || this.nativeExecutionRequired(binding)))
       this.setValue(`native-operation:${id}`, { taskKey: taskKey(task) });
   }
 
@@ -1479,14 +1480,14 @@ export class BridgeStore {
     this.db.prepare("UPDATE bridge_managed_queue_receipts SET state = 'settled', terminal_turn_id = ? WHERE operation_id = ? AND submission_id = ? AND state = 'accepted'")
       .run(turnId, operationId, submissionId);
   }
-  beginPromptDispatch(id: string, task: TaskRef, inboxKeys: readonly string[], bindingId: string, now = Date.now()): void {
+  beginPromptDispatch(id: string, task: TaskRef, inboxKeys: readonly string[], bindingId: string, now = Date.now(), nativeQueue = false): void {
     if (!inboxKeys.length) throw new Error("Prompt dispatch requires an inbox key");
     this.atomic(() => {
       for (const key of inboxKeys) {
         if (this.inputState(key) !== "preparing") throw new Error("VK input is not prepared for Codex dispatch");
       }
       this.db.prepare("INSERT INTO bridge_operations(id, task_key, state) VALUES (?, ?, 'sending')").run(id, taskKey(task));
-      this.recordNativeOperation(id, task, bindingId);
+      this.recordNativeOperation(id, task, bindingId, nativeQueue);
       this.db.prepare("INSERT INTO bridge_operation_inputs(operation_id, binding_id, inbox_key, inbox_keys, created_at) VALUES (?, ?, ?, ?, ?)")
         .run(id, bindingId, inboxKeys[0], JSON.stringify(inboxKeys), now);
       for (const key of inboxKeys) this.db.prepare("UPDATE bridge_inbox SET state = 'sending' WHERE id = ?").run(key);
