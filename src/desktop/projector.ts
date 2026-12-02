@@ -57,7 +57,10 @@ export function summarizeTurnState(state: IpcObject): {
     const status = value.status;
     if (status === "inProgress") {
       const params = value.params;
-      if (runtimeStatus === "idle" && value.turnId === null && Array.isArray(value.items) && value.items.length === 0
+      // Desktop keeps composer follow-ups on an optimistic row even when the
+      // owner is idle. They have their own delivery state and are left intact.
+      if (runtimeStatus === "idle" && value.turnId === null && Array.isArray(value.items)
+        && value.items.every(item => isObject(item) && item.type === "steeringUserMessage")
         && isObject(params) && typeof state.id === "string" && params.threadId === state.id
         && typeof params.clientUserMessageId === "string" && params.clientUserMessageId.length > 0) {
         (optimistic ??= []).push({ clientId: params.clientUserMessageId, turn: value });

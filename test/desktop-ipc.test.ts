@@ -6154,6 +6154,12 @@ test("an idle owner accepts one new start after a completed turn absorbed its op
   assert.equal((await adapter.submitWithReceipt({ operationId: "next-vk-input", task, text: "Next request" })).mode, "start");
   assert.equal(server.received.filter(m => m.method === "thread-follower-start-turn").length, 1);
   assert.equal(server.received.some(m => m.method === "thread-follower-steer-turn"), false);
+  // The composer can later attach pending follow-ups to the same local row.
+  const steering = { type: "steeringUserMessage", id: "follow-up", status: "pending", targetTurnId: null };
+  const composer = { ...pending, items: [steering] };
+  const withFollowUp = { ...server.dataState, turnHistory: { history: { entitiesByKey: { completed, composer } } } };
+  assert.equal(summarizeTurnState(withFollowUp).progress, "orphaned");
+  assert.deepEqual(composer.items, [steering]);
   for (const unconfirmed of [
     { ...pending, params: { ...pending.params, clientUserMessageId: "different-id" } },
     { ...pending, turnId: "another-active-turn" },
