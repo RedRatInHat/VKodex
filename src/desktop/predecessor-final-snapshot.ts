@@ -185,18 +185,18 @@ export async function captureCommittedPredecessorSnapshot(
 
     // Minimal read-only connection: do not construct BridgeStore here because
     // its normal constructor may migrate the database before capture.
-    source = new DatabaseConstructor(sourceFile.path, { readonly: true, fileMustExist: true, timeout: 1000 });
+    // SQLite opens journal sidecars too. Use extended Windows paths at its API
+    // boundary while keeping the canonical paths in the receipt.
+    source = new DatabaseConstructor(path.toNamespacedPath(sourceFile.path), { readonly: true, fileMustExist: true, timeout: 1000 });
     source.pragma("query_only = ON");
     const dataVersionBefore = source.pragma("data_version", { simple: true });
     if (typeof dataVersionBefore !== "number" || !Number.isSafeInteger(dataVersionBefore)) refuse();
 
-    // Keep the leaf short: Windows SQLite paths can otherwise hit MAX_PATH
-    // because the controller's private journal already contains two scoped IDs.
     backupPath = path.join(backupRoot, `predecessor-final-${randomUUID()}.sqlite`);
     await access(backupRoot, fsConstants.W_OK);
     const pageSize = source.pragma("page_size", { simple: true });
     if (typeof pageSize !== "number" || !Number.isSafeInteger(pageSize) || pageSize < 512) refuse();
-    await source.backup(backupPath, { progress: progress => {
+    await source.backup(path.toNamespacedPath(backupPath), { progress: progress => {
       assertWithinDeadline();
       const estimatedBytes = progress.totalPages * pageSize;
       if (!Number.isSafeInteger(progress.totalPages) || progress.totalPages < 0 || !Number.isSafeInteger(estimatedBytes)
@@ -217,7 +217,7 @@ export async function captureCommittedPredecessorSnapshot(
     const sizeNumber = Number(backupFile.identity.size);
     if (!Number.isSafeInteger(sizeNumber)) refuse();
 
-    const snapshotDb = new DatabaseConstructor(backupFile.path, { readonly: true, fileMustExist: true, timeout: 1000 });
+    const snapshotDb = new DatabaseConstructor(path.toNamespacedPath(backupFile.path), { readonly: true, fileMustExist: true, timeout: 1000 });
     let vector: readonly PredecessorFinalBindingGeneration[];
     try {
       snapshotDb.pragma("query_only = ON");

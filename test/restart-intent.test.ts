@@ -139,7 +139,9 @@ test("committed predecessor snapshot uses SQLite backup to include WAL-only fina
   const databasePath = path.join(root, "vkodex.sqlite");
   const naivePath = path.join(root, "main-only-copy.sqlite");
   const operationId = "fixture-operation-0001";
-  const backupRoot = path.join(root, "private cutover journal", operationId, "backup");
+  const journalRoot = path.join(root, "private cutover journal", operationId);
+  // Keep this fixture long even when CI uses a short temporary directory.
+  const backupRoot = path.join(journalRoot, "backup".padEnd(Math.max(6, 202 - journalRoot.length), "x"));
   const store = new BridgeStore(databasePath);
   const binding = store.ensureBinding({ hostId: "local", threadId: "snapshot-fixture", title: "Snapshot fixture",
     sourceId: "legacy-fixture", workspace: "D:\\fixture", updatedAt: 1 });
@@ -199,7 +201,7 @@ test("committed predecessor snapshot uses SQLite backup to include WAL-only fina
       threadId: "snapshot-default-source", sourceId: "", generation: 0 }]
       .sort((a, b) => a.bindingId.localeCompare(b.bindingId)));
     const source = new DatabaseConstructor(databasePath, { readonly: true, fileMustExist: true });
-    const backup = new DatabaseConstructor(snapshot.backupPath, { readonly: true, fileMustExist: true });
+    const backup = new DatabaseConstructor(path.toNamespacedPath(snapshot.backupPath), { readonly: true, fileMustExist: true });
     try {
       for (const table of ["bridge_bindings", "bridge_values", "bridge_inbox", "bridge_input_batches", "bridge_operations",
         "bridge_managed_operation_authorities", "bridge_managed_queue_receipts", "fixture_snapshot_opaque"]) {
