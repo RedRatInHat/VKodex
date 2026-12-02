@@ -107,8 +107,8 @@ export interface TaskInputScope {
   assertReady(): void;
   close(): void;
 }
-export type TaskInputMode = "prompt" | "ordinary-prompt" | "queue";
-type PromptDeliveryMode = "send" | "queue" | "native-queue" | "queue-fallback";
+export type TaskInputMode = "prompt" | "queue";
+type PromptDeliveryMode = "send" | "queue" | "native-queue";
 
 export class TaskManager {
   private readonly inputBatcher: InputBatcher;
@@ -304,11 +304,7 @@ export class TaskManager {
           const started = performance.now();
           try {
             const explicitQueue = !confirmSuggestion && queuePrefix !== undefined && input.editOfMessageId === undefined;
-            const ordinaryPrompt = !confirmSuggestion && !input.action && !text.startsWith("/")
-              && input.editOfMessageId === undefined && input.replyToMessageId === undefined
-              && !this.store.getValue(`question-answer:${binding.id}`);
-            taskInputScope = await this.beforeTaskInput(binding,
-              explicitQueue ? "queue" : ordinaryPrompt ? "ordinary-prompt" : "prompt");
+            taskInputScope = await this.beforeTaskInput(binding, explicitQueue ? "queue" : "prompt");
             diagnosticEvent("input.prepare", { stage: "prepare", outcome: "success", elapsedMs: performance.now() - started });
           } catch (error) {
             preparationRefused = true;
@@ -998,13 +994,13 @@ export class TaskManager {
       this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: unknownCommand(taskHelp), buttons: [MENU_BUTTON] }, binding.id);
       return;
     }
-    const mode = queued ? nativeQueue ? "native-queue" : "queue" : nativeQueue ? "queue-fallback" : "send";
+    const mode = queued ? nativeQueue ? "native-queue" : "queue" : "send";
     return this.submitPrompt(binding, input, text, mode, assertReady);
   }
 
   private async submitPrompt(binding: Binding, input: BridgeInput, text: string, mode: PromptDeliveryMode, assertReady: () => void,
     suggestionId?: string): Promise<void> {
-    const nativeQueue = mode === "native-queue" || mode === "queue-fallback";
+    const nativeQueue = mode === "native-queue";
     const operationId = randomUUID();
     diagnosticOperation(operationId);
     const generation = this.store.streamGeneration(binding.id);
@@ -1044,10 +1040,7 @@ export class TaskManager {
         accepted();
         this.files?.finish(binding.id, operationId, "accepted");
         diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: queuedId });
-        const text = mode === "queue-fallback"
-          ? "Прямая отправка временно недоступна. Запрос сохранён в штатной очереди Codex. В свободном чате для запуска может понадобиться открыть очередь в Codex."
-          : "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.";
-        this.reply(input, { text, silent: true });
+        this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });
         return;
       }
       diagnosticEvent("input.adapter", { stage: "dispatch", outcome: "start" });

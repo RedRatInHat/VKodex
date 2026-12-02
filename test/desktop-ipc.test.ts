@@ -389,7 +389,7 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
   return { access, peerId, server, store, binding, desktop, chat, sent, edits, runtime, follows, advance: (ms = 30_001) => { now += ms; } };
 }
 
-test("VK uses the durable queue for a plain prompt when Desktop IPC is unavailable", async t => {
+test("missing Desktop IPC preserves explicit queueing without queuing a plain prompt", async t => {
   const inputs: { threadId: string; operationId: string; input: readonly IpcObject[] }[] = [];
   const unavailable: TaskStateTransport = {
     subscribe(task) {
@@ -427,11 +427,10 @@ test("VK uses the durable queue for a plain prompt when Desktop IPC is unavailab
   const plain = { ...prompt, eventId: "message:2", text: "Обычный запрос" };
   await s.runtime.handle(plain);
   await s.runtime.handle(plain);
-  assert.equal(inputs.length, 2);
-  assert.match(String(inputs[1]!.input[0]!.text), /Обычный запрос/u);
-  assert.match(s.sent.at(-1)?.view.text ?? "", /сохранён в штатной очереди/u);
+  assert.equal(inputs.length, 1);
+  assert.match(s.sent.at(-1)?.view.text ?? "", /нет активного подключения/u);
   await s.runtime.handle({ ...prompt, eventId: "message:3", text: "Правка", editOfMessageId: 2 });
-  assert.equal(inputs.length, 2);
+  assert.equal(inputs.length, 1);
   assert.match(s.sent.at(-1)?.view.text ?? "", /нет активного подключения/u);
 });
 

@@ -793,7 +793,7 @@ export class BridgeRuntime {
       } };
     } catch (error) {
       finish();
-      if (error instanceof TaskNotOpenError && mode !== "prompt" && !this.stopped && matches()
+      if (error instanceof TaskNotOpenError && mode === "queue" && !this.stopped && matches()
         && this.desktop.canQueueWithoutLiveConnection?.(binding)) return nativeQueueScope();
       throw error;
     }
