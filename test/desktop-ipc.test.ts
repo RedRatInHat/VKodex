@@ -898,6 +898,43 @@ test("health idle drain blocks an active Android writer and releases only after 
   assert.equal(s.store.acceptedTurns(s.binding.id).length, 2);
 });
 
+test("/open after a disconnected native prompt reveals the chat without replaying an uncertain input", async t => {
+  let reveals = 0;
+  const passive: TaskStateTransport = {
+    readOnly: true,
+    subscribe(task, onState) {
+      return { task, readOnly: true, start: async () => {
+        if (!reveals) throw new TaskNotOpenError();
+        onState(state([], "completed"), true);
+      }, verifyOwner: async () => {}, diagnostic: () => ({ kind: "native-observer" }), close() {} };
+    }, close() {},
+  };
+  const s = runtimeSetup(t, undefined, undefined, undefined, undefined, undefined, undefined, undefined, passive,
+    (store, binding, desktop) => {
+      store.requireNativeExecution(store.getBinding(binding.id)!, 1, store.streamGeneration(binding.id));
+      store.recordOperation("old-native-input", binding, "old-inbox", binding.id, 2);
+      store.finishOperation("old-native-input", "uncertain");
+      Object.assign(desktop, { requireNativeExecution() {}, revealTask: async () => { reveals++; } });
+    });
+  s.server.dataState = state([], "completed");
+  const send = (eventId: string, text: string) => s.runtime.handle({ eventId, text, peerId: s.peerId, senderId: s.access.ownerId });
+  const writes = () => s.server.received.filter(item => ["thread-follower-start-turn", "thread-follower-steer-turn"].includes(String(item.method)));
+
+  await send("first", "First neutral input");
+  assert.match(s.sent.at(-1)?.view.text ?? "", /нет активного подключения/u);
+  assert.equal(reveals, 0);
+  await send("open", "/open");
+  assert.equal(reveals, 1);
+  assert.match(s.sent.at(-1)?.view.text ?? "", /Команда открытия отправлена/u);
+  assert.equal(s.store.observationHandoff(s.binding), null);
+  assert.equal(writes().length, 0);
+  await send("second", "Fresh neutral input");
+  assert.equal(writes().length, 1);
+  assert.match(JSON.stringify(writes()[0]), /Fresh neutral input/u);
+  assert.equal(s.store.operationState("old-native-input"), "uncertain");
+  assert.deepEqual(s.store.queuedInputs(s.binding.id), []);
+});
+
 test("/open waits for the exact writer drain and does not reveal while blocked or waiting for unload", async t => {
   for (const result of ["blocked", "waiting-unload"] as const) {
     await t.test(result, async t => {
@@ -946,6 +983,23 @@ test("/open waits for the exact writer drain and does not reveal while blocked o
       }, `${result}: /open may reveal and claim handoff only after physical release proof`);
     });
   }
+});
+
+test("/open with uncertain input keeps an unverified legacy acquisition fenced even on a native-only route", async t => {
+  let reveals = 0;
+  const s = runtimeSetup(t, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    (store, binding, desktop) => {
+      store.requireNativeExecution(store.getBinding(binding.id)!, 1, store.streamGeneration(binding.id));
+      store.recordOperation("unconfirmed-input", binding, "original-inbox", binding.id, 2);
+      store.finishOperation("unconfirmed-input", "uncertain");
+      Object.assign(desktop, { requireNativeExecution() {}, legacyAcquisitionState: () => "unknown",
+        revealTask: async () => { reveals++; } });
+    });
+  await s.runtime.handle({ eventId: "open-pending-legacy", peerId: s.peerId, senderId: s.access.ownerId, text: "/open" });
+  assert.equal(reveals, 0);
+  assert.match(s.sent.at(-1)?.view.text ?? "", /сверки результата/u);
+  assert.equal(s.store.operationState("unconfirmed-input"), "uncertain");
+  assert.deepEqual(s.server.received, []);
 });
 
 test("/open reveals after released proof and with a passive follower that has no legacy ticket", async t => {

@@ -1090,6 +1090,14 @@ export class BridgeRuntime {
       if (handoff) this.store.completeObservationHandoff(binding, handoff.operationId, generation);
       return;
     }
+    const hasLegacyExecution = this.connections.has(binding.id) && !this.connections.isReadOnly(binding.id)
+      || this.executionLifecycle(binding) !== null || !!this.desktop.pendingLegacyAcquisition?.(binding)
+      || !!this.desktop.legacyAcquisitionState?.(binding);
+    // A native-only task can lose its follower when its window closes. Revealing
+    // that same client does not transfer execution or settle prior input.
+    if (this.nativeExecutionRequired(binding) && this.desktop.revealTask && !hasLegacyExecution
+      && !this.store.managedOwner(binding) && !this.desktop.isCreationActive?.(binding)
+      && !this.store.transferBlocksInput(binding.id)) return;
     const details = this.store.getValue<TaskDetails>(`task-details:${binding.id}`);
     if (details && (details.status === "running" || details.status === "approval") || this.hasPendingTaskWork(binding.id)) {
       throw new ActionRejectedError("Задача ещё выполняется, ожидает ответа или сверки результата. Дождись завершения либо используй /stop; управление не передано приложению Codex.");
@@ -1098,9 +1106,8 @@ export class BridgeRuntime {
     // Opening a window is not a writer handoff. In particular, closing a
     // legacy subscription outside its drain loses the original-session proof
     // while the native backend may continue retaining the thread.
-    const needsDrain = this.desktop.drainIdleExecution && this.desktop.executionDrainSupported?.(binding) !== false
-      && (this.connections.has(binding.id) && !this.connections.isReadOnly(binding.id)
-        || this.executionLifecycle(binding) !== null || this.desktop.pendingLegacyAcquisition?.(binding));
+    const needsDrain = hasLegacyExecution && this.desktop.drainIdleExecution
+      && this.desktop.executionDrainSupported?.(binding) !== false;
     if (needsDrain) {
       const generation = this.store.streamGeneration(binding.id);
       const matches = (): boolean => {
