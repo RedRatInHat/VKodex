@@ -3,6 +3,16 @@ import { isObject, type IpcObject } from "./ipc-client.js";
 
 const nonblank = (value: unknown): value is string => typeof value === "string" && !!value.trim();
 const label = (value: unknown): value is string => nonblank(value) && !/[\r\n]/u.test(value);
+const unavailableText = "Codex не передал открытый текст сообщения.";
+
+/** Codex also places sealed envelopes directly in text fields, including collaboration call arguments. */
+export function visibleAgentMessageText(text: string): string {
+  return text.replace(/(?<![A-Za-z0-9_-])gAAAAA[A-Za-z0-9_-]{92,}={0,2}(?![A-Za-z0-9_=-])/gu, token => {
+    // The encoded frame contains a version, timestamp, IV, whole ciphertext blocks and a MAC.
+    const bytes = Math.floor(token.replace(/=+$/u, "").length * 3 / 4);
+    return (bytes - 57) % 16 === 0 ? unavailableText : token;
+  });
+}
 
 function parsedObject(value: unknown): IpcObject | null {
   if (typeof value !== "string") return null;
@@ -12,7 +22,7 @@ function parsedObject(value: unknown): IpcObject | null {
 
 function message(id: unknown, turnId: unknown, from: unknown, to: unknown, body: unknown): AgentCommunication | null {
   if (!nonblank(id) || !nonblank(turnId) || !label(from) || !label(to) || !nonblank(body)) return null;
-  return { type: "agentCommunication", id: "agent-mail:" + id, turnId, text: "Агенты · " + from + " → " + to + "\n\n" + body };
+  return { type: "agentCommunication", id: "agent-mail:" + id, turnId, text: "Агенты · " + from + " → " + to + "\n\n" + visibleAgentMessageText(body) };
 }
 
 function received(item: IpcObject, turnId: string): AgentCommunication | null {
@@ -22,7 +32,7 @@ function received(item: IpcObject, turnId: string): AgentCommunication | null {
   const header = /^Message Type: (?:MESSAGE|FINAL_ANSWER|NEW_TASK)\r?\nTask name: ([^\r\n]+)\r?\nSender: ([^\r\n]+)\r?\nPayload:\r?\n/u.exec(body);
   const text = header && header[1] === item.recipient && header[2] === item.author ? body.slice(header[0].length) : body;
   const sealed = !text.trim() && item.content.some(part => isObject(part) && part.type === "encrypted_content");
-  return message(item.id, turnId, item.author, item.recipient, sealed ? "Codex не передал открытый текст сообщения." : text);
+  return message(item.id, turnId, item.author, item.recipient, sealed ? unavailableText : text);
 }
 
 function nativeSubagentReply(item: IpcObject, meta: IpcObject, turnId: string): AgentCommunication | null {
@@ -80,7 +90,7 @@ export function readAgentCommunication(threadId: string, pending: Map<string, Pe
         (payload.name === "send_message" || payload.name === "followup_task" || payload.name === "spawn_agent")) {
         const args = parsedObject(payload.arguments);
         if (nonblank(args?.message)) pending.set(payload.call_id, { callId: payload.call_id, turnId: meta.turn_id,
-          kind: payload.name === "spawn_agent" ? "started" : "interacted", text: args.message });
+          kind: payload.name === "spawn_agent" ? "started" : "interacted", text: visibleAgentMessageText(args.message) });
       }
     }
   } else if (recordType === "event_msg" && nonblank(payload.turn_id)) {

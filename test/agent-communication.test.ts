@@ -106,3 +106,19 @@ test("an addressed encrypted-only body still reports the exchange without publis
   assert.deepEqual(result?.events.map(e => e.text), ["Агенты · /root/qa → /root\n\nCodex не передал открытый текст сообщения.",
     "Агенты · /root/qa → /root\n\nVisible message."]);
 });
+
+test("opaque content in a text field is withheld from pending state and from VK for both directions", async () => {
+  const { task, checkpoint } = await fixture();
+  const sealed = "gAAAAA" + "B".repeat(92) + "==";
+  const notice = "Codex не передал открытый текст сообщения.";
+  await appendFile(task.rolloutPath, agentCall("sealed-call", "followup_task", sealed)
+    + input("sealed-reply", "Message Type: MESSAGE\nTask name: /root\nSender: /root/qa\nPayload:\n" + sealed)
+    + input("mixed-reply", "Первый пункт.\n" + sealed + "\nВторой пункт."));
+  const staged = await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", task, checkpoint, 11_000);
+  assert.deepEqual(staged?.checkpoint.pending?.map(p => p.text), [notice]);
+  assert.deepEqual(staged?.events.map(e => e.text), ["Агенты · /root/qa → /root\n\n" + notice,
+    "Агенты · /root/qa → /root\n\nПервый пункт.\n" + notice + "\nВторой пункт."]);
+  await appendFile(task.rolloutPath, activity("sealed-call", "interacted"));
+  const sent = await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", task, staged!.checkpoint, 12_000);
+  assert.deepEqual(sent?.events.map(e => e.text), ["Агенты · этот агент → /root/qa\n\n" + notice]);
+});
