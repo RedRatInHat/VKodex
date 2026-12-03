@@ -1,7 +1,25 @@
 import type { TaskEvent, TaskRef } from "./codex-tasks.js";
-import type { TaskObservationCheckpoint } from "./task-observation.js";
+import type { RolloutCursorCheckpoint, TaskObservationCheckpoint } from "./task-observation.js";
 
 export const ROLLOUT_ACTIVITY_MAX_AGE_MS = 10 * 60_000;
+
+/** Explicit outgoing messages awaiting the matching native acknowledgement. */
+export interface PendingAgentMessage {
+  readonly callId: string;
+  readonly turnId: string;
+  readonly kind: "started" | "interacted";
+  readonly text: string;
+}
+
+export interface AgentMessageCheckpoint {
+  readonly scope: string;
+  readonly since: number;
+  readonly rolloutPath: string;
+  readonly rolloutCursor?: RolloutCursorCheckpoint;
+  readonly pending?: readonly PendingAgentMessage[];
+}
+
+export type AgentCommunication = Extract<TaskEvent, { type: "agentCommunication" }>;
 
 export interface TaskHistoryRecoveryResult {
   readonly events: readonly TaskEvent[];
@@ -16,6 +34,9 @@ export interface TaskHistoryRecoveryResult {
 }
 
 export interface TaskHistoryRecovery {
+  pollAgentMessages?(id: string, task: TaskRef, checkpoint: AgentMessageCheckpoint, now: number):
+    Promise<{ events: readonly AgentCommunication[]; checkpoint: AgentMessageCheckpoint } | null>;
+  forgetAgentMessages?(id: string): void;
   enable(id: string, since: number): void;
   disable(id: string, task: TaskRef): void;
   poll(id: string, task: TaskRef, checkpoint: TaskObservationCheckpoint | null, oldestAcceptedAt: number | null,

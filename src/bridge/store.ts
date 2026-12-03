@@ -615,7 +615,7 @@ export class BridgeStore {
 
   presentationSuppressed(delivery: Delivery): boolean {
     return !!delivery.bindingId && this.bindingDisplayMode(delivery.bindingId) === "final-only"
-      && (delivery.kind === "commentary" || delivery.kind === "activity"
+      && (delivery.kind === "commentary" || delivery.key.startsWith("agent-communication:") || delivery.kind === "activity"
         && (delivery.view.activityStatus === "running" || delivery.view.activityStatus === "idle"));
   }
 
@@ -738,6 +738,7 @@ export class BridgeStore {
       const binding = this.getBinding(id);
       if (!binding) return;
       this.db.prepare("UPDATE bridge_bindings SET attached = 0, paused = 0 WHERE id = ?").run(id);
+      this.setValue("agent-mail-cursor:" + id, null);
       this.setValue(`observation-handoff:${id}`, null);
       // Retain delivery IDs and handles, but never retry a cancelled send or edit.
       this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE binding_id = ? OR peer_id = ?").run(id, binding.peerId);

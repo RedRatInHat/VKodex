@@ -1,7 +1,7 @@
 import { TaskStateConnections, type TaskStateConnectionFailure, type TaskStateTransport } from "../core/task-state.js";
 import { randomUUID } from "node:crypto";
 import { captureDiagnostic, diagnosticEvent, diagnosticScope, diagnosticError } from "./diagnostics.js";
-import type { TaskHistoryRecovery } from "../core/task-history.js";
+import type { AgentMessageCheckpoint, TaskHistoryRecovery } from "../core/task-history.js";
 import type { TaskObservationCheckpoint, TaskStateObserver } from "../core/task-observation.js";
 import type { Binding, BridgeChat, BridgeInput, OwnerAccess } from "./contracts.js";
 import { AccessGate, DeliveryWorker } from "./delivery.js";
@@ -1333,6 +1333,13 @@ export class BridgeRuntime {
   }
 
   private prepareBindingObservation(binding: Binding): void {
+    if (binding.attached && binding.peerId !== null) {
+      const key = "agent-mail-cursor:" + binding.id;
+      const scope = this.agentMessageScope(binding);
+      if (this.store.getValue<AgentMessageCheckpoint>(key)?.scope !== scope) {
+        this.store.setValue(key, { scope, since: this.now(), rolloutPath: binding.rolloutPath ? comparablePath(binding.rolloutPath) : "" } satisfies AgentMessageCheckpoint);
+      }
+    } else this.historyRecovery.forgetAgentMessages?.(binding.id);
     const previousTask = this.observedTasks.get(binding.id);
     if (previousTask && !sameTask(previousTask, binding)) {
       // Transfer changes the task behind a stable VK binding. An in-memory
@@ -1352,6 +1359,26 @@ export class BridgeRuntime {
       const checkpoint = this.store.getValue<TaskObservationCheckpoint>(`projection:${binding.id}`);
       this.enableRolloutFallback(binding, checkpoint?.lastObservedAt ?? checkpoint?.since ?? this.now());
     }
+  }
+
+  private agentMessageScope(binding: Binding): string {
+    return JSON.stringify([taskKey(binding), binding.peerId, this.store.streamGeneration(binding.id)]);
+  }
+
+  private async mirrorAgentMessages(binding: Binding): Promise<void> {
+    if (!binding.rolloutPath || !this.historyRecovery.pollAgentMessages) return;
+    const key = "agent-mail-cursor:" + binding.id;
+    const checkpoint = this.store.getValue<AgentMessageCheckpoint>(key);
+    if (!checkpoint || checkpoint.scope !== this.agentMessageScope(binding)) return;
+    const result = await this.historyRecovery.pollAgentMessages(binding.id, binding, checkpoint, this.now());
+    if (!result || this.stopped) return;
+    const readPath = binding.rolloutPath;
+    this.store.atomic(() => {
+      const current = this.store.getBinding(binding.id);
+      if (!current?.attached || this.agentMessageScope(current) !== checkpoint.scope || !sameRolloutPath(current.rolloutPath ?? "", readPath)) return;
+      for (const event of result.events) this.mirror.accept(binding.id, event);
+      this.store.setValue(key, result.checkpoint);
+    });
   }
 
   private update(): void {
@@ -1387,7 +1414,7 @@ export class BridgeRuntime {
    */
   private scheduleRolloutFallbacks(bindings: readonly Binding[]): void {
     const candidates = bindings.filter(binding => binding.attached && binding.peerId !== null
-      && !!binding.rolloutPath && this.enabledFallbacks.has(binding.id));
+      && !!binding.rolloutPath && (this.enabledFallbacks.has(binding.id) || this.historyRecovery.pollAgentMessages));
     if (!candidates.length) { this.historyPollCursor = 0; return; }
     const active = [...this.maintenance.values()].filter(job => job.phase === "history").length;
     const slots = Math.max(0, MAX_CONCURRENT_ROLLOUT_FALLBACK_POLLS - active);
@@ -1400,7 +1427,10 @@ export class BridgeRuntime {
       const generation = this.store.streamGeneration(binding.id);
       const key = `history:${JSON.stringify([binding.id, taskKey(binding), generation])}`;
       if (this.maintenance.has(key)) continue;
-      this.background(key, "history", () => this.mirrorRolloutFallback(binding), binding.id);
+      this.background(key, "history", async () => {
+        if (this.enabledFallbacks.has(binding.id)) await this.mirrorRolloutFallback(binding);
+        await this.mirrorAgentMessages(binding);
+      }, binding.id);
       scheduled++;
       this.historyPollCursor = (index + 1) % candidates.length;
     }
@@ -1536,9 +1566,12 @@ export class BridgeRuntime {
           const current = this.store.getBinding(binding.id);
           if (!currentGeneration() || !this.connections.matches(binding.id, task) || !current?.attached || !sameTask(current, task)) return;
           this.store.atomic(() => {
+            const mail = this.store.getValue<AgentMessageCheckpoint>("agent-mail-cursor:" + binding.id);
+            const agentMessagesSince = mail?.scope === this.agentMessageScope(current) ? mail.since : this.now();
             if (this.startupAdmission) {
               const previous = this.store.getValue<TaskObservationCheckpoint>(checkpointKey);
               const observation = this.observeTaskState(state, previous, this.now(), {
+                agentMessagesSince,
                 rebaseline: initial && previous === null,
                 finalRecorded: eventId => this.store.hasEvent(binding.id, eventId),
               });
@@ -1565,6 +1598,7 @@ export class BridgeRuntime {
             const reconnectingOnDemand = this.demanded.has(binding.id) || this.releasedIdle.has(binding.id)
               || intent === "observe" && previous !== null;
             const observation = this.observeTaskState(state, previous, this.now(), {
+              agentMessagesSince,
               // A task released after a completed turn must reconcile direct
               // Desktop/VS Code changes made while VKodex was detached.
               rebaseline: initial && !reconnectingOnDemand,

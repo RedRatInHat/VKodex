@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import type { TaskEvent, TaskRef } from "./contracts.js";
-import type { TaskHistoryRecovery, TaskHistoryRecoveryResult } from "../core/task-history.js";
+import type { AgentCommunication, AgentMessageCheckpoint, TaskHistoryRecovery, TaskHistoryRecoveryResult } from "../core/task-history.js";
 import type { TaskObservationCheckpoint } from "../core/task-observation.js";
 import { comparablePath } from "./paths.js";
 import { RolloutRecordTooLargeError, RolloutTailer } from "./rollout-tailer.js";
+import { readAgentCommunication } from "./agent-communication.js";
 
 export type { TaskHistoryRecovery, TaskHistoryRecoveryResult } from "../core/task-history.js";
 
@@ -13,8 +14,40 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
   private readonly enabled = new Map<string, number>();
   private readonly pollAfter = new Map<string, number>();
   private readonly restoredPath = new Map<string, string>();
+  private readonly mailReaders = new Map<string, { scope: string; path: string; tailer: RolloutTailer; offset: number | undefined }>();
 
   constructor(private readonly tailer = new RolloutTailer()) {}
+
+  forgetAgentMessages(id: string): void { this.mailReaders.delete(id); }
+
+  /** Desktop's live subAgentActivity omits the message body. Keep an independent
+   * read cursor even when live IPC is healthy. It never advances transcript recovery. */
+  async pollAgentMessages(id: string, task: TaskRef, checkpoint: AgentMessageCheckpoint, now: number) {
+    if (!task.rolloutPath) return null;
+    const path = comparablePath(task.rolloutPath);
+    const rotated = comparablePath(checkpoint.rolloutPath) !== path;
+    const continuous = !rotated || await safePaginatedRotation(task, checkpoint);
+    const since = continuous ? checkpoint.since : now;
+    const cursor = rotated ? undefined : checkpoint.rolloutCursor;
+    let reader = this.mailReaders.get(id);
+    let recoverPending = continuous;
+    // If a store transaction failed after reading, resume the committed position.
+    if (!reader || reader.scope !== checkpoint.scope || reader.path !== path || reader.offset !== cursor?.offset) {
+      // Most bindings are idle. Probe a small tail first and expand only when the record timestamps require it.
+      reader = { scope: checkpoint.scope, path, tailer: new RolloutTailer(256 * 1024), offset: cursor?.offset };
+      this.mailReaders.set(id, reader);
+      if (cursor && !await reader.tailer.restore(task, cursor)) recoverPending = false;
+    }
+    const pending = new Map((recoverPending ? checkpoint.pending : undefined)?.map(call => [call.callId, call]));
+    const events = await reader.tailer.poll(task, since, [], undefined,
+      (type, payload) => readAgentCommunication(task.threadId, pending, type, payload));
+    const nextCursor = reader.tailer.durableCursor(task);
+    reader.offset = nextCursor?.offset;
+    if (!rotated && !events.length && nextCursor?.offset === cursor?.offset && nextCursor?.anchorSha256 === cursor?.anchorSha256) return null;
+    return { events: events.filter((event): event is AgentCommunication => event.type === "agentCommunication"),
+      checkpoint: { scope: checkpoint.scope, since, rolloutPath: path,
+        ...(nextCursor ? { rolloutCursor: nextCursor } : {}), ...(pending.size ? { pending: [...pending.values()] } : {}) } };
+  }
 
   enable(id: string, since: number): void {
     const previous = this.enabled.get(id);
@@ -122,7 +155,7 @@ function digest(value: string): string { return createHash("sha256").update(valu
 
 interface HistoryBase { readonly thread_id: string; readonly end_ordinal_exclusive: number; readonly end_byte_offset: number; }
 
-async function safePaginatedRotation(task: TaskRef, checkpoint: TaskObservationCheckpoint): Promise<boolean> {
+async function safePaginatedRotation(task: TaskRef, checkpoint: Pick<TaskObservationCheckpoint, "rolloutPath" | "rolloutCursor">): Promise<boolean> {
   if (!task.rolloutPath || !checkpoint.rolloutPath) return false;
   const header = await firstRolloutRecord(task.rolloutPath);
   if (!isObject(header)) return false;

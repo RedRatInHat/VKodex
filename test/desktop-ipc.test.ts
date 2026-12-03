@@ -389,6 +389,57 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
   return { access, peerId, server, store, binding, desktop, chat, sent, edits, runtime, follows, advance: (ms = 30_001) => { now += ms; } };
 }
 
+test("a live Desktop snapshot and the journal deliver the same outgoing agent message once", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "vkodex-native-mail-"));
+  const rolloutPath = path.join(directory, "rollout.jsonl");
+  const nativeSend = (id: string, prompt: string) => ({ type: "collabAgentToolCall", id, status: "completed",
+    tool: "sendInput", senderThreadId: ref.threadId, receiverThreadIds: ["qa"], receiverThreads: [{ threadId: "qa", thread: { agentNickname: "QA" } }], prompt });
+  const old = nativeSend("old", "Old assignment.");
+  const recent = nativeSend("confirmed", "Check the reports.");
+  const options = { agentMessagesSince: 100_000 };
+  const baseline = projectSnapshot(state([old]), null, 100_000, options);
+  assert.ok(baseline.events.every(e => e.type !== "agentCommunication"));
+  const observed = projectSnapshot(state([old, recent]), baseline.checkpoint, 101_000, options);
+  const sends = observed.events.filter(e => e.type === "agentCommunication");
+  assert.deepEqual(sends, [{ type: "agentCommunication", id: "agent-mail:confirmed", turnId: "fixture-turn",
+    text: "Агенты · этот агент → QA\n\nCheck the reports." }]);
+  const record = { timestamp: new Date(101_000).toISOString(), type: "event_msg",
+    payload: { type: "item_completed", thread_id: ref.threadId, turn_id: "fixture-turn",
+      item: { ...recent, type: "CollabAgentToolCall", tool: "send_input", sender_thread_id: ref.threadId,
+        receiver_thread_ids: ["qa"], receiver_agents: [{ thread_id: "qa", agent_nickname: "QA" }] } } };
+  await writeFile(rolloutPath, JSON.stringify(record) + "\n");
+  const journal = await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", { ...ref, rolloutPath },
+    { scope: "test", since: options.agentMessagesSince, rolloutPath }, 102_000);
+  assert.deepEqual(journal?.events, sends);
+  const s = runtimeSetup(t);
+  const mirror = new TaskMirror(s.store);
+  for (const event of [...sends, ...journal!.events]) mirror.accept(s.binding.id, event);
+  assert.equal(s.store.pendingDeliveries().filter(d => d.view.text.includes("Check the reports.")).length, 1);
+});
+
+test("a healthy Desktop follower mirrors agent mail once without replaying old mail or claiming a turn", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "vkodex-agent-mail-"));
+  const rolloutPath = path.join(directory, "rollout.jsonl");
+  const mail = (id: string, at: number, body: string) => JSON.stringify({ timestamp: new Date(at).toISOString(),
+    type: "response_item", payload: { type: "agent_message", id, author: "/root/qa", recipient: "/root",
+      content: [{ type: "input_text", text: "Message Type: MESSAGE\nTask name: /root\nSender: /root/qa\nPayload:\n" + body }],
+      internal_chat_message_metadata_passthrough: { turn_id: "fixture-turn" } } }) + "\n";
+  await writeFile(rolloutPath, mail("amsg-old", 80_000, "Old update"));
+  const follower = new FakeStateTransport(state([], "completed"));
+  const s = runtimeSetup(t, undefined, follower);
+  s.store.ensureBinding({ ...ref, title: "Fixture", workspace: directory, updatedAt: 1, rolloutPath });
+  await s.runtime.tick();
+  assert.equal(follower.subscriptions, 1);
+  s.advance(2_000);
+  await appendFile(rolloutPath, mail("amsg-1", 101_000, "Tests passed.") + mail("amsg-1", 101_001, "Tests passed."));
+  await s.runtime.tick();
+  await s.runtime.tick();
+  assert.deepEqual(s.sent.filter(m => /Tests passed|Old update/.test(m.view.text))
+    .map(m => [m.peerId, m.view.text, m.view.buttons]), [[s.peerId, "Агенты · /root/qa → /root\n\nTests passed.", undefined]]);
+  assert.equal(follower.subscriptions, 1);
+  assert.equal(s.server.received.length, 0);
+});
+
 test("missing Desktop IPC preserves explicit queueing without queuing a plain prompt", async t => {
   const inputs: { threadId: string; operationId: string; input: readonly IpcObject[] }[] = [];
   const unavailable: TaskStateTransport = {

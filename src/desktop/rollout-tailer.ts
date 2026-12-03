@@ -15,6 +15,8 @@ interface RolloutRecord {
   readonly quietTurnId?: string;
 }
 
+type RecordProjection = (recordType: string, payload: Record<string, unknown>) => TaskEvent | null;
+
 /**
  * Incremental reader for the append-only Codex rollout. It is deliberately a
  * recovery transport: live IPC remains the primary source. When a renderer
@@ -97,7 +99,8 @@ export class RolloutTailer {
   }
 
   async poll(task: TaskRef, since: number, knownQuietTurns: readonly string[] = [],
-    heartbeatProgressWindow: Readonly<{ since: number; activeTurnIds: readonly string[] }> = { since, activeTurnIds: [] }): Promise<readonly TaskEvent[]> {
+    heartbeatProgressWindow: Readonly<{ since: number; activeTurnIds: readonly string[] }> = { since, activeTurnIds: [] },
+    project?: RecordProjection): Promise<readonly TaskEvent[]> {
     const key = this.key(task);
     const generation = this.generations.get(key) ?? 0;
     const current = (): boolean => (this.generations.get(key) ?? 0) === generation;
@@ -142,7 +145,7 @@ export class RolloutTailer {
     const events: TaskEvent[] = [];
     for (const line of lines) {
       if (Buffer.byteLength(line) > this.maxRecordBytes) throw new RolloutRecordTooLargeError();
-      const record = parseRecord(line);
+      const record = parseRecord(line, project, since);
       if (record?.quietTurnId) quietTurns.add(record.quietTurnId);
       if (record?.event && record.timestamp >= since) {
         const event = record.event;
@@ -193,7 +196,10 @@ export class RolloutTailer {
         const data = buffer.subarray(0, bytesRead);
         const first = data.indexOf(0x0a) + 1;
         const last = first > 0 ? data.indexOf(0x0a, first) : -1;
-        if (last < first) return 0;
+        if (last < first) {
+          window = Math.min(size, window * 2);
+          continue;
+        }
         try {
           const record = JSON.parse(data.subarray(first, last).toString("utf8")) as { timestamp?: unknown };
           const timestamp = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
@@ -231,13 +237,17 @@ function rolloutPath(value: string): string {
   return normalize(value.replace(/^\\\\\?\\/u, ""));
 }
 
-function parseRecord(line: string): RolloutRecord | null {
+function parseRecord(line: string, project?: RecordProjection, since = 0): RolloutRecord | null {
   let record: unknown;
   try { record = JSON.parse(line) as unknown; } catch { return null; }
   if (!isObject(record) || typeof record.timestamp !== "string" || !isObject(record.payload) || typeof record.type !== "string") return null;
   const timestamp = Date.parse(record.timestamp);
   if (!Number.isFinite(timestamp)) return null;
   const payload = record.payload;
+  if (project) {
+    const event = timestamp >= since ? project(record.type, payload) : null;
+    return event ? { timestamp, event } : null;
+  }
   if (record.type === "response_item") {
     const item = payload;
     if (item.type === "message" && item.role === "user" && Array.isArray(item.content)) {

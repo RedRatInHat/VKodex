@@ -5,6 +5,7 @@ import { isObject, type IpcObject } from "./ipc-client.js";
 import { comparablePath } from "./paths.js";
 import { parseAsyncQuestionReply } from "./questions.js";
 import { isAutomationHeartbeatInput, visibleAutomationHeartbeatOutput } from "../core/automation-heartbeat.js";
+import { sentByNativeTool } from "./agent-communication.js";
 
 export type { ProjectionCheckpoint, ProjectionOptions };
 
@@ -168,7 +169,7 @@ export function projectSnapshot(state: IpcObject, previous: ProjectionCheckpoint
     if (recover || seen[key] !== digest && (previous !== null || allowInitial) && !rebaseline) events.push(event);
     seen[key] = digest;
   };
-  const emitSemantic = (event: SemanticEvent, allowRebaseline = false): void => {
+  const emitSemantic = (event: SemanticEvent, allowRebaseline = false, deliver = true): void => {
     const key = identityKey(event);
     const semantic = semanticDigest(event);
     const occurrence = (currentSemanticCounts.get(semantic) ?? 0) + 1;
@@ -182,8 +183,8 @@ export function projectSnapshot(state: IpcObject, previous: ProjectionCheckpoint
     const changed = seen[key] !== digest;
     const recoverFinal = event.type === "final" && recoverFinalTurnIds.has(event.turnId)
       && !(options.finalRecorded?.(event.id) ?? false);
-    const accepted = recoverFinal || (changed && semanticallyNew && previous !== null && (!rebaseline || allowRebaseline));
-    if (accepted) events.push(event);
+    const accepted = recoverFinal || (changed && semanticallyNew && (previous !== null || event.type === "agentCommunication") && (!rebaseline || allowRebaseline));
+    if (accepted && deliver) events.push(event);
     // A duplicate identity created only by history rewriting is deliberately
     // not remembered: otherwise every rewrite would inflate occurrence counts.
     if (previous === null || knownSemantic !== undefined || semanticallyNew) semanticByIdentity[key] = semantic;
@@ -213,6 +214,18 @@ export function projectSnapshot(state: IpcObject, previous: ProjectionCheckpoint
         const answers = parseAsyncQuestionReply(item.content);
         const text = answers.length ? answers.map(a => `Ответ на вопрос Codex «${a.question}»: ${a.answer}`).join("\n") : userText(item.content);
         if (text && !isAutomationHeartbeatInput(text)) emitSemantic({ type: "user", id, turnId, text, ...(operationId ? { operationId } : {}) }, startedWhileDisconnected);
+      } else if (item.type === "mcpToolCall" || item.type === "collabAgentToolCall") {
+        if (options.agentMessagesSince !== undefined && typeof state.id === "string") {
+          const sent = sentByNativeTool(item, turnId, state.id);
+          if (sent) {
+            // Some snapshots omit item timestamps. Remember the initial contents of a running turn
+            // so a newly appended send in that same turn is visible without replaying its older sends.
+            const at = typeof item.completedAtMs === "number" ? item.completedAtMs : Number(turn.turnStartedAtMs);
+            const observedLive = item.completedAtMs == null && !rebaseline && !historyRebuilt && previouslyActive.has(turnId)
+              && lastObservedAt !== undefined && lastObservedAt >= options.agentMessagesSince;
+            emitSemantic(sent, true, at >= options.agentMessagesSince || observedLive);
+          }
+        }
       } else if (item.type === "agentMessage" && typeof item.text === "string") {
         if (item.delivery === "async") {
           // Async is a delivery mode. Only an explicit question list creates controls.

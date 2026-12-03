@@ -41,6 +41,35 @@ const resume = (turns: JsonObject[], nextCursor: string | null = null) => ({
 });
 const unsubscribed = { status: "unsubscribed" };
 
+test("a live App Server stream emits only acknowledged agent sends, once, including in a turn already running at attach", async () => {
+  const rpc = new FakeRpc();
+  const send = (id: string, prompt: string) => ({ id, type: "mcpToolCall", server: "codex_app", tool: "send_message_to_thread",
+    status: "completed", arguments: { threadId: "recipient", prompt },
+    result: { isError: false, content: [{ type: "text", text: '{"threadId":"recipient"}' }], _meta: "internal tool metadata" } });
+  rpc.responses.set("thread/resume", [resume([turn("one", "inProgress", [send("old", "Old assignment.")])])]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const transport = new AppServerTaskStateTransport(rpc);
+  const states: TaskState[] = [];
+  const stream = transport.subscribe({ hostId: "local", threadId: "task" }, state => states.push(state), assert.fail);
+  try {
+    await stream.start();
+    const cutoff = Date.now();
+    const options = { agentMessagesSince: cutoff };
+    const baseline = observeAppServerTaskState(states.at(-1)!, null, cutoff, options);
+    assert.ok(baseline.events.every(e => e.type !== "agentCommunication"));
+    const notify = (item: JsonObject) => rpc.notify("item/completed", { threadId: "task", turnId: "one", item });
+    notify({ ...send("wrong", "Do not send."), tool: "read_thread" });
+    notify({ ...send("error", "Failed."), result: { isError: true } });
+    notify(send("new", "Check the result."));
+    const observed = observeAppServerTaskState(states.at(-1)!, baseline.checkpoint, cutoff + 1, options);
+    assert.deepEqual(observed.events, [{ type: "agentCommunication", id: "agent-mail:new", turnId: "one",
+      text: "Агенты · этот чат → recipient\n\nCheck the result." }]);
+    assert.doesNotMatch(JSON.stringify(states.at(-1)), /internal tool metadata|Do not send|Failed\./);
+    notify(send("new", "Check the result."));
+    assert.deepEqual(observeAppServerTaskState(states.at(-1)!, observed.checkpoint, cutoff + 2, options).events, []);
+  } finally { stream.close(); transport.close(); }
+});
+
 test("a ready prediction is projected separately from the transcript on the existing subscription", async () => {
   const rpc = new FakeRpc();
   rpc.responses.set("thread/resume", [resume([turn("one", "completed", [item("answer", "Done")])])]);

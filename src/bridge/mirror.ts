@@ -188,6 +188,7 @@ export class TaskMirror {
       // a crash and is being observed again during recovery.
       if (event.type === "final") this.store.retireTurnCommentary(binding.id, event.turnId);
       if (!this.store.rememberEvent(binding.id, event.id)) return;
+      if (event.type === "agentCommunication" && this.store.bindingDisplayMode(bindingId) === "final-only") return;
       if (event.type === "final") {
         const normalize = (text: string): string => text.replace(/\r\n?/gu, "\n").trimEnd();
         const content = normalize(event.text);
@@ -230,10 +231,10 @@ export class TaskMirror {
       // Reserve room for the footer so it cannot become a separate VK message.
       const chunks = chunkText(event.text, this.chunkSize - prefix.length - footer.length);
       chunks.forEach((chunk, index) => {
-        const deliveryType = event.type === "message" ? "message" : "event";
+        const deliveryType = event.type === "agentCommunication" ? "agent-communication" : event.type === "message" ? "message" : "event";
         this.store.enqueue(`${deliveryType}:${binding.id}:${event.id}:${index}`, peerId, {
           text: `${prefix}${chunk}${index === chunks.length - 1 ? footer : ""}`,
-          ...(event.type === "user" ? { silent: true } : {}),
+          ...(event.type === "user" || event.type === "agentCommunication" ? { silent: true } : {}),
           ...(showMenu && index === chunks.length - 1 ? { buttons: suggestion ? [MENU_BUTTON, suggestion] : [MENU_BUTTON] } : {}),
         }, binding.id, false, event.turnId);
       });

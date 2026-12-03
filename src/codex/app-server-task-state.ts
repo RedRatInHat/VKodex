@@ -6,6 +6,7 @@ import type { TaskState, TaskStateStream, TaskStateTransport } from "../core/tas
 import { AppServerRejectedError, AppServerUnavailableError, type AppServerEnvelope, type AppServerRpc } from "./app-server-connection.js";
 import { isAutomationHeartbeatInput, visibleAutomationHeartbeatOutput } from "../core/automation-heartbeat.js";
 import { readComposerPrediction, readPredictionUpdate, type ComposerPrediction } from "../core/composer-prediction.js";
+import { sentByNativeTool } from "../desktop/agent-communication.js";
 
 type JsonObject = Record<string, unknown>;
 const isObject = (value: unknown): value is JsonObject => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -44,7 +45,14 @@ interface NativeSnapshot extends TaskState {
   readonly turns: readonly NativeTurn[];
 }
 
-function parseTurn(value: unknown): NativeTurn | null {
+function conversationItem(item: unknown, threadId: string, turnId: string, completedAtMs?: number): JsonObject | null {
+  if (!isObject(item)) return null;
+  if (item.type === "userMessage" || item.type === "agentMessage") return item;
+  const sent = sentByNativeTool(item, turnId, threadId);
+  return sent ? { ...sent, completedAtMs: item.completedAtMs ?? completedAtMs } : null;
+}
+
+function parseTurn(value: unknown, threadId: string): NativeTurn | null {
   if (!isObject(value) || !string(value.id) || !Array.isArray(value.items)) return null;
   return {
     id: String(value.id), status: String(value.status ?? ""),
@@ -52,7 +60,7 @@ function parseTurn(value: unknown): NativeTurn | null {
     // Runtime mirroring needs only visible conversation items. Keeping tool
     // output for every attached task made a cold bridge start retain hundreds
     // of megabytes and could time out the shared profile connection.
-    items: value.items.filter(isObject).filter(item => item.type === "userMessage" || item.type === "agentMessage"),
+    items: value.items.map(item => conversationItem(item, threadId, String(value.id))).filter(isObject),
     error: isObject(value.error) ? value.error : null,
   };
 }
@@ -118,6 +126,9 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
         const operationId = string(item.clientId); if (operationId) operationIds.push(operationId);
         const text = textInput(item.content);
         if (eligible && text && !isAutomationHeartbeatInput(text)) emit({ type: "user", id, turnId: turn.id, text, ...(operationId ? { operationId } : {}) }, false, startedWhileDisconnected);
+      } else if (item.type === "agentCommunication" && eligible && typeof item.text === "string" && options.agentMessagesSince !== undefined
+        && (typeof item.completedAtMs === "number" ? item.completedAtMs : turn.startedAt) >= options.agentMessagesSince) {
+        emit({ type: "agentCommunication", id, turnId: turn.id, text: item.text }, previous === null, true);
       } else if (item.type === "agentMessage" && typeof item.text === "string" && item.delivery !== "async" && eligible) {
         // Codex streams final_answer text before the turn completes. Its first
         // delta must not be mirrored as a separate VK commentary message.
@@ -229,7 +240,7 @@ class AppServerTaskStream implements TaskStateStream {
       // can go straight to turn/start instead of issuing a second resume.
       this.onResume(this.task, result);
       const initial = isObject(result.initialTurnsPage) ? result.initialTurnsPage : {};
-      const turns = Array.isArray(initial.data) ? initial.data.map(parseTurn).filter((turn): turn is NativeTurn => !!turn) : [];
+      const turns = Array.isArray(initial.data) ? initial.data.map(turn => parseTurn(turn, this.task.threadId)).filter((turn): turn is NativeTurn => !!turn) : [];
       this.snapshot = this.makeSnapshot(thread, result, turns);
       this.started = true;
       if (this.closed) return;
@@ -286,7 +297,7 @@ class AppServerTaskStream implements TaskStateStream {
     const current = this.snapshot; if (!current) return;
     let turns = [...current.turns];
     const upsert = (value: unknown): void => {
-      const turn = parseTurn(value); if (!turn) return;
+      const turn = parseTurn(value, this.task.threadId); if (!turn) return;
       const index = turns.findIndex(item => item.id === turn.id);
       const existing = index >= 0 ? turns[index] : undefined;
       const complete = { ...turn,
@@ -298,8 +309,10 @@ class AppServerTaskStream implements TaskStateStream {
     };
     if (notification.method === "turn/started" || notification.method === "turn/completed") upsert(notification.params.turn);
     else if (notification.method === "item/started" || notification.method === "item/completed") {
-      const turnId = string(notification.params.turnId); const item = isObject(notification.params.item) ? notification.params.item : null;
-      if (turnId && item && (item.type === "userMessage" || item.type === "agentMessage")) turns = turns.map(turn => turn.id !== turnId ? turn : { ...turn,
+      const turnId = string(notification.params.turnId);
+      const item = turnId && conversationItem(notification.params.item, this.task.threadId, turnId,
+        notification.method === "item/completed" ? Date.now() : undefined);
+      if (turnId && item) turns = turns.map(turn => turn.id !== turnId ? turn : { ...turn,
         items: [...turn.items.filter(existing => existing.id !== item.id), item] });
     } else if (notification.method === "item/agentMessage/delta") {
       const turnId = string(notification.params.turnId); const itemId = string(notification.params.itemId);
