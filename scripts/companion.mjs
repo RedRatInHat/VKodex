@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const pin = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).vkodexCodex;
 const [action, ...args] = process.argv.slice(2);
@@ -97,36 +98,48 @@ async function pair([home, client, ...threads]) {
   console.log(file);
 }
 
-function requireDesktopStopped(application, argv) {
-  // Chromium profiles isolate the UI, but can share a single CODEX_HOME.
-  // A second instance can hold a chat's writer even with its window closed.
-  if (argv.length || process.env.CODEX_ELECTRON_USER_DATA_PATH) {
-    throw new Error("Desktop pairing requires the normal UI profile without extra launch arguments.");
-  }
-  if (!win) return;
+function windowsDesktop(mode, application, binary, port) {
   const shell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const status = execFileSync(
+  const script = fileURLToPath(new URL("./desktop-runtime.ps1", import.meta.url));
+  const output = execFileSync(
     shell,
     [
       "-NoLogo",
       "-NoProfile",
       "-NonInteractive",
-      "-Command",
-      "$ErrorActionPreference='Stop';" +
-        "$active=Get-Process | Where-Object { $_.ProcessName -eq 'ChatGPT' -or " +
-        "($_.ProcessName -eq 'Codex' -and $_.Path -eq $env:VKODEX_APP_PATH) };" +
-        "if ($active) { [Console]::Write('running') } else { [Console]::Write('stopped') }",
+      "-File",
+      script,
+      "-Mode",
+      mode,
+      "-Application",
+      application,
+      "-Binary",
+      binary,
+      "-Port",
+      String(port),
     ],
-    {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 10000,
-      env: { ...process.env, VKODEX_APP_PATH: application },
-    },
+    { encoding: "utf8", windowsHide: true, timeout: mode === "verify" ? 60000 : 15000 },
   );
-  if (status !== "stopped") {
-    throw new Error("Desktop is already running. Save work and fully quit it before launching with VKodex-Codex.");
-  }
+  const { status, entry } = JSON.parse(output);
+  if (
+    mode === "preflight" &&
+    status === "ready" &&
+    typeof entry === "string" &&
+    path.isAbsolute(entry) &&
+    path.basename(entry) === "chatgpt-desktop.exe"
+  )
+    return entry;
+  if (mode === "verify" && status === "verified") return;
+  const errors = {
+    elevated: "Use a normal, non-administrator PowerShell to keep the Desktop launch environment.",
+    running: "Desktop is already running. Save work and fully quit it before launching with VKodex-Codex.",
+    "port-busy": "The paired port is busy. No client was launched.",
+    "alias-missing": "The Windows chatgpt-desktop.exe execution alias is unavailable. No client was launched.",
+    "wrong-app": "Use the installed OpenAI.Codex package path. No client was launched.",
+    bundled: "Desktop selected its bundled CLI. No probe or message was sent.",
+    timeout: "The VKodex-Codex listener did not start. No probe or message was sent.",
+  };
+  throw new Error(errors[status] || "Could not verify the Desktop package or the selected App Server.");
 }
 
 async function launch([file, binary, application, ...argv], checkOnly = false) {
@@ -136,10 +149,16 @@ async function launch([file, binary, application, ...argv], checkOnly = false) {
   }
   const { token, protocol, client, home, port, threads } = readCompanionProfile(file);
   if (protocol !== pin.protocol) throw new Error("Unsupported pairing protocol");
-  if (client === "Codex Desktop" || path.basename(application).toLowerCase() === "chatgpt.exe") {
+  const desktop = client === "Codex Desktop";
+  if (desktop || ["chatgpt.exe", "chatgpt-desktop.exe"].includes(path.basename(application).toLowerCase())) {
     if (client !== "Codex Desktop") throw new Error("Unexpected Desktop client name");
-    requireDesktopStopped(application, argv);
+    if (argv.length || process.env.CODEX_ELECTRON_USER_DATA_PATH) {
+      throw new Error("Desktop pairing requires the normal UI profile without extra launch arguments.");
+    }
   }
+  // For Windows Desktop the path is only used to identify the package and bundled CLI.
+  // Launching ChatGPT.exe directly can open an entirely different browser profile.
+  const entry = desktop && win ? windowsDesktop("preflight", application, binary, port) : application;
   checkVersion(binary);
   if (client === "Codex Desktop" && win) {
     checkVersion(path.join(path.dirname(application), "resources", cli));
@@ -163,10 +182,16 @@ async function launch([file, binary, application, ...argv], checkOnly = false) {
     VKODEX_COMPANION_SPEC: JSON.stringify(spec),
   };
   for (const key of Object.keys(env)) if (/^(VK_|VKODEX_COMPANION_FILES$)/i.test(key)) delete env[key];
-  const child = spawn(application, argv, { detached: true, stdio: "ignore", env });
+  const child = spawn(entry, argv, { detached: true, stdio: "ignore", env });
   await once(child, "spawn");
   child.unref();
-  console.log("Started client process", child.pid, "Run desktop:probe after opening the selected chat.");
+  if (desktop && win) {
+    console.log("Waiting for the packaged Desktop and the paired App Server...");
+    windowsDesktop("verify", application, binary, port);
+    console.log("Verified the VKodex-Codex listener and executable. Open the selected chat for desktop:probe.");
+  } else {
+    console.log("Started client process", child.pid, "Run desktop:probe after opening the selected chat.");
+  }
 }
 
 try {

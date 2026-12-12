@@ -20,6 +20,10 @@ Run `npm run build` and `npm run companion:install`. Pair the client with
 Set `VKODEX_COMPANION_FILES` in the private `.env` to a JSON array of absolute pairing
 file paths. After quitting Desktop, use `npm run companion:launch -- <profile> <fork-cli> <desktop-exe>`
 with absolute paths, open the selected chat and run `npm run desktop:probe -- <thread-id>`.
+Use a non-elevated PowerShell on Windows. The launcher uses the package's registered
+`chatgpt-desktop.exe` alias to preserve the normal browser profile, then checks the
+listener's process, parent and executable hash. Opening the raw WindowsApps executable
+directly can select a separate profile. If that happens, quit and use the usual Start menu shortcut.
 This opt-in route supports text only and requires a live client subscription. Approvals
 stay in the primary UI. Treat each pairing file as a private capability to issue agent instructions.
 Use separate pairings for other clients such as VS Code. Keep their profiles isolated.

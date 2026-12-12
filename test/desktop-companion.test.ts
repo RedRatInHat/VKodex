@@ -93,12 +93,39 @@ test("Desktop preflight refuses a second UI profile even when the bridge restric
       { extra: [], value: dir },
     ]) {
       const result = spawnSync(process.execPath, [...args, ...variant.extra], {
-        encoding: "utf8", windowsHide: true, timeout: 10000,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 10000,
         env: { ...process.env, CODEX_ELECTRON_USER_DATA_PATH: variant.value },
       });
       assert.equal(result.status, 1);
       assert.match(result.stderr, /normal UI profile/);
       assert.ok(!result.stderr.includes(profile.token));
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("a different client cannot use either Desktop entry point to skip package checks", () => {
+  const dir = mkdtempSync(path.join(home, "vkodex-test-desktop-alias-"));
+  try {
+    const file = path.join(dir, "test.json");
+    writeFileSync(file, JSON.stringify(ide), { mode: 0o600 });
+    const helper = fileURLToPath(new URL("../scripts/companion.mjs", import.meta.url));
+    for (const name of ["ChatGPT.exe", "chatgpt-desktop.exe"]) {
+      const result = spawnSync(
+        process.execPath,
+        [helper, "check", file, path.join(dir, "missing"), path.join(dir, name)],
+        {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 10000,
+        },
+      );
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Unexpected Desktop client name/);
+      assert.ok(!result.stderr.includes(ide.token));
     }
   } finally {
     rmSync(dir, { recursive: true });
