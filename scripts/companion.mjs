@@ -118,7 +118,7 @@ function windowsDesktop(mode, application, binary, port) {
       "-Port",
       String(port),
     ],
-    { encoding: "utf8", windowsHide: true, timeout: mode === "verify" ? 60000 : 15000 },
+    { encoding: "utf8", windowsHide: true, timeout: mode === "verify" ? 90000 : 15000 },
   );
   const { status, entry } = JSON.parse(output);
   if (
@@ -136,6 +136,9 @@ function windowsDesktop(mode, application, binary, port) {
     "port-busy": "The paired port is busy. No client was launched.",
     "alias-missing": "The Windows chatgpt-desktop.exe execution alias is unavailable. No client was launched.",
     "wrong-app": "Use the installed OpenAI.Codex package path. No client was launched.",
+    "multiple-desktops": "Multiple Desktop instances detected. Save your work and quit them before retrying.",
+    "profile-unknown": "Cannot confirm the Desktop browser profile. Keep VKodex disconnected.",
+    "profile-mismatch": "Desktop opened a separate browser profile. Quit it and reopen ChatGPT from Start.",
     bundled: "Desktop selected its bundled CLI. No probe or message was sent.",
     timeout: "The VKodex-Codex listener did not start. No probe or message was sent.",
   };
@@ -182,13 +185,20 @@ async function launch([file, binary, application, ...argv], checkOnly = false) {
     VKODEX_COMPANION_SPEC: JSON.stringify(spec),
   };
   for (const key of Object.keys(env)) if (/^(VK_|VKODEX_COMPANION_FILES$)/i.test(key)) delete env[key];
-  const child = spawn(entry, argv, { detached: true, stdio: "ignore", env });
+  // Keep the registered package entry point, but give Electron the application
+  // name used by a normal launch. Verify the resulting profile separately.
+  const child = spawn(entry, argv, {
+    detached: true,
+    stdio: "ignore",
+    env,
+    ...(desktop && win ? { argv0: path.resolve(application) } : {}),
+  });
   await once(child, "spawn");
   child.unref();
   if (desktop && win) {
     console.log("Waiting for the packaged Desktop and the paired App Server...");
     windowsDesktop("verify", application, binary, port);
-    console.log("Verified the VKodex-Codex listener and executable. Open the selected chat for desktop:probe.");
+    console.log("Verified the Desktop profile, VKodex-Codex listener and executable. Open the selected chat in this window for desktop:probe.");
   } else {
     console.log("Started client process", child.pid, "Run desktop:probe after opening the selected chat.");
   }

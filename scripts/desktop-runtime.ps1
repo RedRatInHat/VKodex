@@ -81,4 +81,16 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $server.ExecutablePath).Hash -n
     (Get-FileHash -Algorithm SHA256 -LiteralPath $Binary).Hash) {
   Write-Result 'wrong-server'; exit
 }
-Write-Result 'verified'
+# The same signed package can run two independent profiles. The alias alone
+# does not tell us which profile owns the listener.
+. (Join-Path $PSScriptRoot 'desktop-profile.ps1')
+$expected = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Codex\web\Codex'
+$profileDeadline = [DateTime]::UtcNow.AddSeconds(10)
+do {
+  $clients = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" |
+    Where-Object { $_.ExecutablePath -eq $clientPath })
+  $status = Get-DesktopProfileStatus -Clients $clients -ServerParentId $server.ParentProcessId -ExpectedDirectory $expected
+  if ($status -ne 'profile-unknown' -or [DateTime]::UtcNow -ge $profileDeadline) {break}
+  Start-Sleep -Milliseconds 400
+} while ($true)
+Write-Result $status

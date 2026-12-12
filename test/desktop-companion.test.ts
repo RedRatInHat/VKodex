@@ -132,6 +132,17 @@ test("a different client cannot use either Desktop entry point to skip package c
   }
 });
 
+test("Windows requires one Desktop parent with the expected browser profile", { skip: process.platform !== "win32" }, () => {
+  const script = fileURLToPath(new URL("./windows-desktop-profile.ps1", import.meta.url));
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File", script], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Desktop profile checks passed/);
+});
+
 test("same thread id in two profiles never changes owners or hosts", async () => {
   const extra = mkdtempSync(path.join(home, "vkodex-test-ide-"));
   try {
