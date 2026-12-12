@@ -3373,7 +3373,7 @@ test("VK participant menu callbacks and refresh reach the shared task card", asy
   const vk = new VK({ token: "fixture-token" }); t.mock.method(vk.updates, "startPolling", async () => {});
   const answer = t.mock.method(vk.api, "callWithRequest", async () => 1);
   const gateway = new DesktopVkGateway(loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" }), vk);
-  await gateway.start(input => s.manager.handle(input));
+  await gateway.start(input => s.manager.handle(input), s.store);
   const callback = (eventId: string, action: string, peer = peerId) => vk.updates.handleWebhookUpdate({
     type: "message_event", group_id: access.groupId, event_id: eventId, v: "5.199", object: {
       user_id: 999, peer_id: peer, event_id: eventId, conversation_message_id: 50, payload: { action },
@@ -7137,7 +7137,7 @@ test("VK question buttons and quoted free text produce one complete native respo
   assert.ok(s.chat.edits.some(m => m.view.buttons?.length === 0));
 });
 
-test("questions recover without duplicate cards, close when answered elsewhere, and stay owner scoped", async t => {
+test("questions recover without duplicate cards, stay conversation scoped and close when answered elsewhere", async t => {
   const s = setup(t); const binding = s.attach(); const state = questionState();
   s.desktop.questions = pendingCodexQuestions(state);
   s.manager.questions.observeQuestions(binding, pendingCodexQuestions(state)); await s.worker.flush();
@@ -7145,8 +7145,9 @@ test("questions recover without duplicate cards, close when answered elsewhere, 
   const restarted = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
   restarted.questions.observeQuestions(binding, pendingCodexQuestions(state)); await s.worker.flush();
   assert.equal(s.chat.sent.length, 1);
-  await restarted.handle({ ...s.input("No", peerId), senderId: 999, replyToMessageId: card.handle.conversationMessageId });
-  await restarted.handle({ ...s.input("", peerId, card.view.buttons![0]!.action), senderId: 999 });
+  const other = s.store.ensureBinding({ ...task, threadId: "another-question-task" });
+  s.store.setChat(other.id, peerId + 1, 2);
+  await restarted.handle({ ...s.input("", peerId + 1, card.view.buttons![0]!.action), senderId: 999 });
   assert.equal(s.desktop.questionAnswers.length, 0);
   s.desktop.questions = [];
   restarted.questions.observeQuestions(binding, []);
@@ -7174,36 +7175,54 @@ test("secret questions expose no answer buttons and refresh does not start a tur
   const s = setup(t); s.attach(); const state = questionState();
   Object.assign(state.requests[0]!.params.questions[0]!, { isSecret: true });
   s.desktop.questions = pendingCodexQuestions(state);
-  await s.handle("/questions", peerId);
+  await s.manager.handle({ ...s.input("/questions", peerId), senderId: 999 });
+  await s.worker.flush();
   const card = s.chat.sent[0]!;
   assert.equal(card.view.buttons?.length, 0);
-  await s.manager.handle({ ...s.input("do not send", peerId), replyToMessageId: card.handle.conversationMessageId });
+  await s.manager.handle({ ...s.input("do not send", peerId), senderId: 999, replyToMessageId: card.handle.conversationMessageId });
   assert.equal(s.desktop.questionAnswers.length, 0);
   assert.equal(s.desktop.submissions.length, 0);
 });
 
 
-test("VK Long Poll replies and callback buttons use the native question handler", async t => {
+test("VK participants can click question buttons and reply to a question card", async t => {
   const s = setup(t); const binding = s.attach(); const state = questionState(2);
   s.desktop.questions = pendingCodexQuestions(state);
   s.manager.questions.observeQuestions(binding, pendingCodexQuestions(state)); await s.worker.flush();
   const first = s.chat.sent[0]!;
   const vk = new VK({ token: "fixture-token" }); t.mock.method(vk.updates, "startPolling", async () => {});
-  t.mock.method(vk.api, "call", async () => 1);
+  const ack = t.mock.method(vk.api, "callWithRequest", async () => 1);
   const gateway = new DesktopVkGateway(loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" }), vk, undefined, undefined, async () => "Owner User");
-  await gateway.start(input => s.manager.handle(input));
+  await gateway.start(input => s.manager.handle(input), s.store);
   await vk.updates.handleWebhookUpdate({ type: "message_event", group_id: access.groupId, event_id: "callback-test", v: "5.199", object: {
-    user_id: access.ownerId, peer_id: peerId, event_id: "question-callback", conversation_message_id: first.handle.conversationMessageId,
+    user_id: 999, peer_id: peerId, event_id: "question-callback", conversation_message_id: first.handle.conversationMessageId,
     payload: { action: first.view.buttons![1]!.action },
   } });
+  assert.equal(ack.mock.callCount(), 1, "VK acknowledges the participant's click");
   await s.worker.flush();
   const second = s.chat.sent.find(m => m.view.text.includes("Question 2?"))!;
   await vk.updates.handleWebhookUpdate({ type: "message_new", group_id: access.groupId, event_id: "reply-test", v: "5.199", object: {
-    message: { id: 0, conversation_message_id: 50, peer_id: peerId, from_id: access.ownerId, date: 100, out: 0, text: "Free answer", attachments: [],
+    message: { id: 0, conversation_message_id: 50, peer_id: peerId, from_id: 1000, date: 100, out: 0, text: "Free answer", attachments: [],
       reply_message: { id: 0, conversation_message_id: second.handle.conversationMessageId, peer_id: peerId, from_id: -access.groupId, date: 100, text: second.view.text, attachments: [] } }, client_info: {},
   } });
   assert.deepEqual(s.desktop.questionAnswers[0]!.answers, { q0: "Beta", q1: "Free answer" });
   assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("simultaneous custom answer selections are scoped to the participant", async t => {
+  const s = setup(t); const binding = s.attach();
+  s.desktop.questions = pendingCodexQuestions(questionState());
+  s.manager.questions.observeQuestions(binding, s.desktop.questions);
+  await s.worker.flush();
+  const custom = s.chat.sent[0]!.view.buttons!.find(button => button.label === "Свой ответ")!;
+  const member = (senderId: number, text: string, action?: string) => s.manager.handle({ ...s.input(text, peerId, action), senderId });
+
+  await Promise.all([member(999, "", custom.action), member(1000, "", custom.action)]);
+  await member(999, "First answer");
+  await member(1000, "Late answer");
+
+  assert.deepEqual(s.desktop.questionAnswers.map(result => result.answers), [{ q0: "First answer" }]);
+  assert.equal(s.desktop.submissions.length, 0, "a late answer to the selected card is not a prompt");
 });
 
 test("a process crash during question submission preserves the uncertain state", async t => {

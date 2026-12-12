@@ -1,5 +1,6 @@
 import type { DesktopTask, TaskRef, TaskGoal, TransferCheckpoint, TaskDetails } from "../core/codex-tasks.js";
 import type { RemoteAttachment } from "../domain/models.js";
+import type { BridgeStore } from "./store.js";
 
 export interface MessageHandle { readonly peerId: number; readonly conversationMessageId: number }
 export interface Button { readonly label: string; readonly action: string }
@@ -16,9 +17,12 @@ export function suggestionCallback(action: string | undefined): { kind: "show" |
   return match ? { kind: match[1] as "show" | "send", id: match[2]! } : null;
 }
 
-export function isSharedTaskCallback(input: BridgeInput): boolean {
-  return isTaskMenuRequest(input) || !!suggestionCallback(input.action) && input.editOfMessageId === undefined
-    && input.conversationTitle === undefined && !input.hasAttachments && !input.attachments?.length;
+export function isSharedTaskCallback(input: BridgeInput, actions?: Pick<BridgeStore, "scopedAction">): boolean {
+  if (isTaskMenuRequest(input)) return true;
+  if (!input.action || input.editOfMessageId !== undefined || input.conversationTitle !== undefined
+    || input.hasAttachments || input.attachments?.length) return false;
+  return !!suggestionCallback(input.action) || input.peerId >= 2_000_000_000 && input.senderId > 0
+    && actions?.scopedAction(input.action, input.peerId, false)?.type === "question";
 }
 /** Only a standalone menu request is safe to handle without prompt preparation. */
 export function isTaskMenuRequest(input: BridgeInput): boolean {

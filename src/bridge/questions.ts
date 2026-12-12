@@ -24,6 +24,10 @@ export class TaskQuestions {
   private cards(binding: Binding): QuestionCard[] { return this.store.getValue<QuestionCard[]>(`questions:${binding.id}`) ?? []; }
   private deliveryKey(binding: Binding, card: QuestionCard, index: number): string { return `question:${binding.id}:${card.id}:${index}`; }
   private index(card: QuestionCard): number { return card.question.questions.findIndex(q => !Object.hasOwn(card.answers, q.id)); }
+  private answerKey(binding: Binding, senderId: number): string {
+    const key = `question-answer:${binding.id}`;
+    return senderId === this.ownerId ? key : `${key}:${senderId}`;
+  }
 
   private save(binding: Binding, card: QuestionCard): void {
     const cards = this.cards(binding);
@@ -49,7 +53,7 @@ export class TaskQuestions {
     let tail = card.status === "answered" ? "Ответ передан в Codex." : card.status === "closed" ? "Вопрос закрыт или изменился в Codex."
       : card.status === "sending" ? "Передаю ответ в Codex…" : card.status === "uncertain" ? "Ответ мог быть отправлен. Автоматический повтор отключён; проверь вопрос в Codex."
       : secret ? "Вопрос содержит секретное поле. Ответь в Codex; секреты через VK не отправляй."
-      : "Выбери вариант или ответь текстом на это сообщение (функция «Ответить» в VK). Ответить может владелец VKodex.";
+      : "Участники беседы могут выбрать вариант или ответить текстом на эту карточку через «Ответить» в VK.";
     if (card.status === "open" && step < index) tail = "Ответ сохранён. Остальные вопросы — ниже; затем ответы будут переданы вместе.";
     if (open && card.question.kind === "async") tail += "\nАгент может продолжать работу, пока ждёт уточнение.";
     const options = q.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`).join("\n");
@@ -77,7 +81,10 @@ export class TaskQuestions {
       const live = card.scope === scope && pending.some(q => q.key === card.question.key && q.fingerprint === card.question.fingerprint);
       if (!live && !["answered", "closed"].includes(card.status)) this.save(binding, { ...card, status: "closed", buttons: [] });
       else if (live && card.status === "sending" && (!card.operationId || !this.inFlight.has(card.operationId))) this.save(binding, { ...card, status: "uncertain", buttons: [] });
-      else if (refresh && live && card.status === "open") this.save(binding, this.withButtons(binding, card));
+      else if (live && card.status === "open") {
+        if (refresh) this.save(binding, this.withButtons(binding, card));
+        else this.render(binding, card);
+      }
     }
     for (const question of pending) {
       if (!this.cards(binding).some(card => card.scope === scope && card.question.fingerprint === question.fingerprint)) {
@@ -88,10 +95,10 @@ export class TaskQuestions {
 
   async text(input: BridgeInput): Promise<boolean> {
     const binding = this.store.byPeer(input.peerId);
-    if (!binding) return false;
+    if (!binding?.attached || input.senderId <= 0) return false;
+    const answerKey = this.answerKey(binding, input.senderId);
     if (input.text.trim() === "/questions") {
-      this.assertOwner(input);
-      this.store.setValue(`question-answer:${binding.id}`, null);
+      this.store.setValue(answerKey, null);
       if (!this.desktop.pendingQuestions) throw new ActionRejectedError("Вопросы не поддерживаются текущим адаптером.");
       const pending = await this.desktop.pendingQuestions(binding);
       this.reconcile(binding, pending, true);
@@ -101,50 +108,49 @@ export class TaskQuestions {
     let card: QuestionCard | undefined;
     if (input.replyToMessageId !== undefined) {
       for (const candidate of this.cards(binding)) {
-        const step = candidate.question.questions.findIndex((_, i) => this.store.deliveryHandle(this.deliveryKey(binding, candidate, i))?.conversationMessageId === input.replyToMessageId);
+        const step = candidate.question.questions.findIndex((_, i) => {
+          const handle = this.store.deliveryHandle(this.deliveryKey(binding, candidate, i));
+          return handle?.peerId === input.peerId && handle.conversationMessageId === input.replyToMessageId;
+        });
         if (step < 0) continue;
         if (step !== this.index(candidate)) throw new ActionRejectedError("На этот вопрос ответ уже сохранён. Ответь на следующую карточку или обнови /questions.");
         card = candidate; break;
       }
     } else if (!input.text.trimStart().startsWith("/") && input.editOfMessageId === undefined) {
-      const selected = this.store.getValue<{ id: string; index: number; senderId: number }>(`question-answer:${binding.id}`);
+      const selected = this.store.getValue<{ id: string; index: number; senderId: number }>(answerKey);
       if (selected?.senderId === input.senderId) {
         card = this.cards(binding).find(c => c.id === selected.id);
         if (!card || this.index(card) !== selected.index) {
-          this.store.setValue(`question-answer:${binding.id}`, null);
+          this.store.setValue(answerKey, null);
           throw new ActionRejectedError("Выбранный вопрос изменился. Ответ не отправлен; открой /questions.");
         }
       }
     }
     if (!card) return false;
-    this.assertOwner(input);
     if (input.editOfMessageId !== undefined) throw new ActionRejectedError("Редактирование уже отправленного ответа не поддерживается. Ответь на актуальный вопрос заново.");
     if (input.attachments?.length || input.hasAttachments) throw new ActionRejectedError("Ответ на вопрос должен быть текстом без вложений.");
     await this.answer(binding, card, input.text.trim());
-    this.store.setValue(`question-answer:${binding.id}`, null);
+    this.store.setValue(answerKey, null);
     return true;
   }
 
   async action(input: BridgeInput, action: Extract<ManagerAction, { type: "question" }>): Promise<void> {
-    this.assertOwner(input);
+    if (input.senderId <= 0) throw new ActionRejectedError("На вопрос может ответить участник беседы.");
     const binding = this.store.byPeer(input.peerId);
     if (!binding || binding.id !== action.bindingId) throw new ActionRejectedError("Вопрос относится к другой беседе.");
     const card = this.cards(binding).find(c => c.id === action.key);
     if (!card || card.question.fingerprint !== action.fingerprint || this.index(card) !== action.index) throw new ActionRejectedError("Кнопка вопроса устарела. Обнови /questions.");
-    await this.check(binding, card);
+    const answerKey = this.answerKey(binding, input.senderId);
     if (action.option === -1) {
-      this.store.setValue(`question-answer:${binding.id}`, { id: card.id, index: action.index, senderId: input.senderId });
+      await this.check(binding, card);
+      this.store.setValue(answerKey, { id: card.id, index: action.index, senderId: input.senderId });
       this.store.enqueue(`question-text:${input.peerId}:${input.eventId}`, input.peerId, { text: "Напиши свой ответ следующим сообщением или ответь прямо на карточку вопроса. /questions — вернуться к вопросам." }, binding.id);
       return;
     }
     const option = card.question.questions[action.index]?.options[action.option];
     if (!option) throw new ActionRejectedError("Вариант ответа не найден.");
     await this.answer(binding, card, option.label);
-    this.store.setValue(`question-answer:${binding.id}`, null);
-  }
-
-  private assertOwner(input: BridgeInput): void {
-    if (input.senderId !== this.ownerId) throw new ActionRejectedError("На вопросы Codex через VK отвечает владелец VKodex.");
+    this.store.setValue(answerKey, null);
   }
 
   private async check(binding: Binding, card: QuestionCard): Promise<void> {

@@ -703,7 +703,7 @@ export class BridgeRuntime {
       // A duplicate retains the original durable payload and event identity.
       if (input.peerId === this.access.ownerId && input.senderId !== this.access.ownerId
         || input.peerId !== this.access.ownerId && [this.access.groupId, -this.access.groupId].includes(input.senderId)
-        || input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input)) return;
+        || input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input, this.store)) return;
       this.store.receiveInput(input, this.now());
       return;
     }
