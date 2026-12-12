@@ -8,9 +8,16 @@
   "packageManager": "npm@11.12.1",
   "vkodexCodex": {
     "repository": "https://github.com/RedRatInHat/VKodex-Codex.git",
-    "ref": "vkodex/0.177.1",
-    "commit": "c05e8628926b1f71d177375a6059857de21f2344",
-    "version": "0.177.1",
+    "ref": "vkodex/0.177.3",
+    "commit": "05550dbd03738115128714c7243763a080b7577d",
+    "version": "0.177.3",
+    "additionalReleases": [
+      {
+        "ref": "vkodex/0.177.1",
+        "commit": "c05e8628926b1f71d177375a6059857de21f2344",
+        "version": "0.177.1"
+      }
+    ],
     "protocol": 1
   },
   "engines": {
@@ -23,6 +30,7 @@
     "runtime:prepare": "node --import tsx src/desktop/launch.ts prepare",
     "desktop:probe": "node --import tsx src/desktop/launch.ts probe",
     "companion:install": "node scripts/companion.mjs install",
+    "companion:resolve": "node scripts/companion.mjs resolve",
     "companion:pair": "node scripts/companion.mjs pair",
     "companion:check": "node scripts/companion.mjs check",
     "companion:launch": "node scripts/companion.mjs launch",

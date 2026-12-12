@@ -12,10 +12,14 @@
 
 Starting, steering, interrupting and following selected chats over `vkodex/v1` requires
 [RedRatInHat/VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex).
-The `vkodexCodex` entry in [package.json](package.json) pins the revision, CLI version
-and protocol. The UI launches and owns the App Server. VKodex connects to that same process.
+The `vkodexCodex` entry in [package.json](package.json) pins a fork revision for each
+supported CLI version and specifies the protocol. The UI launches and owns the App Server.
+VKodex connects to that same process.
 
-Run `npm run build` and `npm run companion:install`. Pair the client with
+Run `npm run build` and `npm run companion:install`. On Windows the installer selects
+the version bundled with Desktop. Run `npm run companion:resolve` to see the expected
+binary path. After Desktop updates or restarts normally, quit the app, install a new
+matching build if needed and relaunch with the existing pairing. Pair a new client with
 `npm run companion:pair -- <absolute-home> "Codex Desktop" <thread-id>`.
 Set `VKODEX_COMPANION_FILES` in the private `.env` to a JSON array of absolute pairing
 file paths. After quitting Desktop, use `npm run companion:launch -- <profile> <fork-cli> <desktop-exe>`

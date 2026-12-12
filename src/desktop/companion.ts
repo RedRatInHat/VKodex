@@ -107,7 +107,9 @@ class Link {
   }
 
   async close(): Promise<void> {
-    this.states.close();
+    // Closing the socket rejects every pending RPC, including thread/unsubscribe.
+    // Bound the wait so a stalled client cannot block bridge shutdown.
+    await this.states.closeAndDrain(2_000);
     this.executor.close();
     await this.rpc.close();
   }

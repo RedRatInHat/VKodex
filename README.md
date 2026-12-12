@@ -12,7 +12,8 @@
 
 Для Start, Steer, Stop и подписки на выбранные чаты через `vkodex/v1` нужен
 [RedRatInHat/VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex).
-В [package.json](package.json) закреплены ревизия форка, версия CLI и версия протокола.
+В [package.json](package.json) для каждой поддерживаемой версии CLI закреплён коммит форка.
+На Windows команда `npm run companion:resolve` покажет версию встроенного CLI и путь к подходящей сборке.
 Desktop сам запускает App Server и сохраняет управление чатом. VKodex подключается к тому же процессу.
 
 [Установка, выбор чатов, подключение нескольких клиентов и проверка без VK](docs/desktop-companion.md).

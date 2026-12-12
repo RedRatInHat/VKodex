@@ -2,8 +2,8 @@
 # Starting the raw ChatGPT.exe from WindowsApps can open another browser profile.
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory)][ValidateSet('inspect','preflight','verify')][string] $Mode,
-  [Parameter(Mandatory)][string] $Application,
+  [Parameter(Mandatory)][ValidateSet('bundled','inspect','preflight','verify')][string] $Mode,
+  [string] $Application,
   [string] $Binary,
   [int] $Port
 )
@@ -21,6 +21,11 @@ $package = @(Get-AppxPackage -Name OpenAI.Codex)
 if ($package.Count -ne 1) { Write-Result 'package-missing'; exit }
 $package = $package[0]
 $clientPath = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
+if ($Mode -eq 'bundled') {
+  Write-Result 'bundled-cli' (Join-Path $package.InstallLocation 'app\resources\codex.exe')
+  exit
+}
+if (!$Application) { Write-Result 'wrong-app'; exit }
 if ([IO.Path]::GetFullPath($Application) -ne $clientPath) { Write-Result 'wrong-app'; exit }
 $manifest = Get-AppxPackageManifest $package
 $client = @($manifest.Package.Applications.Application | Where-Object {

@@ -554,6 +554,21 @@ export class AppServerTaskStateTransport implements TaskStateTransport {
   refresh(threadId: string): void {
     for (const { stream } of this.streams.values()) if (stream.task.threadId === threadId) stream.refreshQuestions();
   }
+  /** A connection owner can wait for both newly closed streams and subscriptions
+   * already retired by the runtime before tearing down the shared socket. */
+  async closeAndDrain(timeoutMs: number): Promise<void> {
+    this.close();
+    if (!this.retiring.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(this.retiring.values()),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   close(): void {
     this.closed = true;
     for (const [key, entry] of this.streams) {

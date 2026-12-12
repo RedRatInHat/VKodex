@@ -2,7 +2,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -13,7 +13,9 @@ const [action, ...args] = process.argv.slice(2);
 const privateDir = path.join(homedir(), ".vkodex-companions");
 const win = process.platform === "win32";
 const cli = win ? "codex.exe" : "codex";
-const base = path.join(homedir(), ".cache", "vkodex-codex", pin.commit);
+const helpers = win
+  ? ["codex-code-mode-host", "codex-windows-sandbox-service", "codex-windows-sandbox-setup", "codex-command-runner"]
+  : [];
 const output = (cmd, argv, cwd) =>
   execFileSync(cmd, argv, {
     cwd,
@@ -22,25 +24,46 @@ const output = (cmd, argv, cwd) =>
     stdio: ["ignore", "pipe", "inherit"],
   }).trim();
 const run = (cmd, argv, cwd) => execFileSync(cmd, argv, { cwd, windowsHide: true, stdio: "inherit" });
-function checkVersion(file) {
-  if (output(file, ["--version"]) !== "codex-cli " + pin.version) {
-    throw new Error("CLI version mismatch. Update the VKodex-Codex pin and retest this client.");
-  }
+function cliVersion(file) {
+  const match = /^codex-cli (\d+\.\d+\.\d+)$/.exec(output(file, ["--version"]));
+  if (!match) throw new Error("Unrecognized Codex CLI version.");
+  return match[1];
 }
 
-async function install([source]) {
-  if (!/^[a-f0-9]{40}$/.test(pin.commit)) throw new Error("Invalid source pin");
+function releaseFor(version) {
+  const releases = [pin, ...pin.additionalReleases].filter((r) => r.version === version);
+  if (releases.length !== 1 || !/^[a-f0-9]{40}$/.test(releases[0].commit)) {
+    throw new Error("No unique VKodex-Codex pin for CLI " + version + ". Update VKodex before launching.");
+  }
+  const { commit, ref } = releases[0];
+  const base = path.join(homedir(), ".cache", "vkodex-codex", commit);
+  return { version, commit, ref, base, binary: path.join(base, "bin", cli) };
+}
+
+function selectRelease(args) {
+  if (args[0] === "--version") {
+    const version = args[1];
+    if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Expected --version major.minor.patch");
+    args.splice(0, 2);
+    return releaseFor(version);
+  }
+  const bundled = win && windowsDesktop("bundled");
+  return releaseFor(bundled ? cliVersion(bundled) : pin.version);
+}
+
+async function install({ commit, base, binary, version }, [source, ...extra]) {
+  if (extra.length || source?.startsWith("--")) throw new Error("Expected install [--version X.Y.Z] [checkout]");
   const dir = source ? path.resolve(source) : path.join(base, "src");
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
     run("git", ["init", "--quiet"], dir);
     run("git", ["config", "core.longpaths", "true"], dir);
     run("git", ["remote", "add", "origin", pin.repository], dir);
-    run("git", ["fetch", "--depth=1", "origin", pin.commit], dir);
-    run("git", ["checkout", "--detach", pin.commit], dir);
+    run("git", ["fetch", "--depth=1", "origin", commit], dir);
+    run("git", ["checkout", "--detach", commit], dir);
   }
-  if (output("git", ["rev-parse", "HEAD"], dir) !== pin.commit || output("git", ["status", "--porcelain"], dir)) {
-    throw new Error("Expected a clean VKodex-Codex checkout at " + pin.commit);
+  if (output("git", ["rev-parse", "HEAD"], dir) !== commit || output("git", ["status", "--porcelain"], dir)) {
+    throw new Error("Expected a clean VKodex-Codex checkout at " + commit);
   }
   const cwd = path.join(dir, "codex-rs");
   const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(base, "target"));
@@ -57,21 +80,21 @@ async function install([source]) {
         "codex-windows-sandbox-service",
         "-p",
         "codex-code-mode-host",
-        "--bin",
-        "codex-code-mode-host",
-        "--bin",
-        "codex-windows-sandbox-service",
-        "--bin",
-        "codex-windows-sandbox-setup",
-        "--bin",
-        "codex-command-runner",
+        ...helpers.flatMap((name) => ["--bin", name]),
       ],
       cwd,
     );
   }
-  const file = path.join(target, "debug", cli);
-  checkVersion(file);
-  console.log(file);
+  // A shared Cargo target can be rebuilt for another client's CLI. Keep each
+  // installed executable and its Windows helpers in the matching revision.
+  const built = path.join(target, "debug");
+  if (cliVersion(path.join(built, cli)) !== version) throw new Error("Unexpected build version.");
+  const dest = path.dirname(binary);
+  mkdirSync(dest, { recursive: true });
+  for (const name of [...helpers.map((name) => name + ".exe"), cli]) {
+    copyFileSync(path.join(built, name), path.join(dest, name));
+  }
+  console.log(binary);
 }
 
 async function pair([home, client, ...threads]) {
@@ -111,16 +134,16 @@ function windowsDesktop(mode, application, binary, port) {
       script,
       "-Mode",
       mode,
-      "-Application",
-      application,
-      "-Binary",
-      binary,
-      "-Port",
-      String(port),
+      ...(mode === "bundled" ? [] : ["-Application", application, "-Binary", binary, "-Port", String(port)]),
     ],
     { encoding: "utf8", windowsHide: true, timeout: mode === "verify" ? 90000 : 15000 },
   );
   const { status, entry } = JSON.parse(output);
+  if (mode === "bundled") {
+    if (status === "package-missing") return undefined;
+    if (status === "bundled-cli" && path.isAbsolute(entry) && path.basename(entry) === cli) return entry;
+    throw new Error("Cannot identify the Desktop CLI.");
+  }
   if (
     mode === "preflight" &&
     status === "ready" &&
@@ -162,9 +185,13 @@ async function launch([file, binary, application, ...argv], checkOnly = false) {
   // For Windows Desktop the path is only used to identify the package and bundled CLI.
   // Launching ChatGPT.exe directly can open an entirely different browser profile.
   const entry = desktop && win ? windowsDesktop("preflight", application, binary, port) : application;
-  checkVersion(binary);
+  const version = cliVersion(binary);
+  releaseFor(version);
   if (client === "Codex Desktop" && win) {
-    checkVersion(path.join(path.dirname(application), "resources", cli));
+    const bundled = cliVersion(path.join(path.dirname(application), "resources", cli));
+    if (version !== bundled) {
+      throw new Error("Desktop CLI " + bundled + " does not match fork " + version + ". Run npm run companion:install.");
+    }
   }
   if (checkOnly) {
     console.log("Pairing and CLI versions checked. No application started.");
@@ -205,11 +232,17 @@ async function launch([file, binary, application, ...argv], checkOnly = false) {
 }
 
 try {
-  if (action === "install") await install(args);
-  else if (action === "pair") await pair(args);
+  if (action === "resolve") {
+    const release = selectRelease(args);
+    if (args.length) throw new Error("Expected resolve [--version X.Y.Z]");
+    console.log(JSON.stringify(release));
+  } else if (action === "install") {
+    const release = selectRelease(args);
+    await install(release, args);
+  } else if (action === "pair") await pair(args);
   else if (action === "launch") await launch(args);
   else if (action === "check") await launch(args, true);
-  else throw new Error("Expected install, pair, check or launch");
+  else throw new Error("Expected resolve, install, pair, check or launch");
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

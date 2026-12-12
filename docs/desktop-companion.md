@@ -12,24 +12,37 @@ Desktop запускает App Server из [VKodex-Codex](https://github.com/Red
 
 ## Сборка на Windows
 
-Понадобятся Node.js 24, Git и компоненты для [сборки Codex из исходников](https://github.com/RedRatInHat/VKodex-Codex/blob/vkodex/0.177.1/docs/install.md).
+Понадобятся Node.js 24, Git и компоненты для [сборки Codex из исходников](https://github.com/RedRatInHat/VKodex-Codex/blob/vkodex/0.177.3/docs/install.md).
 Установите подходящий Rust MSVC, инструменты Visual Studio для C++, CMake, Ninja и protoc.
 Для code-mode-host нужны архив V8 и соответствующие Rust bindings. Версии и контрольные
-суммы указаны в [конфигурации сборки этой ревизии](https://github.com/RedRatInHat/VKodex-Codex/blob/vkodex/0.177.1/.github/actions/setup-rusty-v8/action.yml).
+суммы указаны в [конфигурации сборки этой ревизии](https://github.com/RedRatInHat/VKodex-Codex/blob/vkodex/0.177.3/.github/actions/setup-rusty-v8/action.yml).
 Для локальных артефактов задайте `RUSTY_V8_ARCHIVE` и `RUSTY_V8_SRC_BINDING_PATH` в текущем терминале.
 Выберите короткие пути для Cargo и его выходного каталога, если Git на Windows ограничивает длину путей.
 
 ```powershell
 npm ci
 npm run build
+npm run companion:resolve
 npm run companion:install
 ```
 
-Команда получает точный Git-коммит из поля `vkodexCodex` в package.json и собирает
-локальный CLI с Cargo.lock. На Windows рядом с CLI собираются четыре программы для
-песочницы и Code Mode. Последняя строка вывода содержит путь к CLI.
-Можно указать путь к чистому локальному клону нужной ревизии после `--`.
-Сборка форка не входит в обычный `npm ci`.
+На Windows `companion:resolve` определяет версию CLI установленного пакета Desktop
+и показывает коммит и путь к будущей сборке. Приложение запускать не нужно.
+Версиям [0.177.1](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex/0.177.1) и
+[0.177.3](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex/0.177.3)
+соответствуют разные коммиты в `vkodexCodex` в package.json. При неизвестной версии
+команда завершится с ошибкой. Без установленного Desktop используется основная версия.
+
+`companion:install` получает выбранный коммит и собирает CLI с Cargo.lock.
+На Windows он устанавливает рядом четыре программы для песочницы и Code Mode.
+Каждая сборка хранится в отдельном каталоге. Для другого клиента можно указать
+версию и при необходимости путь к чистому локальному клону нужной ревизии.
+
+```powershell
+npm run companion:install -- --version 0.177.1
+```
+
+Сборка форка не входит в обычный `npm ci`. Перед запуском проверяется точное совпадение версий CLI.
 
 ## Привязка
 
@@ -40,7 +53,9 @@ npm run companion:install
 
 ```powershell
 $threadId = Read-Host 'ID разрешённого чата'
-$cli = Read-Host 'Полный путь к собранному codex.exe'
+$release = node scripts/companion.mjs resolve | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Нет подходящей версии VKodex-Codex' }
+$cli = $release.binary
 $app = Join-Path (Get-AppxPackage OpenAI.Codex).InstallLocation 'app/ChatGPT.exe'
 $pair = node scripts/companion.mjs pair "$HOME/.codex" "Codex Desktop" $threadId
 $pair
@@ -87,8 +102,18 @@ CLI или канал не открылся, запускатор останав
 
 Запуск задаёт `CODEX_CLI_PATH`, `CODEX_HOME` и параметры канала только для дочернего
 процесса. Desktop получает хеш ключа. Глобальные настройки Windows не меняются.
-Запущенный ранее процесс сохранит свои параметры. Если версия встроенного CLI изменилась,
-сначала проверьте новую версию форка и обновите закреплённую ревизию.
+Запущенный ранее процесс сохранит свои параметры.
+
+### После обновления или обычного перезапуска Desktop
+
+Обновление приложения может запустить штатный сервер. В этом случае
+`desktop:probe` сообщит `connection-unavailable`. Сохраните работу и полностью
+завершите Desktop через меню в трее. Повторите `npm run companion:resolve`.
+Если файла по указанному пути нет, выполните `npm run companion:install`.
+Снова задайте `$cli` и `$app` по инструкции выше, используйте прежний путь к файлу
+привязки в `$pair` и выполните `companion.mjs launch`. Откройте чат и повторите
+проверку подписки. При неизвестной версии CLI сначала потребуется добавить
+проверенную ревизию форка в VKodex.
 
 ## Проверка без ВКонтакте
 

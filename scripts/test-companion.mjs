@@ -418,9 +418,17 @@ try {
   );
   check("B sees a fresh A turn while subscribed", executor.executionSnapshot(task).activeTurnId === during);
   const releaseA = calls.at(-1);
+  const request = B.request.bind(B);
+  let releaseStatus;
+  B.request = async (method, params, options) => {
+    const result = await request(method, params, options);
+    if (method === "thread/unsubscribe" && params.threadId === threadId) releaseStatus = result.status;
+    return result;
+  };
   stream.close();
   transport.close();
   await routes.close();
+  check("B received its unsubscribe acknowledgement before disconnect", releaseStatus === "unsubscribed");
   instant = true;
   releaseA.reply();
   await until("A survives B close while running", () => seen(seenA, "turn/completed", during, "completed"));
