@@ -8,6 +8,23 @@
 
 # VKodex
 
+### Active Codex Desktop chats
+
+Starting, steering, interrupting and following selected chats over `vkodex/v1` requires
+[RedRatInHat/VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex).
+The `vkodexCodex` entry in [package.json](package.json) pins the revision, CLI version
+and protocol. The UI launches and owns the App Server. VKodex connects to that same process.
+
+Run `npm run build` and `npm run companion:install`. Pair the client with
+`npm run companion:pair -- <absolute-home> "Codex Desktop" <thread-id>`.
+Set `VKODEX_COMPANION_FILES` in the private `.env` to a JSON array of absolute pairing
+file paths. After quitting Desktop, use `npm run companion:launch -- <profile> <fork-cli> <desktop-exe>`
+with absolute paths, open the selected chat and run `npm run desktop:probe -- <thread-id>`.
+This opt-in route supports text only and requires a live client subscription. Approvals
+stay in the primary UI. Treat each pairing file as a private capability to issue agent instructions.
+Use separate pairings for other clients such as VS Code. Keep their profiles isolated.
+See the [Windows setup guide in Russian](docs/desktop-companion.md) for prerequisites, tests and rollback.
+
 ### Connection and input diagnostics
 
 The Desktop bridge creates a separate private JSONL journal under `BOT_DATA_DIR/diagnostics`.

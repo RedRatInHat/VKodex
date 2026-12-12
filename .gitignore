@@ -6,6 +6,8 @@ node_modules/
 
 # Local configuration and credentials
 .env
+*.companion.json
+.vkodex-companions/
 .env.*
 !/.env.example
 .npmrc

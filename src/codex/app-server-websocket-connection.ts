@@ -101,7 +101,7 @@ class AppServerWebSocketEndpoint extends EventEmitter implements AppServerWireEn
 
 /** The URL and bearer are private owner capabilities, not a public VK setting. */
 export function createAppServerWebSocketConnection(url: string, token: string,
-  timeoutMs = 30_000, assertBeforeConnect?: () => void): AppServerConnection {
+  timeoutMs = 30_000, assertBeforeConnect?: () => void, companion = false): AppServerConnection {
   const endpoint = new URL(url);
   if (endpoint.protocol !== "ws:" || endpoint.hostname !== "127.0.0.1" ||
     !endpoint.port || endpoint.username || endpoint.password || endpoint.pathname !== "/" ||
@@ -111,5 +111,7 @@ export function createAppServerWebSocketConnection(url: string, token: string,
     assertBeforeConnect?.();
     return new AppServerWebSocketEndpoint(endpoint.href, token);
   },
-    undefined, timeoutMs, wire => (wire as AppServerWebSocketEndpoint).close());
+    companion ? { clientInfo: { name: "vkodex-companion-v1", version: "1.0.0" },
+      capabilities: { experimentalApi: true } } : undefined,
+    timeoutMs, wire => (wire as AppServerWebSocketEndpoint).close());
 }

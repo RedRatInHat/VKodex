@@ -8,6 +8,16 @@
 
 # VKodex
 
+### Активные чаты Codex Desktop
+
+Для Start, Steer, Stop и подписки на выбранные чаты через `vkodex/v1` нужен
+[RedRatInHat/VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex).
+В [package.json](package.json) закреплены ревизия форка, версия CLI и версия протокола.
+Desktop сам запускает App Server и сохраняет управление чатом. VKodex подключается к тому же процессу.
+
+[Установка, выбор чатов, подключение нескольких клиентов и проверка без VK](docs/desktop-companion.md).
+Режим включается явно для источников `owner: "client"`. Привязка Desktop не охватывает активные чаты VS Code.
+
 ### Диагностика подключения и отправки
 
 Desktop-мост автоматически ведёт отдельный приватный JSONL-журнал в `BOT_DATA_DIR/diagnostics`.

@@ -1,0 +1,226 @@
+import { readFileSync, realpathSync } from "node:fs";
+import path from "node:path";
+import type { CodexSourceConfig } from "../bridge/config.js";
+import {
+  ActionRejectedError,
+  DesktopUnavailableError,
+  taskKey,
+  type SubmitTaskRequest,
+  type TaskRef,
+} from "../core/codex-tasks.js";
+import { comparablePath } from "../core/paths.js";
+import type { TaskStateStream, TaskStateTransport } from "../core/task-state.js";
+import type { AppServerRpc } from "../codex/app-server-connection.js";
+import { createAppServerWebSocketConnection } from "../codex/app-server-websocket-connection.js";
+import { AppServerTaskExecutor } from "../codex/app-server-task-executor.js";
+import { AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
+
+export interface CompanionProfile {
+  readonly protocol: 1;
+  readonly client: string;
+  readonly home: string;
+  readonly port: number;
+  readonly token: string;
+  readonly threads: readonly string[];
+}
+
+export function validateProfile(value: unknown): CompanionProfile {
+  const p = value as Partial<CompanionProfile> | null;
+  if (
+    !p ||
+    p.protocol !== 1 ||
+    typeof p.home !== "string" ||
+    !path.isAbsolute(p.home) ||
+    typeof p.client !== "string" ||
+    !/^[a-z0-9][a-z0-9 _-]{0,79}$/iu.test(p.client) ||
+    p.client.trim() !== p.client ||
+    p.client === "vkodex-companion-v1" ||
+    typeof p.port !== "number" ||
+    !Number.isInteger(p.port) ||
+    p.port < 1024 ||
+    p.port > 65535 ||
+    typeof p.token !== "string" ||
+    !/^[a-zA-Z0-9_-]{43}$/u.test(p.token) ||
+    !Array.isArray(p.threads) ||
+    p.threads.length < 1 ||
+    p.threads.length > 64 ||
+    p.threads.some((id) => typeof id !== "string" || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id)) ||
+    new Set(p.threads).size !== p.threads.length
+  )
+    throw new Error("Invalid VKodex-Codex v1 profile");
+  return p as CompanionProfile;
+}
+
+export function readCompanionProfile(file: string): CompanionProfile {
+  if (!path.isAbsolute(file)) throw new Error("Use an absolute path for a VKodex-Codex profile");
+  try {
+    return validateProfile(JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/u, "")));
+  } catch {
+    throw new Error("Cannot read VKodex-Codex v1 profile");
+  }
+}
+
+// Every post-initialize RPC has a private namespace. A stock App Server must
+// reject it, especially thread/resume, which could otherwise acquire a writer.
+export function companionRpc(profile: CompanionProfile): AppServerRpc {
+  const wire = createAppServerWebSocketConnection(
+    `ws://127.0.0.1:${profile.port}`,
+    profile.token,
+    15_000,
+    undefined,
+    true,
+  );
+  return {
+    start: () => wire.start(),
+    request: (method, params, options) => wire.request("vkodex/v1/" + method, params, options),
+    onNotification: (listener) => wire.onNotification(listener),
+    onDisconnect: (listener) => wire.onDisconnect(listener),
+    onServerRequest: (handler) => wire.onServerRequest(handler),
+    close: () => wire.close(),
+  };
+}
+
+class Link {
+  readonly executor: AppServerTaskExecutor;
+  readonly states: AppServerTaskStateTransport;
+
+  constructor(
+    readonly client: string,
+    private readonly rpc: AppServerRpc,
+  ) {
+    this.executor = new AppServerTaskExecutor(rpc);
+    this.states = new AppServerTaskStateTransport(
+      rpc,
+      () => [],
+      (task, release) => this.executor.release(task, release),
+      (task, result) => {
+        this.executor.acceptResumedTask(task, result);
+      },
+      (task) => this.executor.resumeForStream(task),
+    );
+  }
+
+  async submit(request: SubmitTaskRequest) {
+    if (request.inputFiles?.length || !request.text.trim() || request.text.length > 64_000)
+      throw new ActionRejectedError("VKodex-Codex v1 принимает только текст до 64000 символов.");
+    return this.executor.submitWithReceipt(request);
+  }
+
+  async close(): Promise<void> {
+    this.states.close();
+    this.executor.close();
+    await this.rpc.close();
+  }
+}
+
+export type CompanionSource = Pick<CodexSourceConfig, "home" | "owner"> & { readonly id: string };
+
+// Only explicit (profile, local host, thread) tuples opt in. Keep ordinary
+// Desktop IPC, VS Code, detached profiles and managed-worker fences untouched.
+export class CompanionRoutes {
+  private readonly routes = new Map<string, Link>();
+  private readonly links: Link[] = [];
+  private readonly probes: { task: TaskRef; link: Link }[] = [];
+
+  constructor(
+    profiles: readonly CompanionProfile[],
+    sources: readonly CompanionSource[],
+    connect: (profile: CompanionProfile) => AppServerRpc = companionRpc,
+  ) {
+    const ports = new Set<number>();
+    const tokens = new Set<string>();
+    const home = (p: string) => {
+      try {
+        return comparablePath(realpathSync.native(p));
+      } catch {
+        // An unrelated, offline catalog must not disable a paired client.
+        return undefined;
+      }
+    };
+    for (const profile of profiles) {
+      validateProfile(profile);
+      const target = home(profile.home);
+      const matches = sources.filter((source) => target !== undefined && home(source.home) === target);
+      const source = matches[0];
+      if (!source || matches.length !== 1 || (source.owner ?? "client") !== "client")
+        throw new Error("VKodex-Codex needs exactly one matching client-owned source");
+      if (ports.has(profile.port) || tokens.has(profile.token))
+        throw new Error("Duplicate VKodex-Codex port or credential");
+      ports.add(profile.port);
+      tokens.add(profile.token);
+      const link = new Link(profile.client, connect(profile));
+      this.links.push(link);
+      for (const threadId of profile.threads) {
+        const task = { hostId: "local", threadId, ...(source.id ? { sourceId: source.id } : {}) };
+        if (this.routes.has(taskKey(task))) throw new Error("Multiple VKodex-Codex clients for the same task");
+        this.routes.set(taskKey(task), link);
+        this.probes.push({ task, link });
+      }
+    }
+  }
+
+  static fromFiles(raw: string | undefined, sources: readonly CompanionSource[]): CompanionRoutes | undefined {
+    if (!raw?.trim()) return undefined;
+    let files: unknown;
+    try {
+      files = JSON.parse(raw);
+    } catch {
+      throw new Error("VKODEX_COMPANION_FILES must be a JSON array");
+    }
+    if (
+      !Array.isArray(files) ||
+      files.length === 0 ||
+      files.length > 16 ||
+      files.some((p) => typeof p !== "string")
+    )
+      throw new Error("Invalid VKODEX_COMPANION_FILES");
+    return new CompanionRoutes(files.map(readCompanionProfile), sources);
+  }
+
+  forTask(task: TaskRef): Link | undefined {
+    return this.routes.get(taskKey(task));
+  }
+
+  async probe(): Promise<boolean> {
+    const results = await Promise.allSettled(
+      this.links.map(async (link) => {
+        const entry = this.probes.find((p) => p.link === link);
+        if (!entry) throw new DesktopUnavailableError();
+        const result = await link.executor.inspectTask(entry.task);
+        if (result.status === "unavailable") throw new DesktopUnavailableError();
+      }),
+    );
+    return results.length > 0 && results.every((x) => x.status === "fulfilled");
+  }
+
+  observe(base: TaskStateTransport): TaskStateTransport {
+    if (!base.readOnly) throw new Error("Expected a native observation transport");
+    return {
+      readOnly: true,
+      subscribe: (task, onState, onError): TaskStateStream => {
+        const link = this.forTask(task);
+        if (!link) return base.subscribe(task, onState, onError);
+        // The fork rejects cold resumes. The inner stream keeps its native
+        // App Server event format for the existing observation projector.
+        const stream = link.states.subscribe(task, onState, onError);
+        return {
+          task,
+          readOnly: true,
+          start: (timeout) => stream.start(timeout),
+          verifyOwner: (timeout) => stream.verifyOwner(timeout),
+          diagnostic: () =>
+            stream.diagnostic?.().kind === "app-server" ? { kind: "native-observer" } : { kind: "unknown" },
+          close: () => stream.close(),
+        };
+      },
+      close: () => {
+        base.close();
+        for (const link of this.links) link.states.close();
+      },
+    };
+  }
+
+  async close(): Promise<void> {
+    await Promise.allSettled(this.links.map((link) => link.close()));
+  }
+}

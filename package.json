@@ -6,6 +6,13 @@
   "description": "Open-source VK bot for remote control of OpenAI Codex. Бот для удалённого управления Codex через ВКонтакте.",
   "type": "module",
   "packageManager": "npm@11.12.1",
+  "vkodexCodex": {
+    "repository": "https://github.com/RedRatInHat/VKodex-Codex.git",
+    "ref": "vkodex/0.177.1",
+    "commit": "c05e8628926b1f71d177375a6059857de21f2344",
+    "version": "0.177.1",
+    "protocol": 1
+  },
   "engines": {
     "node": ">=22"
   },
@@ -15,6 +22,11 @@
     "start": "node --env-file=.env dist/src/index.js",
     "runtime:prepare": "node --import tsx src/desktop/launch.ts prepare",
     "desktop:probe": "node --import tsx src/desktop/launch.ts probe",
+    "companion:install": "node scripts/companion.mjs install",
+    "companion:pair": "node scripts/companion.mjs pair",
+    "companion:check": "node scripts/companion.mjs check",
+    "companion:launch": "node scripts/companion.mjs launch",
+    "companion:test": "node scripts/test-companion.mjs",
     "desktop:dev": "npm run build && node --import tsx src/desktop/launch.ts dev",
     "desktop:start": "node dist/src/desktop/launch.js start",
     "profile-server:launch": "node dist/src/profile-server-main.js",

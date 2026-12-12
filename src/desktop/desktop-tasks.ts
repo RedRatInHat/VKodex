@@ -69,7 +69,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     private readonly metadata?: DesktopMetadata,
     private readonly usage?: AccountUsageProvider,
     private readonly goals?: DesktopGoals,
-    private readonly live?: { readonly creator?: DesktopTaskCreator; readonly launcher?: DesktopTaskLauncher; readonly transfer?: DesktopTaskTransfer; readonly stateSettleMs?: number },
+    private readonly live?: { readonly creator?: DesktopTaskCreator; readonly launcher?: DesktopTaskLauncher; readonly transfer?: DesktopTaskTransfer;
+      readonly companions?: import("./companion.js").CompanionRoutes; readonly stateSettleMs?: number },
   ) {}
 
   private async withReadySubmission<T>(subscription: TaskSubscription, allowEmpty: boolean,
@@ -236,14 +237,18 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   async inspectTask(task: TaskRef) {
     const creating = this.live?.creator?.details(task);
     if (creating) return creating;
+    const link = this.live?.companions?.forTask(task);
+    if (link) return link.executor.inspectTask(task);
     return this.follow(task, async subscription => taskDetails(subscription.current!));
   }
 
   async pendingQuestions(task: TaskRef): Promise<readonly CodexQuestions[]> {
+    if (this.live?.companions?.forTask(task)) return [];
     return this.follow(task, async subscription => pendingCodexQuestions(subscription.current!));
   }
 
   async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: () => Promise<void>): Promise<void> {
+    if (this.live?.companions?.forTask(task)) throw new ActionRejectedError("Подтверди действие в приложении Codex.");
     await this.follow(task, async (subscription, client) => {
       await subscription.verifyOwner();
       await beforeSend();
@@ -406,6 +411,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
       await this.live.launcher.open(resolved);
       return;
     }
+    const link = this.live?.companions?.forTask(resolved);
+    if (link) return link.executor.ensureOpen(resolved);
     try {
       const { client, subscription } = await this.connect(resolved);
       subscription.close(); client.close();
@@ -530,6 +537,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   }
 
   async interrupt(task: TaskRef): Promise<void> {
+    const link = this.live?.companions?.forTask(task);
+    if (link) return link.executor.interrupt(task);
     if (this.compatibilityState.state === "failed") throw new ActionRejectedError(this.compatibilityState.message);
     if (await this.live?.creator?.interrupt(task)) return;
     let expectedTurnId: string | undefined;
@@ -667,6 +676,11 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     }
     const task = await this.catalogTask(request.task);
     if (!task) throw new ActionRejectedError("Задача не найдена в каталоге Codex.");
+    const link = this.live?.companions?.forTask(request.task);
+    if (link) {
+      if (!sameTask(task, request.task)) throw new ActionRejectedError("Источник задачи изменился.");
+      return link.submit({ ...request, task });
+    }
     // A temporary subscription must not close the shared event client's follower.
     if (this.compatibilityState.state === "failed") throw new ActionRejectedError(this.compatibilityState.message);
     return this.submitLive(request, task, prepared);
@@ -678,6 +692,11 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     const task = await this.catalogTask(request.task);
     if (!task) throw new ActionRejectedError("Задача не найдена в каталоге Codex.");
     const prepared = taskInput(request);
+    const link = this.live?.companions?.forTask(request.task);
+    if (link) {
+      if (!sameTask(task, request.task)) throw new ActionRejectedError("Источник задачи изменился.");
+      return link.submit({ ...request, task });
+    }
     return this.submitLive(request, task, prepared, false, false);
   }
 
@@ -790,6 +809,12 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   compatibility(): DesktopCompatibility { return this.compatibilityState; }
 
   async checkCompatibility(): Promise<DesktopCompatibility> {
+    if (this.live?.companions) {
+      this.compatibilityState = await this.live.companions.probe()
+        ? { state: "ok", message: "VKodex-Codex v1 подтвердил подключение к выбранным клиентам." }
+        : { state: "unverified", message: "Проверь запуск VKodex-Codex и открой разрешённый чат в его приложении." };
+      return this.compatibilityState;
+    }
     this.compatibilityState = { state: "checking", message: "Проверяю подключение и совместимость live stream Codex (v11, v13)." };
     const probe = this.createClient();
     try { await probe.connect(); }
