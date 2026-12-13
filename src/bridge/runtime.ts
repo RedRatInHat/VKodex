@@ -795,6 +795,17 @@ export class BridgeRuntime {
       finish();
       if (error instanceof TaskNotOpenError && mode === "queue" && !this.stopped && matches()
         && this.desktop.canQueueWithoutLiveConnection?.(binding)) return nativeQueueScope();
+      if (error instanceof TaskNotOpenError && this.inspectExternalOwner && !this.stopped && matches()) {
+        // An observer can read history even if the owning client has no command channel.
+        // Preserve the pre-dispatch rejection. Never silently queue a steer or start.
+        const state = await this.inspectExternalOwner(binding).catch(() => null);
+        if ((state === "active" || state === "idle") && !this.stopped && matches()) {
+          const hint = this.desktop.canQueueWithoutLiveConnection?.(binding)
+            ? " Для отдельного хода можно попробовать /queue и текст запроса." : "";
+          throw new TaskNotOpenError("Задача уже открыта в Codex. VKodex видит её состояние, но канал ввода недоступен. "
+            + "Сообщение не отправлено. Напиши в открытом клиенте Codex." + hint);
+        }
+      }
       throw error;
     }
   }

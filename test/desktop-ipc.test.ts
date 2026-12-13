@@ -4302,6 +4302,16 @@ test("interrupt targets the active desktop turn and requires a confirmed turn id
   assert.deepEqual(request.params, { conversationId: ref.threadId, mode: "user-stop", expectedTurnId: "fixture-turn" });
 });
 
+test("model listing alone cannot confirm a change when the client has no settings channel", async () => {
+  const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+  const adapter = new ConnectedDesktopTasks({
+    listTasks: async () => [task], listProjects: async () => [],
+    listModels: async () => [{ id: "gpt-6.3-astra", title: "Astra", efforts: ["high"], defaultEffort: "high" }],
+  }, () => { throw new DesktopUnavailableError(); });
+  await assert.rejects(adapter.selectModel(ref, "gpt-6.3-astra", "high"),
+    (e: unknown) => e instanceof ActionRejectedError && e.message.includes("Модель не менялась"));
+});
+
 test("model settings v2 refusal is rejected without retry or starting a turn", async () => {
   const server = new Server(); server.settingsReply = { applied: false };
   const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
@@ -4607,6 +4617,21 @@ test("a saved pre-dispatch route failure is probed until ownership recovers with
   assert.ok(s.follows().length >= 1);
   assert.equal(s.store.getValue(`route-failure:${s.binding.id}`), null);
   assert.equal(s.server.received.some(message => ["thread-follower-start-turn", "thread-follower-steer-turn"].includes(String(message.method))), false);
+});
+
+test("an observed live owner without input offers an explicit queue without opening or submitting", async t => {
+  const s = runtimeSetup(t, undefined, undefined, async () => "active");
+  s.server.rejectDiscovery = true;
+  let queued = 0;
+  Object.assign(s.desktop, { canQueueWithoutLiveConnection: () => true, queue: async () => { queued++; return "q"; } });
+  await s.runtime.handle({ eventId: "no-command-channel", peerId: s.peerId, senderId: 101, text: "Fixture" });
+  const response = s.sent.find(m => m.peerId === s.peerId)?.view.text ?? "";
+  assert.match(response, /канал ввода недоступен/u);
+  assert.match(response, /\/queue/u);
+  assert.doesNotMatch(response, /\/open/u);
+  assert.equal(queued, 0);
+  assert.equal(s.store.routeFailure(s.binding.id)?.origin, "command");
+  assert.ok(!s.server.received.some(m => String(m.method).includes("-turn")));
 });
 
 test("a closed idle task discovered in the background does not fabricate a rejected command", async t => {

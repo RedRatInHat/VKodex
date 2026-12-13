@@ -289,7 +289,9 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
     const available = (await this.listModels(task)).find(item => item.id === model);
     if (!available?.efforts.includes(effort)) throw new ActionRejectedError("Модель или уровень рассуждения больше не доступны. Обнови меню моделей.");
+    let entered = false;
     await this.follow(task, async (subscription, client) => {
+      entered = true;
       const params = {
         conversationId: task.threadId, threadSettings: { model, effort },
       };
@@ -313,6 +315,12 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         await new Promise(resolve => setTimeout(resolve, 50));
       } while (Date.now() < deadline);
       throw new UncertainActionError();
+    }).catch((error: unknown) => {
+      if (!entered && error instanceof DesktopUnavailableError) {
+        throw new ActionRejectedError("Список моделей получен, но VKodex не подключился к настройкам этой задачи. "
+          + "Модель не менялась. Выбери её в клиенте Codex, где открыта задача.");
+      }
+      throw error;
     });
   }
 

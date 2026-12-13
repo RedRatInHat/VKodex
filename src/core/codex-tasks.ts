@@ -465,8 +465,8 @@ export class DesktopRequestRejectedError extends DesktopUnavailableError {
 
 /** Discovery confirmed that no desktop client currently owns this task. */
 export class TaskNotOpenError extends DesktopUnavailableError {
-  constructor() {
-    super("У задачи нет активного подключения в Codex. Автоматически восстановить его не удалось. Владельцу VKodex нужно проверить клиент выбранного каталога и открыть задачу через /open, затем повторить сообщение.");
+  constructor(message = "У задачи нет активного подключения в Codex. Автоматически восстановить его не удалось. Владельцу VKodex нужно проверить клиент выбранного каталога и открыть задачу через /open, затем повторить сообщение.") {
+    super(message);
     this.name = "TaskNotOpenError";
   }
 }
