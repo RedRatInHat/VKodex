@@ -7,6 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AppServerRpc } from "../src/codex/app-server-connection.js";
+import { AppServerRejectedError, AppServerUnavailableError } from "../src/codex/app-server-connection.js";
 import {
   CompanionRoutes,
   readCompanionProfile,
@@ -70,6 +71,77 @@ const noNetwork = (): AppServerRpc => ({
   onNotification: () => () => {},
   onServerRequest() {},
   async close() {},
+});
+
+test("compatibility checks try other allowed tabs without resuming and verify every client", async () => {
+  const available = randomUUID(), other = randomUUID(), reads: string[] = [];
+  let offline = false;
+  const connect = (_: CompanionProfile, id: string): AppServerRpc => ({
+    ...noNetwork(),
+    async request(method, params) {
+      assert.equal(method, "thread/read");
+      assert.deepEqual(params, { threadId: id, includeTurns: false });
+      reads.push(id);
+      if (offline) throw new AppServerUnavailableError();
+      if (id !== available) throw new AppServerRejectedError(-32600);
+      return { thread: { id, status: { type: "idle" } } };
+    },
+  });
+  const first = { ...profile, threads: [threadId, available] };
+  const one = new CompanionRoutes([first], sources, connect);
+  const both = new CompanionRoutes([first, { ...ide, threads: [other] }], sources, connect);
+  try {
+    assert.equal(await one.probe(), true);
+    assert.deepEqual(reads.splice(0), [threadId, available]);
+    assert.equal(await one.probe(), true);
+    assert.deepEqual(reads.splice(0), [available]);
+    assert.equal(await both.probe(), false);
+    assert.ok(reads.splice(0).includes(other));
+    offline = true;
+    assert.equal(await one.probe(), false);
+    assert.deepEqual(reads, [available]);
+  } finally {
+    await one.close();
+    await both.close();
+  }
+});
+
+test("one failed history cannot disconnect another thread and concurrent resumes stay bounded", async () => {
+  const ids = [threadId, randomUUID(), randomUUID()];
+  const gates: Array<() => void> = [];
+  const closed: string[] = [];
+  let inFlight = 0, peak = 0;
+  const routes = new CompanionRoutes([{ ...profile, threads: ids }], sources, (_, id) => ({
+    ...noNetwork(),
+    async request(method, params) {
+      assert.equal(params?.threadId, id);
+      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
+      assert.equal(method, "thread/resume");
+      peak = Math.max(peak, ++inFlight);
+      await new Promise<void>(resolve => gates.push(resolve));
+      inFlight--;
+      if (id === threadId) throw new Error("frame too large");
+      return { thread: { id, cwd: home, status: { type: "idle" } }, initialTurnsPage: { data: [], nextCursor: null } };
+    },
+    async close() { closed.push(id); },
+  }));
+  const streams = ids.map(id => {
+    const ref = { ...task, threadId: id };
+    return routes.forTask(ref)!.states.subscribe(ref, () => {}, assert.fail);
+  });
+  const starts = Promise.allSettled(streams.map(stream => stream.start(3000)));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(gates.length, 2);
+  gates.shift()!();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(gates.length, 2);
+  for (const release of gates) release();
+  assert.deepEqual((await starts).map(s => s.status), ["rejected", "fulfilled", "fulfilled"]);
+  assert.equal(peak, 2);
+  assert.deepEqual(closed, []);
+  for (const stream of streams) stream.close();
+  await routes.close();
+  assert.deepEqual(closed.sort(), [...ids].sort());
 });
 
 for (const outcome of ["acknowledged", "rejected", "timeout"] as const) {

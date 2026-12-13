@@ -3,7 +3,6 @@ import path from "node:path";
 import type { CodexSourceConfig } from "../bridge/config.js";
 import {
   ActionRejectedError,
-  DesktopUnavailableError,
   taskKey,
   type SubmitTaskRequest,
   type TaskRef,
@@ -13,7 +12,7 @@ import type { TaskStateStream, TaskStateTransport } from "../core/task-state.js"
 import type { AppServerRpc } from "../codex/app-server-connection.js";
 import { createAppServerWebSocketConnection } from "../codex/app-server-websocket-connection.js";
 import { AppServerTaskExecutor } from "../codex/app-server-task-executor.js";
-import { AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
+import { AppServerStartGate, AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
 
 export interface CompanionProfile {
   readonly protocol: 1;
@@ -62,7 +61,7 @@ export function readCompanionProfile(file: string): CompanionProfile {
 
 // Every post-initialize RPC has a private namespace. A stock App Server must
 // reject it, especially thread/resume, which could otherwise acquire a writer.
-export function companionRpc(profile: CompanionProfile): AppServerRpc {
+export function companionRpc(profile: CompanionProfile, threadId?: string): AppServerRpc {
   const wire = createAppServerWebSocketConnection(
     `ws://127.0.0.1:${profile.port}`,
     profile.token,
@@ -73,7 +72,9 @@ export function companionRpc(profile: CompanionProfile): AppServerRpc {
   return {
     start: () => wire.start(),
     request: (method, params, options) => wire.request("vkodex/v1/" + method, params, options),
-    onNotification: (listener) => wire.onNotification(listener),
+    onNotification: (listener) => wire.onNotification(event => {
+      if (!threadId || event.params.threadId === threadId) listener(event);
+    }),
     onDisconnect: (listener) => wire.onDisconnect(listener),
     onServerRequest: (handler) => wire.onServerRequest(handler),
     close: () => wire.close(),
@@ -87,6 +88,7 @@ class Link {
   constructor(
     readonly client: string,
     private readonly rpc: AppServerRpc,
+    startGate: AppServerStartGate,
   ) {
     this.executor = new AppServerTaskExecutor(rpc);
     this.states = new AppServerTaskStateTransport(
@@ -97,6 +99,8 @@ class Link {
         this.executor.acceptResumedTask(task, result);
       },
       (task) => this.executor.resumeForStream(task),
+      undefined,
+      startGate,
     );
   }
 
@@ -122,12 +126,12 @@ export type CompanionSource = Pick<CodexSourceConfig, "home" | "owner"> & { read
 export class CompanionRoutes {
   private readonly routes = new Map<string, Link>();
   private readonly links: Link[] = [];
-  private readonly probes: { task: TaskRef; link: Link }[] = [];
+  private readonly probes: { task: TaskRef; link: Link }[][] = [];
 
   constructor(
     profiles: readonly CompanionProfile[],
     sources: readonly CompanionSource[],
-    connect: (profile: CompanionProfile) => AppServerRpc = companionRpc,
+    connect: (profile: CompanionProfile, threadId: string) => AppServerRpc = companionRpc,
   ) {
     const ports = new Set<number>();
     const tokens = new Set<string>();
@@ -150,13 +154,17 @@ export class CompanionRoutes {
         throw new Error("Duplicate VKodex-Codex port or credential");
       ports.add(profile.port);
       tokens.add(profile.token);
-      const link = new Link(profile.client, connect(profile));
-      this.links.push(link);
+      const startGate = new AppServerStartGate();
+      const probes: { task: TaskRef; link: Link }[] = [];
+      this.probes.push(probes);
       for (const threadId of profile.threads) {
         const task = { hostId: "local", threadId, ...(source.id ? { sourceId: source.id } : {}) };
         if (this.routes.has(taskKey(task))) throw new Error("Multiple VKodex-Codex clients for the same task");
+        // A bad frame must only interrupt its own task. Sockets open lazily.
+        const link = new Link(profile.client, connect(profile, threadId), startGate);
+        this.links.push(link);
         this.routes.set(taskKey(task), link);
-        this.probes.push({ task, link });
+        probes.push({ task, link });
       }
     }
   }
@@ -184,15 +192,26 @@ export class CompanionRoutes {
   }
 
   async probe(): Promise<boolean> {
-    const results = await Promise.allSettled(
-      this.links.map(async (link) => {
-        const entry = this.probes.find((p) => p.link === link);
-        if (!entry) throw new DesktopUnavailableError();
-        const result = await link.executor.inspectTask(entry.task);
-        if (result.status === "unavailable") throw new DesktopUnavailableError();
-      }),
-    );
-    return results.length > 0 && results.every((x) => x.status === "fulfilled");
+    // A client can evict the first tab without losing the other threads.
+    // Read only, stop at one confirmed task per client and remember it.
+    const results = await Promise.all(this.probes.map(async entries => {
+      const deadline = performance.now() + 15_000;
+      for (const entry of [...entries]) {
+        if (performance.now() >= deadline) return false;
+        try {
+          const result = await entry.link.executor.inspectTask(entry.task);
+          if (result.status === "unavailable") continue;
+          const index = entries.indexOf(entry);
+          if (index > 0) entries.unshift(...entries.splice(index, 1));
+          return true;
+        } catch (error) {
+          // A rejected read is task-specific. Do not dial every socket on outage.
+          if (!(error instanceof ActionRejectedError)) return false;
+        }
+      }
+      return false;
+    }));
+    return results.length > 0 && results.every(Boolean);
   }
 
   observe(base: TaskStateTransport): TaskStateTransport {

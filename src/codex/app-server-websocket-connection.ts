@@ -4,6 +4,9 @@ import WebSocket, { type RawData } from "ws";
 import { AppServerConnection, type AppServerWireEndpoint } from "./app-server-connection.js";
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+// Companion v1 sends a fixed window of 20 full turns including embedded images.
+// Keep the ordinary RPC and outbound caps unchanged.
+const COMPANION_INBOUND_BYTES = 128 * 1024 * 1024;
 const textFrame = (frame: RawData): Buffer => Array.isArray(frame) ? Buffer.concat(frame)
   : frame instanceof ArrayBuffer ? Buffer.from(frame) : frame;
 
@@ -18,12 +21,12 @@ class AppServerWebSocketEndpoint extends EventEmitter implements AppServerWireEn
   #waitingBytes = 0;
   #closed = false;
 
-  constructor(url: string, token: string) {
+  constructor(url: string, token: string, inboundLimitBytes: number) {
     super();
     this.#socket = new WebSocket(url, {
       headers: { Authorization: `Bearer ${token}` },
       handshakeTimeout: 10_000,
-      maxPayload: MAX_FRAME_BYTES,
+      maxPayload: inboundLimitBytes,
       perMessageDeflate: false,
     });
     this.stdin.setEncoding("utf8");
@@ -33,7 +36,7 @@ class AppServerWebSocketEndpoint extends EventEmitter implements AppServerWireEn
     this.#socket.on("message", (frame, binary) => {
       if (this.#closed) return;
       const bytes = textFrame(frame);
-      if (binary || bytes.length > MAX_FRAME_BYTES) {
+      if (binary || bytes.length > inboundLimitBytes) {
         this.#socket.terminate(); return;
       }
       if (!this.stdout.write(`${bytes.toString("utf8")}\n`)) {
@@ -107,11 +110,12 @@ export function createAppServerWebSocketConnection(url: string, token: string,
     !endpoint.port || endpoint.username || endpoint.password || endpoint.pathname !== "/" ||
     endpoint.search || endpoint.hash || !/^[A-Za-z0-9_-]{16,512}$/u.test(token))
     throw new TypeError("Invalid local App Server WebSocket capability");
+  const inboundLimitBytes = companion ? COMPANION_INBOUND_BYTES : MAX_FRAME_BYTES;
   return new AppServerConnection(() => {
     assertBeforeConnect?.();
-    return new AppServerWebSocketEndpoint(endpoint.href, token);
+    return new AppServerWebSocketEndpoint(endpoint.href, token, inboundLimitBytes);
   },
     companion ? { clientInfo: { name: "vkodex-companion-v1", version: "1.0.0" },
       capabilities: { experimentalApi: true } } : undefined,
-    timeoutMs, wire => (wire as AppServerWebSocketEndpoint).close());
+    timeoutMs, wire => (wire as AppServerWebSocketEndpoint).close(), inboundLimitBytes);
 }

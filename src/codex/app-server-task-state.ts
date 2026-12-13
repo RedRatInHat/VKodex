@@ -402,14 +402,28 @@ interface SharedStateStream {
   starting: Promise<void> | null;
 }
 
+/** Bound large initial snapshots across all sockets of a profile. */
+export class AppServerStartGate {
+  private readonly waiters: Array<() => void> = [];
+  private active = 0;
+  async run<T>(work: () => Promise<T>): Promise<T> {
+    if (this.active >= 2) await new Promise<void>(resolve => this.waiters.push(resolve));
+    else this.active++;
+    try { return await work(); }
+    finally {
+      const next = this.waiters.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+}
+
 /** One upstream subscription per task on a profile-scoped App Server connection.
  * Closing an inspector/consumer must not unsubscribe another live consumer. */
 export class AppServerTaskStateTransport implements TaskStateTransport {
   private readonly streams = new Map<string, SharedStateStream>();
   private readonly retiring = new Map<string, Promise<void>>();
   private closed = false;
-  private readonly startWaiters: Array<() => void> = [];
-  private activeStarts = 0;
   private consumerRevision = 0;
   private consumerRevisionFloor = 0;
   private readonly consumerRevisions = new Map<string, number>();
@@ -432,18 +446,10 @@ export class AppServerTaskStateTransport implements TaskStateTransport {
     private readonly onTaskClose: (task: TaskRef, release: Promise<void> | null) => void = () => {},
     private readonly onTaskResume: (task: TaskRef, result: JsonObject) => void = () => {},
     private readonly resumeTask: ((task: TaskRef) => Promise<JsonObject>) | null = null,
-    private readonly onDiagnostic: (task: TaskRef, event: AppServerStreamDiagnostic) => void = () => {}) {}
+    private readonly onDiagnostic: (task: TaskRef, event: AppServerStreamDiagnostic) => void = () => {},
+    private readonly startGate = new AppServerStartGate()) {}
   private reportLifecycle(task: TaskRef, event: AppServerStreamDiagnostic): void {
     try { this.onDiagnostic(task, event); } catch { /* Diagnostics cannot alter the release fence. */ }
-  }
-  private async gate<T>(work: () => Promise<T>): Promise<T> {
-    if (this.activeStarts >= 2) await new Promise<void>(resolve => this.startWaiters.push(resolve));
-    this.activeStarts++;
-    try { return await work(); }
-    finally {
-      this.activeStarts--;
-      this.startWaiters.shift()?.();
-    }
   }
   subscribe(task: TaskRef, onState: (state: TaskState, initial: boolean) => void, onError: (error: Error) => void): TaskStateStream {
     if (this.closed) throw new AppServerUnavailableError("Транспорт наблюдения закрыт.");
@@ -529,7 +535,7 @@ export class AppServerTaskStateTransport implements TaskStateTransport {
     }, error => {
       entry.error = error;
       for (const consumer of [...entry.consumers]) if (entry.consumers.has(consumer)) this.report(consumer, error);
-    }, this.questions, work => this.gate(work), this.onTaskResume, this.resumeTask,
+    }, this.questions, work => this.startGate.run(work), this.onTaskResume, this.resumeTask,
     (upstream, release) => {
       this.trackRetiring(key, entry);
       try { this.onTaskClose(upstream.task, release); }
