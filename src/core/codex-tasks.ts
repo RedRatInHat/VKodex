@@ -386,7 +386,7 @@ export interface CodexTasks {
   executionDrainDiagnostic?(task: TaskRef): ExecutionDrainDiagnostic | null;
   inspectTask(task: TaskRef): Promise<TaskDetails>;
   listModels(task?: TaskRef): Promise<readonly DesktopModel[]>;
-  selectModel(task: TaskRef, model: string, effort: string): Promise<void>;
+  selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void>;
   renameTask(task: TaskRef, title: string): Promise<TaskRenameResult>;
   archiveTask(task: TaskRef): Promise<void>;
   /** Archive a transfer source that was already verified idle before the fork. */

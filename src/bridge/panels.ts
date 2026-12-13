@@ -725,7 +725,8 @@ export class TaskPanels {
       case "select": {
         if (!this.desktop.capabilities.selectModel || !action.model || !action.effort || state.model !== action.model) throw new ActionRejectedError("Выбор модели недоступен.");
         consume();
-        await this.desktop.selectModel(binding, action.model, action.effort);
+        await this.desktop.selectModel(binding, action.model, action.effort, assertReady);
+        assertReady();
         const note = `Для следующего хода: ${action.model} · ${action.effort}.`;
         if (input.action) await this.home(input.peerId, note);
         else this.reply(input, { text: note });

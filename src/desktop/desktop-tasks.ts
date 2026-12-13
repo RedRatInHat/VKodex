@@ -286,14 +286,15 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     });
   }
 
-  async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
+  async selectModel(task: TaskRef, model: string, effort: string, assertCurrent: () => void = () => {}): Promise<void> {
     const available = (await this.listModels(task)).find(item => item.id === model);
+    assertCurrent();
     if (!available?.efforts.includes(effort)) throw new ActionRejectedError("Модель или уровень рассуждения больше не доступны. Обнови меню моделей.");
     const link = this.live?.companions?.forTask(task);
     if (link) {
-      const resolved = await this.catalogTask(task);
-      if (!resolved || !sameTask(task, resolved)) throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex.");
-      return link.selectModel(resolved, model, effort);
+      const resolved = await this.pairedCatalogTask(task);
+      return link.selectModel(resolved, model, effort, () => this.launchPairedTask(resolved, assertCurrent),
+        assertCurrent, this.live?.stateSettleMs);
     }
     let entered = false;
     await this.follow(task, async (subscription, client) => {
@@ -304,12 +305,14 @@ export class ConnectedDesktopTasks implements DesktopTasks {
       const options = { targetClientId: subscription.owner!, timeoutMs: 30_000, mutating: true };
       let version = 2;
       let reply: IpcObject;
+      assertCurrent();
       try { reply = await client.request("thread-follower-update-thread-settings", version, params, options); }
       catch (error) {
         // Version rejection happens before handler dispatch; never retry an uncertain write.
         if (!(error instanceof DesktopRequestRejectedError) || !["request-version-mismatch", "no-client-found"].includes(error.reason)) throw error;
         await subscription.verifyOwner();
         version = 1;
+        assertCurrent();
         reply = await client.request("thread-follower-update-thread-settings", version, params, options);
       }
       if (isObject(reply.result) && reply.result.applied === false) throw new ActionRejectedError("Codex не применил настройки модели. Обнови меню и повтори выбор.");
@@ -439,19 +442,26 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     subscription.close(); client.close();
   }
 
+  private async pairedCatalogTask(task: TaskRef) {
+    const resolved = await this.catalogTask(task);
+    if (!resolved || !sameTask(task, resolved) || this.isCreationActive(task)
+      || task.rolloutPath && (!resolved.rolloutPath || !sameRolloutSource(task.rolloutPath, resolved.rolloutPath)))
+      throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex или её источник изменился.");
+    return resolved;
+  }
+
+  private async launchPairedTask(task: TaskRef, assertCurrent: () => void): Promise<void> {
+    const launcher = this.live?.launcher;
+    if (!launcher) throw new ActionRejectedError("Для каталога задачи не настроено приложение Codex.");
+    const resolved = await this.pairedCatalogTask(task);
+    assertCurrent();
+    await launcher.open(resolved);
+  }
+
   private async preparePairedTask(task: TaskRef, assertCurrent: () => void, reveal: boolean): Promise<boolean> {
     const link = this.live?.companions?.forTask(task);
     if (!link || this.isCreationActive(task)) return false;
-    await link.prepare(task, async () => {
-      const launcher = this.live?.launcher;
-      if (!launcher) throw new ActionRejectedError("Для каталога задачи не настроено приложение Codex.");
-      const resolved = await this.catalogTask(task);
-      assertCurrent();
-      if (!resolved || !sameTask(task, resolved) || this.isCreationActive(task)
-        || task.rolloutPath && (!resolved.rolloutPath || !sameRolloutSource(task.rolloutPath, resolved.rolloutPath)))
-        throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex или её источник изменился.");
-      await launcher.open(resolved);
-    }, assertCurrent, reveal, this.live?.stateSettleMs);
+    await link.prepare(task, () => this.launchPairedTask(task, assertCurrent), assertCurrent, reveal, this.live?.stateSettleMs);
     return true;
   }
 

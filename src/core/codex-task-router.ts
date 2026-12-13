@@ -250,10 +250,18 @@ export class RoutedCodexTasks implements CodexTasks {
     }
     catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.inspectTask(task); }
   }
-  async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
-    const owner = this.owner(task); if (!owner) return this.base.selectModel(task, model, effort);
-    try { return await owner.selectModel(task, model, effort); }
-    catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.selectModel(task, model, effort); }
+  async selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void> {
+    const owner = this.owner(task);
+    const guard = () => {
+      assertCurrent?.();
+      if (this.owner(task) !== owner) throw new ActionRejectedError("Исполнитель задачи изменился. Модель не менялась.");
+    };
+    if (owner) {
+      try { return await owner.selectModel(task, model, effort); }
+      catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; }
+    }
+    guard();
+    return this.base.selectModel(task, model, effort, guard);
   }
   listModels(task?: TaskRef): Promise<readonly DesktopModel[]> { return this.base.listModels(task); }
   async moveTask(task: TaskRef, projectId: string | null): Promise<void> {

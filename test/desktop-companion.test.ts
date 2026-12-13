@@ -163,6 +163,84 @@ for (const outcome of ["mismatch", "disconnect", "rejected", "changed", "timeout
   });
 }
 
+for (const client of [profile, ide]) {
+  test(`a cold ${client.client} model change opens the right chat, writes once and verifies without a turn`, async t => {
+    const scoped = { ...task, sourceId: client === ide ? "work" : "" };
+    const model = "gpt-6.3-astra", effort = "max";
+    const calls: string[] = [];
+    let opened = false, updated = false;
+    const routes = new CompanionRoutes([{ ...client, allowModelSelection: true }], [{ id: scoped.sourceId, home }], () => ({
+      ...noNetwork(),
+      currentInitializedSession: () => ({ generation: 7, initializeResult: {} }),
+      async request(method, params, options) {
+        calls.push(method);
+        if (method === "thread/settings/update") {
+          assert.deepEqual(params, { threadId, model, effort });
+          assert.equal(options?.expectedGeneration, 7);
+          options?.assertBeforeWrite?.();
+          updated = true;
+          return {};
+        }
+        assert.equal(method, "thread/read");
+        assert.deepEqual(params, { threadId, includeTurns: false });
+        if (!opened) {
+          options?.onResponseEnvelope?.({ error: { code: -32600, message: "VKodex requires a permitted operation and an active owner" } });
+          throw new AppServerRejectedError(-32600);
+        }
+        return { thread: { id: threadId, status: { type: client === ide ? "active" : "idle" },
+          model: updated ? model : "previous", reasoningEffort: effort } };
+      },
+    }));
+    t.after(() => routes.close());
+    const desktop = new ConnectedDesktopTasks({
+      listTasks: async () => [{ ...scoped, title: "test", workspace: home, updatedAt: 1 }], listProjects: async () => [],
+      listModels: async () => [{ id: model, title: "Astra", efforts: [effort], defaultEffort: effort }],
+    }, () => assert.fail("unexpected IPC"), undefined, undefined, undefined, { companions: routes,
+      launcher: { open: async ref => {
+        assert.equal(ref.sourceId, scoped.sourceId);
+        assert.equal(ref.threadId, threadId);
+        calls.push("open");
+        opened = true;
+      } } });
+    await desktop.selectModel(scoped, model, effort);
+    await desktop.selectModel(scoped, model, effort);
+    assert.deepEqual(calls, ["thread/read", "open", "thread/read", "thread/settings/update", "thread/read", "thread/read"]);
+  });
+}
+
+for (const failure of ["timeout", "binding", "before-write", "wrong-thread", "closed-after-write"] as const) {
+  test(`paired model selection fails safely on ${failure} and never repeats a write or launch`, async t => {
+    let opens = 0, writes = 0, current = true;
+    const routes = new CompanionRoutes([{ ...profile, allowModelSelection: true }], sources, () => ({
+      ...noNetwork(),
+      async request(method, _params, options) {
+        if (method === "thread/settings/update") {
+          if (failure === "before-write") current = false;
+          options?.assertBeforeWrite?.();
+          writes++;
+          return {};
+        }
+        assert.equal(method, "thread/read");
+        const loaded = opens > 0 && failure !== "timeout" && !writes;
+        return { thread: { id: loaded && failure === "wrong-thread" ? randomUUID() : threadId,
+          status: { type: loaded ? "idle" : "notLoaded" } } };
+      },
+    }));
+    t.after(() => routes.close());
+    const desktop = new ConnectedDesktopTasks({
+      listTasks: async () => [{ ...task, title: "test", workspace: home, updatedAt: 1 }], listProjects: async () => [],
+      listModels: async () => [{ id: "other", title: "Other", efforts: ["high"], defaultEffort: "high" }],
+    }, () => assert.fail("unexpected IPC"), undefined, undefined, undefined, { companions: routes,
+      stateSettleMs: failure === "timeout" ? 5 : 5000,
+      launcher: { open: async () => { opens++; current = failure !== "binding"; } } });
+    await assert.rejects(desktop.selectModel(task, "other", "high", () => {
+      if (!current) throw new ActionRejectedError("stale binding");
+    }), failure === "closed-after-write" ? UncertainActionError : ActionRejectedError);
+    assert.equal(opens, 1);
+    assert.equal(writes, failure === "closed-after-write" ? 1 : 0);
+  });
+}
+
 for (const outcome of ["confirmed", "unchanged", "disabled", "wrong-owner", "lost", "rejected", "mismatch"] as const) {
   test(`paired next-turn settings go only to the verified primary (${outcome})`, async t => {
     const model = "gpt-6.3-astra", effort = "high";

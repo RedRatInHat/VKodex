@@ -41,6 +41,12 @@ export function companionRpc(profile: CompanionProfile, threadId?: string): AppS
   };
 }
 
+interface LoadedThread {
+  model?: string;
+  reasoningEffort?: string;
+  generation: number | undefined;
+}
+
 class Link {
   readonly executor: AppServerTaskExecutor;
   readonly states: AppServerTaskStateTransport;
@@ -74,81 +80,86 @@ class Link {
   /** Only a read on this allowlisted route can request foreground activation.
    * The v1 fork deliberately uses one denial for both missing ownership and
    * denied operations. Never infer write permission from that denial. */
-  private async loaded(task: TaskRef, timeoutMs: number): Promise<boolean> {
+  private async loaded(task: TaskRef, timeoutMs: number, expectedGeneration?: number): Promise<LoadedThread | null> {
     let ownerRequired = false;
+    let generation: number | undefined;
     try {
       const { thread } = await this.rpc.request("thread/read", { threadId: task.threadId, includeTurns: false }, {
         timeoutMs,
+        ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
         onResponseEnvelope: reply => {
+          if ("result" in reply) generation = this.rpc.currentInitializedSession?.()?.generation;
           ownerRequired = "error" in reply && reply.error.code === -32600
             && reply.error.message === "VKodex requires a permitted operation and an active owner";
         },
       });
-      const view = thread as { id?: string; status?: { type?: string } } | undefined;
+      const view = thread as { id?: string; status?: { type?: string }; model?: string; reasoningEffort?: string } | undefined;
       if (view?.id === task.threadId) {
-        if (view.status?.type === "notLoaded") return false;
-        if (view.status?.type === "idle" || view.status?.type === "active") return true;
+        if (view.status?.type === "notLoaded") return null;
+        if (view.status?.type === "idle" || view.status?.type === "active") {
+          return { ...view, generation: generation ?? this.rpc.currentInitializedSession?.()?.generation };
+        }
       }
     } catch (error) {
       if (ownerRequired && error instanceof AppServerRejectedError && error.code === -32600
-        && !error.reason && !error.requestMethod) return false;
+        && !error.reason && !error.requestMethod) return null;
     }
-    throw new TaskNotOpenError(`Не удалось проверить задачу в ${this.client}. Проверь подключение VKodex-Codex. Сообщение не отправлено.`);
+    throw new TaskNotOpenError(`Не удалось проверить задачу в ${this.client}. Проверь подключение VKodex-Codex. Команда не отправлена.`);
   }
 
   async prepare(task: TaskRef, launch: () => Promise<void>, assertCurrent: () => void,
-    reveal: boolean, timeoutMs = 15_000): Promise<void> {
+    reveal: boolean, timeoutMs = 15_000): Promise<LoadedThread> {
     assertCurrent();
     const ready = await this.loaded(task, 5_000);
     assertCurrent();
-    if (ready && !reveal) return;
+    if (ready && !reveal) return ready;
     await launch();
     const deadline = performance.now() + timeoutMs;
     for (;;) {
       assertCurrent();
       const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new TaskNotOpenError(`${this.client} не подтвердил открытие этой задачи. Проверь каталог и привязку чата. Сообщение не отправлено.`);
-      if (await this.loaded(task, Math.min(5_000, Math.ceil(remaining)))) {
+      if (remaining <= 0) throw new TaskNotOpenError(`${this.client} не подтвердил открытие этой задачи. Проверь каталог и привязку чата. Команда не отправлена.`);
+      const current = await this.loaded(task, Math.min(5_000, Math.ceil(remaining)));
+      if (current) {
         assertCurrent();
-        return;
+        return current;
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(300, Math.max(0, deadline - performance.now()))));
     }
   }
 
   /** Settings belong to the primary. Never resume, retry a write, or fall back to another client. */
-  async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
+  async selectModel(task: TaskRef, model: string, effort: string, launch: () => Promise<void>,
+    assertCurrent: () => void, timeoutMs?: number): Promise<void> {
     if (!this.allowModelSelection) {
       throw new ActionRejectedError("Для этой привязки не включена смена модели. Включи её при настройке VKodex-Codex.");
     }
     const { threadId } = task;
-    const read = async (expectedGeneration?: number) => {
-      const { thread } = await this.rpc.request("thread/read", { threadId, includeTurns: false },
-        { timeoutMs: 5000, ...(expectedGeneration !== undefined ? { expectedGeneration } : {}) });
-      const view = thread as { id?: string; status?: { type?: string }; model?: string; reasoningEffort?: string } | undefined;
-      if (view?.id !== threadId || !["idle", "active"].includes(view.status?.type ?? ""))
-        throw new AppServerUnavailableError();
-      return view.model === model && view.reasoningEffort === effort;
-    };
-    let generation: number | undefined;
+    const selected = (view: LoadedThread | null) => view?.model === model && view.reasoningEffort === effort;
+    let current: LoadedThread;
     try {
-      if (await read()) return;
-      generation = this.rpc.currentInitializedSession?.()?.generation;
-      if (this.rpc.currentInitializedSession && generation === undefined) throw new AppServerUnavailableError();
-    } catch {
-      throw new ActionRejectedError(`Открой эту задачу в ${this.client} и проверь подключение VKodex-Codex. Модель не менялась.`);
+      current = await this.prepare(task, launch, assertCurrent, false, timeoutMs);
+    } catch (error) {
+      if (error instanceof TaskNotOpenError) throw new ActionRejectedError(error.message + " Модель не менялась.");
+      throw error;
     }
+    assertCurrent();
+    if (selected(current)) return;
+    const { generation } = current;
+    if (this.rpc.currentInitializedSession && generation === undefined)
+      throw new ActionRejectedError("Подключение к владельцу потеряно до отправки настроек. Модель не менялась.");
     try {
       await this.rpc.request("thread/settings/update", { threadId, model, effort },
-        { mutating: true, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
+        { mutating: true, assertBeforeWrite: assertCurrent, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
     } catch (error) {
+      if (error instanceof ActionRejectedError) throw error;
       if (error instanceof AppServerRejectedError)
         throw new ActionRejectedError(`${this.client} отклонил выбор модели. Проверь версию VKodex-Codex и доступность модели в этом клиенте.`);
       if (error instanceof AppServerUnavailableError)
         throw new ActionRejectedError("Подключение к владельцу потеряно до отправки настроек. Модель не менялась.");
       throw new UncertainActionError();
     }
-    if (!await read(generation).catch(() => false)) throw new UncertainActionError();
+    if (!selected(await this.loaded(task, 5_000, generation).catch(() => null))) throw new UncertainActionError();
   }
 
   async close(): Promise<void> {
