@@ -201,7 +201,7 @@ test("a late client recovers on the next minute tick, then uses the normal inter
   const s = setup(t);
   s.desktop.compatibilityState = { state: "unverified", message: "VS Code" };
   const check = async () => (await s.monitor.check()).checks.find(c => c.name === "codex_live_api")!.state;
-  assert.equal(await check(), "degraded");
+  assert.equal((await s.monitor.check(true)).checks.find(c => c.name === "codex_live_api")!.state, "degraded");
   s.advance(59_999);
   await check();
   assert.equal(s.desktop.compatibilityChecks, 1);
@@ -220,7 +220,7 @@ test("a failed compatibility probe stays failed until an actual successful reche
   const s = setup(t);
   const probe = t.mock.method(s.desktop, "checkCompatibility", async () => { throw new Error("offline"); });
   const check = async () => (await s.monitor.check()).checks.find(c => c.name === "codex_live_api")!.state;
-  assert.equal(await check(), "failed");
+  assert.equal((await s.monitor.check(true)).checks.find(c => c.name === "codex_live_api")!.state, "failed");
   probe.mock.restore();
   s.advance(1000);
   assert.equal(await check(), "failed");

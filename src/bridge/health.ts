@@ -118,7 +118,7 @@ export class BridgeHealthMonitor {
   private checkingForced = false;
   private queuedForcedCheck: Promise<BridgeHealthSnapshot> | null = null;
   private sqliteIntegrity: { readonly checkedAt: number; readonly result: HealthCheckResult } | null = null;
-  private lastCompatibilityAt: number | null = null;
+  private lastCompatibilityAt = 0;
   private compatibilityProbeFailed = false;
   private criticalPendingId: number | null = null;
   private criticalPendingSince: number | null = null;
@@ -712,9 +712,9 @@ export class BridgeHealthMonitor {
     if (!this.desktop.compatibility) return { name: "codex_live_api", state: "degraded", detail: "Адаптер не сообщает совместимость live API." };
     // Clients often finish starting after the bridge. On a failed probe only
     // refresh the read-only compatibility check on the next minute tick.
-    const interval = this.compatibilityProbeFailed || this.desktop.compatibility().state !== "ok"
+    const interval = this.compatibilityProbeFailed || (this.lastCompatibilityAt !== 0 && this.desktop.compatibility().state !== "ok")
       ? Math.min(this.compatibilityIntervalMs, 60_000) : this.compatibilityIntervalMs;
-    if (this.desktop.checkCompatibility && (force || this.lastCompatibilityAt === null ||
+    if (this.desktop.checkCompatibility && (force ||
       checkedAt < this.lastCompatibilityAt || checkedAt - this.lastCompatibilityAt >= interval)) {
       this.lastCompatibilityAt = checkedAt;
       try {
