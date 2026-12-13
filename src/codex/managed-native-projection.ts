@@ -23,6 +23,8 @@ export interface NativeProjectionState extends RecordValue {
   latestCollaborationMode: RecordValue; previousTurnModel: string | null;
   title: string | null; threadRuntimeStatus: RecordValue; latestTokenUsageInfo: unknown;
   hasUnreadTurn: boolean;
+  /** Live turn/started received before the worker publishes its runtime status. */
+  startedTurnId?: string;
   goalSignalRevision?: number;
   updatedAt: number | null;
 }
@@ -322,6 +324,7 @@ export function projectCompleteTurns(state: NativeProjectionState, turns: unknow
   }
   const next = clone(state);
   next.turns = turns.map(turn => mapTurn(turn, state));
+  delete next.startedTurnId;
   next.turnsPagination = { olderCursor: null, oldestLoadedTurnId: turns[0]?.id ?? null, isLoadingOlder: false, hasLoadedOldest: true };
   return next;
 }
@@ -458,8 +461,17 @@ export function applyNotification(state: NativeProjectionState, notification: un
       next.latestTokenUsageInfo = clone(usage);
       break;
     }
-    case 'turn/started': applyTurn(next, params.turn, false); break;
-    case 'turn/completed': applyTurn(next, params.turn, true); break;
+    case 'turn/started': {
+      applyTurn(next, params.turn, false);
+      const latest = next.turns.at(-1);
+      if (latest?.status === 'inProgress' && object(params.turn) && params.turn.id === latest.turnId
+        && next.threadRuntimeStatus.type === 'idle') next.startedTurnId = latest.turnId;
+      break;
+    }
+    case 'turn/completed':
+      applyTurn(next, params.turn, true);
+      if (object(params.turn) && params.turn.id === next.startedTurnId) delete next.startedTurnId;
+      break;
     case 'item/started': applyItem(next, params, false); break;
     case 'item/completed': applyItem(next, params, true); break;
     case 'item/agentMessage/delta': {
@@ -505,6 +517,7 @@ export function applyNotification(state: NativeProjectionState, notification: un
     case 'thread/status/changed':
       if (!object(params.status) || !nonempty(params.status.type)) fail('runtime status invalid');
       next.threadRuntimeStatus = clone(params.status);
+      delete next.startedTurnId;
       break;
     default: fail('unsupported notification: ' + String(notification.method));
   }

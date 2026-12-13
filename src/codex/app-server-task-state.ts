@@ -40,6 +40,7 @@ interface NativeSnapshot extends TaskState {
   readonly model: string | null;
   readonly effort: string | null;
   readonly runtimeStatus: string;
+  readonly startedTurnId?: string;
   readonly context: TaskDetails["context"];
   readonly questions: readonly CodexQuestions[];
   readonly turns: readonly NativeTurn[];
@@ -86,7 +87,8 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   // During an active turn the initial page can also mark interrupted history
   // inProgress. Once the live turn completes those older rows never become live.
   const latest = turns.at(-1);
-  const active = snapshot.runtimeStatus === "active" && latest?.status === "inProgress" ? [latest.id] : [];
+  const active = latest?.status === "inProgress" && (snapshot.runtimeStatus === "active"
+    || snapshot.runtimeStatus === "idle" && snapshot.startedTurnId === latest.id) ? [latest.id] : [];
   const activeAtAttach = previous?.activeAtAttach ?? active;
   const previousActive = new Set(previous?.active ?? []);
   const rebaseline = previous !== null && options.rebaseline === true;
@@ -172,7 +174,7 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   const details: TaskDetails = {
     title: snapshot.title,
     ...(failed ? { failure } : {}),
-    status: snapshot.runtimeStatus === "active" ? "running" : failed ? "failed"
+    status: snapshot.runtimeStatus === "active" || active.length ? "running" : failed ? "failed"
       : latest?.status === "interrupted" ? "interrupted" : snapshot.runtimeStatus === "idle" ? "idle" : "unavailable",
     workspace: snapshot.cwd, model: snapshot.model, effort: snapshot.effort,
     nextModel: snapshot.model, nextEffort: snapshot.effort, context: snapshot.context,
