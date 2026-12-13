@@ -224,7 +224,7 @@ export class DesktopVkGateway implements BridgeChat {
     return response.groups[0]?.name ?? "";
   }
 
-  async start(onInput: (input: BridgeInput) => Promise<void>): Promise<void> {
+  async start(onInput: (input: BridgeInput) => Promise<void>, actions?: Pick<BridgeStore, "scopedAction">): Promise<void> {
     // Membership service messages are irrelevant: a linked task chat accepts
     // prompts from every sender except the community itself.
     this.receiveMessage = async (context: MessageContext) => {
@@ -266,7 +266,7 @@ export class DesktopVkGateway implements BridgeChat {
       const input: BridgeInput = { eventId: `callback:${context.eventId}`, peerId: context.peerId,
         senderId: context.userId, text: "", action: payload.action };
       if (context.userId !== this.config.access.ownerId &&
-        (context.peerId < 2_000_000_000 || !isSharedTaskCallback(input))) return;
+        (context.peerId < 2_000_000_000 || !isSharedTaskCallback(input, actions))) return;
       // Acknowledgment closes the VK spinner; it does not claim that the action succeeded.
       await context.answer({ type: "show_snackbar", text: "Проверяю запрос…" }).catch(() => {});
       await onInput(suggestionCallback(input.action)?.kind === "send"

@@ -143,7 +143,6 @@ export class TaskManager {
     const managerPeer = input.peerId === this.access.ownerId;
     if (managerPeer && input.senderId !== this.access.ownerId) return Promise.resolve();
     if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return Promise.resolve();
-    if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input)) return Promise.resolve();
     const key = JSON.stringify([input.peerId, input.eventId]);
     if (this.activeInputs.has(key) || !this.store.receiveInput(input)) return Promise.resolve();
     diagnosticEvent("input.received", { peerId: input.peerId, eventId: input.eventId });
@@ -241,7 +240,6 @@ export class TaskManager {
     // itself is accepted, regardless of its VK user ID.
     if (managerPeer && input.senderId !== this.access.ownerId) return;
     if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return;
-    if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input)) return;
     const inboxKey = JSON.stringify([input.peerId, input.eventId]);
     if (!this.store.claimInput(inboxKey)) return;
     const mergedKeys = (input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]));
@@ -267,6 +265,9 @@ export class TaskManager {
       return this.handleTask(input, queuePrefix, assertInputReady, taskInputScope?.nativeQueue === true);
     };
     try {
+      // A saved callback may expire while queued or during a restart. Settle
+      // the inbox entry even when it no longer authorizes a shared action.
+      if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input, this.store)) { finish(); return; }
       if (!managerPeer) {
         let binding = this.store.byPeer(input.peerId);
         if (!binding) { this.inactiveInput(input, null); finish(); return; }
@@ -295,7 +296,7 @@ export class TaskManager {
         // Local/help/recovery commands must remain usable when the owner is
         // unavailable. Only prompt-bearing input requires an observed writer.
         const confirmSuggestion = !!suggestionInput && suggestion?.kind === "send";
-        const needsTaskInput = confirmSuggestion || !isTaskMenuRequest(input) && !input.action && input.conversationTitle === undefined
+        const needsTaskInput = confirmSuggestion || !isTaskMenuRequest(input) && text !== "/questions" && !input.action && input.conversationTitle === undefined
           && (input.editOfMessageId !== undefined || !!input.attachments?.length
             || input.senderId !== this.access.ownerId || !text.startsWith("/") || queuePrefix !== undefined);
         if (needsTaskInput && this.beforeTaskInput) {
