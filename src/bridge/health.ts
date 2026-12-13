@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { diagnosticOutput } from "../lib/console-output.js";
 import { sameTask, taskKey, type DesktopCompatibility, type CodexTasks } from "../core/codex-tasks.js";
 import type { TaskStateRouteDiagnostic } from "../core/task-state.js";
 import type { BridgeChat, BridgeHealthSnapshot, HealthCheckResult, HealthState, OwnerAccess } from "./contracts.js";
@@ -146,7 +147,7 @@ export class BridgeHealthMonitor {
     let pending: readonly string[] = [];
     const report = (kind: "slow" | "error" | "recovered", error?: unknown): void => {
       const failure = error as { name?: unknown; code?: unknown } | null;
-      process.stderr.write(`${JSON.stringify({
+      diagnosticOutput.write(`${JSON.stringify({
         level: kind === "error" ? 50 : 40, time: new Date().toISOString(), pid: process.pid,
         phase, pending, elapsedMs: Date.now() - startedAt,
         ...(failure ? { errorName: typeof failure.name === "string" ? failure.name : "unknown",

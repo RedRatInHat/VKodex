@@ -1,6 +1,7 @@
 import { APIError, VK, MessageContext, UpdateSource, DocumentAttachment, type MessageEventContext } from "vk-io";
 import { BridgeStore } from "../../bridge/store.js";
 import { boundedInteractiveView } from "../../bridge/interactive-view.js";
+import { diagnosticOutput } from "../../lib/console-output.js";
 import type { Logger } from "pino";
 import type { BridgeChat, BridgeInput, HealthCheckResult, MessageHandle, View } from "../../bridge/contracts.js";
 import { ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, VK_MAX_INLINE_BUTTONS, isSharedTaskCallback, suggestionCallback, type VkDocumentRecord } from "../../bridge/contracts.js";
@@ -192,7 +193,7 @@ export class DesktopVkGateway implements BridgeChat {
       try { await next(); }
       catch {
         if (this.logger) this.logger.error(receipt, "VKodex could not handle an incoming VK event");
-        else process.stderr.write("VKodex could not handle an incoming VK event.\n");
+        else diagnosticOutput.write("VKodex could not handle an incoming VK event.\n");
       }
     });
   }

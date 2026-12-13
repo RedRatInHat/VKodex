@@ -5,12 +5,14 @@ import Database from "better-sqlite3";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { PassThrough } from "node:stream";
+import { once } from "node:events";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { healthFailure, parseRuntimeProcessState } from "../src/desktop/health-status.js";
 import { createDesktopLogger, desktopLogPath } from "../src/desktop/logging.js";
 import { writeRuntimeProcessState } from "../src/desktop/process-state.js";
 import { acquireRuntimeLease, RuntimeAlreadyRunningError } from "../src/desktop/runtime-lease.js";
+import { boundedMirror } from "../src/lib/console-output.js";
 
 test("runtime lease blocks a second process, closes idempotently, then releases", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "vkodex-runtime-lease-"));
@@ -129,4 +131,35 @@ test("desktop runtime logger duplicates structured output to the console and its
     level: 30, time: JSON.parse(fileOutput).time, pid: process.pid, check: "dual-output", msg: "bridge ready",
   });
   assert.equal(path.basename(desktopLogPath(root, { VKODEX_RUN_ID: "../escape" })), "vkodex.log");
+});
+
+test("blocked console cannot accumulate an unbounded queue or suppress file logging", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-console-"));
+  const env = { LOG_LEVEL: "info" };
+  const seen: string[] = [];
+  let release!: () => void;
+  const slow = new Writable({
+    highWaterMark: 1,
+    write(line, _encoding, done) {
+      seen.push(JSON.parse(String(line)).msg);
+      release = done;
+    },
+  });
+  const logger = createDesktopLogger(root, env, boundedMirror(slow));
+  logger.info("first");
+  const pending = slow.writableLength;
+  assert.ok(pending > 0);
+  for (let i = 0; i < 100; i++) logger.info("while blocked");
+  assert.equal(slow.writableLength, pending);
+  const drained = once(slow, "drain");
+  release();
+  await drained;
+  logger.info("recovered");
+  release();
+  assert.deepEqual(seen, ["first", "recovered"]);
+  slow.destroy(new Error("console closed"));
+  await once(slow, "error");
+  logger.info("after close");
+  const lines = (await readFile(desktopLogPath(root, env), "utf8")).trim().split("\n").map(s => JSON.parse(s).msg);
+  assert.deepEqual(lines, ["first", ...Array(100).fill("while blocked"), "recovered", "after close"]);
 });
