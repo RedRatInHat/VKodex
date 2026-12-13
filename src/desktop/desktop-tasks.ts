@@ -429,7 +429,14 @@ export class ConnectedDesktopTasks implements DesktopTasks {
       return;
     }
     const link = this.live?.companions?.forTask(resolved);
-    if (link) return link.executor.ensureOpen(resolved);
+    if (link) {
+      const assertCurrent = () => {
+        if (this.live?.companions?.forTask(resolved) !== link)
+          throw new ActionRejectedError("Привязка задачи изменилась.");
+      };
+      await link.prepare(resolved, () => this.launchPairedTask(resolved, assertCurrent), assertCurrent, false, this.live?.stateSettleMs);
+      return;
+    }
     try {
       const { client, subscription } = await this.connect(resolved);
       subscription.close(); client.close();

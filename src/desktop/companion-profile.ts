@@ -1,6 +1,24 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { comparablePath } from "./paths.js";
+
+export interface CompanionBindingSource {
+  readonly database: string;
+  readonly sourceId: string;
+  readonly identity: string;
+  readonly primaryHome: string;
+}
+
+function validBindingSource(source: CompanionBindingSource, home: string): boolean {
+  if (!source || typeof source !== "object" || Object.keys(source).length !== 4
+    || typeof source.database !== "string" || !path.isAbsolute(source.database)
+    || path.basename(source.database) !== "vkodex.sqlite" || typeof source.sourceId !== "string"
+    || typeof source.primaryHome !== "string" || !/^[a-f0-9]{64}$/u.test(source.primaryHome)
+    || typeof source.identity !== "string" || !/^[a-f0-9]{64}$/u.test(source.identity)) return false;
+  const digest = createHash("sha256").update(comparablePath(home)).digest("hex");
+  return source.sourceId === (digest === source.primaryHome ? "" : digest.slice(0, 24));
+}
 
 export interface CompanionProfile {
   readonly protocol: 1;
@@ -9,8 +27,12 @@ export interface CompanionProfile {
   readonly port: number;
   readonly token: string;
   readonly threads: readonly string[];
+  readonly bindingSource?: CompanionBindingSource;
   readonly allowModelSelection?: boolean;
 }
+
+export const validThreadId = (id: unknown): id is string =>
+  typeof id === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id);
 
 export function validateProfile(value: unknown): CompanionProfile {
   const p = value as Partial<CompanionProfile> | null;
@@ -31,9 +53,10 @@ export function validateProfile(value: unknown): CompanionProfile {
     !/^[a-zA-Z0-9_-]{43}$/u.test(p.token) ||
     (p.allowModelSelection !== undefined && typeof p.allowModelSelection !== "boolean") ||
     !Array.isArray(p.threads) ||
-    p.threads.length < 1 ||
+    (p.bindingSource === undefined ? p.threads.length < 1
+      : p.threads.length !== 0 || !validBindingSource(p.bindingSource, p.home)) ||
     p.threads.length > 64 ||
-    p.threads.some((id) => typeof id !== "string" || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id)) ||
+    p.threads.some((id) => !validThreadId(id)) ||
     new Set(p.threads).size !== p.threads.length
   )
     throw new Error("Invalid VKodex-Codex v1 profile");
@@ -51,10 +74,11 @@ export function readCompanionProfile(file: string): CompanionProfile {
 
 /** Launchers share the same public spec. Only the bridge holds the bearer. */
 export function companionSpec(profile: CompanionProfile): string {
-  const { protocol, client, home, port, threads, token, allowModelSelection } = validateProfile(profile);
+  const { protocol, client, home, port, threads, token, allowModelSelection, bindingSource } = validateProfile(profile);
   return JSON.stringify({
     protocol, client, home, port, threads,
     tokenSha256: createHash("sha256").update(token).digest("hex"),
+    ...(bindingSource ? { bindingSource } : {}),
     ...(allowModelSelection === true ? { allowModelSelection: true } : {}),
   });
 }

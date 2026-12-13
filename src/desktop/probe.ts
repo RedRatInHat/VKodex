@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { parseEnv } from "node:util";
 import { configuredCodexSources, configuredProjectCatalogMode } from "../bridge/config.js";
 import { CompanionRoutes } from "./companion.js";
@@ -36,7 +37,8 @@ if (threadId) {
   if (matches.length !== 1) throw new Error("Task is missing or its ID occurs in several configured directories; select one source through CODEX_HOME and CODEX_EXTRA_HOMES");
   const ids = catalog.listSources();
   const routes = CompanionRoutes.fromFiles(process.env.VKODEX_COMPANION_FILES ?? local.VKODEX_COMPANION_FILES,
-    sources.map((source, index) => ({ ...source, id: ids[index]!.id })));
+    sources.map((source, index) => ({ ...source, id: ids[index]!.id })),
+    path.resolve(process.env.BOT_DATA_DIR || local.BOT_DATA_DIR || "./data/desktop", "vkodex.sqlite"));
   const task = matches[0]!;
   const link = routes?.forTask(task);
   try {

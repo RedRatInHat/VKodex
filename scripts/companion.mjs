@@ -103,7 +103,14 @@ async function pair([home, client, ...threads]) {
   if (allowModelSelection) threads.shift();
   const { prepareCompanionDirectory } = await import("../dist/src/desktop/diagnostic-private-directory.js");
   if (!home || !path.isAbsolute(home) || !threads.length)
-    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...]");
+    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...] or --bound-chats <absolute-vkodex.sqlite>");
+  let bindingSource;
+  if (threads[0] === "--bound-chats") {
+    if (threads.length !== 2 || !path.isAbsolute(threads[1])) throw new Error("Expected the absolute path of the bridge database");
+    const bindings = await import("../dist/src/desktop/companion-bindings.js");
+    bindingSource = bindings.bindingSource(threads[1], realpathSync.native(home));
+    threads = [];
+  }
   const server = createServer((socket) => socket.destroy());
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -115,6 +122,7 @@ async function pair([home, client, ...threads]) {
     client,
     port,
     threads,
+    ...(bindingSource ? { bindingSource } : {}),
     ...(allowModelSelection ? { allowModelSelection } : {}),
     token: randomBytes(32).toString("base64url"),
   });

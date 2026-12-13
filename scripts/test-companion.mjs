@@ -19,6 +19,9 @@ const [exe, historyMode = "paginated", client = "primary-local-test"] = process.
 assert(isAbsolute(exe) && isAbsolute(repo));
 assert(["paginated", "legacy"].includes(historyMode));
 import { companionRpc, CompanionRoutes } from "../dist/src/desktop/companion.js";
+import { companionSpec } from "../dist/src/desktop/companion-profile.js";
+import { bindingSource } from "../dist/src/desktop/companion-bindings.js";
+import { BridgeStore } from "../dist/src/bridge/store.js";
 import { ConnectedDesktopTasks } from "../dist/src/desktop/desktop-tasks.js";
 import { DesktopTaskStateTransport } from "../dist/src/desktop/state-transport.js";
 import { createDesktopRouting } from "../dist/src/desktop/desktop-routing.js";
@@ -293,6 +296,58 @@ try {
   await A.close();
   await exited;
   check("model selection requires explicit pairing permission", true);
+  {
+    const file = join(root, "vkodex.sqlite");
+    const store = new BridgeStore(file);
+    store.assertPrimaryHome(home);
+    store.assertOwner(111, 222);
+    const bound = { ...profile, threads: [], bindingSource: bindingSource(file, home) };
+    const dynamic = new CompanionRoutes([bound], [{ id: "", home }], undefined, file);
+    const peer = companionRpc(bound);
+    A = await openPrimary(JSON.parse(companionSpec(bound)));
+    try {
+      const fresh = await A.request("thread/start", { model: "mock-model", modelProvider: "mock_provider", historyMode, cwd: wd });
+      const ref = { hostId: "local", threadId: fresh.thread.id, title: "Test", workspace: wd, updatedAt: 1 };
+      // Persist metadata so the chat is visible in the catalog before its first turn.
+      await A.request("thread/name/set", { threadId: ref.threadId, name: ref.title });
+      const read = () => peer.request("thread/read", { threadId: ref.threadId });
+      await peer.start();
+      const row = store.ensureBinding(ref);
+      assert.equal(dynamic.forTask(ref), undefined);
+      await assert.rejects(read(), { name: "AppServerRejectedError" });
+      store.setChat(row.id, 2_000_000_002, 2);
+      const desktop = new ConnectedDesktopTasks({ listTasks: async () => [ref], listProjects: async () => [] },
+        () => assert.fail("unexpected IPC"), undefined, undefined, undefined, { companions: dynamic });
+      await desktop.ensureOpen(ref);
+      check("a new binding is visible to the running primary", (await read()).thread.id === ref.threadId);
+      const updates = [];
+      const observer = dynamic.forTask(ref).states.subscribe(ref, state => updates.push(state), assert.fail);
+      await observer.start();
+      await observer.verifyOwner();
+      instant = true;
+      const receipt = await desktop.submitConnectedWithReceipt({ task: ref, operationId: randomUUID(), text: "bound-message" });
+      await until("new bound turn completed", () => seen(seenA, "turn/completed", receipt.turnId, "completed"));
+      check("the original client owned the first bound turn", receipt.mode === "start" && calls.length === 1);
+      await until("live completion for the new binding", () => updates.some(state =>
+        state.turns.some(turn => turn.id === receipt.turnId && turn.status === "completed")));
+      check("a new binding receives live completion", true);
+      store.stopStreaming(row.id);
+      await assert.rejects(read(), { name: "AppServerRejectedError" });
+      check("detach revokes access on the same connection", !dynamic.forTask(ref));
+      observer.close();
+      store.setAttached(row.id, true);
+      check("reattach without a restart", !!dynamic.forTask(ref) && (await read()).thread.id === ref.threadId);
+    } finally {
+      await dynamic.close();
+      await peer.close();
+      await A.close();
+      await exited;
+      store.close();
+      seenA.length = 0;
+      calls.length = 0;
+      instant = false;
+    }
+  }
   A = await openPrimary(spec);
   const wrong = companionRpc({ ...profile, token: randomBytes(32).toString("base64url") });
   await assert.rejects(wrong.start());

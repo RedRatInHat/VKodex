@@ -9,17 +9,17 @@
   "vkodexCodex": {
     "repository": "https://github.com/RedRatInHat/VKodex-Codex.git",
     "ref": "vkodex/0.177.4",
-    "commit": "ee28a873d47d3c0383d7216b76948025895a49a4",
+    "commit": "d7fa7cfcf5e7f9cc905381c923f199c9e95e4868",
     "version": "0.177.4",
     "additionalReleases": [
       {
         "ref": "vkodex/0.177.3",
-        "commit": "c1ab0df50d5ec95d5c1f28c2a3aa72da664df99e",
+        "commit": "32cf26f68dc517a4f4a6475ab9572b7a964c0b37",
         "version": "0.177.3"
       },
       {
         "ref": "vkodex/0.177.1",
-        "commit": "b41362f78dfb49261b93f1be3a2a75abd689f44e",
+        "commit": "768023d075afe5b4008304b91aba76906db8f949",
         "version": "0.177.1"
       }
     ],

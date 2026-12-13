@@ -11,6 +11,9 @@ import { AppServerRejectedError, AppServerUnavailableError } from "../src/codex/
 import { ActionRejectedError, UncertainActionError } from "../src/core/codex-tasks.js";
 import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
 import { resolveOwnerServer } from "../src/desktop/owner-launcher.js";
+import { BridgeStore } from "../src/bridge/store.js";
+import { bindingSource } from "../src/desktop/companion-bindings.js";
+import { companionSpec } from "../src/desktop/companion-profile.js";
 import {
   CompanionRoutes,
   readCompanionProfile,
@@ -97,6 +100,75 @@ const noNetwork = (): AppServerRpc => ({
   onServerRequest() {},
   async close() {},
 });
+
+for (const client of [profile, ide]) {
+  test(`committed bindings follow attach, detach and reattach in ${client.client} without restarting`, async t => {
+    const dir = mkdtempSync(path.join(home, "vkodex-bind-"));
+    const file = path.join(dir, "vkodex.sqlite");
+    const store = new BridgeStore(file);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    store.assertOwner(5, 7);
+    store.assertPrimaryHome(client === ide ? dir : home);
+    const source = bindingSource(file, home);
+    const current = { ...client, threads: [], bindingSource: source };
+    const scoped = { ...task, sourceId: source.sourceId };
+    const catalogTask = { ...scoped, title: "Synthetic", workspace: dir, updatedAt: 1 };
+    const catalogs = [{ id: source.sourceId, home }];
+    const spec = companionSpec(current);
+    assert.ok(!spec.includes(client.token));
+    assert.deepEqual(JSON.parse(spec).bindingSource, source);
+    assert.throws(() => validateProfile({ ...client, bindingSource: source }));
+    assert.throws(() => validateProfile({ ...current, bindingSource: { ...source, database: "relative" } }));
+    assert.throws(() => validateProfile({ ...current, bindingSource: { ...source, sourceId: "f".repeat(24) } }));
+    assert.throws(() => new CompanionRoutes([current], catalogs, noNetwork));
+    assert.throws(() => new CompanionRoutes([current], [{ id: "other", home }], noNetwork, file));
+    assert.throws(() => new CompanionRoutes([current, { ...client, token: randomBytes(32).toString("base64url"), port: 19991 }], catalogs, noNetwork, file));
+    assert.throws(() => new CompanionRoutes([{ ...current, bindingSource: { ...source, identity: "0".repeat(64) } }], catalogs, noNetwork, file));
+    let opens = 0, loaded = false, connections = 0;
+    const routes = new CompanionRoutes([current], catalogs, (_, id) => {
+      connections++;
+      return {
+        ...noNetwork(),
+        async request(method, params, options) {
+          assert.equal(method, "thread/read");
+          assert.equal(params?.threadId, id);
+          if (!loaded) {
+            options?.onResponseEnvelope?.({ error: { code: -32600, message: "VKodex requires a permitted operation and an active owner" } });
+            throw new AppServerRejectedError(-32600);
+          }
+          return { thread: { id, status: { type: "idle" } } };
+        },
+      };
+    }, file);
+    t.after(() => routes.close());
+    const desktop = new ConnectedDesktopTasks({
+      listTasks: async () => [catalogTask], listProjects: async () => [],
+    }, () => assert.fail("unexpected IPC"), undefined, undefined, undefined, { companions: routes,
+      launcher: { open: async ref => { assert.equal(ref.threadId, threadId); opens++; loaded = true; } } });
+    assert.equal(routes.forTask(scoped), undefined);
+    assert.equal(await routes.probe(), false);
+    const b = store.ensureBinding(catalogTask);
+    assert.equal(routes.forTask(scoped), undefined);
+    store.setChat(b.id, 2_000_000_070, 70);
+    assert.equal(routes.forTask({ ...scoped, hostId: "remote" }), undefined);
+    assert.equal(routes.forTask({ ...scoped, sourceId: "other" }), undefined);
+    assert.equal(connections, 0);
+    await desktop.ensureOpen(catalogTask);
+    await desktop.preparePairedInput(catalogTask, () => {});
+    assert.equal(opens, 1);
+    assert.equal(connections, 1);
+    assert.equal(await routes.probe(), true);
+    store.stopStreaming(b.id);
+    assert.equal(routes.forTask(scoped), undefined);
+    assert.equal(await routes.probe(), false);
+    store.setAttached(b.id, true);
+    assert.equal(await routes.probe(), true);
+    assert.equal(connections, 2);
+    store.setPaused(b.id, true);
+    assert.equal(routes.forTask(scoped), undefined);
+    await routes.close();
+  });
+}
 
 for (const client of [profile, ide]) {
   test(`a cold ${client.client} prompt loads only its paired task and waits for a matching read`, async t => {

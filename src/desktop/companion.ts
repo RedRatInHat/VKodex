@@ -15,7 +15,8 @@ import { createAppServerWebSocketConnection } from "../codex/app-server-websocke
 import { AppServerTaskExecutor } from "../codex/app-server-task-executor.js";
 import { AppServerStartGate, AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
 
-import { readCompanionProfile, validateProfile, type CompanionProfile } from "./companion-profile.js";
+import { readCompanionProfile, validateProfile, validThreadId, type CompanionProfile } from "./companion-profile.js";
+import { openBindingReader } from "./companion-bindings.js";
 export { readCompanionProfile, validateProfile, type CompanionProfile } from "./companion-profile.js";
 
 // Every post-initialize RPC has a private namespace. A stock App Server must
@@ -172,18 +173,28 @@ class Link {
 }
 
 export type CompanionSource = Pick<CodexSourceConfig, "home" | "owner"> & { readonly id: string };
+type Probe = { task: TaskRef; link: Link };
+type DynamicRoute = {
+  reader: ReturnType<typeof openBindingReader>;
+  entries: Probe[];
+  add: (id: string) => Link;
+};
 
-// Only explicit (profile, local host, thread) tuples opt in. Keep ordinary
-// Desktop IPC, VS Code, detached profiles and managed-worker fences untouched.
+// Each paired client selects either fixed IDs or the committed bindings in
+// one bridge database. No discovery by title, workspace or thread ID alone.
 export class CompanionRoutes {
   private readonly routes = new Map<string, Link>();
-  private readonly links: Link[] = [];
-  private readonly probes: { task: TaskRef; link: Link }[][] = [];
+  private readonly probes: Probe[][] = [];
+  private readonly clients: string[] = [];
+  private readonly dynamic = new Map<string, DynamicRoute>();
+  private readonly draining = new Set<Promise<void>>();
+  private closed = false;
 
   constructor(
     profiles: readonly CompanionProfile[],
     sources: readonly CompanionSource[],
     connect: (profile: CompanionProfile, threadId: string) => AppServerRpc = companionRpc,
+    database?: string,
   ) {
     const ports = new Set<number>();
     const tokens = new Set<string>();
@@ -195,7 +206,7 @@ export class CompanionRoutes {
         return undefined;
       }
     };
-    for (const profile of profiles) {
+    const configured = profiles.map(profile => {
       validateProfile(profile);
       const target = home(profile.home);
       const matches = sources.filter((source) => target !== undefined && home(source.home) === target);
@@ -206,22 +217,43 @@ export class CompanionRoutes {
         throw new Error("Duplicate VKodex-Codex port or credential");
       ports.add(profile.port);
       tokens.add(profile.token);
-      const startGate = new AppServerStartGate();
-      const probes: { task: TaskRef; link: Link }[] = [];
-      this.probes.push(probes);
-      for (const threadId of profile.threads) {
-        const task = { hostId: "local", threadId, ...(source.id ? { sourceId: source.id } : {}) };
-        if (this.routes.has(taskKey(task))) throw new Error("Multiple VKodex-Codex clients for the same task");
-        // A bad frame must only interrupt its own task. Sockets open lazily.
-        const link = new Link(profile.client, connect(profile, threadId), startGate, profile.allowModelSelection === true);
-        this.links.push(link);
-        this.routes.set(taskKey(task), link);
-        probes.push({ task, link });
+      return { source, profile };
+    });
+    for (const { profile, source } of configured) {
+      if (profile.bindingSource && (!database || source.id !== profile.bindingSource.sourceId
+        || configured.some(other => other.profile !== profile && other.source.id === source.id)))
+        throw new Error("Live bindings require one matching VKodex database and client per source");
+    }
+    try {
+      for (const { profile, source } of configured) {
+        const startGate = new AppServerStartGate();
+        const entries: Probe[] = [];
+        this.probes.push(entries);
+        this.clients.push(profile.client);
+        const add = (threadId: string) => {
+          const task = { hostId: "local", threadId, ...(source.id ? { sourceId: source.id } : {}) };
+          if (this.routes.has(taskKey(task))) throw new Error("Multiple VKodex-Codex clients for the same task");
+          const link = new Link(profile.client, connect(profile, threadId), startGate, profile.allowModelSelection === true);
+          this.routes.set(taskKey(task), link);
+          entries.push({ task, link });
+          return link;
+        };
+        if (profile.bindingSource && database) {
+          const reader = openBindingReader(profile.bindingSource, profile.home, database);
+          const route = { reader, entries, add };
+          this.dynamic.set(source.id, route);
+          this.refresh(route);
+        } else {
+          for (const id of profile.threads) add(id);
+        }
       }
+    } catch (error) {
+      void this.close();
+      throw error;
     }
   }
 
-  static fromFiles(raw: string | undefined, sources: readonly CompanionSource[]): CompanionRoutes | undefined {
+  static fromFiles(raw: string | undefined, sources: readonly CompanionSource[], database?: string): CompanionRoutes | undefined {
     if (!raw?.trim()) return undefined;
     let files: unknown;
     try {
@@ -236,11 +268,34 @@ export class CompanionRoutes {
       files.some((p) => typeof p !== "string")
     )
       throw new Error("Invalid VKODEX_COMPANION_FILES");
-    return new CompanionRoutes(files.map(readCompanionProfile), sources);
+    return new CompanionRoutes(files.map(readCompanionProfile), sources, companionRpc, database);
+  }
+
+  private remove(route: DynamicRoute, entry: Probe): void {
+    this.routes.delete(taskKey(entry.task));
+    route.entries.splice(route.entries.indexOf(entry), 1);
+    const work = entry.link.close().catch(() => {});
+    this.draining.add(work);
+    void work.then(() => this.draining.delete(work));
+  }
+
+  private refresh(route: DynamicRoute): void {
+    const ids = new Set(route.reader.list().filter(validThreadId));
+    for (const entry of [...route.entries]) {
+      if (!ids.delete(entry.task.threadId)) this.remove(route, entry);
+    }
+    for (const id of ids) route.add(id);
   }
 
   forTask(task: TaskRef): Link | undefined {
-    return this.routes.get(taskKey(task));
+    if (this.closed) return undefined;
+    const route = this.dynamic.get(task.sourceId ?? "");
+    const link = this.routes.get(taskKey(task));
+    if (!route || task.hostId !== "local") return link;
+    if (validThreadId(task.threadId) && route.reader.contains(task.threadId)) return link ?? route.add(task.threadId);
+    const stale = link && route.entries.find(entry => entry.link === link);
+    if (stale) this.remove(route, stale);
+    return undefined;
   }
 
   async probe(): Promise<boolean> {
@@ -251,14 +306,16 @@ export class CompanionRoutes {
   async probeClients(): Promise<readonly { client: string; ready: boolean }[]> {
     // A client can evict the first tab without losing the other threads.
     // Read only, stop at one confirmed task per client and remember it.
-    return Promise.all(this.probes.map(async entries => {
-      const client = entries[0]!.link.client;
+    if (this.closed) return [];
+    for (const route of this.dynamic.values()) this.refresh(route);
+    return Promise.all(this.probes.map(async (entries, i) => {
+      const client = this.clients[i]!;
       const deadline = performance.now() + 15_000;
       for (const entry of [...entries]) {
         if (performance.now() >= deadline) break;
         try {
           const result = await entry.link.executor.inspectTask(entry.task);
-          if (result.status === "unavailable") continue;
+          if (result.status === "unavailable" || !entries.includes(entry)) continue;
           const index = entries.indexOf(entry);
           if (index > 0) entries.unshift(...entries.splice(index, 1));
           return { client, ready: true };
@@ -293,12 +350,15 @@ export class CompanionRoutes {
       },
       close: () => {
         base.close();
-        for (const link of this.links) link.states.close();
+        for (const link of this.routes.values()) link.states.close();
       },
     };
   }
 
   async close(): Promise<void> {
-    await Promise.allSettled(this.links.map((link) => link.close()));
+    if (this.closed) return;
+    this.closed = true;
+    for (const route of this.dynamic.values()) route.reader.close();
+    await Promise.allSettled([...this.draining, ...Array.from(this.routes.values(), link => link.close())]);
   }
 }

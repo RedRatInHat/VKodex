@@ -104,7 +104,7 @@ const creator = new AppServerTaskCreator(catalog, metadata);
 const transfer = new AppServerTaskTransfer(catalog, metadata);
 const sourceIds = catalog.listSources();
 const companions = CompanionRoutes.fromFiles(process.env.VKODEX_COMPANION_FILES,
-  config.codexSources.map((source, index) => ({ ...source, id: sourceIds[index]!.id })));
+  config.codexSources.map((source, index) => ({ ...source, id: sourceIds[index]!.id })), path.join(config.dataDir, "vkodex.sqlite"));
 const desktop = new ConnectedDesktopTasks(catalog, undefined, metadata,
   new ProfileAccountUsage(config.codexHomes, task => catalog.sourceHome(task), undefined, () => catalog.listSources()), new ProfileDesktopGoals(task => catalog.sourceHome(task)),
   { launcher, creator, transfer, ...(companions ? { companions } : {}) });
