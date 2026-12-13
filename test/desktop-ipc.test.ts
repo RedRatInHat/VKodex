@@ -2762,6 +2762,28 @@ test("a VK prompt waits only for its own subscription, not another task's resume
   } finally { clearTimeout(timer); release(); await handling; }
 });
 
+test("only foreground VK input can load a cold paired chat, before one subscription and one send", async t => {
+  const calls: string[] = [];
+  const s = runtimeSetup(t, undefined, {
+    subscribe(task, onState) {
+      return { task, start: async () => { calls.push("subscribe"); onState(state(), true); }, verifyOwner: async () => {}, close: () => {} };
+    }, close() {},
+  });
+  s.desktop.preparePairedInput = async (task, guard) => {
+    assert.equal(task.threadId, s.binding.threadId);
+    guard(); calls.push("prepare");
+  };
+  s.desktop.submitWithReceipt = async () => {
+    calls.push("submit"); return { mode: "start", turnId: "accepted" };
+  };
+  await s.runtime.tick();
+  assert.deepEqual(calls, []);
+  const input = { eventId: "cold-paired", peerId: s.peerId, senderId: 101, text: "Continue" };
+  await s.runtime.handle(input);
+  await s.runtime.handle(input);
+  assert.deepEqual(calls, ["prepare", "subscribe", "submit"]);
+});
+
 test("a cold VK input does not wait for a stalled global panel tick", async t => {
   let release!: () => void; let entered!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });

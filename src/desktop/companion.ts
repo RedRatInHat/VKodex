@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import type { CodexSourceConfig } from "../bridge/config.js";
 import {
   ActionRejectedError,
+  TaskNotOpenError,
   UncertainActionError,
   taskKey,
   type SubmitTaskRequest,
@@ -68,6 +69,51 @@ class Link {
     if (request.inputFiles?.length || !request.text.trim() || request.text.length > 64_000)
       throw new ActionRejectedError("VKodex-Codex v1 принимает только текст до 64000 символов.");
     return this.executor.submitWithReceipt(request);
+  }
+
+  /** Only a read on this allowlisted route can request foreground activation.
+   * The v1 fork deliberately uses one denial for both missing ownership and
+   * denied operations. Never infer write permission from that denial. */
+  private async loaded(task: TaskRef, timeoutMs: number): Promise<boolean> {
+    let ownerRequired = false;
+    try {
+      const { thread } = await this.rpc.request("thread/read", { threadId: task.threadId, includeTurns: false }, {
+        timeoutMs,
+        onResponseEnvelope: reply => {
+          ownerRequired = "error" in reply && reply.error.code === -32600
+            && reply.error.message === "VKodex requires a permitted operation and an active owner";
+        },
+      });
+      const view = thread as { id?: string; status?: { type?: string } } | undefined;
+      if (view?.id === task.threadId) {
+        if (view.status?.type === "notLoaded") return false;
+        if (view.status?.type === "idle" || view.status?.type === "active") return true;
+      }
+    } catch (error) {
+      if (ownerRequired && error instanceof AppServerRejectedError && error.code === -32600
+        && !error.reason && !error.requestMethod) return false;
+    }
+    throw new TaskNotOpenError(`Не удалось проверить задачу в ${this.client}. Проверь подключение VKodex-Codex. Сообщение не отправлено.`);
+  }
+
+  async prepare(task: TaskRef, launch: () => Promise<void>, assertCurrent: () => void,
+    reveal: boolean, timeoutMs = 15_000): Promise<void> {
+    assertCurrent();
+    const ready = await this.loaded(task, 5_000);
+    assertCurrent();
+    if (ready && !reveal) return;
+    await launch();
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      assertCurrent();
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new TaskNotOpenError(`${this.client} не подтвердил открытие этой задачи. Проверь каталог и привязку чата. Сообщение не отправлено.`);
+      if (await this.loaded(task, Math.min(5_000, Math.ceil(remaining)))) {
+        assertCurrent();
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(300, Math.max(0, deadline - performance.now()))));
+    }
   }
 
   /** Settings belong to the primary. Never resume, retry a write, or fall back to another client. */

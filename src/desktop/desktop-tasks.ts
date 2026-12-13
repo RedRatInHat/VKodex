@@ -439,7 +439,28 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     subscription.close(); client.close();
   }
 
-  async revealTask(task: TaskRef): Promise<void> {
+  private async preparePairedTask(task: TaskRef, assertCurrent: () => void, reveal: boolean): Promise<boolean> {
+    const link = this.live?.companions?.forTask(task);
+    if (!link || this.isCreationActive(task)) return false;
+    await link.prepare(task, async () => {
+      const launcher = this.live?.launcher;
+      if (!launcher) throw new ActionRejectedError("Для каталога задачи не настроено приложение Codex.");
+      const resolved = await this.catalogTask(task);
+      assertCurrent();
+      if (!resolved || !sameTask(task, resolved) || this.isCreationActive(task)
+        || task.rolloutPath && (!resolved.rolloutPath || !sameRolloutSource(task.rolloutPath, resolved.rolloutPath)))
+        throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex или её источник изменился.");
+      await launcher.open(resolved);
+    }, assertCurrent, reveal, this.live?.stateSettleMs);
+    return true;
+  }
+
+  async preparePairedInput(task: TaskRef, assertCurrent: () => void): Promise<void> {
+    await this.preparePairedTask(task, assertCurrent, false);
+  }
+
+  async revealTask(task: TaskRef): Promise<void | "confirmed"> {
+    if (await this.preparePairedTask(task, () => {}, true)) return "confirmed";
     const resolved = (await this.listTasks()).find(candidate => sameTask(candidate, task));
     if (!resolved) throw new ActionRejectedError("Задача не найдена в настроенных каталогах Codex.");
     if (!this.live?.launcher) throw new ActionRejectedError("Для каталога задачи не настроено приложение Codex.");

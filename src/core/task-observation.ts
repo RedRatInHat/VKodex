@@ -24,7 +24,7 @@ export interface TaskObservationCheckpoint {
   /** Valid only for rolloutPath; never contains source file bytes. */
   readonly rolloutCursor?: RolloutCursorCheckpoint;
   /** Same rolloutPath as the cursor; frozen across bounded reads and restart.
-   * Old accepted receipts may widen final recovery, never heartbeat progress. */
+   * This legacy key now protects all live activity from receipt backfill. */
   readonly heartbeatProgressWindow?: Readonly<{ since: number; activeTurnIds: readonly string[] }>;
   /** Durable heartbeat origin for private scheduler input/final envelopes; not a live-progress mute. */
   readonly quietTurnIds?: readonly string[];

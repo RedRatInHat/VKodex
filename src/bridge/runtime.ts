@@ -761,6 +761,14 @@ export class BridgeRuntime {
         if (!this.matchesConnection(binding)) {
           if (this.connections.has(binding.id)) this.closeSubscription(binding.id);
         }
+        if (mode === "prompt" && this.desktop.preparePairedInput && !this.connections.connected(binding.id, Infinity)) {
+          const guard = () => {
+            if (this.stopped || !matches() || this.store.transferBlocksInput(binding.id) || this.desktop.isCreationActive?.(binding))
+              throw new ActionRejectedError("Подключение задачи изменилось. Сообщение не отправлено.");
+          };
+          await this.desktop.preparePairedInput(binding, guard);
+          guard();
+        }
         // Background discovery may allocate a matching stream while the first
         // await yields. A matching slot is not yet a ready subscription: join
         // its pending start as well as starting an absent stream.
@@ -1024,6 +1032,9 @@ export class BridgeRuntime {
         const details = this.store.getValue<TaskDetails>(`task-details:${binding.id}`);
         const status = event.type === "status" ? event.status === "completed" ? "idle" : event.status
           : event.type === "progress" ? "running" : event.type === "final" ? "idle" : null;
+        // Mirror commits terminal evidence for the entire batch first. Never
+        // start a new indicator for an already finished or replayed turn.
+        if (status === "running" && this.mirror.hasObservedTerminal(binding.id, event.turnId)) continue;
         if (status) {
           if (details) {
             const { failure: _failure, ...withoutFailure } = details;

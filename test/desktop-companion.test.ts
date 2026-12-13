@@ -98,6 +98,71 @@ const noNetwork = (): AppServerRpc => ({
   async close() {},
 });
 
+for (const client of [profile, ide]) {
+  test(`a cold ${client.client} prompt loads only its paired task and waits for a matching read`, async t => {
+    let loaded = false, opens = 0, reads = 0;
+    const scoped = { ...task, sourceId: client === ide ? "work" : "" };
+    const routes = new CompanionRoutes([client], [{ id: scoped.sourceId, home }], () => ({
+      ...noNetwork(),
+      async request(method, params, options) {
+        reads++;
+        assert.equal(method, "thread/read");
+        assert.deepEqual(params, { threadId, includeTurns: false });
+        if (!loaded) {
+          options?.onResponseEnvelope?.({ error: { code: -32600, message: "VKodex requires a permitted operation and an active owner" } });
+          throw new AppServerRejectedError(-32600);
+        }
+        return { thread: { id: threadId, status: { type: "active" } } };
+      },
+    }));
+    t.after(() => routes.close());
+    const desktop = new ConnectedDesktopTasks({
+      listTasks: async () => [{ ...scoped, title: "test", workspace: home, updatedAt: 1 }], listProjects: async () => [],
+    }, () => assert.fail("unexpected IPC fallback"), undefined, undefined, undefined, { companions: routes,
+      launcher: { open: async current => {
+        assert.equal(current.sourceId, scoped.sourceId);
+        assert.equal(current.threadId, threadId);
+        opens++; loaded = true;
+      } } });
+    await desktop.preparePairedInput({ ...scoped, sourceId: "other" }, () => {});
+    assert.equal(reads, 0);
+    await desktop.preparePairedInput(scoped, () => {});
+    assert.equal(reads, 2);
+    await desktop.preparePairedInput(scoped, () => {});
+    assert.equal(opens, 1);
+    assert.equal(await desktop.revealTask(scoped), "confirmed");
+    assert.equal(opens, 2);
+  });
+}
+
+for (const outcome of ["mismatch", "disconnect", "rejected", "changed", "timeout"] as const) {
+  test(`paired preflight does not mistake ${outcome} for readiness`, async t => {
+    let opens = 0, current = true;
+    const routes = new CompanionRoutes([profile], sources, () => ({
+      ...noNetwork(),
+      async request(method) {
+        assert.equal(method, "thread/read");
+        if (outcome === "disconnect") throw new AppServerUnavailableError();
+        if (outcome === "rejected") throw new AppServerRejectedError(-32600);
+        if (outcome === "mismatch") return { thread: { id: randomUUID(), status: { type: "idle" } } };
+        return { thread: { id: threadId, status: { type: "notLoaded" } } };
+      },
+    }));
+    t.after(() => routes.close());
+    const desktop = new ConnectedDesktopTasks({
+      listTasks: async () => {
+        if (outcome === "changed") current = false;
+        return [{ ...task, title: "test", workspace: home, updatedAt: 1 }];
+      }, listProjects: async () => [],
+    }, () => assert.fail("unexpected IPC fallback"), undefined, undefined, undefined, { companions: routes,
+      stateSettleMs: 10, launcher: { open: async () => { opens++; } } });
+    if (outcome === "timeout") await assert.rejects(desktop.revealTask(task), /не подтвердил/);
+    else await assert.rejects(desktop.preparePairedInput(task, () => { if (!current) throw new Error("changed"); }),
+      outcome === "changed" ? /changed/ : /Не удалось проверить/);
+    assert.equal(opens, outcome === "timeout" ? 1 : 0);
+  });
+}
+
 for (const outcome of ["confirmed", "unchanged", "disabled", "wrong-owner", "lost", "rejected", "mismatch"] as const) {
   test(`paired next-turn settings go only to the verified primary (${outcome})`, async t => {
     const model = "gpt-6.3-astra", effort = "high";

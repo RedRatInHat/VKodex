@@ -282,9 +282,10 @@ export class TaskPanels {
       }
       if (!this.desktop.revealTask && !this.desktop.ensureOpen) throw new ActionRejectedError("Открытие задачи недоступно в текущем подключении.");
       await this.beforeReveal?.(binding);
-      await (this.desktop.revealTask?.(binding) ?? this.desktop.ensureOpen!(binding));
+      const opened = await (this.desktop.revealTask?.(binding) ?? this.desktop.ensureOpen!(binding));
       this.store.markDesktopHandoff(binding.id, binding, "launched");
-      this.reply(input, { text: "Команда открытия отправлена настроенному приложению Codex." });
+      this.reply(input, { text: opened === "confirmed" ? "Codex подтвердил открытие задачи. Можно отправить сообщение."
+        : "Команда открытия отправлена настроенному приложению Codex." });
       return true;
     }
     if (input.senderId === this.access.ownerId && text === "/limits") {
@@ -547,9 +548,10 @@ export class TaskPanels {
       case "openDesktop": {
         if (!this.desktop.revealTask && !this.desktop.ensureOpen) throw new ActionRejectedError("Открытие задачи недоступно в текущем подключении.");
         await this.beforeReveal?.(binding);
-        await (this.desktop.revealTask?.(binding) ?? this.desktop.ensureOpen!(binding));
+        const opened = await (this.desktop.revealTask?.(binding) ?? this.desktop.ensureOpen!(binding));
         this.store.markDesktopHandoff(binding.id, binding, "launched");
-        this.reply(input, { text: "Команда открытия отправлена настроенному приложению Codex. Дождись загрузки задачи и повтори сообщение." });
+        this.reply(input, { text: opened === "confirmed" ? "Codex подтвердил открытие задачи. Можно отправить сообщение."
+          : "Команда открытия отправлена настроенному приложению Codex. Дождись загрузки задачи и повтори сообщение." });
         break;
       }
       case "move": {

@@ -408,7 +408,10 @@ export interface CodexTasks {
   /** Legacy ordinary empty-input turn; does not activate a native goal. */
   continueGoal?(task: TaskRef, operationId: string): Promise<GoalContinuationReceipt>;
   /** Bring the configured Codex client to the foreground after an explicit user action. */
-  revealTask?(task: TaskRef): Promise<void>;
+  revealTask?(task: TaskRef): Promise<void | "confirmed">;
+  /** Foreground prompt only. A paired UI may load its own closed task before
+   * subscription. Never dispatch input or acquire another writer here. */
+  preparePairedInput?(task: TaskRef, assertCurrent: () => void): Promise<void>;
   /** Repair native owner discovery through the configured primary Desktop UI.
    * Must probe the native broker first, launch only on exact no-client-found,
    * and call assertCurrent after asynchronous boundaries and before launch.

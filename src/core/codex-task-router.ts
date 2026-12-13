@@ -425,7 +425,17 @@ export class RoutedCodexTasks implements CodexTasks {
     if (!this.base.continueGoal) throw new ActionRejectedError("Автоматическое продолжение цели недоступно в этом подключении.");
     return this.base.continueGoal(task, operationId);
   }
-  async revealTask(task: TaskRef): Promise<void> { this.refuseExclusive(task); return this.base.revealTask?.(task) ?? Promise.resolve(); }
+  async revealTask(task: TaskRef): Promise<void | "confirmed"> { this.refuseExclusive(task); return this.base.revealTask?.(task); }
+  async preparePairedInput(task: TaskRef, assertCurrent: () => void): Promise<void> {
+    if (!this.base.preparePairedInput || this.configuredOwner(task)) return;
+    const guard = () => {
+      assertCurrent();
+      if (this.configuredOwner(task)) throw new ActionRejectedError("Исполнитель задачи изменился. Сообщение не отправлено.");
+    };
+    guard();
+    await this.base.preparePairedInput(task, guard);
+    guard();
+  }
   async openNativeObservation(task: TaskRef, assertCurrent: () => void, reserveOpen: () => boolean = () => true): Promise<import("./codex-tasks.js").NativeObservationOpenResult> {
     const assertRoute = (): void => { assertCurrent(); this.refuseExclusive(task); };
     assertRoute();
