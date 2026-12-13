@@ -631,11 +631,51 @@ test("native state stream keeps a live turn eligible when notifications omit tim
   const stream = new AppServerTaskStateTransport(rpc).subscribe({ hostId: "h", threadId: "task" }, state => states.push(state), () => {});
   await stream.start();
   rpc.notify("turn/started", { threadId: "task", turn: { id: "live", status: "inProgress", startedAt: null, error: null, items: [] } });
+  assert.equal(observeAppServerTaskState(states.at(-1)!, null).activeTurnId, "live");
   rpc.notify("item/completed", { threadId: "task", turnId: "live", item: item("answer", "done") });
   rpc.notify("turn/completed", { threadId: "task", turn: { id: "live", status: "completed", startedAt: null, error: null, items: [] } });
   const latest = (states.at(-1)?.turns as JsonObject[]).at(-1)!;
   assert.equal(latest.status, "completed"); assert.ok(Number(latest.startedAt) > 0);
   assert.equal((latest.items as JsonObject[])[0]?.text, "done");
+});
+
+test("completion never revives an interrupted row marked inProgress in the resume snapshot", async t => {
+  const rpc = new FakeRpc();
+  const page = resume([turn("a-live", "inProgress", [], 10), turn("z-old", "inProgress", [
+    item("stale", "old progress", "commentary"),
+  ], 10)]);
+  page.thread.status.type = "active";
+  rpc.responses.set("thread/resume", [page]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const states: TaskState[] = [];
+  const transport = new AppServerTaskStateTransport(rpc);
+  const stream = transport.subscribe({ hostId: "h", threadId: "task" }, state => states.push(state), assert.fail);
+  t.after(() => { stream.close(); transport.close(); });
+  await stream.start();
+  const first = observeAppServerTaskState(states.at(-1)!, null, 10_500);
+  assert.deepEqual(first.checkpoint.active, ["a-live"]);
+  assert.deepEqual(first.events.map(e => e.turnId), ["a-live"]);
+  rpc.notify("turn/completed", { threadId: "task", turn: turn("a-live", "completed", [item("reply", "answer")], 10) });
+  const done = observeAppServerTaskState(states.at(-1)!, first.checkpoint, 11_000);
+  assert.equal(done.activeTurnId, null);
+  assert.equal(done.details.status, "idle");
+  assert.deepEqual(done.events.map(e => [e.type, e.turnId]), [["final", "a-live"], ["status", "a-live"]]);
+  rpc.notify("thread/status/changed", { threadId: "task", status: { type: "idle" } });
+  const idle = observeAppServerTaskState(states.at(-1)!, done.checkpoint, 12_000);
+  assert.deepEqual(idle.checkpoint.active, []);
+  assert.deepEqual(idle.events, []);
+});
+
+test("idle and failed runtimes cannot start historical activity, even for a pending final", () => {
+  for (const runtimeStatus of ["idle", "systemError"]) {
+    const state = { kind: "app-server", threadId: "task", runtimeStatus,
+      turns: [turn("old", "inProgress", [item("old-progress", "stale", "commentary")], 8000)] };
+    const first = observeAppServerTaskState(state, null, 10_000, { recoverFinalTurnIds: ["old"] });
+    assert.equal(first.details.status, runtimeStatus === "idle" ? "idle" : "failed");
+    assert.equal(first.activeTurnId, null);
+    assert.deepEqual(first.events, []);
+    assert.deepEqual(first.checkpoint.activeAtAttach, []);
+  }
 });
 
 test("native state stream publishes structured question changes immediately", async () => {

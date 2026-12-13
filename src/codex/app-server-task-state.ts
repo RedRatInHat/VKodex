@@ -83,7 +83,10 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   // Native turn timestamps have one-second precision. Floor the attachment
   // boundary so a turn started later in the same second is not classified as history.
   const since = previous?.since ?? Math.floor(now / 1_000) * 1_000;
-  const active = turns.filter(turn => turn.status === "inProgress").map(turn => turn.id);
+  // During an active turn the initial page can also mark interrupted history
+  // inProgress. Once the live turn completes those older rows never become live.
+  const latest = turns.at(-1);
+  const active = snapshot.runtimeStatus === "active" && latest?.status === "inProgress" ? [latest.id] : [];
   const activeAtAttach = previous?.activeAtAttach ?? active;
   const previousActive = new Set(previous?.active ?? []);
   const rebaseline = previous !== null && options.rebaseline === true;
@@ -100,8 +103,9 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   const inputs: TaskObservedInput[] = [];
   const inputTurnIds: string[] = [];
   for (const turn of turns) {
+    const staleProgress = turn.status === "inProgress" && turn.id !== active[0];
     if (turn.items.some(item => item.type === "userMessage")) inputTurnIds.push(turn.id);
-    const eligible = activeAtAttach.includes(turn.id) || turn.startedAt >= since || recoverFinal.has(turn.id);
+    const eligible = !staleProgress && (activeAtAttach.includes(turn.id) || turn.startedAt >= since || recoverFinal.has(turn.id));
     // A reconnect snapshot may contain a whole turn that started while the
     // stream was detached. It is new activity, not historical replay.
     const lastObservedAt = previous?.lastObservedAt;
@@ -126,7 +130,8 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
         const operationId = string(item.clientId); if (operationId) operationIds.push(operationId);
         const text = textInput(item.content);
         if (eligible && text && !isAutomationHeartbeatInput(text)) emit({ type: "user", id, turnId: turn.id, text, ...(operationId ? { operationId } : {}) }, false, startedWhileDisconnected);
-      } else if (item.type === "agentCommunication" && eligible && typeof item.text === "string" && options.agentMessagesSince !== undefined
+      } else if (item.type === "agentCommunication" && (eligible || staleProgress && typeof item.completedAtMs === "number")
+        && typeof item.text === "string" && options.agentMessagesSince !== undefined
         && (typeof item.completedAtMs === "number" ? item.completedAtMs : turn.startedAt) >= options.agentMessagesSince) {
         emit({ type: "agentCommunication", id, turnId: turn.id, text: item.text }, previous === null, true);
       } else if (item.type === "agentMessage" && typeof item.text === "string" && item.delivery !== "async" && eligible) {
@@ -158,7 +163,6 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
         startedWhileDisconnected);
     }
   }
-  const latest = turns.at(-1);
   const prediction = latest?.status === "completed" && !active.length && !quietTurns.has(latest.id)
     ? readComposerPrediction(snapshot.prediction, latest.id) : undefined;
   const failureInfo = latest?.error?.codexErrorInfo ?? latest?.error?.codex_error_info ?? latest?.error?.errorInfo;
@@ -168,7 +172,7 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   const details: TaskDetails = {
     title: snapshot.title,
     ...(failed ? { failure } : {}),
-    status: snapshot.runtimeStatus === "active" || active.length ? "running" : failed ? "failed"
+    status: snapshot.runtimeStatus === "active" ? "running" : failed ? "failed"
       : latest?.status === "interrupted" ? "interrupted" : snapshot.runtimeStatus === "idle" ? "idle" : "unavailable",
     workspace: snapshot.cwd, model: snapshot.model, effort: snapshot.effort,
     nextModel: snapshot.model, nextEffort: snapshot.effort, context: snapshot.context,
@@ -279,7 +283,9 @@ class AppServerTaskStream implements TaskStateStream {
 
   private makeSnapshot(thread: JsonObject, result: JsonObject, values: NativeTurn[]): NativeSnapshot {
     const byId = new Map(values.map(turn => [turn.id, turn]));
-    const turns = [...byId.values()].sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+    // Both native page requests use descending order. Preserve that ordering
+    // for equal timestamps rather than inferring chronology from an opaque ID.
+    const turns = [...byId.values()].reverse().sort((a, b) => a.startedAt - b.startedAt);
     const status = isObject(thread.status) ? String(thread.status.type ?? "") : "";
     return { kind: "app-server", threadId: this.task.threadId, title: string(thread.name), cwd: string(result.cwd) ?? string(thread.cwd),
       model: string(result.model), effort: string(result.reasoningEffort), runtimeStatus: status, context: null,
@@ -305,7 +311,7 @@ class AppServerTaskStream implements TaskStateStream {
         items: turn.items.length ? turn.items : existing?.items ?? [],
       };
       if (index >= 0) turns[index] = complete; else turns.push(complete);
-      turns.sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+      turns.sort((a, b) => a.startedAt - b.startedAt);
     };
     if (notification.method === "turn/started" || notification.method === "turn/completed") upsert(notification.params.turn);
     else if (notification.method === "item/started" || notification.method === "item/completed") {
@@ -321,6 +327,13 @@ class AppServerTaskStream implements TaskStateStream {
     }
     let title = current.title; let model = current.model; let effort = current.effort;
     let cwd = current.cwd; let runtimeStatus = current.runtimeStatus; let context = current.context;
+    const latest = turns.at(-1);
+    // A turn notification can arrive before the corresponding thread status.
+    if (latest && isObject(notification.params.turn) && notification.params.turn.id === latest.id) {
+      if (notification.method === "turn/started" && latest.status === "inProgress") runtimeStatus = "active";
+      if (notification.method === "turn/completed" && runtimeStatus === "active"
+        && ["completed", "failed", "interrupted"].includes(latest.status)) runtimeStatus = "idle";
+    }
     if (notification.method === "thread/name/updated") title = string(notification.params.threadName);
     if (notification.method === "thread/status/changed" && isObject(notification.params.status)) runtimeStatus = String(notification.params.status.type ?? "");
     if (notification.method === "thread/settings/updated" && isObject(notification.params.threadSettings)) {

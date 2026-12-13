@@ -12,6 +12,7 @@ const isObject = (value: unknown): value is JsonObject => value !== null && type
 
 interface LoadedTask {
   activeTurnId: string | null;
+  awaitingTurnId?: boolean;
   model: string | null;
   effort: string | null;
 }
@@ -58,7 +59,7 @@ export class AppServerTaskExecutor {
   executionSnapshot(task: TaskRef): { readonly activeTurnId: string | null; readonly blocked: boolean; readonly releasePending: boolean } {
     return { activeTurnId: this.loaded.get(taskKey(task))?.activeTurnId ?? null,
       releasePending: this.releasing.has(taskKey(task)),
-      blocked: this.questions.has(task.threadId) || this.resuming.has(taskKey(task))
+      blocked: this.loaded.get(taskKey(task))?.awaitingTurnId === true || this.questions.has(task.threadId) || this.resuming.has(taskKey(task))
         || this.uncertainReleases.has(taskKey(task)) || this.archiving.has(task.threadId) };
   }
 
@@ -112,15 +113,17 @@ export class AppServerTaskExecutor {
     if (!isObject(result.thread) || result.thread.id !== task.threadId) throw new AppServerUnavailableError();
     const page = isObject(result.initialTurnsPage) && Array.isArray(result.initialTurnsPage.data)
       ? result.initialTurnsPage.data : [];
-    const active = page.find(turn => isObject(turn) && turn.status === "inProgress");
+    // The requested page is newest first. An older inProgress row can be a
+    // rebuilt interrupted turn and must never receive steer or interrupt.
+    const latest = page[0];
+    const active = isObject(latest) && latest.status === "inProgress" ? idOf(latest.id) : null;
     const previous = this.loaded.get(taskKey(task));
     const runtimeActive = isObject(result.thread.status) && result.thread.status.type === "active";
+    // A turn/start receipt may precede the first history row. An existing
+    // newer row takes precedence over a cached ID.
+    const activeTurnId = runtimeActive ? active ?? (!page.length ? previous?.activeTurnId ?? null : null) : null;
     const loaded = {
-      // Old or rebuilt histories may retain an inProgress turn even though
-      // the authoritative thread runtime is idle. Only an active runtime may
-      // adopt that historical ID. A turn/start receipt is preserved through
-      // `previous` while the native runtime catches up.
-      activeTurnId: runtimeActive ? (isObject(active) ? idOf(active.id) : previous?.activeTurnId ?? null) : null,
+      activeTurnId, awaitingTurnId: runtimeActive && !activeTurnId,
       model: idOf(result.model), effort: idOf(result.reasoningEffort),
     };
     this.loaded.set(taskKey(task), loaded);
@@ -173,6 +176,8 @@ export class AppServerTaskExecutor {
     this.assertWritable(request.task.threadId);
     const prepared = taskInput(request);
     const loaded = await this.resume(request.task);
+    if (loaded.awaitingTurnId)
+      throw new ActionRejectedError("Codex ещё не подтвердил номер текущего хода. Сообщение не отправлено.");
     if (this.questions.has(request.task.threadId)) throw new ActionRejectedError("В задаче открыт вопрос Codex. Сначала ответь на него; сообщение не отправлено.");
     await request.beforeSend?.();
     this.assertWritable(request.task.threadId);
@@ -384,7 +389,7 @@ export class AppServerTaskExecutor {
 
   async archiveRetryReady(task: TaskRef): Promise<boolean> {
     if (this.archiving.has(task.threadId)) return false;
-    try { return !(await this.resume(task)).activeTurnId; }
+    try { const loaded = await this.resume(task); return !loaded.activeTurnId && !loaded.awaitingTurnId; }
     catch (error) {
       if (error instanceof TaskOwnedByClientError) return false;
       throw error;
@@ -405,7 +410,7 @@ export class AppServerTaskExecutor {
     let uncertain = false;
     try {
       const loaded = await this.resume(task);
-      if (loaded.activeTurnId) throw new ActionRejectedError("Сначала дождись завершения хода или останови его в Codex.");
+      if (loaded.activeTurnId || loaded.awaitingTurnId) throw new ActionRejectedError("Сначала дождись завершения хода или останови его в Codex.");
       const descendants = await this.listDescendants(root);
       for (const id of descendants) {
         if (this.archiving.has(id)) throw new ActionRejectedError("Дочерняя задача уже архивируется.");
@@ -506,8 +511,21 @@ export class AppServerTaskExecutor {
   private async resume(task: TaskRef): Promise<LoadedTask> {
     try {
       const verified = await this.waitForRelease(task);
-      const cached = this.loaded.get(taskKey(task));
+      const key = taskKey(task);
+      const cached = this.loaded.get(key);
       if (cached) {
+        if (cached.awaitingTurnId) {
+          const snapshot = await this.resumeForStream(task);
+          const current = this.loaded.get(key);
+          if (current !== cached) {
+            if (current) return current;
+            throw new AppServerUnavailableError();
+          }
+          const thread = isObject(snapshot.thread) ? snapshot.thread : null;
+          if (!thread || !isObject(thread.status) || !["active", "idle"].includes(String(thread.status.type)))
+            throw new AppServerUnavailableError();
+          return this.acceptResumedTask(task, snapshot);
+        }
         if (cached.activeTurnId || verified) return cached;
         // The native owner may unload an idle task without closing this App
         // Server connection. A stale local cache then makes turn/start fail
@@ -588,8 +606,12 @@ export class AppServerTaskExecutor {
           effort: Object.hasOwn(settings, "effort") ? idOf(settings.effort) : loaded.effort });
       } else if (notification.method === "turn/started" && isObject(notification.params.turn)) {
         const turnId = idOf(notification.params.turn.id);
-        if (turnId) this.loaded.set(key, { ...loaded, activeTurnId: turnId });
-      } else if (notification.method === "turn/completed") this.loaded.set(key, { ...loaded, activeTurnId: null });
+        if (turnId) this.loaded.set(key, { ...loaded, activeTurnId: turnId, awaitingTurnId: false });
+      } else if (loaded.awaitingTurnId && notification.method === "thread/status/changed" && isObject(notification.params.status)
+        && notification.params.status.type === "idle") {
+        this.loaded.set(key, { ...loaded, awaitingTurnId: false });
+      } else if (notification.method === "turn/completed" && isObject(notification.params.turn)
+        && notification.params.turn.id === loaded.activeTurnId) this.loaded.set(key, { ...loaded, activeTurnId: null });
     }
   }
 
