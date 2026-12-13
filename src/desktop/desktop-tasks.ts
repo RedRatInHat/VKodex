@@ -289,6 +289,12 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
     const available = (await this.listModels(task)).find(item => item.id === model);
     if (!available?.efforts.includes(effort)) throw new ActionRejectedError("Модель или уровень рассуждения больше не доступны. Обнови меню моделей.");
+    const link = this.live?.companions?.forTask(task);
+    if (link) {
+      const resolved = await this.catalogTask(task);
+      if (!resolved || !sameTask(task, resolved)) throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex.");
+      return link.selectModel(resolved, model, effort);
+    }
     let entered = false;
     await this.follow(task, async (subscription, client) => {
       entered = true;
@@ -818,9 +824,11 @@ export class ConnectedDesktopTasks implements DesktopTasks {
 
   async checkCompatibility(): Promise<DesktopCompatibility> {
     if (this.live?.companions) {
-      this.compatibilityState = await this.live.companions.probe()
+      const clients = await this.live.companions.probeClients();
+      const unavailable = clients.filter(client => !client.ready).map(client => client.client);
+      this.compatibilityState = clients.length && !unavailable.length
         ? { state: "ok", message: "VKodex-Codex v1 подтвердил подключение к выбранным клиентам." }
-        : { state: "unverified", message: "Проверь запуск VKodex-Codex и открой разрешённый чат в его приложении." };
+        : { state: "unverified", message: `Проверь запуск VKodex-Codex и открой разрешённый чат в ${unavailable.join(", ") || "приложении"}.` };
       return this.compatibilityState;
     }
     this.compatibilityState = { state: "checking", message: "Проверяю подключение и совместимость live stream Codex (v11, v13)." };

@@ -8,13 +8,18 @@
   "packageManager": "npm@11.12.1",
   "vkodexCodex": {
     "repository": "https://github.com/RedRatInHat/VKodex-Codex.git",
-    "ref": "vkodex/0.177.3",
-    "commit": "05550dbd03738115128714c7243763a080b7577d",
-    "version": "0.177.3",
+    "ref": "vkodex/0.177.4",
+    "commit": "ee28a873d47d3c0383d7216b76948025895a49a4",
+    "version": "0.177.4",
     "additionalReleases": [
       {
+        "ref": "vkodex/0.177.3",
+        "commit": "c1ab0df50d5ec95d5c1f28c2a3aa72da664df99e",
+        "version": "0.177.3"
+      },
+      {
         "ref": "vkodex/0.177.1",
-        "commit": "c05e8628926b1f71d177375a6059857de21f2344",
+        "commit": "b41362f78dfb49261b93f1be3a2a75abd689f44e",
         "version": "0.177.1"
       }
     ],

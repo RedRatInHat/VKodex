@@ -8,7 +8,7 @@
 
 # VKodex
 
-### Active Codex Desktop chats
+### Active Codex Desktop and VS Code chats
 
 Starting, steering, interrupting and following selected chats over `vkodex/v1` requires
 [RedRatInHat/VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex).
@@ -32,7 +32,12 @@ Open the chat from the sidebar of that window. A `codex://` link can open anothe
 If verification fails, save your work, quit Desktop and reopen it from the Start menu.
 This opt-in route supports text only and requires a live client subscription. Approvals
 stay in the primary UI. Treat each pairing file as a private capability to issue agent instructions.
-Use separate pairings for other clients such as VS Code. Keep their profiles isolated.
+For model and reasoning changes, pass `--allow-model-selection` immediately after the client
+name when pairing. Only the next turn uses the new settings. Existing pairings default to off.
+Pair the extension separately using the client name `"VS Code"`, install the matching version
+of its own CLI, and pass the pairing path to `prepare-owner-launcher.ps1 -CompanionProfile`.
+Set `chatgpt.cliExecutable` in that VS Code profile to the generated launcher and include both
+pairing paths in `VKODEX_COMPANION_FILES`. The extension keeps its primary stdio connection.
 See the [Windows setup guide in Russian](docs/desktop-companion.md) for prerequisites, tests and rollback.
 
 ### Connection and input diagnostics
@@ -383,7 +388,7 @@ Use a non-critical task first. The internal application protocol is not a stable
 
 ### Optional client-owner adapter
 
-Tasks owned by VKodex's profile App Server do not need this adapter. It is only needed for safe source archival when VS Code already holds the task writer: `VKodexOwnerLauncher.exe` forwards the request through that client's App Server. It is not a second turn executor or a timeout fallback.
+Tasks owned by VKodex's profile App Server do not need this adapter. When VS Code owns a task, `VKodexOwnerLauncher.exe` forwards archival requests through that client's App Server. With `-CompanionProfile` it also enables [control of selected chats](docs/desktop-companion.md) through that same server.
 
 Prepare on Windows after `npm run build`:
 

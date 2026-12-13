@@ -153,11 +153,12 @@ export class AppServerTaskExecutor {
         : nativeStatus === "systemError" ? "failed" as const
         : loaded?.activeTurnId || nativeStatus === "active" ? "running" as const
         : "idle" as const;
+      const model = idOf(thread.model) ?? loaded?.model ?? null;
+      const effort = Object.hasOwn(thread, "reasoningEffort") ? idOf(thread.reasoningEffort) : loaded?.effort ?? null;
       return {
         title: typeof thread.name === "string" && thread.name ? thread.name : null,
         status, workspace: typeof thread.cwd === "string" && thread.cwd ? thread.cwd : null,
-        model: loaded?.model ?? null, effort: loaded?.effort ?? null,
-        nextModel: loaded?.model ?? null, nextEffort: loaded?.effort ?? null, context: null,
+        model, effort, nextModel: model, nextEffort: effort, context: null,
         ...(status === "failed" ? { failure: "systemError" as const } : {}),
       };
     } catch (error) { throw operationError(error, "проверку состояния задачи"); }
@@ -581,7 +582,11 @@ export class AppServerTaskExecutor {
       try { return (JSON.parse(key) as unknown[])[1] === threadId; } catch { return false; }
     });
     for (const [key, loaded] of entries) {
-      if (notification.method === "turn/started" && isObject(notification.params.turn)) {
+      if (notification.method === "thread/settings/updated" && isObject(notification.params.threadSettings)) {
+        const settings = notification.params.threadSettings;
+        this.loaded.set(key, { ...loaded, model: idOf(settings.model) ?? loaded.model,
+          effort: Object.hasOwn(settings, "effort") ? idOf(settings.effort) : loaded.effort });
+      } else if (notification.method === "turn/started" && isObject(notification.params.turn)) {
         const turnId = idOf(notification.params.turn.id);
         if (turnId) this.loaded.set(key, { ...loaded, activeTurnId: turnId });
       } else if (notification.method === "turn/completed") this.loaded.set(key, { ...loaded, activeTurnId: null });

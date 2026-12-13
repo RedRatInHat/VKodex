@@ -1,6 +1,6 @@
 // Pinned native runtime. This helper never launches an independent App Server.
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -98,10 +98,12 @@ async function install({ commit, base, binary, version }, [source, ...extra]) {
 }
 
 async function pair([home, client, ...threads]) {
-  const { validateProfile } = await import("../dist/src/desktop/companion.js");
+  const { validateProfile } = await import("../dist/src/desktop/companion-profile.js");
+  const allowModelSelection = threads[0] === "--allow-model-selection";
+  if (allowModelSelection) threads.shift();
   const { prepareCompanionDirectory } = await import("../dist/src/desktop/diagnostic-private-directory.js");
   if (!home || !path.isAbsolute(home) || !threads.length)
-    throw new Error("pair <absolute-home> <client> <thread-id> [...]");
+    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...]");
   const server = createServer((socket) => socket.destroy());
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -113,6 +115,7 @@ async function pair([home, client, ...threads]) {
     client,
     port,
     threads,
+    ...(allowModelSelection ? { allowModelSelection } : {}),
     token: randomBytes(32).toString("base64url"),
   });
   if (!(await prepareCompanionDirectory(privateDir))) throw new Error("Cannot secure the pairing directory");
@@ -169,11 +172,12 @@ function windowsDesktop(mode, application, binary, port) {
 }
 
 async function launch([file, binary, application, ...argv], checkOnly = false) {
-  const { readCompanionProfile } = await import("../dist/src/desktop/companion.js");
+  const { readCompanionProfile, companionSpec } = await import("../dist/src/desktop/companion-profile.js");
   if (![file, binary, application].every((p) => p && path.isAbsolute(p))) {
     throw new Error("launch <absolute-profile> <absolute-fork-cli> <absolute-application> [args...]");
   }
-  const { token, protocol, client, home, port, threads } = readCompanionProfile(file);
+  const profile = readCompanionProfile(file);
+  const { protocol, client, home, port } = profile;
   if (protocol !== pin.protocol) throw new Error("Unsupported pairing protocol");
   const desktop = client === "Codex Desktop";
   if (desktop || ["chatgpt.exe", "chatgpt-desktop.exe"].includes(path.basename(application).toLowerCase())) {
@@ -182,6 +186,7 @@ async function launch([file, binary, application, ...argv], checkOnly = false) {
       throw new Error("Desktop pairing requires the normal UI profile without extra launch arguments.");
     }
   }
+  if (client === "VS Code") throw new Error("Use prepare-owner-launcher.ps1 -CompanionProfile for VS Code.");
   // For Windows Desktop the path is only used to identify the package and bundled CLI.
   // Launching ChatGPT.exe directly can open an entirely different browser profile.
   const entry = desktop && win ? windowsDesktop("preflight", application, binary, port) : application;
@@ -197,19 +202,11 @@ async function launch([file, binary, application, ...argv], checkOnly = false) {
     console.log("Pairing and CLI versions checked. No application started.");
     return;
   }
-  const spec = {
-    protocol,
-    client,
-    home,
-    port,
-    threads,
-    tokenSha256: createHash("sha256").update(token).digest("hex"),
-  };
   const env = {
     ...process.env,
     CODEX_HOME: home,
     CODEX_CLI_PATH: binary,
-    VKODEX_COMPANION_SPEC: JSON.stringify(spec),
+    VKODEX_COMPANION_SPEC: companionSpec(profile),
   };
   for (const key of Object.keys(env)) if (/^(VK_|VKODEX_COMPANION_FILES$)/i.test(key)) delete env[key];
   // Keep the registered package entry point, but give Electron the application

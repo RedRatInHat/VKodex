@@ -1,6 +1,6 @@
-# VKodex и активные чаты Codex Desktop
+# VKodex и активные чаты Codex Desktop и VS Code
 
-Desktop запускает App Server из [VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex)
+Приложение или расширение запускает App Server из [VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex)
 и сохраняет стандартное соединение по stdio. VKodex подключается к этому же процессу
 по WebSocket на 127.0.0.1. После завершения основного клиента канал закрывается.
 У каждого клиента свой процесс и своя привязка.
@@ -28,8 +28,9 @@ npm run companion:install
 
 На Windows `companion:resolve` определяет версию CLI установленного пакета Desktop
 и показывает коммит и путь к будущей сборке. Приложение запускать не нужно.
-Версиям [0.177.1](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex/0.177.1) и
-[0.177.3](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex/0.177.3)
+Версиям [0.177.1](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex/0.177.1),
+[0.177.3](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex/0.177.3) и
+[0.177.4](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex/0.177.4)
 соответствуют разные коммиты в `vkodexCodex` в package.json. При неизвестной версии
 команда завершится с ошибкой. Без установленного Desktop используется основная версия.
 
@@ -61,7 +62,14 @@ $pair = node scripts/companion.mjs pair "$HOME/.codex" "Codex Desktop" $threadId
 $pair
 ```
 
-После имени клиента можно указать до 64 ID через пробел. Файл в
+После имени клиента можно указать до 64 ID через пробел. Для смены модели и уровня
+рассуждения добавьте `--allow-model-selection` перед первым ID. По умолчанию это
+право выключено. Для старой привязки создайте новую, обновите путь с обеих сторон
+и перезапустите клиент и мост. VKodex сверяет модель с каталогом и подтверждает
+результат у владельца той же задачи. Новый выбор действует со следующего хода.
+При потере ответа проверьте настройки в клиенте. Повторной записи не будет.
+
+Файл в
 `~/.vkodex-companions` содержит случайный ключ, разрешающий отправлять инструкции
 агенту с правами выбранных чатов. Не публикуйте его и не передавайте другим людям.
 В локальный `.env` поместите только путь. В JSON на Windows удобно использовать прямые слеши.
@@ -125,7 +133,7 @@ CLI или канал не открылся, запускатор останав
 ```powershell
 npm run desktop:probe -- $threadId
 npm run companion:test -- $cli paginated "Codex Desktop"
-npm run companion:test -- $cli legacy codex_vscode
+npm run companion:test -- $cli legacy "VS Code"
 ```
 
 Последняя команда имитирует второй тип клиента. Она не запускает расширение VS Code.
@@ -141,15 +149,37 @@ npm run companion:test -- $cli legacy codex_vscode
 запрещена. Одинаковые ID в разных профилях поддерживаются. При потере владельца
 VKodex откажется передавать команды выбранного чата через другой процесс.
 
-У расширения VS Code есть собственный CLI и отдельный процесс App Server.
-Для интеграции понадобится совместимая с расширением сборка форка, точное имя клиента
-из initialize и отдельный запуск VS Code с его окружением. Используйте отдельный профиль
-IDE для проверки. [OpenAI относит chatgpt.cliExecutable к настройкам разработки](https://learn.chatgpt.com/docs/ide/settings).
-Совпадение версии или содержимого каталога истории само по себе не даёт доступа к активному ходу.
+## Расширение VS Code в Windows
+
+У расширения собственный CLI. В PowerShell укажите путь к его файлу в установленной
+версии расширения и ID чата из нужного каталога. Из корня собранного VKodex выполните
+команды ниже, подставив свои значения. Пример включает смену модели.
+
+```powershell
+$native = "$HOME\.vscode\extensions\openai.chatgpt-<version>-win32-x64\bin\windows-x86_64\codex.exe"
+$version = (& $native --version) -replace '^codex-cli ', ''
+npm run companion:install -- --version $version
+if ($LASTEXITCODE) { throw 'Проверьте версию сборки' }
+$idePair = node scripts/companion.mjs pair "$HOME\.codex-work" "VS Code" --allow-model-selection $threadId
+if ($LASTEXITCODE) { throw 'Проверьте каталог и ID чата' }
+$dest = Join-Path $env:LOCALAPPDATA 'VKodex\owner-adapters\work-v1'
+.\scripts\prepare-owner-launcher.ps1 -CodexHome "$HOME\.codex-work" -NativeExecutable $native -Destination $dest -RuntimeExecutable (Get-Command node.exe).Source -CompanionProfile $idePair
+```
+
+Добавьте путь из `$idePair` в массив `VKODEX_COMPANION_FILES`. В пользовательских настройках
+нужного профиля VS Code сохраните старое значение `chatgpt.cliExecutable` и укажите
+полный путь к `VKodexOwnerLauncher.exe` из `$dest`. После завершения активных ходов
+перезагрузите окно расширения, откройте чат и перезапустите мост. Проверьте
+`/health` и смену модели через `/model`. Не передавайте VS Code команде запуска Desktop.
+
+Адаптер сверяет версию с установленным расширением при каждом запуске App Server.
+Если подходящей сборки нет, расширение использует штатный CLI. Для восстановления
+связи установите соответствующую сборку и перезагрузите окно. Для новой версии
+вне списка потребуется обновить VKodex и заново подготовить адаптер в новом каталоге.
 
 ## Отключение
 
-Закройте запущенный с форком клиент, удалите соответствующий путь из массива в `.env`
+Для VS Code верните прежнее значение `chatgpt.cliExecutable`. Закройте запущенный с форком клиент, удалите соответствующий путь из массива в `.env`
 и перезапустите VKodex. Если привязок больше нет, удалите переменную целиком.
 Откройте приложение обычным ярлыком. Для смены ключа создайте новую привязку и заново
 запустите обе стороны. Старый ключ действует до завершения старого процесса.

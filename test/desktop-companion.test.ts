@@ -8,6 +8,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AppServerRpc } from "../src/codex/app-server-connection.js";
 import { AppServerRejectedError, AppServerUnavailableError } from "../src/codex/app-server-connection.js";
+import { ActionRejectedError, UncertainActionError } from "../src/core/codex-tasks.js";
+import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
+import { resolveOwnerServer } from "../src/desktop/owner-launcher.js";
 import {
   CompanionRoutes,
   readCompanionProfile,
@@ -26,11 +29,11 @@ const profile: CompanionProfile = {
   token: randomBytes(32).toString("base64url"),
   threads: [threadId],
 };
-const ide = { ...profile, client: "codex_vscode", port: 18890, token: randomBytes(32).toString("base64url") };
+const ide = { ...profile, client: "VS Code", port: 18890, token: randomBytes(32).toString("base64url") };
 const sources = [{ id: "", home }];
 const companionScript = fileURLToPath(new URL("../scripts/companion.mjs", import.meta.url));
 
-test("the two Desktop versions resolve to different pinned installation directories", () => {
+test("supported client versions resolve to distinct pinned installation directories", () => {
   const resolve = (version: string) => {
     const result = spawnSync(process.execPath, [companionScript, "resolve", "--version", version], {
       encoding: "utf8", windowsHide: true, timeout: 10000,
@@ -44,10 +47,32 @@ test("the two Desktop versions resolve to different pinned installation director
     assert.equal(path.dirname(release.binary), path.join(release.base, "bin"));
     return release;
   };
-  const old = resolve("0.177.1");
-  const current = resolve("0.177.3");
-  assert.notEqual(current.commit, old.commit);
-  assert.notEqual(current.binary, old.binary);
+  const releases = ["0.177.1", "0.177.3", "0.177.4"].map(resolve);
+  assert.equal(new Set(releases.map(r => r.commit)).size, releases.length);
+  assert.equal(new Set(releases.map(r => r.binary)).size, releases.length);
+});
+
+test("the extension uses its own home, client identity and exact CLI version", t => {
+  const dir = mkdtempSync(path.join(home, "vkodex-test-extension-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const file = path.join(dir, "pair.json");
+  const binary = path.join(dir, "companion");
+  const version = "0.177.4";
+  const config = { profile: file, releases: [{ version, binary }] };
+  const resolve = () => resolveOwnerServer("native", home, config, () => version);
+  assert.deepEqual(resolveOwnerServer("native", home, undefined), { executable: "native" });
+  writeFileSync(file, JSON.stringify({ ...ide, allowModelSelection: true }));
+  const server = resolve();
+  assert.equal(server.executable, binary);
+  assert.equal(JSON.parse(server.spec!).allowModelSelection, true);
+  assert.equal(server.spec!.includes(ide.token), false);
+  assert.throws(() => resolveOwnerServer("native", dir, config, () => version), /paired/);
+  assert.throws(() => resolveOwnerServer("native", home, config, () => "0.200.0"), /version/);
+  assert.throws(() => resolveOwnerServer("native", home, config, name => name === binary ? "0.177.3" : version), /version/);
+  config.releases.push({ version, binary });
+  assert.throws(resolve, /version/);
+  writeFileSync(file, JSON.stringify(profile));
+  assert.throws(resolve, /paired/);
 });
 
 test("unlisted and malformed versions cannot fall back to a nearby CLI", () => {
@@ -73,6 +98,46 @@ const noNetwork = (): AppServerRpc => ({
   async close() {},
 });
 
+for (const outcome of ["confirmed", "unchanged", "disabled", "wrong-owner", "lost", "rejected", "mismatch"] as const) {
+  test(`paired next-turn settings go only to the verified primary (${outcome})`, async t => {
+    const model = "gpt-6.3-astra", effort = "high";
+    const calls: string[] = [];
+    const routes = new CompanionRoutes([{ ...ide, allowModelSelection: outcome !== "disabled" }], sources, () => ({
+      ...noNetwork(),
+      currentInitializedSession: () => ({ generation: 9, initializeResult: {} }),
+      async request(method, params, options) {
+        calls.push(method);
+        if (calls.length > 1) assert.equal(options?.expectedGeneration, 9);
+        if (method === "thread/settings/update") {
+          assert.deepEqual(params, { threadId, model, effort });
+          assert.equal(options?.mutating, true);
+          if (outcome === "lost") throw new Error("connection lost after dispatch");
+          if (outcome === "rejected") throw new AppServerRejectedError(-32600);
+          return {};
+        }
+        assert.equal(method, "thread/read");
+        assert.deepEqual(params, { threadId, includeTurns: false });
+        const selected = outcome === "unchanged" || (outcome === "confirmed" && calls.length === 3);
+        return { thread: { id: outcome === "wrong-owner" ? randomUUID() : threadId,
+          status: { type: "active" }, model, reasoningEffort: selected ? effort : "low" } };
+      },
+    }));
+    t.after(() => routes.close());
+    const desktop = new ConnectedDesktopTasks({
+      listTasks: async () => [{ ...task, title: "test", workspace: home, updatedAt: 1 }],
+      listProjects: async () => [],
+      listModels: async () => [{ id: model, title: "Astra", efforts: [effort], defaultEffort: effort }],
+    }, () => assert.fail("unexpected IPC fallback"), undefined, undefined, undefined, { companions: routes });
+    await assert.rejects(desktop.selectModel(task, model, "max"), ActionRejectedError);
+    assert.deepEqual(calls, []);
+    const result = desktop.selectModel(task, model, effort);
+    if (outcome === "unchanged" || outcome === "confirmed") await result;
+    else await assert.rejects(result, ["lost", "mismatch"].includes(outcome) ? UncertainActionError : ActionRejectedError);
+    const count = { confirmed: 3, unchanged: 1, disabled: 0, "wrong-owner": 1, lost: 2, rejected: 2, mismatch: 3 }[outcome];
+    assert.deepEqual(calls, ["thread/read", "thread/settings/update", "thread/read"].slice(0, count));
+  });
+}
+
 test("compatibility checks try other allowed tabs without resuming and verify every client", async () => {
   const available = randomUUID(), other = randomUUID(), reads: string[] = [];
   let offline = false;
@@ -97,6 +162,13 @@ test("compatibility checks try other allowed tabs without resuming and verify ev
     assert.deepEqual(reads.splice(0), [available]);
     assert.equal(await both.probe(), false);
     assert.ok(reads.splice(0).includes(other));
+    const desktop = new ConnectedDesktopTasks({ listTasks: async () => [], listProjects: async () => [] },
+      undefined, undefined, undefined, undefined, { companions: both });
+    const status = await desktop.checkCompatibility();
+    assert.equal(status.state, "unverified");
+    assert.match(status.message, /VS Code/);
+    assert.doesNotMatch(status.message, /Codex Desktop/);
+    reads.splice(0);
     offline = true;
     assert.equal(await one.probe(), false);
     assert.deepEqual(reads, [available]);
@@ -191,6 +263,7 @@ test("no implicit pairing, relative paths or credentials in config errors", () =
   }
   for (const value of [
     { protocol: 2 },
+    { allowModelSelection: "true" },
     { home: "." },
     { port: 1 },
     { client: "bad\n" },

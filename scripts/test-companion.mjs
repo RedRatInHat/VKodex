@@ -119,7 +119,7 @@ const mock = createServer(async (req, res) => {
   const labels = ["alpha-origin", "bravo-steer", "charlie-next", "delta-alone", "echo-return"].filter((label) =>
     text.includes(label),
   );
-  calls.push({ n, labels, res, reply: () => reply(res, n) });
+  calls.push({ n, labels, model: body.model, res, reply: () => reply(res, n) });
   console.log("Local mock", n, labels.join(","));
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   res.write(
@@ -271,8 +271,8 @@ try {
   seenA.length = 0;
   calls.length = 0;
   instant = false;
-  const profile = { protocol: 1, client, home, port, token, threads: [threadId] };
-  const spec = { protocol: 1, client, home, port, tokenSha256: sha, threads: [threadId] };
+  const profile = { protocol: 1, client, home, port, token, threads: [threadId], allowModelSelection: true };
+  const spec = { protocol: 1, client, home, port, tokenSha256: sha, threads: [threadId], allowModelSelection: true };
   const make = () => companionRpc(profile);
   for (const mismatch of [{ client: "unpaired-client" }, { home: wd }]) {
     A = await openPrimary({ ...spec, ...mismatch });
@@ -283,6 +283,16 @@ try {
     await exited;
     check("unpaired " + Object.keys(mismatch)[0] + " cannot listen", true);
   }
+  const settings = { threadId, model: "mock-next", effort: "high" };
+  A = await openPrimary({ ...spec, allowModelSelection: false });
+  await A.request("thread/resume", { threadId });
+  const limited = make();
+  await limited.start();
+  await assert.rejects(limited.request("thread/settings/update", settings), { name: "AppServerRejectedError" });
+  await limited.close();
+  await A.close();
+  await exited;
+  check("model selection requires explicit pairing permission", true);
   A = await openPrimary(spec);
   const wrong = companionRpc({ ...profile, token: randomBytes(32).toString("base64url") });
   await assert.rejects(wrong.start());
@@ -318,7 +328,8 @@ try {
   check("A started a running turn", !seen(seenA, "turn/completed", first));
   routes = new CompanionRoutes([profile], [{ home, id: "", owner: "client" }], () => B);
   const desktop = new ConnectedDesktopTasks(
-    { listTasks: async () => [task], listProjects: async () => [] },
+    { listTasks: async () => [task], listProjects: async () => [],
+      listModels: async () => [{ id: settings.model, title: "Mock", efforts: ["high"], defaultEffort: "high" }] },
     undefined,
     undefined,
     undefined,
@@ -349,6 +360,13 @@ try {
     state: statuses[0],
   });
   check("bridge projector sees active task", statuses[0]?.status === "running");
+  await assert.rejects(B.request("thread/settings/update", { ...settings, cwd: home }), { name: "AppServerRejectedError" });
+  await assert.rejects(B.request("thread/settings/update", { ...settings, threadId: other.thread.id }), { name: "AppServerRejectedError" });
+  await tasks.selectModel(task, settings.model, settings.effort);
+  const updated = (await A.request("thread/read", { threadId, includeTurns: false })).thread;
+  check("primary confirms next model and effort while the original turn continues",
+    updated.model === settings.model && updated.reasoningEffort === settings.effort &&
+    executor.executionSnapshot(task).activeTurnId === first && !seen(seenA, "turn/completed", first));
   const steer = await tasks.submitWithReceipt({ task, text: "bravo-steer", operationId: randomUUID() });
   check("VKodex Steer on same turn", steer.mode === "steer" && steer.turnId === first, steer.mode);
   check(
@@ -388,6 +406,9 @@ try {
       calls.some((c) => c.labels.includes("charlie-next")),
   );
   check("same next turn is live for both clients", true);
+  check("model change took effect only on the next turn",
+    calls.filter(c => c.labels.includes("alpha-origin") && !c.labels.includes("charlie-next")).every(c => c.model === "mock-model") &&
+    calls.find(c => c.labels.includes("charlie-next"))?.model === settings.model);
   for (const [m, p] of [
     ["turn/interrupt", { turnId: first }],
     ["turn/steer", { input: txt("expired-demo"), expectedTurnId: first, clientUserMessageId: randomUUID() }],

@@ -1,11 +1,17 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { serveOwnerChannel } from "./owner-channel.js";
 import { OwnerTransport, type OwnerReceiptTrace } from "./owner-transport.js";
+import { comparablePath } from "./paths.js";
+import { companionSpec, readCompanionProfile } from "./companion-profile.js";
 
-interface LauncherConfig { version: 1; codexHome: string; nativeExecutable: string; extensionRegistry?: string; receiptDiagnostics?: boolean }
+interface LauncherConfig {
+  version: 1; codexHome: string; nativeExecutable: string; extensionRegistry?: string; receiptDiagnostics?: boolean;
+  companion?: { profile: string; releases: readonly { version: string; binary: string }[] };
+}
 interface ReceiptOutput {
   readonly writableLength: number;
   write(line: string, callback?: (error?: Error | null) => void): boolean;
@@ -62,6 +68,32 @@ export function ownerEnvironment(source: NodeJS.ProcessEnv, home: string): NodeJ
   return { ...Object.fromEntries(Object.entries(source).filter(([key]) => !/^VK_/iu.test(key) && !/^VKODEX_/iu.test(key) && key !== "BOT_DATA_DIR")), CODEX_HOME: home };
 }
 
+function cliVersion(binary: string): string {
+  const result = execFileSync(binary, ["--version"], {
+    windowsHide: true, encoding: "utf8", timeout: 5000, maxBuffer: 4096, stdio: ["ignore", "pipe", "ignore"],
+  });
+  const version = /^codex-cli (\d+\.\d+\.\d+)$/u.exec(result.trim())?.[1];
+  if (!version) throw new Error("Unknown Codex version.");
+  return version;
+}
+
+/** Pair only the primary stdio server. Keep ordinary extension commands native.
+ * A new IDE version must still start even if its companion is not installed yet. */
+export function resolveOwnerServer(
+  native: string, home: string, companion: LauncherConfig["companion"], version = cliVersion,
+): { executable: string; spec?: string } {
+  if (!companion) return { executable: native };
+  const profile = readCompanionProfile(companion.profile);
+  if (profile.client !== "VS Code" || comparablePath(realpathSync.native(profile.home)) !== comparablePath(realpathSync.native(home)))
+    throw new Error("The companion must be paired with this VS Code profile.");
+  const required = version(native);
+  const matches = companion.releases.filter(r => r.version === required);
+  const binary = matches[0]?.binary;
+  if (matches.length !== 1 || !binary || !path.isAbsolute(binary) || version(binary) !== required)
+    throw new Error("Missing or incorrect VKodex-Codex version for the installed extension.");
+  return { executable: binary, spec: companionSpec(profile) };
+}
+
 export async function runOwnerLauncher(configFile: string, args: readonly string[]): Promise<number> {
   const value: unknown = JSON.parse(await readFile(configFile, "utf8"));
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid launcher configuration.");
@@ -71,11 +103,24 @@ export async function runOwnerLauncher(configFile: string, args: readonly string
   const serverIndex = args.indexOf("app-server");
   const hasSubcommand = args.slice(serverIndex + 1).some(arg => ["daemon", "proxy", "generate-ts", "generate-json-schema", "help"].includes(arg));
   const adapt = serverIndex >= 0 && !hasSubcommand && !args.some(arg => ["--help", "-h", "--version", "--listen"].includes(arg) || arg.startsWith("--listen="));
-  const executable = await resolveOwnerExecutable(config);
+  const native = await resolveOwnerExecutable(config);
+  const env = ownerEnvironment(process.env, config.codexHome);
+  let executable = native;
+  if (adapt && config.companion) {
+    try {
+      const server = resolveOwnerServer(native, config.codexHome, config.companion);
+      if (server.spec) {
+        executable = server.executable;
+        env.VKODEX_COMPANION_SPEC = server.spec;
+      }
+    } catch {
+      process.stderr.write("VKodex-Codex disabled. Check the VS Code pairing and install the matching companion version. Using the extension CLI.\n");
+    }
+  }
   const child = spawn(executable, [...args], {
     windowsHide: true,
     stdio: adapt ? ["pipe", "pipe", "inherit"] : "inherit",
-    env: ownerEnvironment(process.env, config.codexHome),
+    env,
   });
   let transport: OwnerTransport | undefined;
   let channel: Awaited<ReturnType<typeof serveOwnerChannel>> | undefined;

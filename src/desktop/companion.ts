@@ -1,63 +1,21 @@
-import { readFileSync, realpathSync } from "node:fs";
-import path from "node:path";
+import { realpathSync } from "node:fs";
 import type { CodexSourceConfig } from "../bridge/config.js";
 import {
   ActionRejectedError,
+  UncertainActionError,
   taskKey,
   type SubmitTaskRequest,
   type TaskRef,
 } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { TaskStateStream, TaskStateTransport } from "../core/task-state.js";
-import type { AppServerRpc } from "../codex/app-server-connection.js";
+import { AppServerRejectedError, AppServerUnavailableError, type AppServerRpc } from "../codex/app-server-connection.js";
 import { createAppServerWebSocketConnection } from "../codex/app-server-websocket-connection.js";
 import { AppServerTaskExecutor } from "../codex/app-server-task-executor.js";
 import { AppServerStartGate, AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
 
-export interface CompanionProfile {
-  readonly protocol: 1;
-  readonly client: string;
-  readonly home: string;
-  readonly port: number;
-  readonly token: string;
-  readonly threads: readonly string[];
-}
-
-export function validateProfile(value: unknown): CompanionProfile {
-  const p = value as Partial<CompanionProfile> | null;
-  if (
-    !p ||
-    p.protocol !== 1 ||
-    typeof p.home !== "string" ||
-    !path.isAbsolute(p.home) ||
-    typeof p.client !== "string" ||
-    !/^[a-z0-9][a-z0-9 _-]{0,79}$/iu.test(p.client) ||
-    p.client.trim() !== p.client ||
-    p.client === "vkodex-companion-v1" ||
-    typeof p.port !== "number" ||
-    !Number.isInteger(p.port) ||
-    p.port < 1024 ||
-    p.port > 65535 ||
-    typeof p.token !== "string" ||
-    !/^[a-zA-Z0-9_-]{43}$/u.test(p.token) ||
-    !Array.isArray(p.threads) ||
-    p.threads.length < 1 ||
-    p.threads.length > 64 ||
-    p.threads.some((id) => typeof id !== "string" || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id)) ||
-    new Set(p.threads).size !== p.threads.length
-  )
-    throw new Error("Invalid VKodex-Codex v1 profile");
-  return p as CompanionProfile;
-}
-
-export function readCompanionProfile(file: string): CompanionProfile {
-  if (!path.isAbsolute(file)) throw new Error("Use an absolute path for a VKodex-Codex profile");
-  try {
-    return validateProfile(JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/u, "")));
-  } catch {
-    throw new Error("Cannot read VKodex-Codex v1 profile");
-  }
-}
+import { readCompanionProfile, validateProfile, type CompanionProfile } from "./companion-profile.js";
+export { readCompanionProfile, validateProfile, type CompanionProfile } from "./companion-profile.js";
 
 // Every post-initialize RPC has a private namespace. A stock App Server must
 // reject it, especially thread/resume, which could otherwise acquire a writer.
@@ -71,6 +29,7 @@ export function companionRpc(profile: CompanionProfile, threadId?: string): AppS
   );
   return {
     start: () => wire.start(),
+    currentInitializedSession: () => wire.currentInitializedSession(),
     request: (method, params, options) => wire.request("vkodex/v1/" + method, params, options),
     onNotification: (listener) => wire.onNotification(event => {
       if (!threadId || event.params.threadId === threadId) listener(event);
@@ -89,6 +48,7 @@ class Link {
     readonly client: string,
     private readonly rpc: AppServerRpc,
     startGate: AppServerStartGate,
+    private readonly allowModelSelection: boolean,
   ) {
     this.executor = new AppServerTaskExecutor(rpc);
     this.states = new AppServerTaskStateTransport(
@@ -108,6 +68,41 @@ class Link {
     if (request.inputFiles?.length || !request.text.trim() || request.text.length > 64_000)
       throw new ActionRejectedError("VKodex-Codex v1 принимает только текст до 64000 символов.");
     return this.executor.submitWithReceipt(request);
+  }
+
+  /** Settings belong to the primary. Never resume, retry a write, or fall back to another client. */
+  async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
+    if (!this.allowModelSelection) {
+      throw new ActionRejectedError("Для этой привязки не включена смена модели. Включи её при настройке VKodex-Codex.");
+    }
+    const { threadId } = task;
+    const read = async (expectedGeneration?: number) => {
+      const { thread } = await this.rpc.request("thread/read", { threadId, includeTurns: false },
+        { timeoutMs: 5000, ...(expectedGeneration !== undefined ? { expectedGeneration } : {}) });
+      const view = thread as { id?: string; status?: { type?: string }; model?: string; reasoningEffort?: string } | undefined;
+      if (view?.id !== threadId || !["idle", "active"].includes(view.status?.type ?? ""))
+        throw new AppServerUnavailableError();
+      return view.model === model && view.reasoningEffort === effort;
+    };
+    let generation: number | undefined;
+    try {
+      if (await read()) return;
+      generation = this.rpc.currentInitializedSession?.()?.generation;
+      if (this.rpc.currentInitializedSession && generation === undefined) throw new AppServerUnavailableError();
+    } catch {
+      throw new ActionRejectedError(`Открой эту задачу в ${this.client} и проверь подключение VKodex-Codex. Модель не менялась.`);
+    }
+    try {
+      await this.rpc.request("thread/settings/update", { threadId, model, effort },
+        { mutating: true, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
+    } catch (error) {
+      if (error instanceof AppServerRejectedError)
+        throw new ActionRejectedError(`${this.client} отклонил выбор модели. Проверь версию VKodex-Codex и доступность модели в этом клиенте.`);
+      if (error instanceof AppServerUnavailableError)
+        throw new ActionRejectedError("Подключение к владельцу потеряно до отправки настроек. Модель не менялась.");
+      throw new UncertainActionError();
+    }
+    if (!await read(generation).catch(() => false)) throw new UncertainActionError();
   }
 
   async close(): Promise<void> {
@@ -161,7 +156,7 @@ export class CompanionRoutes {
         const task = { hostId: "local", threadId, ...(source.id ? { sourceId: source.id } : {}) };
         if (this.routes.has(taskKey(task))) throw new Error("Multiple VKodex-Codex clients for the same task");
         // A bad frame must only interrupt its own task. Sockets open lazily.
-        const link = new Link(profile.client, connect(profile, threadId), startGate);
+        const link = new Link(profile.client, connect(profile, threadId), startGate, profile.allowModelSelection === true);
         this.links.push(link);
         this.routes.set(taskKey(task), link);
         probes.push({ task, link });
@@ -192,26 +187,31 @@ export class CompanionRoutes {
   }
 
   async probe(): Promise<boolean> {
+    const clients = await this.probeClients();
+    return clients.length > 0 && clients.every(client => client.ready);
+  }
+
+  async probeClients(): Promise<readonly { client: string; ready: boolean }[]> {
     // A client can evict the first tab without losing the other threads.
     // Read only, stop at one confirmed task per client and remember it.
-    const results = await Promise.all(this.probes.map(async entries => {
+    return Promise.all(this.probes.map(async entries => {
+      const client = entries[0]!.link.client;
       const deadline = performance.now() + 15_000;
       for (const entry of [...entries]) {
-        if (performance.now() >= deadline) return false;
+        if (performance.now() >= deadline) break;
         try {
           const result = await entry.link.executor.inspectTask(entry.task);
           if (result.status === "unavailable") continue;
           const index = entries.indexOf(entry);
           if (index > 0) entries.unshift(...entries.splice(index, 1));
-          return true;
+          return { client, ready: true };
         } catch (error) {
           // A rejected read is task-specific. Do not dial every socket on outage.
-          if (!(error instanceof ActionRejectedError)) return false;
+          if (!(error instanceof ActionRejectedError)) break;
         }
       }
-      return false;
+      return { client, ready: false };
     }));
-    return results.length > 0 && results.every(Boolean);
   }
 
   observe(base: TaskStateTransport): TaskStateTransport {
