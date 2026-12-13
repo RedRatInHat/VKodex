@@ -118,7 +118,8 @@ export class BridgeHealthMonitor {
   private checkingForced = false;
   private queuedForcedCheck: Promise<BridgeHealthSnapshot> | null = null;
   private sqliteIntegrity: { readonly checkedAt: number; readonly result: HealthCheckResult } | null = null;
-  private lastCompatibilityAt = 0;
+  private lastCompatibilityAt: number | null = null;
+  private compatibilityProbeFailed = false;
   private criticalPendingId: number | null = null;
   private criticalPendingSince: number | null = null;
 
@@ -709,12 +710,19 @@ export class BridgeHealthMonitor {
 
   private async checkCompatibility(force: boolean, checkedAt: number): Promise<HealthCheckResult> {
     if (!this.desktop.compatibility) return { name: "codex_live_api", state: "degraded", detail: "Адаптер не сообщает совместимость live API." };
-    if (this.desktop.checkCompatibility && (force || checkedAt < this.lastCompatibilityAt ||
-      checkedAt - this.lastCompatibilityAt >= this.compatibilityIntervalMs)) {
+    // Clients often finish starting after the bridge. On a failed probe only
+    // refresh the read-only compatibility check on the next minute tick.
+    const interval = this.compatibilityProbeFailed || this.desktop.compatibility().state !== "ok"
+      ? Math.min(this.compatibilityIntervalMs, 60_000) : this.compatibilityIntervalMs;
+    if (this.desktop.checkCompatibility && (force || this.lastCompatibilityAt === null ||
+      checkedAt < this.lastCompatibilityAt || checkedAt - this.lastCompatibilityAt >= interval)) {
       this.lastCompatibilityAt = checkedAt;
-      try { await withTimeout(this.desktop.checkCompatibility(), 20_000); }
-      catch { return { name: "codex_live_api", state: "failed", detail: "Проверка named pipe и stream protocol не завершилась за 20 секунд." }; }
+      try {
+        await withTimeout(this.desktop.checkCompatibility(), 20_000);
+        this.compatibilityProbeFailed = false;
+      } catch { this.compatibilityProbeFailed = true; }
     }
+    if (this.compatibilityProbeFailed) return { name: "codex_live_api", state: "failed", detail: "Не удалось проверить подключение к клиенту Codex. Следующая проверка через минуту." };
     return compatibilityCheck(this.desktop.compatibility());
   }
 
