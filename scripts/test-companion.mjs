@@ -6,9 +6,9 @@ import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { writeFileSync, mkdirSync, mkdtempSync } from "node:fs";
+import { writeFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, isAbsolute } from "node:path";
+import { dirname, join, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
@@ -42,7 +42,15 @@ async function bind(server) {
   await once(server, "listening");
   return server.address().port;
 }
-const root = mkdtempSync(join(tmpdir(), "vkodex-mock-"));
+const temp = realpathSync.native(tmpdir());
+const root = mkdtempSync(join(temp, "vkodex-mock-"));
+// Include setup failures before the mock and the stdio client are started.
+process.once("exit", () => {
+  const resolved = realpathSync.native(root);
+  assert.equal(dirname(resolved), temp);
+  assert.equal(resolved, root);
+  rmSync(resolved, { recursive: true, force: true, maxRetries: 5 });
+});
 const home = join(root, "codex-home"),
   wd = join(root, "empty-workspace");
 for (const d of [home, wd, "roaming", "local", "tmp"].map((x) => (isAbsolute(x) ? x : join(root, x)))) mkdirSync(d);
