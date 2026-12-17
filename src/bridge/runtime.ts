@@ -23,6 +23,7 @@ import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type
 import { comparablePath } from "../core/paths.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { MutableQueuedInputTurnError, QueueHistoryReadError } from "../desktop/input-reconciliation.js";
+import { OpenCodeRouter, type OpenCodePilot } from "../opencode/router.js";
 
 /** Windows may add the extended-path prefix on native resume. Not a new file. */
 function sameRolloutPath(a: string, b: string): boolean {
@@ -30,6 +31,7 @@ function sameRolloutPath(a: string, b: string): boolean {
 }
 
 export interface BridgeRuntimeAdapters {
+  readonly openCode?: OpenCodePilot;
   readonly suggestionSampling?: SuggestionSampling;
   /** Trusted startup gate, installed before any command callback. No unlock API. */
   readonly startupAdmission?: Readonly<{ readonly kind: "predecessor-maintenance"; readonly fenceId: string;
@@ -59,6 +61,7 @@ const intervalElapsed = (now: number, previous: number, intervalMs: number): boo
 
 export class BridgeRuntime {
   private readonly gate: AccessGate;
+  private readonly openCode?: OpenCodeRouter;
   private readonly delivery: DeliveryWorker;
   private readonly manager: TaskManager;
   private readonly mirror: TaskMirror;
@@ -349,11 +352,12 @@ export class BridgeRuntime {
     for (const binding of store.bindings()) this.observedTasks.set(binding.id, binding);
     this.gate = new AccessGate(access, store);
     this.files = fileRoot ? new TaskFiles(fileRoot, store, chat, this.gate, inboundFileLimits, stagedFilePilot) : undefined;
-    this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now);
+    if (adapters.openCode && !this.startupAdmission) this.openCode = new OpenCodeRouter(access, store, chat, adapters.openCode, now);
+    this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now, undefined, this.openCode);
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
     const suggestions = new TaskSuggestions(store, adapters.suggestionSampling);
     this.manager = new TaskManager(access, desktop, chat, store, this.gate, this.files, () => this.checkHealth(true), () => systemLoadText(fileRoot), projectlessRoot,
-      binding => this.releaseForExternalClient(binding), undefined, (binding, mode) => this.prepareTaskInput(binding, mode), suggestions);
+      binding => this.releaseForExternalClient(binding), undefined, (binding, mode) => this.prepareTaskInput(binding, mode), suggestions, this.openCode);
     this.mirror = new TaskMirror(store, 3_500, now, suggestions);
     this.activity = new TaskActivity(store, now);
     if (!this.startupAdmission) this.unsubscribeCreation = desktop.onCreationUpdate?.(update => this.acceptCreation(update)) ?? null;
@@ -413,6 +417,7 @@ export class BridgeRuntime {
       void this.delivery.flush().catch(() => {});
       void this.files?.tick().catch(() => {});
       try { this.manager.replaySavedInputs(); } catch { /* Health reports a broken journal. */ }
+      this.openCode?.tick();
       this.reconcileUncertainOperation();
       this.reconcileHistoricalQueuedInput();
       void this.tick(false).catch(() => {});
@@ -458,6 +463,7 @@ export class BridgeRuntime {
     const actionableFailure = (binding: (typeof bindings)[number]): boolean => binding.failure !== null
       && (binding.connected || binding.streamMode !== "detached" || ["running", "approval"].includes(binding.status));
     return { startedAt: this.startedAt, lastTickAt: this.lastTickAt, updateStartedAt: this.updateStartedAt, stopped: this.stopped, stagedFilePilot: this.stagedFilePilot,
+      ...(this.openCode ? { openCode: this.openCode.health() } : {}),
       ...(this.startupAdmission ? { startupAdmission: this.startupAdmission,
         predecessorExitObservation: predecessorExitObservationSummary(this.store, this.startupAdmission),
         predecessorMaintenanceRestoration: predecessorMaintenanceRestorationSummary(this.store, this.startupAdmission) } : {}),
@@ -1751,6 +1757,7 @@ export class BridgeRuntime {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    await this.openCode?.stop();
     this.files?.haltStagedMaintenance();
     const transfersStopped = this.manager.panels.transfers.stop();
     this.activity.stop();

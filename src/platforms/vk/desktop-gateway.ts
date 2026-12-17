@@ -103,7 +103,7 @@ export class DesktopVkGateway implements BridgeChat {
       this.reconcileBusy = true;
       let failed = false;
       try {
-        for (const binding of store.bindings()) {
+        for (const binding of store.gatewayPeers()) {
           if (!binding.attached || binding.peerId === null) continue;
           const peer = binding.peerId;
           const key = `vk-inbound-cursor:${peer}`;
@@ -120,8 +120,7 @@ export class DesktopVkGateway implements BridgeChat {
               if (!id || id <= cursor || message.peer_id !== peer) continue;
               // Allow in-flight Long Poll events to enter the same deduplication gate first.
               if (message.date * 1_000 > Date.now() - 5_000) break;
-              const current = store.getBinding(binding.id);
-              if (!current?.attached || current.peerId !== peer) break;
+              if (!store.gatewayPeerCurrent(binding.id, peer)) break;
               const inboxKey = JSON.stringify([peer, `message:${id}`]);
               if (message.from_id > 0 && !message.action && !message.out && !store.hasInput(inboxKey)) {
                 const payload = { client_info: {}, message: { ...message, out: 0, important: Boolean(message.important) } } as unknown as ConstructorParameters<typeof MessageContext>[0]["payload"];
@@ -360,8 +359,38 @@ export class DesktopVkGateway implements BridgeChat {
     }
   }
 
+  async pilotMembers(peer: number): Promise<number[]> {
+    const result = await this.vk.api.messages.getConversationMembers({ peer_id: peer, group_id: this.config.access.groupId });
+    if (result.count !== 2 || result.items.length !== result.count) return [];
+    return result.items.map(member => member.member_id);
+  }
+
+  async pilotFloor(peer: number): Promise<number> {
+    const result = await this.vk.api.messages.getHistory({ peer_id: peer, count: 1, group_id: this.config.access.groupId });
+    const last = result.items[0];
+    if (!last || last.peer_id !== peer || !Number.isSafeInteger(last.conversation_message_id) || last.conversation_message_id < 1)
+      throw Error("Missing VK baseline");
+    return last.conversation_message_id;
+  }
+
+  async findSent(peer: number, view: View, randomId: number): Promise<MessageHandle | null> {
+    const result = await this.vk.api.messages.getHistory({ peer_id: peer, count: 100, group_id: this.config.access.groupId });
+    const hits = result.items.filter(m => m.peer_id === peer && m.from_id === -this.config.access.groupId && m.random_id === randomId);
+    const m = hits[0];
+    if (hits.length !== 1 || !m || m.text !== view.text || !Number.isSafeInteger(m.conversation_message_id) ||
+      m.conversation_message_id < 1) return null;
+    return { peerId: peer, conversationMessageId: m.conversation_message_id };
+  }
+
   async send(peerId: number, view: View, randomId: number): Promise<MessageHandle> {
-    const response: unknown = await this.write(() => this.vk.api.messages.send(vkSendParams(peerId, view, randomId)));
+    return this.sendChecked(peerId, view, randomId);
+  }
+
+  async sendChecked(peerId: number, view: View, randomId: number, authorize?: () => Promise<void>): Promise<MessageHandle> {
+    const response: unknown = await this.write(async () => {
+      if (authorize) await authorize();
+      return this.vk.api.messages.send(vkSendParams(peerId, view, randomId));
+    });
     const item: unknown = Array.isArray(response) ? response[0] : undefined;
     if (!isObject(item) || item.peer_id !== peerId || !Number.isSafeInteger(item.conversation_message_id) || (item.conversation_message_id as number) <= 0) throw new Error("Invalid VK message response");
     return { peerId, conversationMessageId: item.conversation_message_id as number };

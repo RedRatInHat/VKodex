@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import {
-  OpenCodeSession, boundarySchema, textInputSchema, type DesktopWitness,
+  OpenCodeSession, boundarySchema, recoveryChecks, textInputSchema, type DesktopWitness,
   type SessionBoundary, type SessionClient, type SessionSnapshot, type SessionTarget,
 } from "./session.js";
 
@@ -15,14 +15,14 @@ export type PilotPin = {
 };
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/1";
+export const pilotProtocol = "vkodex.opencode/2";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
 const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("attach"), saved: boundarySchema.optional(),
     uncertain: textInputSchema.optional() }).strict(),
-  z.object({ ...header, kind: z.literal("read") }).strict(),
+  z.object({ ...header, kind: z.literal("read"), checks: recoveryChecks.optional() }).strict(),
   z.object({ ...header, kind: z.literal("submit"), input: textInputSchema }).strict(),
 ]);
 export type PilotRequest = z.infer<typeof request>;
@@ -122,7 +122,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       if (!attached) return dispose();
       if (op.kind === "read") {
         dirty = false;
-        const snapshot = await session.read();
+        const snapshot = await session.read(op.checks);
         if (!authorized()) return dispose();
         link.post({ ...id, kind: "snapshot", snapshot });
         return;

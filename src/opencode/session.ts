@@ -106,7 +106,10 @@ export const boundarySchema = z.object({
   observed: z.array(z.object({ id: z.string().startsWith("msg_"), settled: hash.optional() }).strict()).max(limit),
 }).strict();
 export type SessionBoundary = z.infer<typeof boundarySchema>;
+export const recoveryChecks = z.array(z.object({ input: textInputSchema, abandoned: z.boolean() }).strict()).max(limit);
+export type RecoveryChecks = z.infer<typeof recoveryChecks>;
 export type SessionSnapshot = {
+  confirmed: string[];
   checkpoint: SessionBoundary;
   status: "busy" | "idle" | "retry";
   selection: Selection;
@@ -209,7 +212,7 @@ export class OpenCodeSession {
     return fresh;
   }
 
-  async read(): Promise<SessionSnapshot> {
+  async read(checks: RecoveryChecks = []): Promise<SessionSnapshot> {
     if (!this.boundary) throw Error("missing boundary");
     const a = await this.history();
     const first = this.validate(a.messages);
@@ -239,6 +242,17 @@ export class OpenCodeSession {
         unresolved++;
       }
     }
+    // Reconcile even after losing the entire client, without forwarding
+    // manual Desktop input to the bridge. A released ID can still appear later.
+    const confirmed: string[] = [];
+    for (const { input, abandoned } of recoveryChecks.parse(checks)) {
+      if (this.boundary.ids.includes(input.messageID)) throw Error("pre-existing input conflict");
+      if (admission(first, input) === "confirmed" && admission(fresh, input) === "confirmed") {
+        confirmed.push(input.messageID);
+        settled.set(input.messageID, { id: input.messageID, settled: digest(fresh.find(m => m.info.id === input.messageID)) });
+      }
+      if (abandoned && this.pending?.messageID === input.messageID) delete this.pending;
+    }
     let proof: SessionSnapshot["admission"] = "none";
     if (this.pending) {
       const input = this.pending;
@@ -252,7 +266,7 @@ export class OpenCodeSession {
       }
     }
     this.boundary.observed = Array.from(settled.values());
-    return { checkpoint: structuredClone(this.boundary), status: b.status, selection: b.selection,
+    return { checkpoint: structuredClone(this.boundary), status: b.status, selection: b.selection, confirmed,
       count: b.messages.length, admission: proof, finals, outcomes, unresolved };
   }
 

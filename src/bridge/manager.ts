@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { InputBatcher } from "./input-batcher.js";
+import { pilotCommand, type OpenCodeRouter } from "../opencode/router.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle } from "./contracts.js";
@@ -132,6 +133,7 @@ export class TaskManager {
     private readonly watchdogMs = 45_000,
     private readonly beforeTaskInput?: (binding: Binding, mode: TaskInputMode) => Promise<TaskInputScope>,
     private readonly suggestions = new TaskSuggestions(store),
+    private readonly openCode?: OpenCodeRouter,
   ) {
     this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => {
       if (input.peerId === access.ownerId || [access.groupId, -access.groupId].includes(input.senderId)) return false;
@@ -148,9 +150,15 @@ export class TaskManager {
     if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return Promise.resolve();
     const key = JSON.stringify([input.peerId, input.eventId]);
     if (this.activeInputs.has(key) || !this.store.receiveInput(input)) return Promise.resolve();
+    input = this.store.originalInput(input);
     diagnosticEvent("input.received", { peerId: input.peerId, eventId: input.eventId });
     this.activeInputs.add(key);
-    try { return this.inputBatcher.handle(input).finally(() => this.activeInputs.delete(key)); }
+    try {
+      const direct = this.store.openCode?.receipt(key)?.provider === "opencode" ||
+        (managerPeer && !!this.openCode && pilotCommand(input));
+      const work = direct ? this.enqueueInput(input) : this.inputBatcher.handle(input);
+      return work.finally(() => this.activeInputs.delete(key));
+    }
     catch (error) { this.activeInputs.delete(key); throw error; }
   }
 
@@ -193,6 +201,20 @@ export class TaskManager {
     for (const eventId of input.mergedEventIds ?? []) diagnosticEvent("input.associated", { eventId });
     const work = previous.then(() => {
       diagnosticEvent("input.started", { queueWaitMs: performance.now() - queuedAt });
+      const key = JSON.stringify([input.peerId, input.eventId]);
+      const pilot = this.store.openCode?.receipt(key)?.provider === "opencode";
+      if (!this.store.currentInput(input) || (pilot && !this.openCode)) {
+        const ids = [key, ...(input.mergedEventIds ?? []).map(event => JSON.stringify([input.peerId, event]))];
+        this.store.atomic(() => {
+          if (!this.store.claimInput(key)) return;
+          this.store.finishInputs(ids);
+          this.reply(input, { text: "Назначение недоступно или изменилось. Сообщение не отправлено." });
+        });
+        return;
+      }
+      if (this.openCode && (pilot || (input.peerId === this.access.ownerId && pilotCommand(input)))) {
+        return this.openCode.handle(input, key);
+      }
       return this.watch(input);
     });
     const settled = work.catch(() => {});

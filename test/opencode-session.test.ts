@@ -357,3 +357,23 @@ test("OpenCode V1: exhausted snapshot budget blocks dispatch before growing beyo
   await assert.rejects(f.session.submit(input, () => true), /capacity/);
   assert.equal(f.sent(), 0);
 });
+
+test("owner release keeps the first input independently verifiable after a new submission", async () => {
+  const f = fixture();
+  const baseline = await f.session.attach();
+  await f.session.submit(input, () => true);
+  const checked = [{ input, abandoned: true }];
+  assert.deepEqual((await f.session.read(checked)).confirmed, []);
+  const next = prepareText("other", { agent, model });
+  f.client.promptAsync = async () => ({ response: { status: 204 } });
+  await f.session.submit(next, () => true);
+  f.messages.push(user());
+  const snapshot = await f.session.read([...checked, { input: next, abandoned: false }]);
+  assert.deepEqual(snapshot.confirmed, [input.messageID]);
+  assert.equal(snapshot.admission, "unknown");
+  const restarted = new OpenCodeSession(f.client, target);
+  await restarted.attach(baseline);
+  assert.deepEqual((await restarted.read(checked)).confirmed, [input.messageID]);
+  f.messages[1] = user(input.messageID, "incorrect");
+  await assert.rejects(restarted.read(checked), /gap|conflict/);
+});

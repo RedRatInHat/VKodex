@@ -1,0 +1,186 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import type { Database } from "better-sqlite3";
+import { z } from "zod";
+import type { BridgeInput } from "../bridge/contracts.js";
+import type { BridgeStore } from "../bridge/store.js";
+import { boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
+
+export type Destination = {
+  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number;
+};
+export type OpenCodeBinding = Destination & { id: string; revision: number };
+type InputRoute = {
+  provider: "codex" | "opencode" | "unbound";
+  bindingId: string | null; revision: number; address: string;
+};
+export type Operation = {
+  id: string; key: string; bindingId: string; generation: number; revision: number;
+  state: "prepared" | "dispatching" | "still_unknown" | "recorded" | "abandoned_unresolved" | "cancelled";
+  input: TextInput; expires: number; epoch?: string; until?: number; abandonedAt?: number;
+};
+export type Receipt = InputRoute & { blocked: boolean; operationId: string; at: number; peerId: number; senderId: number };
+
+// No schema changes on the default path. A disabled installation that has
+// previously opted in still needs to recognise its peers and reject replay.
+export function hasProvider(db: Database): boolean {
+  return (db.pragma("table_info(bridge_bindings)") as { name: string }[]).some(c => c.name === "provider");
+}
+
+function install(db: Database) {
+  if (db.prepare("SELECT 1 FROM bridge_bindings WHERE host_id = '@opencode'").get()) throw Error("Reserved host in use");
+  db.exec(
+    "ALTER TABLE bridge_bindings ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex' " +
+    "CHECK ((provider = 'codex' AND host_id <> '@opencode') OR (provider = 'opencode' AND host_id = '@opencode' AND attached = 0));" +
+    "CREATE TRIGGER protect_provider BEFORE UPDATE ON bridge_bindings WHEN OLD.provider <> NEW.provider OR OLD.provider = 'opencode' " +
+    "BEGIN SELECT RAISE(ABORT, 'Immutable OpenCode binding'); END;" +
+    "CREATE TABLE bridge_input_routes (inbox_id TEXT PRIMARY KEY REFERENCES bridge_inbox(id), receipt TEXT NOT NULL);" +
+    "CREATE TABLE opencode_sessions (binding_id TEXT PRIMARY KEY REFERENCES bridge_bindings(id), destination TEXT NOT NULL, boundary TEXT NOT NULL);"
+  );
+}
+
+export class OpenCodeJournal {
+  constructor(private readonly db: Database, private readonly store: BridgeStore, readonly enabled: boolean) {
+    store.atomic(() => {
+      if (!hasProvider(db)) {
+        if (!enabled) throw Error("Missing provider schema");
+        install(db);
+        this.installOperations();
+        // Pin legacy pending events while only their original Codex routes exist.
+        const rows = db.prepare("SELECT id, payload, received_at FROM bridge_inbox WHERE payload IS NOT NULL AND state IN ('received','retryable','preparing')")
+          .all() as { id: string; payload: string; received_at: number | null }[];
+        for (const row of rows) this.capture(row.id, JSON.parse(row.payload) as BridgeInput, row.received_at ?? 0);
+      }
+      else if (enabled) this.installOperations();
+    });
+  }
+
+  private installOperations() {
+    this.db.exec("CREATE TABLE IF NOT EXISTS opencode_operations (id TEXT PRIMARY KEY, inbox_id TEXT NOT NULL UNIQUE REFERENCES bridge_inbox(id), " +
+      "binding_id TEXT NOT NULL REFERENCES opencode_sessions(binding_id), message_id TEXT NOT NULL UNIQUE, part_id TEXT NOT NULL UNIQUE, " +
+      "revision INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);" +
+      "CREATE UNIQUE INDEX IF NOT EXISTS opencode_one_writer ON opencode_operations(binding_id) WHERE state IN ('dispatching','still_unknown');");
+  }
+
+  bind(value: Destination & { boundary: SessionBoundary }): OpenCodeBinding {
+    const { boundary, target, owner, group, peerId, floor, source } = value;
+    const baseline = boundarySchema.parse(boundary);
+    if (!this.enabled || ![owner, group, peerId, floor].every(n => Number.isSafeInteger(n) && n > 0) ||
+      peerId <= 2_000_000_000 || owner >= 2_000_000_000 || !z.string().uuid().safeParse(source).success ||
+      target.version !== "1.18.21" || !/^ses_[a-zA-Z0-9]+$/u.test(target.sessionID) ||
+      !target.projectID || !path.isAbsolute(target.directory) || baseline.observed.length) throw Error("Invalid pilot destination");
+    return this.store.atomic(() => {
+      const binding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor };
+      // attached belongs to Codex. Preserve a hard off switch even for older
+      // read-only helpers that don't know about the provider column.
+      this.db.prepare("INSERT INTO bridge_bindings(id,provider,host_id,thread_id,source_id,title,peer_id,chat_id,chat_state,attached) " +
+        "VALUES (?,'opencode','@opencode',?,?,'OpenCode',?,?,'ready',0)")
+        .run(binding.id, target.sessionID, source, peerId, peerId - 2_000_000_000);
+      this.db.prepare("INSERT INTO opencode_sessions(binding_id,destination,boundary) VALUES (?,?,?)")
+        .run(binding.id, JSON.stringify(binding), JSON.stringify(baseline));
+      this.store.setValue("vk-inbound-cursor:" + peerId, floor);
+      return binding;
+    });
+  }
+
+  bindings(): OpenCodeBinding[] {
+    const rows = this.db.prepare("SELECT s.destination, b.id, b.peer_id, b.source_id, b.thread_id FROM opencode_sessions s " +
+      "JOIN bridge_bindings b ON b.id=s.binding_id WHERE b.provider='opencode'").all() as {
+        destination: string; id: string; peer_id: number; source_id: string; thread_id: string }[];
+    return rows.map(row => {
+      const b = JSON.parse(row.destination) as OpenCodeBinding;
+      if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id)
+        throw Error("Pilot destination mismatch");
+      return b;
+    });
+  }
+
+  private route(peer: number): InputRoute {
+    const row = this.db.prepare("SELECT id,provider,host_id,source_id,thread_id FROM bridge_bindings WHERE peer_id=?")
+      .get(peer) as { id: string; provider: "opencode" | "codex"; host_id: string; source_id: string; thread_id: string } | undefined;
+    if (!row) return { provider: "unbound", bindingId: null, revision: 0, address: "" };
+    if (row.provider === "opencode") {
+      const b = this.bindings().find(x => x.id === row.id);
+      if (!b) throw Error("Pilot destination missing");
+      return { provider: row.provider, bindingId: row.id, revision: b.revision, address: JSON.stringify(b) };
+    }
+    return { provider: row.provider, bindingId: row.id, revision: this.store.streamGeneration(row.id),
+      address: JSON.stringify([row.host_id, row.source_id, row.thread_id, this.store.bindingRepeaterRoute(row.id)]) };
+  }
+
+  capture(id: string, input: BridgeInput, at: number) {
+    const route = this.route(input.peerId);
+    const blocked = route.provider === "opencode" && (!this.enabled ||
+      this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
+    const receipt: Receipt = { ...route, blocked, peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
+    this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(id, JSON.stringify(receipt));
+  }
+
+  receipt(id: string): Receipt | null {
+    const row = this.db.prepare("SELECT receipt FROM bridge_input_routes WHERE inbox_id=?").get(id) as { receipt: string } | undefined;
+    return row ? JSON.parse(row.receipt) as Receipt : null;
+  }
+
+  boundary(id: string): SessionBoundary {
+    const row = this.db.prepare("SELECT boundary FROM opencode_sessions WHERE binding_id=?").get(id) as { boundary: string };
+    return boundarySchema.parse(JSON.parse(row.boundary));
+  }
+
+  advance(id: string, next: SessionBoundary): void {
+    const b = boundarySchema.parse(next);
+    const prev = this.boundary(id);
+    if (b.fingerprint !== prev.fingerprint || JSON.stringify(b.ids) !== JSON.stringify(prev.ids) ||
+      prev.observed.some((m, i) => m.id !== b.observed[i]?.id || (m.settled && m.settled !== b.observed[i]?.settled)))
+      throw Error("Stale OpenCode checkpoint");
+    this.db.prepare("UPDATE opencode_sessions SET boundary=? WHERE binding_id=?").run(JSON.stringify(b), id);
+  }
+
+  operation(id: string): Operation | null {
+    const row = this.db.prepare("SELECT data FROM opencode_operations WHERE id=?").get(id) as { data: string } | undefined;
+    return row ? JSON.parse(row.data) as Operation : null;
+  }
+
+  pending(id: string): Operation[] {
+    const rows = this.db.prepare("SELECT data FROM opencode_operations WHERE binding_id=? AND state IN ('dispatching','still_unknown','abandoned_unresolved')")
+      .all(id) as { data: string }[];
+    return rows.map(r => JSON.parse(r.data) as Operation);
+  }
+
+  prepare(key: string, r: Receipt, input: TextInput): Operation {
+    const op: Operation = { id: r.operationId, key, bindingId: r.bindingId!, generation: r.revision, revision: 1,
+      state: "prepared", input, expires: r.at + 120_000 };
+    this.db.prepare("INSERT INTO opencode_operations(id,inbox_id,binding_id,message_id,part_id,revision,state,data) VALUES(?,?,?,?,?,?,?,?)")
+      .run(op.id, key, op.bindingId, input.messageID, input.parts[0].id, op.revision, op.state, JSON.stringify(op));
+    return op;
+  }
+
+  move(op: Operation, state: Operation["state"], facts: Pick<Operation, "epoch" | "until" | "abandonedAt"> = {}): Operation {
+    const next = { ...op, ...facts, state, revision: op.revision + 1 };
+    const result = this.db.prepare("UPDATE opencode_operations SET revision=?, state=?, data=? WHERE id=? AND revision=? AND state=? AND binding_id=?")
+      .run(next.revision, state, JSON.stringify(next), op.id, op.revision, op.state, op.bindingId);
+    if (!result.changes) throw Error("Stale OpenCode operation");
+    return next;
+  }
+
+  recover() {
+    if (!this.enabled) return;
+    for (const binding of this.bindings()) {
+      for (const op of this.pending(binding.id)) if (op.state === "dispatching") this.move(op, "still_unknown");
+    }
+  }
+
+  claimDelivery(id: number, revision: number, binding: OpenCodeBinding): boolean {
+    return this.db.prepare("UPDATE bridge_delivery SET first_view=view WHERE id=? AND revision=? AND delivered_revision<revision " +
+      "AND binding_id=? AND peer_id=? AND first_view IS NULL AND handle IS NULL AND kind='send'")
+      .run(id, revision, binding.id, binding.peerId).changes === 1;
+  }
+
+  current(input: BridgeInput): boolean {
+    const current = this.route(input.peerId);
+    return (input.mergedEventIds ?? [input.eventId]).every(event => {
+      const r = this.receipt(JSON.stringify([input.peerId, event]));
+      return !!r && r.peerId === input.peerId && r.senderId === input.senderId && r.provider === current.provider &&
+        r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address;
+    });
+  }
+}

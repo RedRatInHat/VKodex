@@ -1,6 +1,7 @@
 import type { BridgeChat, Delivery, OwnerAccess } from "./contracts.js";
 import { ChatRateLimitError } from "./contracts.js";
 import { BridgeStore } from "./store.js";
+import type { OpenCodeRouter } from "../opencode/router.js";
 
 export class AccessGate {
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore) {}
@@ -32,6 +33,7 @@ export class DeliveryWorker {
     private readonly editIntervalMs = 20_000,
     private readonly now: () => number = Date.now,
     private readonly maxDeliveriesPerFlush = 5,
+    private readonly openCode?: OpenCodeRouter,
   ) {
     if (!Number.isSafeInteger(maxDeliveriesPerFlush) || maxDeliveriesPerFlush < 1 || maxDeliveriesPerFlush > 100) {
       throw new RangeError("Delivery batch size must be between 1 and 100");
@@ -60,7 +62,31 @@ export class DeliveryWorker {
   private async deliver(): Promise<void> {
     if (this.now() < (this.store.getValue<number>("vk-delivery-paused-until") ?? 0)) return;
     let attempted = 0;
+    const held = new Set<number>();
     for (const delivery of this.store.pendingDeliveries()) {
+      if (delivery.key.startsWith("oc:")) {
+        if (!this.openCode || held.has(delivery.peerId)) continue;
+        if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(delivery.peerId); continue; }
+        if (attempted >= this.maxDeliveriesPerFlush) return;
+        attempted++;
+        try {
+          if (delivery.id > 2_147_483_647) throw Error("VK random_id range exhausted");
+          const handle = await this.openCode.deliver(delivery);
+          if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0)
+            throw Error("Invalid VK receipt");
+          this.store.delivered(delivery, handle);
+          this.store.recordDeliverySuccess(this.now());
+          this.retries.delete(delivery.id);
+        } catch (error) {
+          held.add(delivery.peerId);
+          this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
+          if (error instanceof ChatRateLimitError) {
+            this.store.setValue("vk-delivery-paused-until", this.now() + error.retryAfterMs);
+            return;
+          }
+        }
+        continue;
+      }
       if (this.suppressed(delivery)) { this.store.skipPresentation(delivery); continue; }
       const streamed = delivery.kind === "commentary" || delivery.kind === "activity";
       if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) continue;

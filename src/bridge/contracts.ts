@@ -67,6 +67,11 @@ export interface BridgeChat {
   renameConversation(peerId: number, title: string, beforeWrite: () => Promise<void>): Promise<void>;
   inviteLink(peerId: number): Promise<string>;
   send(peerId: number, view: View, randomId: number): Promise<MessageHandle>;
+  /** Authorize inside the rate-limited write slot, immediately before the VK call. */
+  sendChecked?(peerId: number, view: View, randomId: number, authorize: () => Promise<void>): Promise<MessageHandle>;
+  findSent?(peerId: number, view: View, randomId: number): Promise<MessageHandle | null>;
+  pilotMembers?(peerId: number): Promise<readonly number[]>;
+  pilotFloor?(peerId: number): Promise<number>;
   edit(handle: MessageHandle, view: View): Promise<void>;
   delete(handle: MessageHandle): Promise<void>;
   uploadDocument(peerId: number, name: string, contents: string): Promise<string>;

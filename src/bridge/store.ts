@@ -3,6 +3,7 @@ import path from "node:path";
 import { statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
+import { hasProvider, OpenCodeJournal } from "../opencode/journal.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
@@ -247,6 +248,8 @@ function managedBinding(row: ManagedOwnerBindingRow): ManagedOwnerBinding {
 
 export class BridgeStore {
   private readonly db: Database;
+  readonly openCode?: OpenCodeJournal;
+  private readonly codexRows: string;
   /** Physical-name scope for explicit maintenance coordination, never authority
    * to open/replay a task or to move this database to another process. */
   readonly databasePath: string | null;
@@ -255,7 +258,8 @@ export class BridgeStore {
   private static readonly MAX_STAGE_FILES_PER_OPERATION = 256;
   private static readonly MAX_STAGE_FILES_GLOBAL = 2_048;
 
-  constructor(filename = ":memory:", options: { readonly existingTransferSchemaSha256?: string } = {}) {
+  constructor(filename = ":memory:", options: { readonly existingTransferSchemaSha256?: string; readonly openCode?: boolean } = {}) {
+    if (options.existingTransferSchemaSha256 && options.openCode) throw Error("Cannot activate OpenCode during a pinned transfer");
     const pinnedSchema = options.existingTransferSchemaSha256;
     if (pinnedSchema !== undefined && (!path.isAbsolute(filename) || !/^[a-f0-9]{64}$/u.test(pinnedSchema))) {
       throw new Error("Invalid existing transfer database pin");
@@ -277,6 +281,7 @@ export class BridgeStore {
       const schema = this.db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name").all();
       const actual = createHash("sha256").update(JSON.stringify(schema)).digest("hex");
       if (actual !== pinnedSchema) { this.db.close(); throw new Error("Existing transfer database schema changed"); }
+      this.codexRows = hasProvider(this.db) ? "provider='codex'" : "1";
       return;
     }
     this.db.pragma("journal_mode = WAL");
@@ -348,6 +353,11 @@ export class BridgeStore {
     `);
     migrateBindingSources(this.db);
     migrateInboxJournal(this.db);
+    if (options.openCode || hasProvider(this.db)) {
+      try { this.openCode = new OpenCodeJournal(this.db, this, options.openCode === true); }
+      catch (error) { this.db.close(); throw error; }
+    }
+    this.codexRows = this.openCode ? "provider='codex'" : "1";
     const operationInputColumns = new Set((this.db.prepare("PRAGMA table_info(bridge_operation_inputs)").all() as { name: string }[]).map(column => column.name));
     if (!operationInputColumns.has("inbox_keys")) this.db.exec("ALTER TABLE bridge_operation_inputs ADD COLUMN inbox_keys TEXT");
     const actionColumns = new Set((this.db.prepare("PRAGMA table_info(bridge_actions)").all() as { name: string }[]).map(column => column.name));
@@ -429,6 +439,7 @@ export class BridgeStore {
 
   recover(): void {
     this.atomic(() => {
+      this.openCode?.recover();
       // Do not replay the former command/file summaries after an upgrade.
       this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE kind = 'technical'").run();
       // Menus are requested snapshots. Do not resurrect queued panels on restart.
@@ -461,6 +472,7 @@ export class BridgeStore {
   }
 
   ensureBinding(task: DesktopTask): Binding {
+    if (task.hostId === "@opencode") throw Error("Reserved host");
     this.db.prepare(`INSERT INTO bridge_bindings(id, host_id, thread_id, title, source_id, source_label, rollout_path) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(host_id, thread_id, source_id) DO UPDATE SET title = excluded.title, source_label = excluded.source_label,
         rollout_path = COALESCE(excluded.rollout_path, bridge_bindings.rollout_path)`).run(randomUUID(), task.hostId, task.threadId, task.title, task.sourceId ?? "", task.sourceLabel ?? null, task.rolloutPath ?? null);
@@ -479,7 +491,7 @@ export class BridgeStore {
     const familyRoot = managedText(claim.familyRoot, "family root");
     const evidence = managedEvidence(claim.evidence);
     return this.atomic(() => {
-      const bindingRow = this.db.prepare("SELECT * FROM bridge_bindings WHERE id = ?").get(id) as BindingRow | undefined;
+      const bindingRow = this.db.prepare("SELECT * FROM bridge_bindings WHERE id = ? AND " + this.codexRows).get(id) as BindingRow | undefined;
       if (!bindingRow) throw new Error("Managed owner binding does not exist");
       const existing = this.db.prepare(`SELECT * FROM managed_owner_bindings
         WHERE host_id = ? AND thread_id = ? AND source_id = ? AND state <> 'retired'`).get(
@@ -574,16 +586,25 @@ export class BridgeStore {
   }
 
   getBinding(id: string): Binding | null {
-    const row = this.db.prepare("SELECT * FROM bridge_bindings WHERE id = ?").get(id) as BindingRow | undefined;
+    const row = this.db.prepare("SELECT * FROM bridge_bindings WHERE id = ? AND " + this.codexRows).get(id) as BindingRow | undefined;
     return row ? binding(row) : null;
   }
 
   byPeer(peerId: number): Binding | null {
-    const row = this.db.prepare("SELECT * FROM bridge_bindings WHERE peer_id = ?").get(peerId) as BindingRow | undefined;
+    const row = this.db.prepare("SELECT * FROM bridge_bindings WHERE peer_id = ? AND " + this.codexRows).get(peerId) as BindingRow | undefined;
     return row ? binding(row) : null;
   }
 
-  bindings(): Binding[] { return (this.db.prepare("SELECT * FROM bridge_bindings ORDER BY id").all() as BindingRow[]).map(binding); }
+  bindings(): Binding[] { return (this.db.prepare("SELECT * FROM bridge_bindings WHERE " + this.codexRows + " ORDER BY id").all() as BindingRow[]).map(binding); }
+  gatewayPeers(): Pick<Binding, "id" | "peerId" | "attached">[] {
+    const peers = this.openCode?.enabled ? this.openCode.bindings().map(({ id, peerId }) => ({ id, peerId, attached: true })) : [];
+    return [...this.bindings(), ...peers];
+  }
+  gatewayPeerCurrent(id: string, peer: number): boolean {
+    const b = this.getBinding(id);
+    if (b) return b.attached && b.peerId === peer;
+    return !!this.openCode?.enabled && this.openCode.bindings().some(x => x.id === id && x.peerId === peer);
+  }
   setChatState(id: string, state: Binding["chatState"]): void { this.db.prepare("UPDATE bridge_bindings SET chat_state = ? WHERE id = ?").run(state, id); }
   claimChat(id: string): boolean { return this.db.prepare("UPDATE bridge_bindings SET chat_state = 'creating' WHERE id = ? AND chat_state = 'planned'").run(id).changes === 1; }
   setChat(id: string, peerId: number, chatId: number): void {
@@ -906,11 +927,27 @@ export class BridgeStore {
   }
 
   receiveInput(input: BridgeInput, now = Date.now()): boolean {
+    if (!this.openCode) return this.insertInput(input, now);
+    return this.atomic(() => this.insertInput(input, now));
+  }
+  currentInput(input: BridgeInput): boolean { return this.openCode?.current(input) ?? true; }
+  originalInput(input: BridgeInput): BridgeInput {
+    if (!this.openCode) return input;
+    const id = JSON.stringify([input.peerId, input.eventId]);
+    const row = this.db.prepare("SELECT payload FROM bridge_inbox WHERE id=?").get(id) as { payload: string | null } | undefined;
+    if (!row?.payload) throw Error("Missing VK input");
+    return JSON.parse(row.payload) as BridgeInput;
+  }
+
+  private insertInput(input: BridgeInput, now: number): boolean {
     const id = JSON.stringify([input.peerId, input.eventId]);
     const payload = JSON.stringify(input);
     if (Buffer.byteLength(payload) > 256 * 1024) throw new Error("VK input exceeds the durable journal limit");
     if (this.db.prepare(`INSERT OR IGNORE INTO bridge_inbox(id, state, payload, received_at, replay_after)
-      VALUES (?, 'received', ?, ?, ?)`).run(id, payload, now, now + 10_000).changes === 1) return true;
+      VALUES (?, 'received', ?, ?, ?)`).run(id, payload, now, now + 10_000).changes === 1) {
+      this.openCode?.capture(id, input, now);
+      return true;
+    }
     const state = this.inputState(id);
     // A duplicate event can still join a pending long-message batch. Preserve
     // the originally journaled payload; a changed VK message has its own event.

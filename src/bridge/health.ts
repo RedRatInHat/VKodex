@@ -27,6 +27,7 @@ export const HISTORICAL_QUEUE_ACK_AGE_MS = 24 * 60 * 60_000;
 export const QUEUE_OBSERVATION_INTERVAL_MS = 10 * 60_000;
 
 export interface RuntimeHealthState {
+  readonly openCode?: HealthCheckResult;
   readonly predecessorMaintenanceRestoration?: Readonly<{ state: "unchanged" | "binding-scope-changed" | "unavailable" }>;
   readonly predecessorExitObservation?: PredecessorExitObservationSummary;
   readonly startupAdmission?: Readonly<{ readonly kind: "predecessor-maintenance"; readonly fenceId: string;
@@ -191,6 +192,7 @@ export class BridgeHealthMonitor {
 
     setPhase("runtime-and-store");
     const runtime = this.runtime();
+    if (runtime.openCode) checks.push(runtime.openCode);
     if (runtime.startupAdmission) checks.push({ name: "startup_predecessor", state: "degraded",
       detail: "Проверка прежнего исполнителя не завершена. VK-ввод сохранён, но отправка, восстановление очереди и профильные RPC отключены. Автоматического снятия ограничения нет." });
     if (runtime.startupAdmission && runtime.predecessorMaintenanceRestoration) checks.push({

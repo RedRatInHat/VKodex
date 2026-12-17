@@ -1,5 +1,5 @@
 import { pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
-import { boundarySchema, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
+import { boundarySchema, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
 
 type Command<T> = T extends PilotRequest ? Omit<T, "protocol" | "epoch" | "seq" | "until"> : never;
 type Reply = Exclude<PilotFrame, { kind: "changed" }>;
@@ -57,8 +57,8 @@ export class PilotClient {
     return boundarySchema.parse(reply.boundary);
   }
 
-  async read(): Promise<SessionSnapshot> {
-    return (await this.call({ kind: "read" }, "snapshot")).snapshot;
+  async read(checks?: RecoveryChecks): Promise<SessionSnapshot> {
+    return (await this.call({ kind: "read", checks }, "snapshot")).snapshot;
   }
 
   async submit(input: TextInput): Promise<void> {
