@@ -2,12 +2,11 @@ import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import {
-  OpenCodeSession, boundarySchema, recoveryChecks, textInputSchema, type DesktopWitness,
-  type SessionBoundary, type SessionClient, type SessionSnapshot, type SessionTarget,
+  OpenCodeSession, boundarySchema, recoveryChecks, snapshotSchema, textInputSchema, type DesktopWitness,
+  type SessionClient, type SessionTarget,
 } from "./session.js";
 
-// P0 only. A trusted, private child IPC channel is supplied by the operator's
-// test harness. No public listener, VK configuration, or production routes.
+// Only the pinned project and inherited IPC child are visible to this module.
 export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient } };
 export type PilotPin = {
   pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
@@ -42,11 +41,14 @@ const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("submit"), input: textInputSchema }).strict(),
 ]);
 export type PilotRequest = z.infer<typeof request>;
-export type PilotFrame =
-  | { epoch: string; kind: "changed" }
-  | { epoch: string; seq: number; kind: "attached"; boundary: SessionBoundary }
-  | { epoch: string; seq: number; kind: "attempted" }
-  | { epoch: string; seq: number; kind: "snapshot"; snapshot: SessionSnapshot };
+const reply = { epoch: identity.epoch, seq: header.seq };
+export const pilotFrame = z.discriminatedUnion("kind", [
+  z.object({ epoch: identity.epoch, kind: z.literal("changed") }).strict(),
+  z.object({ ...reply, kind: z.literal("attached"), boundary: boundarySchema }).strict(),
+  z.object({ ...reply, kind: z.literal("attempted") }).strict(),
+  z.object({ ...reply, kind: z.literal("snapshot"), snapshot: snapshotSchema }).strict(),
+]);
+export type PilotFrame = z.infer<typeof pilotFrame>;
 export interface PilotLink {
   available(): boolean;
   post(frame: PilotFrame): void;

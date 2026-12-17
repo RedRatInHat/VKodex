@@ -7,7 +7,7 @@ import { z } from "zod";
 import { DefaultFilesystem, WindowsDpapiProtector } from "../desktop/managed-worker-private-state.js";
 import { readWindowsProcessIdentityAsync } from "../desktop/windows-process-identity.js";
 import { PilotClient } from "./pilot-client.js";
-import { pilotHello, pilotPin, pinHash, type PilotFrame } from "./pilot.js";
+import { pilotHello, pilotPin, pinHash } from "./pilot.js";
 import type { OpenCodePilot } from "./router.js";
 
 // One bounded Windows commissioning, separate from both providers' credentials.
@@ -132,7 +132,7 @@ export async function openPilot(directory: string) {
           clearTimeout(timeout);
           current = client;
           wake();
-        } else client.receive(value as PilotFrame);
+        } else client.receive(value);
       });
     } catch { socket.destroy(); }
   });

@@ -377,3 +377,22 @@ test("owner release keeps the first input independently verifiable after a new s
   f.messages[1] = user(input.messageID, "incorrect");
   await assert.rejects(restarted.read(checked), /gap|conflict/);
 });
+
+test("private IPC rejects a forged receipt and an unexpected snapshot field before returning a result", async () => {
+  const f = fixture();
+  await f.session.attach();
+  const valid = await f.session.read();
+  for (const snapshot of [
+    { ...valid, confirmed: ["msg_unknown"] },
+    { ...valid, finals: [{ id: "msg_base", text: "forbidden" }] },
+    { ...valid, extra: "do not return" },
+    { ...valid, count: 0 },
+  ]) {
+    const hello = { kind: "connected", protocol: pilotProtocol, epoch: crypto.randomUUID(), pid: process.ppid };
+    const peer = new PilotClient(hello, () => {}, () => {});
+    const reading = peer.read();
+    peer.receive({ epoch: peer.epoch, seq: 1, kind: "snapshot", snapshot });
+    await assert.rejects(reading);
+    await assert.rejects(peer.read(), /unavailable/);
+  }
+});

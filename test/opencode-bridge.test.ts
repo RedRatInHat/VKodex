@@ -344,3 +344,21 @@ test("VK readback needs the exact sender, peer, text and random_id; permission c
   assert.deepEqual(await gateway.findSent(peer, view, 122), { peerId: peer, conversationMessageId: 350 });
   assert.equal(await gateway.pilotFloor(peer), 350);
 });
+
+test("a private manager warning with a lost VK acknowledgment cannot be retried blindly", async t => {
+  const s = await scenario(t);
+  s.flags.record = false;
+  await s.send(8, "uncertain");
+  s.flags.loseVK = true;
+  s.flags.dropReceipt = true;
+  await s.state.worker.flush();
+  s.reboot();
+  await s.state.worker.flush();
+  s.jump();
+  s.flags.loseVK = false;
+  s.flags.dropReceipt = false;
+  await s.state.worker.flush();
+  const alerts = s.vk.filter(m => m.peerId === 42 && m.view.text.includes("не подтверждена"));
+  assert.equal(alerts.length, 1);
+  assert.equal(s.state.store.pendingDeliveries().length, 0);
+});

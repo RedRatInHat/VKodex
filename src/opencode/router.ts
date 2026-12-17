@@ -376,13 +376,17 @@ export class OpenCodeRouter {
   }
 
   async deliver(d: Delivery) {
-    const b = this.binding();
-    if (!b || b.id !== d.bindingId || b.peerId !== d.peerId || d.kind !== "send" || d.revision !== 1 ||
-      !d.key.startsWith(["oc", b.id, b.revision, ""].join(":")) || this.stopped || !this.store.isPending(d))
-      throw Error("Inactive OpenCode delivery");
+    const manager = d.key.startsWith("oc-private:");
+    const active = () => {
+      if (this.stopped || d.kind !== "send" || d.revision !== 1 || !this.store.isPending(d)) return false;
+      if (manager) return d.bindingId === null && d.peerId === this.access.ownerId;
+      const b = this.binding();
+      return b && b.id === d.bindingId && b.peerId === d.peerId && d.key.startsWith(["oc", b.id, b.revision, ""].join(":"));
+    };
+    if (!active()) throw Error("Inactive OpenCode delivery");
     const check = async () => {
-      await this.members();
-      if (this.binding()?.id !== b.id || !this.store.isPending(d)) throw Error("Stale delivery");
+      if (!manager) await this.members();
+      if (!active()) throw Error("Stale delivery");
     };
     if (d.firstView) {
       await check();
@@ -392,7 +396,7 @@ export class OpenCodeRouter {
     }
     return this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
       await check();
-      if (!this.journal.claimDelivery(d.id, d.revision, b)) throw Error("Already attempted");
+      if (!this.journal.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
     });
   }
 }

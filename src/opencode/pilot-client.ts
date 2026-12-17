@@ -1,4 +1,4 @@
-import { pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
+import { pilotFrame, pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
 import { boundarySchema, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
 
 type Command<T> = T extends PilotRequest ? Omit<T, "protocol" | "epoch" | "seq" | "until"> : never;
@@ -21,8 +21,11 @@ export class PilotClient {
     this.epoch = handshake.epoch;
   }
 
-  receive(frame: PilotFrame) {
+  receive(raw: unknown) {
     if (this.closed) return;
+    const parsed = pilotFrame.safeParse(raw);
+    if (!parsed.success) return this.close();
+    const frame = parsed.data;
     if (frame.epoch !== this.epoch) return this.close();
     if (frame.kind === "changed") { this.wake(); return; }
     if (!this.pending || this.pending.seq !== frame.seq || frame.kind !== this.pending.expected) return this.close();
@@ -61,7 +64,12 @@ export class PilotClient {
   }
 
   async read(checks?: RecoveryChecks): Promise<SessionSnapshot> {
-    return (await this.call({ kind: "read", checks }, "snapshot")).snapshot;
+    const { snapshot } = await this.call({ kind: "read", checks }, "snapshot");
+    if (snapshot.confirmed.some(id => !checks?.some(c => c.input.messageID === id))) {
+      this.close();
+      throw Error("Unexpected receipt");
+    }
+    return snapshot;
   }
 
   async submit(input: TextInput): Promise<void> {

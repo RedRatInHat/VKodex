@@ -64,7 +64,7 @@ export class DeliveryWorker {
     let attempted = 0;
     const held = new Set<number>();
     for (const delivery of this.store.pendingDeliveries()) {
-      if (delivery.key.startsWith("oc:")) {
+      if (delivery.key.startsWith("oc:") || delivery.key.startsWith("oc-private:")) {
         if (!this.openCode || held.has(delivery.peerId)) continue;
         if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(delivery.peerId); continue; }
         if (attempted >= this.maxDeliveriesPerFlush) return;

@@ -108,17 +108,26 @@ export const boundarySchema = z.object({
 export type SessionBoundary = z.infer<typeof boundarySchema>;
 export const recoveryChecks = z.array(z.object({ input: textInputSchema, abandoned: z.boolean() }).strict()).max(limit);
 export type RecoveryChecks = z.infer<typeof recoveryChecks>;
-export type SessionSnapshot = {
-  confirmed: string[];
-  checkpoint: SessionBoundary;
-  status: "busy" | "idle" | "retry";
-  selection: Selection;
-  admission: "none" | "confirmed" | "unknown";
-  finals: NonNullable<ReturnType<typeof finalText>>[];
-  outcomes: { id: string; state: "aborted" | "failed" | "no_text" | "unresolved" }[];
-  unresolved: number;
-  count: number;
-};
+const messageID = z.string().startsWith("msg_").max(128);
+export const snapshotSchema = z.object({
+  checkpoint: boundarySchema,
+  confirmed: z.array(messageID).max(limit),
+  status: z.enum(["busy", "idle", "retry"]),
+  selection: context.strict(),
+  admission: z.enum(["none", "confirmed", "unknown"]),
+  finals: z.array(z.object({ id: messageID, parentID: messageID.optional(), text: z.string().min(1) }).strict()).max(limit),
+  outcomes: z.array(z.object({ id: messageID, state: z.enum(["aborted", "failed", "no_text", "unresolved"]) }).strict()).max(limit),
+  unresolved: z.number().int().nonnegative(),
+  count: z.number().int().positive().max(limit),
+}).strict().refine(s => {
+  const seen = new Map(s.checkpoint.observed.map(item => [item.id, item.settled]));
+  const ids = [...s.checkpoint.ids, ...s.checkpoint.observed.map(item => item.id)];
+  const facts = [...s.confirmed, ...s.finals.map(m => m.id), ...s.outcomes.map(m => m.id)];
+  return ids.length === s.count && new Set(ids).size === ids.length && new Set(facts).size === facts.length &&
+    s.confirmed.every(id => seen.get(id)) && s.finals.every(m => seen.get(m.id) && !!m.text.trim()) &&
+    s.outcomes.every(m => seen.has(m.id)) && s.unresolved === s.outcomes.filter(m => m.state === "unresolved").length;
+});
+export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 
 // One small, existing V1 session. The caller serializes requests and owns
 // persistence. A snapshot may repeat finals; their IDs are stable outbox keys.
