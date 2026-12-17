@@ -34,6 +34,7 @@
     "start": "node --env-file=.env dist/src/index.js",
     "runtime:prepare": "node --import tsx src/desktop/launch.ts prepare",
     "release:prepare": "node dist/src/desktop/release-preparation.js",
+    "opencode:pilot": "node scripts/opencode-pilot.mjs",
     "desktop:probe": "node --import tsx src/desktop/launch.ts probe",
     "companion:install": "node scripts/companion.mjs install",
     "companion:resolve": "node scripts/companion.mjs resolve",
@@ -70,6 +71,7 @@
     "@types/better-sqlite3": "9.6.0",
     "@types/node": "24.3.0",
     "@types/ws": "8.18.1",
+    "esbuild": "0.25.12",
     "tsx": "4.20.6",
     "typescript": "5.9.2"
   }

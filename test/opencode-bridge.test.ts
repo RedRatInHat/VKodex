@@ -11,7 +11,7 @@ import { BridgeStore } from "../src/bridge/store.js";
 import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
-import type { CodexTasks } from "../src/core/codex-tasks.js";
+import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
 import { OpenCodeSession, prepareText, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
@@ -84,7 +84,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false) {
     const manager = new TaskManager(access, desktop, gateway, store, gate, undefined, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, router);
     const worker = new DeliveryWorker(gateway, store, gate, 0, () => clock, 100, router);
-    return { store, router, worker, manager };
+    return { store, router, worker, manager, desktop, sdk };
   };
   let state = boot();
   t.after(() => state.store.close());
@@ -443,4 +443,49 @@ test("provider-specific refusals are actionable, private, and never call the ses
     assert.doesNotMatch(last.view.text, /later|gpt-6/);
   }
   assert.equal(s.inputs.length, 0);
+});
+
+test("blocked OpenCode observation cannot delay independent Desktop and VS Code inputs on the same gateway", { timeout: 6000 }, async t => {
+  const s = await scenario(t, true);
+  const { store, desktop, sdk } = s.state;
+  const calls: SubmitTaskRequest[] = [];
+  Object.assign(desktop, {
+    async submitWithReceipt(request: SubmitTaskRequest) {
+      await request.beforeSend?.();
+      calls.push(request);
+      return { mode: "start", turnId: "turn-" + request.task.sourceId };
+    },
+  });
+  let start!: () => void, release!: () => void;
+  const opened = new Promise<void>(resolve => { start = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const messages = sdk.messages;
+  sdk.messages = async query => {
+    start();
+    await resume;
+    return messages(query);
+  };
+  const waiting = s.send(13, "only OpenCode");
+  await opened;
+  try {
+    const sends = ["desktop", "work"].map((sourceId, i) => {
+      const b = store.ensureBinding({ sourceId, hostId: "local", threadId: "same-title", title: "OpenCode",
+        workspace: process.cwd(), updatedAt: 1 });
+      store.setChat(b.id, peer + i + 1, 6 + i);
+      return s.send(13, "only " + sourceId, { peerId: peer + i + 1 });
+    });
+    await Promise.all(sends);
+    assert.deepEqual(calls.map(c => [c.task.sourceId, c.text]).sort(),
+      [["desktop", "only desktop"], ["work", "only work"]]);
+    assert.equal(new Set(calls.map(c => c.operationId)).size, 2);
+    assert.equal(s.inputs.length, 0);
+    assert.equal(store.bindings().length, 2);
+    assert.equal(store.gatewayPeers().length, 3);
+  } finally {
+    release();
+    await waiting;
+  }
+  await s.state.worker.flush();
+  assert.deepEqual(s.inputs.map(c => c.parts[0].text), ["only OpenCode"]);
+  assert.deepEqual(s.vk.filter(v => v.view.text === "Ответ 1").map(v => v.peerId), [peer]);
 });
