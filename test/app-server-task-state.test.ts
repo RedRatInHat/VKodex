@@ -70,6 +70,39 @@ test("a live App Server stream emits only acknowledged agent sends, once, includ
   } finally { stream.close(); transport.close(); }
 });
 
+test("App Server accepts a new delegation in a running turn without replaying pre-upgrade inputs or tool context", async () => {
+  const rpc = new FakeRpc();
+  const source = "11111111-1111-4111-8111-111111111111";
+  const incoming = { type: "functionCallOutput", id: "fco_1", namespace: "codex_app", name: "send_message_to_thread",
+    output: "<codex_delegation>\n  <source_thread_id>" + source + "</source_thread_id>\n  <input>Check &lt;main&gt;.</input>\n</codex_delegation>",
+    metadata: { sender_user_messages: { text: "unrelated sender history" } } };
+  const initial = resume([turn("one", "inProgress", [{ ...incoming, id: "old", completedAtMs: 2_000 }])]);
+  initial.thread.status.type = "active";
+  rpc.responses.set("thread/resume", [initial]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const transport = new AppServerTaskStateTransport(rpc);
+  const states: TaskState[] = [];
+  const stream = transport.subscribe({ hostId: "local", threadId: "task" }, state => states.push(state), assert.fail);
+  try {
+    await stream.start();
+    const options = { agentMessagesSince: 0, delegationsSince: 3_000 };
+    const baseline = observeAppServerTaskState(states.at(-1)!, null, 3_000, options);
+    assert.ok(baseline.events.every(e => e.type !== "agentCommunication"));
+    const notify = (method: string, item: JsonObject) => rpc.notify(method, { threadId: "task", turnId: "one", item });
+    notify("item/started", incoming);
+    notify("item/completed", { ...incoming, name: "read_thread", output: "unrelated output" });
+    assert.deepEqual(observeAppServerTaskState(states.at(-1)!, baseline.checkpoint, 3_001, options).events, []);
+    notify("item/completed", incoming);
+    const observed = observeAppServerTaskState(states.at(-1)!, baseline.checkpoint, 3_002, options);
+    assert.deepEqual(observed.events, [{ type: "agentCommunication", id: "agent-mail:fco_1", turnId: "one",
+      text: "Агенты · " + source + " → этот чат\n\nCheck <main>." }]);
+    assert.deepEqual(observed.inputTurnIds, []);
+    assert.doesNotMatch(JSON.stringify(states), /unrelated|codex_delegation/);
+    notify("item/completed", incoming);
+    assert.deepEqual(observeAppServerTaskState(states.at(-1)!, observed.checkpoint, 3_003, options).events, []);
+  } finally { stream.close(); transport.close(); }
+});
+
 test("a ready prediction is projected separately from the transcript on the existing subscription", async () => {
   const rpc = new FakeRpc();
   rpc.responses.set("thread/resume", [resume([turn("one", "completed", [item("answer", "Done")])])]);
@@ -631,11 +664,51 @@ test("native state stream keeps a live turn eligible when notifications omit tim
   const stream = new AppServerTaskStateTransport(rpc).subscribe({ hostId: "h", threadId: "task" }, state => states.push(state), () => {});
   await stream.start();
   rpc.notify("turn/started", { threadId: "task", turn: { id: "live", status: "inProgress", startedAt: null, error: null, items: [] } });
+  assert.equal(observeAppServerTaskState(states.at(-1)!, null).activeTurnId, "live");
   rpc.notify("item/completed", { threadId: "task", turnId: "live", item: item("answer", "done") });
   rpc.notify("turn/completed", { threadId: "task", turn: { id: "live", status: "completed", startedAt: null, error: null, items: [] } });
   const latest = (states.at(-1)?.turns as JsonObject[]).at(-1)!;
   assert.equal(latest.status, "completed"); assert.ok(Number(latest.startedAt) > 0);
   assert.equal((latest.items as JsonObject[])[0]?.text, "done");
+});
+
+test("completion never revives an interrupted row marked inProgress in the resume snapshot", async t => {
+  const rpc = new FakeRpc();
+  const page = resume([turn("a-live", "inProgress", [], 10), turn("z-old", "inProgress", [
+    item("stale", "old progress", "commentary"),
+  ], 10)]);
+  page.thread.status.type = "active";
+  rpc.responses.set("thread/resume", [page]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const states: TaskState[] = [];
+  const transport = new AppServerTaskStateTransport(rpc);
+  const stream = transport.subscribe({ hostId: "h", threadId: "task" }, state => states.push(state), assert.fail);
+  t.after(() => { stream.close(); transport.close(); });
+  await stream.start();
+  const first = observeAppServerTaskState(states.at(-1)!, null, 10_500);
+  assert.deepEqual(first.checkpoint.active, ["a-live"]);
+  assert.deepEqual(first.events.map(e => e.turnId), ["a-live"]);
+  rpc.notify("turn/completed", { threadId: "task", turn: turn("a-live", "completed", [item("reply", "answer")], 10) });
+  const done = observeAppServerTaskState(states.at(-1)!, first.checkpoint, 11_000);
+  assert.equal(done.activeTurnId, null);
+  assert.equal(done.details.status, "idle");
+  assert.deepEqual(done.events.map(e => [e.type, e.turnId]), [["final", "a-live"], ["status", "a-live"]]);
+  rpc.notify("thread/status/changed", { threadId: "task", status: { type: "idle" } });
+  const idle = observeAppServerTaskState(states.at(-1)!, done.checkpoint, 12_000);
+  assert.deepEqual(idle.checkpoint.active, []);
+  assert.deepEqual(idle.events, []);
+});
+
+test("idle and failed runtimes cannot start historical activity, even for a pending final", () => {
+  for (const runtimeStatus of ["idle", "systemError"]) {
+    const state = { kind: "app-server", threadId: "task", runtimeStatus,
+      turns: [turn("old", "inProgress", [item("old-progress", "stale", "commentary")], 8000)] };
+    const first = observeAppServerTaskState(state, null, 10_000, { recoverFinalTurnIds: ["old"] });
+    assert.equal(first.details.status, runtimeStatus === "idle" ? "idle" : "failed");
+    assert.equal(first.activeTurnId, null);
+    assert.deepEqual(first.events, []);
+    assert.deepEqual(first.checkpoint.activeAtAttach, []);
+  }
 });
 
 test("native state stream publishes structured question changes immediately", async () => {

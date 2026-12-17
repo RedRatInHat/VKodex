@@ -8,6 +8,38 @@
 
 # VKodex
 
+### Active Codex Desktop and VS Code chats
+
+Starting, steering, interrupting and following selected chats over `vkodex/v1` requires
+[RedRatInHat/VKodex-Codex](https://github.com/RedRatInHat/VKodex-Codex).
+The `vkodexCodex` entry in [package.json](package.json) pins a fork revision for each
+supported CLI version and specifies the protocol. The UI launches and owns the App Server.
+VKodex connects to that same process.
+
+Run `npm run build` and `npm run companion:install`. On Windows the installer selects
+the version bundled with Desktop. Run `npm run companion:resolve` to see the expected
+binary path. After Desktop updates or restarts normally, quit the app, install a new
+matching build if needed and relaunch with the existing pairing. Pair a new client with
+`npm run companion:pair -- <absolute-home> "Codex Desktop" <thread-id>`.
+Set `VKODEX_COMPANION_FILES` in the private `.env` to a JSON array of absolute pairing
+file paths. After quitting Desktop, use `npm run companion:launch -- <profile> <fork-cli> <desktop-exe>`
+with absolute paths, open the selected chat and run `npm run desktop:probe -- <thread-id>`.
+Use a non-elevated PowerShell on Windows. Even the registered package alias can open
+a different browser profile. VKodex passes the installed application's path as
+`argv[0]` when starting the alias. The launcher checks the listener, executable hash,
+Desktop process tree and browser profile. Wait for verification before starting the bridge.
+Open the chat from the sidebar of that window. A `codex://` link can open another instance.
+If verification fails, save your work, quit Desktop and reopen it from the Start menu.
+This opt-in route supports text only and requires a live client subscription. Approvals
+stay in the primary UI. Treat each pairing file as a private capability to issue agent instructions.
+For model and reasoning changes, pass `--allow-model-selection` immediately after the client
+name when pairing. Only the next turn uses the new settings. Existing pairings default to off.
+Pair the extension separately using the client name `"VS Code"`, install the matching version
+of its own CLI, and pass the pairing path to `prepare-owner-launcher.ps1 -CompanionProfile`.
+Set `chatgpt.cliExecutable` in that VS Code profile to the generated launcher and include both
+pairing paths in `VKODEX_COMPANION_FILES`. The extension keeps its primary stdio connection.
+See the [Windows setup guide in Russian](docs/desktop-companion.md) for prerequisites, tests and rollback.
+
 ### Connection and input diagnostics
 
 The Desktop bridge creates a separate private JSONL journal under `BOT_DATA_DIR/diagnostics`.
@@ -356,7 +388,7 @@ Use a non-critical task first. The internal application protocol is not a stable
 
 ### Optional client-owner adapter
 
-Tasks owned by VKodex's profile App Server do not need this adapter. It is only needed for safe source archival when VS Code already holds the task writer: `VKodexOwnerLauncher.exe` forwards the request through that client's App Server. It is not a second turn executor or a timeout fallback.
+Tasks owned by VKodex's profile App Server do not need this adapter. When VS Code owns a task, `VKodexOwnerLauncher.exe` forwards archival requests through that client's App Server. With `-CompanionProfile` it also enables [control of selected chats](docs/desktop-companion.md) through that same server.
 
 Prepare on Windows after `npm run build`:
 
@@ -578,9 +610,9 @@ The installer registers a `VKodex` Windows Scheduled Task and starts it immediat
 
 The external watchdog records stale health and recovery in `supervisor.log`. A stale report alone never terminates the bridge: forcing it to exit can interrupt active Codex turns. The supervisor restarts the bridge only after the process actually exits. If it is hung, investigate the cause and arrange a controlled restart with active tasks in mind.
 
-VKodex writes the same structured stream to both the console and local `BOT_DATA_DIR/logs/vkodex-<run>.log`; errors and crash stacks use the appropriate level in that same file. Start and exit history is stored separately in `supervisor.log`. Per-run files are not overwritten. This directory lives inside private, Git-ignored `data/`. Review logs before sharing them because third-party messages can include local paths and technical data.
+VKodex writes the full structured log, including errors and crash stacks, to `BOT_DATA_DIR/logs/vkodex-<run>.log`. Each run gets its own file. Start and exit history is stored separately in `supervisor.log`. Git ignores the private `data/` directory. Review the logs for local paths and private data before sharing them.
 
-The supervisor window intentionally remains visible with the VKodex logo and the title `VKodex Bridge - DO NOT CLOSE`. Its console belongs to a small locally built `VKodexSupervisor.exe`, so Windows uses the branded icon in the taskbar instead of the PowerShell icon. The window shows a warning, supervisor events, and the live structured VKodex log; the same lines are simultaneously saved to the current run's file. Do not close the window: closing it manually stops both the supervisor and the bridge. If that happens, start the `VKodex` task in Task Scheduler or run `npm run service:install` again.
+The dedicated `VKodexSupervisor.exe` console disables QuickEdit. Windows console output is asynchronous and may skip lines while a selection blocks the window. The run file retains the full log. If an older version shows “Select” in the window title, press Esc in that window. Closing the window stops the bridge. To start it again, run the `VKodex` task in Windows Task Scheduler.
 
 Inspect it with `Get-ScheduledTask -TaskName VKodex` and `Get-ScheduledTaskInfo -TaskName VKodex`. Run `npm run service:uninstall` to remove it. Reinstall the task after moving the clone so its absolute paths are refreshed.
 

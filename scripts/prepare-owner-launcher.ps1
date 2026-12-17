@@ -3,6 +3,7 @@ param(
   [Parameter(Mandatory=$true)][string]$CodexHome,
   [Parameter(Mandatory=$true)][string]$NativeExecutable,
   [Parameter(Mandatory=$true)][string]$Destination,
+  [string]$CompanionProfile,
   [string]$RuntimeExecutable = (Join-Path $env:LOCALAPPDATA 'VKodex\runtime\VKodex.exe')
 )
 Set-StrictMode -Version Latest
@@ -13,7 +14,7 @@ $nativePath = (Resolve-Path -LiteralPath $NativeExecutable).Path
 $runtimePath = (Resolve-Path -LiteralPath $RuntimeExecutable).Path
 $target = [IO.Path]::GetFullPath($Destination)
 if (Test-Path -LiteralPath $target) { throw 'Choose a new installation directory; existing installations are not overwritten.' }
-$files = @('owner-launcher.js', 'owner-channel.js', 'owner-transport.js')
+$files = @('owner-launcher.js', 'owner-channel.js', 'owner-transport.js', 'companion-profile.js')
 foreach ($file in $files) {
   if (-not (Test-Path -LiteralPath (Join-Path $repo "dist\src\desktop\$file") -PathType Leaf)) { throw 'Run npm run build before preparing the launcher.' }
 }
@@ -52,7 +53,7 @@ foreach ($file in @('owner-channel.js', 'owner-transport.js')) {
 Copy-Item -LiteralPath $corePaths -Destination (Join-Path $target 'paths.js')
 [IO.File]::WriteAllText((Join-Path $target 'package.json'), '{"private":true,"type":"module"}', $utf8)
 # Resolve the installed module graph before changing a client's CLI setting.
-& $runtimePath --input-type=module -e "import { pathToFileURL } from 'node:url'; await import(pathToFileURL(process.argv[1]).href)" (Join-Path $target 'owner-channel.js')
+& $runtimePath --input-type=module -e "import { pathToFileURL } from 'node:url'; await import(pathToFileURL(process.argv[2]).href)" check (Join-Path $target 'owner-launcher.js')
 if ($LASTEXITCODE -ne 0) { throw 'Owner adapter module graph is incomplete.' }
 $config = @{version=1;codexHome=$homePath;nativeExecutable=$nativePath;runtimeExecutable=$runtimePath;adapterEntry=(Join-Path $target 'owner-launcher.js')}
 $extensionDirectory = Split-Path (Split-Path (Split-Path $nativePath -Parent) -Parent) -Parent
@@ -60,7 +61,23 @@ $extensionRegistry = Join-Path (Split-Path $extensionDirectory -Parent) 'extensi
 if ((Split-Path $extensionDirectory -Leaf) -like 'openai.chatgpt-*' -and (Test-Path -LiteralPath $extensionRegistry -PathType Leaf)) {
   $config.extensionRegistry = $extensionRegistry
 }
-[IO.File]::WriteAllText((Join-Path $target 'owner-launcher.json'), ($config | ConvertTo-Json), $utf8)
+if ($CompanionProfile) {
+  if (!$config.ContainsKey('extensionRegistry')) { throw 'Select a registered VS Code extension CLI.' }
+  $pair = (Resolve-Path -LiteralPath $CompanionProfile).Path
+  $pins = (Get-Content -LiteralPath (Join-Path $repo 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).vkodexCodex
+  $releases = @(foreach ($release in (@($pins) + @($pins.additionalReleases))) {
+    if ($release.commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid companion revision.' }
+    @{version=$release.version;binary=(Join-Path $env:USERPROFILE ".cache\vkodex-codex\$($release.commit)\bin\codex.exe")}
+  })
+  $config.companion = @{profile=$pair;releases=$releases}
+}
+$settings = Join-Path $target 'owner-launcher.json'
+[IO.File]::WriteAllText($settings, ($config | ConvertTo-Json -Depth 5), $utf8)
+if ($CompanionProfile) {
+  $check = "import { pathToFileURL } from 'node:url'; import {readFileSync} from 'node:fs'; const c=JSON.parse(readFileSync(process.argv[1],'utf8')); const m=await import(pathToFileURL(c.adapterEntry).href); const n=await m.resolveOwnerExecutable(c); m.resolveOwnerServer(n,c.codexHome,c.companion);"
+  & $runtimePath --input-type=module -e $check $settings
+  if ($LASTEXITCODE -ne 0) { throw 'Confirm the VS Code pairing and install the matching version of VKodex-Codex.' }
+}
 $executable = Join-Path $target 'VKodexOwnerLauncher.exe'
 & (Join-Path $PSScriptRoot 'build-windows-launcher.ps1') -Destination $executable -Kind Owner
 if ($LASTEXITCODE -ne 0) { throw 'Owner launcher compilation failed.' }

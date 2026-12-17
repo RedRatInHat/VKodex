@@ -761,6 +761,14 @@ export class BridgeRuntime {
         if (!this.matchesConnection(binding)) {
           if (this.connections.has(binding.id)) this.closeSubscription(binding.id);
         }
+        if (mode === "prompt" && this.desktop.preparePairedInput && !this.connections.connected(binding.id, Infinity)) {
+          const guard = () => {
+            if (this.stopped || !matches() || this.store.transferBlocksInput(binding.id) || this.desktop.isCreationActive?.(binding))
+              throw new ActionRejectedError("Подключение задачи изменилось. Сообщение не отправлено.");
+          };
+          await this.desktop.preparePairedInput(binding, guard);
+          guard();
+        }
         // Background discovery may allocate a matching stream while the first
         // await yields. A matching slot is not yet a ready subscription: join
         // its pending start as well as starting an absent stream.
@@ -795,6 +803,17 @@ export class BridgeRuntime {
       finish();
       if (error instanceof TaskNotOpenError && mode === "queue" && !this.stopped && matches()
         && this.desktop.canQueueWithoutLiveConnection?.(binding)) return nativeQueueScope();
+      if (error instanceof TaskNotOpenError && this.inspectExternalOwner && !this.stopped && matches()) {
+        // An observer can read history even if the owning client has no command channel.
+        // Preserve the pre-dispatch rejection. Never silently queue a steer or start.
+        const state = await this.inspectExternalOwner(binding).catch(() => null);
+        if ((state === "active" || state === "idle") && !this.stopped && matches()) {
+          const hint = this.desktop.canQueueWithoutLiveConnection?.(binding)
+            ? " Для отдельного хода можно попробовать /queue и текст запроса." : "";
+          throw new TaskNotOpenError("Задача уже открыта в Codex. VKodex видит её состояние, но канал ввода недоступен. "
+            + "Сообщение не отправлено. Напиши в открытом клиенте Codex." + hint);
+        }
+      }
       throw error;
     }
   }
@@ -1013,6 +1032,9 @@ export class BridgeRuntime {
         const details = this.store.getValue<TaskDetails>(`task-details:${binding.id}`);
         const status = event.type === "status" ? event.status === "completed" ? "idle" : event.status
           : event.type === "progress" ? "running" : event.type === "final" ? "idle" : null;
+        // Mirror commits terminal evidence for the entire batch first. Never
+        // start a new indicator for an already finished or replayed turn.
+        if (status === "running" && this.mirror.hasObservedTerminal(binding.id, event.turnId)) continue;
         if (status) {
           if (details) {
             const { failure: _failure, ...withoutFailure } = details;
@@ -1343,8 +1365,15 @@ export class BridgeRuntime {
     if (binding.attached && binding.peerId !== null) {
       const key = "agent-mail-cursor:" + binding.id;
       const scope = this.agentMessageScope(binding);
-      if (this.store.getValue<AgentMessageCheckpoint>(key)?.scope !== scope) {
-        this.store.setValue(key, { scope, since: this.now(), rolloutPath: binding.rolloutPath ? comparablePath(binding.rolloutPath) : "" } satisfies AgentMessageCheckpoint);
+      const mail = this.store.getValue<AgentMessageCheckpoint>(key);
+      if (mail?.scope !== scope) {
+        const since = this.now();
+        this.store.setValue(key, { scope, since, delegationsSince: since,
+          rolloutPath: binding.rolloutPath ? comparablePath(binding.rolloutPath) : "" } satisfies AgentMessageCheckpoint);
+      } else if (mail.delegationsSince === undefined) {
+        // Older bridges already scanned these inputs without recording their IDs.
+        // Preserve pending outgoing calls and the cursor across the upgrade.
+        this.store.setValue(key, { ...mail, delegationsSince: Math.max(mail.since, this.startedAt) });
       }
     } else this.historyRecovery.forgetAgentMessages?.(binding.id);
     const previousTask = this.observedTasks.get(binding.id);
@@ -1574,11 +1603,13 @@ export class BridgeRuntime {
           if (!currentGeneration() || !this.connections.matches(binding.id, task) || !current?.attached || !sameTask(current, task)) return;
           this.store.atomic(() => {
             const mail = this.store.getValue<AgentMessageCheckpoint>("agent-mail-cursor:" + binding.id);
-            const agentMessagesSince = mail?.scope === this.agentMessageScope(current) ? mail.since : this.now();
+            const mailOptions = mail?.scope === this.agentMessageScope(current)
+              ? { agentMessagesSince: mail.since, delegationsSince: mail.delegationsSince ?? this.startedAt }
+              : { agentMessagesSince: this.now() };
             if (this.startupAdmission) {
               const previous = this.store.getValue<TaskObservationCheckpoint>(checkpointKey);
               const observation = this.observeTaskState(state, previous, this.now(), {
-                agentMessagesSince,
+                ...mailOptions,
                 rebaseline: initial && previous === null,
                 finalRecorded: eventId => this.store.hasEvent(binding.id, eventId),
               });
@@ -1605,7 +1636,7 @@ export class BridgeRuntime {
             const reconnectingOnDemand = this.demanded.has(binding.id) || this.releasedIdle.has(binding.id)
               || intent === "observe" && previous !== null;
             const observation = this.observeTaskState(state, previous, this.now(), {
-              agentMessagesSince,
+              ...mailOptions,
               // A task released after a completed turn must reconcile direct
               // Desktop/VS Code changes made while VKodex was detached.
               rebaseline: initial && !reconnectingOnDemand,

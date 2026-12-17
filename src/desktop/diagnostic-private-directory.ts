@@ -7,11 +7,11 @@ import { isWindowsPrivateDirectoryAclAck } from "./windows-private-directory.js"
 const WINDOWS_ACL_TIMEOUT_MS = 5_000;
 const MAX_PATH_BYTES = 4_096;
 
-function validPath(directory: string): boolean {
+function validPath(directory: string, leaf: string): boolean {
   if (typeof directory !== "string" || Buffer.byteLength(directory, "utf8") > MAX_PATH_BYTES ||
       /[\x00-\x1f\x7f]/u.test(directory) || !path.isAbsolute(directory) ||
       path.normalize(directory) !== directory || path.parse(directory).root === directory ||
-      path.basename(directory).toLowerCase() !== "diagnostics") return false;
+      path.basename(directory).toLowerCase() !== leaf) return false;
   if (process.platform === "win32" && !/^[a-z]:\\/iu.test(directory)) return false;
   return true;
 }
@@ -78,8 +78,16 @@ function windowsAcl(directory: string, create: boolean): boolean {
 
 /** Create or verify only the dedicated diagnostics leaf. Failure disables local logging. */
 export async function prepareDiagnosticDirectory(directory: string): Promise<boolean> {
+  return preparePrivateLeaf(directory, "diagnostics");
+}
+
+export async function prepareCompanionDirectory(directory: string): Promise<boolean> {
+  return preparePrivateLeaf(directory, ".vkodex-companions");
+}
+
+async function preparePrivateLeaf(directory: string, leaf: string): Promise<boolean> {
   try {
-    if (!validPath(directory)) return false;
+    if (!validPath(directory, leaf)) return false;
     const parent = path.dirname(directory);
     if (!await unlinkedDirectory(parent)) return false;
     let exists = false;

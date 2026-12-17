@@ -18,6 +18,7 @@ export interface ManagedNativeBridgeState extends TaskState {
   readonly model: string;
   readonly effort: string | null;
   readonly runtimeStatus: 'idle' | 'active' | 'systemError' | 'notLoaded';
+  readonly startedTurnId?: string;
   readonly context: TaskDetails['context'];
   readonly questions: readonly [];
   readonly turns: readonly ManagedNativeBridgeTurn[];
@@ -109,6 +110,7 @@ export function projectManagedNativeBridgeState(state: NativeProjectionState): M
     kind: 'app-server', threadId: state.id, title: state.title, cwd: state.cwd,
     model: state.latestModel, effort: state.latestReasoningEffort,
     runtimeStatus: state.threadRuntimeStatus.type as ManagedNativeBridgeState['runtimeStatus'],
+    ...(state.startedTurnId && state.startedTurnId === turns.at(-1)?.id ? { startedTurnId: state.startedTurnId } : {}),
     context: contextFromUsage(state.latestTokenUsageInfo), questions: [], turns,
     createdAt: state.createdAt, updatedAt: state.updatedAt,
     ...(state.recencyAt === undefined ? {} : { recencyAt: clone(state.recencyAt) }),

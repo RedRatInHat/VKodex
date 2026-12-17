@@ -6,7 +6,7 @@ import type { TaskState, TaskStateStream, TaskStateTransport } from "../core/tas
 import { AppServerRejectedError, AppServerUnavailableError, type AppServerEnvelope, type AppServerRpc } from "./app-server-connection.js";
 import { isAutomationHeartbeatInput, visibleAutomationHeartbeatOutput } from "../core/automation-heartbeat.js";
 import { readComposerPrediction, readPredictionUpdate, type ComposerPrediction } from "../core/composer-prediction.js";
-import { sentByNativeTool } from "../desktop/agent-communication.js";
+import { isNativeFunctionOutput, nativeAgentCommunication } from "../desktop/agent-communication.js";
 
 type JsonObject = Record<string, unknown>;
 const isObject = (value: unknown): value is JsonObject => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -40,6 +40,7 @@ interface NativeSnapshot extends TaskState {
   readonly model: string | null;
   readonly effort: string | null;
   readonly runtimeStatus: string;
+  readonly startedTurnId?: string;
   readonly context: TaskDetails["context"];
   readonly questions: readonly CodexQuestions[];
   readonly turns: readonly NativeTurn[];
@@ -48,8 +49,9 @@ interface NativeSnapshot extends TaskState {
 function conversationItem(item: unknown, threadId: string, turnId: string, completedAtMs?: number): JsonObject | null {
   if (!isObject(item)) return null;
   if (item.type === "userMessage" || item.type === "agentMessage") return item;
-  const sent = sentByNativeTool(item, turnId, threadId);
-  return sent ? { ...sent, completedAtMs: item.completedAtMs ?? completedAtMs } : null;
+  const mail = nativeAgentCommunication(item, turnId, threadId);
+  return mail ? { ...mail, completedAtMs: item.completedAtMs ?? completedAtMs,
+    ...(isNativeFunctionOutput(item) ? { delegation: true } : {}) } : null;
 }
 
 function parseTurn(value: unknown, threadId: string): NativeTurn | null {
@@ -83,7 +85,11 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   // Native turn timestamps have one-second precision. Floor the attachment
   // boundary so a turn started later in the same second is not classified as history.
   const since = previous?.since ?? Math.floor(now / 1_000) * 1_000;
-  const active = turns.filter(turn => turn.status === "inProgress").map(turn => turn.id);
+  // During an active turn the initial page can also mark interrupted history
+  // inProgress. Once the live turn completes those older rows never become live.
+  const latest = turns.at(-1);
+  const active = latest?.status === "inProgress" && (snapshot.runtimeStatus === "active"
+    || snapshot.runtimeStatus === "idle" && snapshot.startedTurnId === latest.id) ? [latest.id] : [];
   const activeAtAttach = previous?.activeAtAttach ?? active;
   const previousActive = new Set(previous?.active ?? []);
   const rebaseline = previous !== null && options.rebaseline === true;
@@ -100,8 +106,9 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   const inputs: TaskObservedInput[] = [];
   const inputTurnIds: string[] = [];
   for (const turn of turns) {
+    const staleProgress = turn.status === "inProgress" && turn.id !== active[0];
     if (turn.items.some(item => item.type === "userMessage")) inputTurnIds.push(turn.id);
-    const eligible = activeAtAttach.includes(turn.id) || turn.startedAt >= since || recoverFinal.has(turn.id);
+    const eligible = !staleProgress && (activeAtAttach.includes(turn.id) || turn.startedAt >= since || recoverFinal.has(turn.id));
     // A reconnect snapshot may contain a whole turn that started while the
     // stream was detached. It is new activity, not historical replay.
     const lastObservedAt = previous?.lastObservedAt;
@@ -126,9 +133,12 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
         const operationId = string(item.clientId); if (operationId) operationIds.push(operationId);
         const text = textInput(item.content);
         if (eligible && text && !isAutomationHeartbeatInput(text)) emit({ type: "user", id, turnId: turn.id, text, ...(operationId ? { operationId } : {}) }, false, startedWhileDisconnected);
-      } else if (item.type === "agentCommunication" && eligible && typeof item.text === "string" && options.agentMessagesSince !== undefined
-        && (typeof item.completedAtMs === "number" ? item.completedAtMs : turn.startedAt) >= options.agentMessagesSince) {
-        emit({ type: "agentCommunication", id, turnId: turn.id, text: item.text }, previous === null, true);
+      } else if (item.type === "agentCommunication" && (eligible || staleProgress && typeof item.completedAtMs === "number")
+        && typeof item.text === "string" && options.agentMessagesSince !== undefined) {
+        const at = typeof item.completedAtMs === "number" ? item.completedAtMs : turn.startedAt;
+        if (at >= options.agentMessagesSince && (!item.delegation || at >= (options.delegationsSince ?? options.agentMessagesSince))) {
+          emit({ type: "agentCommunication", id, turnId: turn.id, text: item.text }, previous === null, true);
+        }
       } else if (item.type === "agentMessage" && typeof item.text === "string" && item.delivery !== "async" && eligible) {
         // Codex streams final_answer text before the turn completes. Its first
         // delta must not be mirrored as a separate VK commentary message.
@@ -158,7 +168,6 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
         startedWhileDisconnected);
     }
   }
-  const latest = turns.at(-1);
   const prediction = latest?.status === "completed" && !active.length && !quietTurns.has(latest.id)
     ? readComposerPrediction(snapshot.prediction, latest.id) : undefined;
   const failureInfo = latest?.error?.codexErrorInfo ?? latest?.error?.codex_error_info ?? latest?.error?.errorInfo;
@@ -279,7 +288,9 @@ class AppServerTaskStream implements TaskStateStream {
 
   private makeSnapshot(thread: JsonObject, result: JsonObject, values: NativeTurn[]): NativeSnapshot {
     const byId = new Map(values.map(turn => [turn.id, turn]));
-    const turns = [...byId.values()].sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+    // Both native page requests use descending order. Preserve that ordering
+    // for equal timestamps rather than inferring chronology from an opaque ID.
+    const turns = [...byId.values()].reverse().sort((a, b) => a.startedAt - b.startedAt);
     const status = isObject(thread.status) ? String(thread.status.type ?? "") : "";
     return { kind: "app-server", threadId: this.task.threadId, title: string(thread.name), cwd: string(result.cwd) ?? string(thread.cwd),
       model: string(result.model), effort: string(result.reasoningEffort), runtimeStatus: status, context: null,
@@ -305,10 +316,12 @@ class AppServerTaskStream implements TaskStateStream {
         items: turn.items.length ? turn.items : existing?.items ?? [],
       };
       if (index >= 0) turns[index] = complete; else turns.push(complete);
-      turns.sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+      turns.sort((a, b) => a.startedAt - b.startedAt);
     };
     if (notification.method === "turn/started" || notification.method === "turn/completed") upsert(notification.params.turn);
     else if (notification.method === "item/started" || notification.method === "item/completed") {
+      if (notification.method === "item/started" && isObject(notification.params.item)
+        && isNativeFunctionOutput(notification.params.item)) return;
       const turnId = string(notification.params.turnId);
       const item = turnId && conversationItem(notification.params.item, this.task.threadId, turnId,
         notification.method === "item/completed" ? Date.now() : undefined);
@@ -321,6 +334,13 @@ class AppServerTaskStream implements TaskStateStream {
     }
     let title = current.title; let model = current.model; let effort = current.effort;
     let cwd = current.cwd; let runtimeStatus = current.runtimeStatus; let context = current.context;
+    const latest = turns.at(-1);
+    // A turn notification can arrive before the corresponding thread status.
+    if (latest && isObject(notification.params.turn) && notification.params.turn.id === latest.id) {
+      if (notification.method === "turn/started" && latest.status === "inProgress") runtimeStatus = "active";
+      if (notification.method === "turn/completed" && runtimeStatus === "active"
+        && ["completed", "failed", "interrupted"].includes(latest.status)) runtimeStatus = "idle";
+    }
     if (notification.method === "thread/name/updated") title = string(notification.params.threadName);
     if (notification.method === "thread/status/changed" && isObject(notification.params.status)) runtimeStatus = String(notification.params.status.type ?? "");
     if (notification.method === "thread/settings/updated" && isObject(notification.params.threadSettings)) {
@@ -402,14 +422,28 @@ interface SharedStateStream {
   starting: Promise<void> | null;
 }
 
+/** Bound large initial snapshots across all sockets of a profile. */
+export class AppServerStartGate {
+  private readonly waiters: Array<() => void> = [];
+  private active = 0;
+  async run<T>(work: () => Promise<T>): Promise<T> {
+    if (this.active >= 2) await new Promise<void>(resolve => this.waiters.push(resolve));
+    else this.active++;
+    try { return await work(); }
+    finally {
+      const next = this.waiters.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+}
+
 /** One upstream subscription per task on a profile-scoped App Server connection.
  * Closing an inspector/consumer must not unsubscribe another live consumer. */
 export class AppServerTaskStateTransport implements TaskStateTransport {
   private readonly streams = new Map<string, SharedStateStream>();
   private readonly retiring = new Map<string, Promise<void>>();
   private closed = false;
-  private readonly startWaiters: Array<() => void> = [];
-  private activeStarts = 0;
   private consumerRevision = 0;
   private consumerRevisionFloor = 0;
   private readonly consumerRevisions = new Map<string, number>();
@@ -432,18 +466,10 @@ export class AppServerTaskStateTransport implements TaskStateTransport {
     private readonly onTaskClose: (task: TaskRef, release: Promise<void> | null) => void = () => {},
     private readonly onTaskResume: (task: TaskRef, result: JsonObject) => void = () => {},
     private readonly resumeTask: ((task: TaskRef) => Promise<JsonObject>) | null = null,
-    private readonly onDiagnostic: (task: TaskRef, event: AppServerStreamDiagnostic) => void = () => {}) {}
+    private readonly onDiagnostic: (task: TaskRef, event: AppServerStreamDiagnostic) => void = () => {},
+    private readonly startGate = new AppServerStartGate()) {}
   private reportLifecycle(task: TaskRef, event: AppServerStreamDiagnostic): void {
     try { this.onDiagnostic(task, event); } catch { /* Diagnostics cannot alter the release fence. */ }
-  }
-  private async gate<T>(work: () => Promise<T>): Promise<T> {
-    if (this.activeStarts >= 2) await new Promise<void>(resolve => this.startWaiters.push(resolve));
-    this.activeStarts++;
-    try { return await work(); }
-    finally {
-      this.activeStarts--;
-      this.startWaiters.shift()?.();
-    }
   }
   subscribe(task: TaskRef, onState: (state: TaskState, initial: boolean) => void, onError: (error: Error) => void): TaskStateStream {
     if (this.closed) throw new AppServerUnavailableError("Транспорт наблюдения закрыт.");
@@ -529,7 +555,7 @@ export class AppServerTaskStateTransport implements TaskStateTransport {
     }, error => {
       entry.error = error;
       for (const consumer of [...entry.consumers]) if (entry.consumers.has(consumer)) this.report(consumer, error);
-    }, this.questions, work => this.gate(work), this.onTaskResume, this.resumeTask,
+    }, this.questions, work => this.startGate.run(work), this.onTaskResume, this.resumeTask,
     (upstream, release) => {
       this.trackRetiring(key, entry);
       try { this.onTaskClose(upstream.task, release); }
@@ -553,6 +579,21 @@ export class AppServerTaskStateTransport implements TaskStateTransport {
   }
   refresh(threadId: string): void {
     for (const { stream } of this.streams.values()) if (stream.task.threadId === threadId) stream.refreshQuestions();
+  }
+  /** A connection owner can wait for both newly closed streams and subscriptions
+   * already retired by the runtime before tearing down the shared socket. */
+  async closeAndDrain(timeoutMs: number): Promise<void> {
+    this.close();
+    if (!this.retiring.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(this.retiring.values()),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   close(): void {
     this.closed = true;

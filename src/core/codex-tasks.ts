@@ -98,6 +98,8 @@ export interface SubmitTaskRequest {
   readonly operationId: string;
   readonly task: TaskRef;
   readonly text: string;
+  /** A complete relay dispatch contract, not an ordinary task prompt. */
+  readonly repeaterTransport?: true;
   readonly author?: { readonly id: number; readonly name: string };
   readonly inputFiles?: readonly LocalInputFile[];
   readonly outboxDir?: string;
@@ -386,7 +388,7 @@ export interface CodexTasks {
   executionDrainDiagnostic?(task: TaskRef): ExecutionDrainDiagnostic | null;
   inspectTask(task: TaskRef): Promise<TaskDetails>;
   listModels(task?: TaskRef): Promise<readonly DesktopModel[]>;
-  selectModel(task: TaskRef, model: string, effort: string): Promise<void>;
+  selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void>;
   renameTask(task: TaskRef, title: string): Promise<TaskRenameResult>;
   archiveTask(task: TaskRef): Promise<void>;
   /** Archive a transfer source that was already verified idle before the fork. */
@@ -408,7 +410,10 @@ export interface CodexTasks {
   /** Legacy ordinary empty-input turn; does not activate a native goal. */
   continueGoal?(task: TaskRef, operationId: string): Promise<GoalContinuationReceipt>;
   /** Bring the configured Codex client to the foreground after an explicit user action. */
-  revealTask?(task: TaskRef): Promise<void>;
+  revealTask?(task: TaskRef): Promise<void | "confirmed">;
+  /** Foreground prompt only. A paired UI may load its own closed task before
+   * subscription. Never dispatch input or acquire another writer here. */
+  preparePairedInput?(task: TaskRef, assertCurrent: () => void): Promise<void>;
   /** Repair native owner discovery through the configured primary Desktop UI.
    * Must probe the native broker first, launch only on exact no-client-found,
    * and call assertCurrent after asynchronous boundaries and before launch.
@@ -465,8 +470,8 @@ export class DesktopRequestRejectedError extends DesktopUnavailableError {
 
 /** Discovery confirmed that no desktop client currently owns this task. */
 export class TaskNotOpenError extends DesktopUnavailableError {
-  constructor() {
-    super("У задачи нет активного подключения в Codex. Автоматически восстановить его не удалось. Владельцу VKodex нужно проверить клиент выбранного каталога и открыть задачу через /open, затем повторить сообщение.");
+  constructor(message = "У задачи нет активного подключения в Codex. Автоматически восстановить его не удалось. Владельцу VKodex нужно проверить клиент выбранного каталога и открыть задачу через /open, затем повторить сообщение.") {
+    super(message);
     this.name = "TaskNotOpenError";
   }
 }

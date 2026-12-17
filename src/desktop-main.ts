@@ -21,6 +21,7 @@ import { installDiagnosticSink } from "./bridge/diagnostics.js";
 import { writeRuntimeProcessState } from "./desktop/process-state.js";
 import { DesktopVkGateway } from "./platforms/vk/desktop-gateway.js";
 import { DesktopTaskStateTransport } from "./desktop/state-transport.js";
+import { CompanionRoutes } from "./desktop/companion.js";
 import { observeTaskState } from "./desktop/task-observation.js";
 import { RolloutTaskHistoryRecovery } from "./desktop/history-recovery.js";
 import { createAppServerProfileOwner, createDetachedAppServerProfileOwner } from "./codex/app-server-profile-owner.js";
@@ -101,10 +102,12 @@ const metadata = new ProfileDesktopMetadata(task => catalog.sourceHome(task), un
 const launcher = new SourceTaskLauncher(config.codexSources, task => catalog.sourceHome(task));
 const creator = new AppServerTaskCreator(catalog, metadata);
 const transfer = new AppServerTaskTransfer(catalog, metadata);
+const sourceIds = catalog.listSources();
+const companions = CompanionRoutes.fromFiles(process.env.VKODEX_COMPANION_FILES,
+  config.codexSources.map((source, index) => ({ ...source, id: sourceIds[index]!.id })), path.join(config.dataDir, "vkodex.sqlite"));
 const desktop = new ConnectedDesktopTasks(catalog, undefined, metadata,
   new ProfileAccountUsage(config.codexHomes, task => catalog.sourceHome(task), undefined, () => catalog.listSources()), new ProfileDesktopGoals(task => catalog.sourceHome(task)),
-  { launcher, creator, transfer });
-const sourceIds = catalog.listSources();
+  { launcher, creator, transfer, ...(companions ? { companions } : {}) });
 // Validate and persist the startup gate BEFORE owners, command callbacks,
 // gateway ingress, batch restoration or restart recovery become available.
 const startupAdmission = await loadPredecessorMaintenance(store, config.dataDir,
@@ -133,7 +136,8 @@ const appServerOwners = config.codexSources.flatMap((source, index) => {
   }
   return [];
 });
-const desktopStates = new DesktopTaskStateTransport();
+const nativeStates = new DesktopTaskStateTransport();
+const desktopStates = companions?.observe(nativeStates) ?? nativeStates;
 // The private base is reserved for managed workers; an absent endpoint or
 // unqualified claim stays exclusive but unavailable. No worker is launched here.
 const managedResolver = new ManagedOwnerRouteResolver({ store,
@@ -166,6 +170,7 @@ const shutdown = async (): Promise<void> => {
   logger.info({ reason: exitReason }, "VKodex desktop bridge is stopping");
   await gateway.stop().catch(() => {});
   await runtime.stop().catch(() => {});
+  await companions?.close();
   await suggestionCleanup;
   await Promise.allSettled(appServerOwners.map(owner => owner.close()));
   try { store.close(); } catch { /* Process is already stopping. */ }

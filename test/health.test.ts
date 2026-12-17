@@ -197,6 +197,38 @@ test("health does not report a future-dated runtime tick as fresh after clock ro
   assert.match(rolledBack.detail, /Системное время/u);
 });
 
+test("a late client recovers on the next minute tick, then uses the normal interval", async t => {
+  const s = setup(t);
+  s.desktop.compatibilityState = { state: "unverified", message: "VS Code" };
+  const check = async () => (await s.monitor.check()).checks.find(c => c.name === "codex_live_api")!.state;
+  assert.equal((await s.monitor.check(true)).checks.find(c => c.name === "codex_live_api")!.state, "degraded");
+  s.advance(59_999);
+  await check();
+  assert.equal(s.desktop.compatibilityChecks, 1);
+  t.mock.method(s.desktop, "checkCompatibility", async () => {
+    s.desktop.compatibilityChecks++;
+    return s.desktop.compatibilityState = { state: "ok", message: "Ready" };
+  });
+  s.advance(1);
+  assert.equal(await check(), "ok");
+  s.advance(60_000);
+  assert.equal(await check(), "ok");
+  assert.equal(s.desktop.compatibilityChecks, 2);
+});
+
+test("a failed compatibility probe stays failed until an actual successful recheck", async t => {
+  const s = setup(t);
+  const probe = t.mock.method(s.desktop, "checkCompatibility", async () => { throw new Error("offline"); });
+  const check = async () => (await s.monitor.check()).checks.find(c => c.name === "codex_live_api")!.state;
+  assert.equal((await s.monitor.check(true)).checks.find(c => c.name === "codex_live_api")!.state, "failed");
+  probe.mock.restore();
+  s.advance(1000);
+  assert.equal(await check(), "failed");
+  s.advance(59_000);
+  assert.equal(await check(), "ok");
+  assert.equal(s.desktop.compatibilityChecks, 1);
+});
+
 test("health retries native compatibility after clock rollback", async t => {
   const s = setup(t);
   await s.monitor.check(true);

@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { diagnosticOutput } from "../lib/console-output.js";
 import { sameTask, taskKey, type DesktopCompatibility, type CodexTasks } from "../core/codex-tasks.js";
 import type { TaskStateRouteDiagnostic } from "../core/task-state.js";
 import type { BridgeChat, BridgeHealthSnapshot, HealthCheckResult, HealthState, OwnerAccess } from "./contracts.js";
@@ -118,6 +119,7 @@ export class BridgeHealthMonitor {
   private queuedForcedCheck: Promise<BridgeHealthSnapshot> | null = null;
   private sqliteIntegrity: { readonly checkedAt: number; readonly result: HealthCheckResult } | null = null;
   private lastCompatibilityAt = 0;
+  private compatibilityProbeFailed = false;
   private criticalPendingId: number | null = null;
   private criticalPendingSince: number | null = null;
 
@@ -146,7 +148,7 @@ export class BridgeHealthMonitor {
     let pending: readonly string[] = [];
     const report = (kind: "slow" | "error" | "recovered", error?: unknown): void => {
       const failure = error as { name?: unknown; code?: unknown } | null;
-      process.stderr.write(`${JSON.stringify({
+      diagnosticOutput.write(`${JSON.stringify({
         level: kind === "error" ? 50 : 40, time: new Date().toISOString(), pid: process.pid,
         phase, pending, elapsedMs: Date.now() - startedAt,
         ...(failure ? { errorName: typeof failure.name === "string" ? failure.name : "unknown",
@@ -708,12 +710,19 @@ export class BridgeHealthMonitor {
 
   private async checkCompatibility(force: boolean, checkedAt: number): Promise<HealthCheckResult> {
     if (!this.desktop.compatibility) return { name: "codex_live_api", state: "degraded", detail: "Адаптер не сообщает совместимость live API." };
-    if (this.desktop.checkCompatibility && (force || checkedAt < this.lastCompatibilityAt ||
-      checkedAt - this.lastCompatibilityAt >= this.compatibilityIntervalMs)) {
+    // Clients often finish starting after the bridge. On a failed probe only
+    // refresh the read-only compatibility check on the next minute tick.
+    const interval = this.compatibilityProbeFailed || (this.lastCompatibilityAt !== 0 && this.desktop.compatibility().state !== "ok")
+      ? Math.min(this.compatibilityIntervalMs, 60_000) : this.compatibilityIntervalMs;
+    if (this.desktop.checkCompatibility && (force ||
+      checkedAt < this.lastCompatibilityAt || checkedAt - this.lastCompatibilityAt >= interval)) {
       this.lastCompatibilityAt = checkedAt;
-      try { await withTimeout(this.desktop.checkCompatibility(), 20_000); }
-      catch { return { name: "codex_live_api", state: "failed", detail: "Проверка named pipe и stream protocol не завершилась за 20 секунд." }; }
+      try {
+        await withTimeout(this.desktop.checkCompatibility(), 20_000);
+        this.compatibilityProbeFailed = false;
+      } catch { this.compatibilityProbeFailed = true; }
     }
+    if (this.compatibilityProbeFailed) return { name: "codex_live_api", state: "failed", detail: "Не удалось проверить подключение к клиенту Codex. Следующая проверка через минуту." };
     return compatibilityCheck(this.desktop.compatibility());
   }
 

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import type { TaskEvent, TaskRef } from "./contracts.js";
-import type { AgentCommunication, AgentMessageCheckpoint, TaskHistoryRecovery, TaskHistoryRecoveryResult } from "../core/task-history.js";
+import { ROLLOUT_ACTIVITY_MAX_AGE_MS, type AgentCommunication, type AgentMessageCheckpoint, type TaskHistoryRecovery, type TaskHistoryRecoveryResult } from "../core/task-history.js";
 import type { TaskObservationCheckpoint } from "../core/task-observation.js";
 import { comparablePath } from "./paths.js";
 import { RolloutRecordTooLargeError, RolloutTailer } from "./rollout-tailer.js";
@@ -28,6 +28,7 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
     const rotated = comparablePath(checkpoint.rolloutPath) !== path;
     const continuous = !rotated || await safePaginatedRotation(task, checkpoint);
     const since = continuous ? checkpoint.since : now;
+    const delegationsSince = Math.max(since, checkpoint.delegationsSince ?? since);
     const cursor = rotated ? undefined : checkpoint.rolloutCursor;
     let reader = this.mailReaders.get(id);
     let recoverPending = continuous;
@@ -40,12 +41,12 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
     }
     const pending = new Map((recoverPending ? checkpoint.pending : undefined)?.map(call => [call.callId, call]));
     const events = await reader.tailer.poll(task, since, [], undefined,
-      (type, payload) => readAgentCommunication(task.threadId, pending, type, payload));
+      (type, payload, timestamp) => readAgentCommunication(task.threadId, pending, type, payload, timestamp >= delegationsSince));
     const nextCursor = reader.tailer.durableCursor(task);
     reader.offset = nextCursor?.offset;
     if (!rotated && !events.length && nextCursor?.offset === cursor?.offset && nextCursor?.anchorSha256 === cursor?.anchorSha256) return null;
     return { events: events.filter((event): event is AgentCommunication => event.type === "agentCommunication"),
-      checkpoint: { scope: checkpoint.scope, since, rolloutPath: path,
+      checkpoint: { scope: checkpoint.scope, since, delegationsSince, rolloutPath: path,
         ...(nextCursor ? { rolloutCursor: nextCursor } : {}), ...(pending.size ? { pending: [...pending.values()] } : {}) } };
   }
 
@@ -76,8 +77,8 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
     // Do not let the source task's in-memory fallback boundary pull the target
     // fork back into its freshly timestamped inherited history.
     const currentEpoch = checkpoint?.since ?? -Infinity;
-    const since = Math.min(checkpoint?.lastObservedAt ?? checkpoint?.since ?? Infinity,
-      oldestAcceptedAt ?? Infinity, Math.max(enabledSince, currentEpoch));
+    const observedSince = Math.min(checkpoint?.lastObservedAt ?? checkpoint?.since ?? Infinity,
+      Math.max(enabledSince, currentEpoch));
     try {
       // Native edit/revert can create a paginated overlay whose inherited base
       // predates the durable boundary we already projected. Its later records
@@ -92,18 +93,20 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
         this.restoredPath.set(id, path);
         if (path && checkpoint?.rolloutCursor && checkpoint.rolloutPath
           && comparablePath(checkpoint.rolloutPath) === path && await this.tailer.restore(task, checkpoint.rolloutCursor)) {
-          restoredActivity = await this.tailer.runningAtCursor(task, checkpoint.rolloutCursor, now);
+          restoredActivity = await this.tailer.runningAtCursor(task, checkpoint.rolloutCursor, now, checkpoint.heartbeatProgressWindow);
         }
       }
-      // Quiet progress was not checkpointed by older versions. Do not pull its
-      // completed backlog into VK when an old receipt widens final recovery.
-      // Persist this separate window so restart mid-batch cannot lose new work.
+      // Freeze the observation boundary across bounded reads. A receipt may
+      // extend the search for its own outcome, never the live activity window.
       const heartbeatProgressWindow = !historyRebuilt && checkpoint?.rolloutPath && task.rolloutPath
         && checkpoint.heartbeatProgressWindow
         ? checkpoint.heartbeatProgressWindow
         : { since: checkpoint?.lastObservedAt ?? checkpoint?.since ?? enabledSince,
           activeTurnIds: checkpoint?.active ?? [] };
-      const appended = await this.tailer.poll(task, since, checkpoint?.quietTurnIds, heartbeatProgressWindow);
+      const since = Math.min(observedSince, heartbeatProgressWindow.since, oldestAcceptedAt ?? Infinity);
+      const appended = await this.tailer.poll(task, since, checkpoint?.quietTurnIds, {
+        ...heartbeatProgressWindow, acceptedTurnIds, activitySince: now - ROLLOUT_ACTIVITY_MAX_AGE_MS,
+      });
       const events = restoredActivity ? [restoredActivity, ...appended] : appended;
       // A rebuilt rollout contains both the old branch and anything that was
       // written directly in Codex while VKodex was detached.  The old code

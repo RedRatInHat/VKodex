@@ -250,10 +250,18 @@ export class RoutedCodexTasks implements CodexTasks {
     }
     catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.inspectTask(task); }
   }
-  async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
-    const owner = this.owner(task); if (!owner) return this.base.selectModel(task, model, effort);
-    try { return await owner.selectModel(task, model, effort); }
-    catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.selectModel(task, model, effort); }
+  async selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void> {
+    const owner = this.owner(task);
+    const guard = () => {
+      assertCurrent?.();
+      if (this.owner(task) !== owner) throw new ActionRejectedError("Исполнитель задачи изменился. Модель не менялась.");
+    };
+    if (owner) {
+      try { return await owner.selectModel(task, model, effort); }
+      catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; }
+    }
+    guard();
+    return this.base.selectModel(task, model, effort, guard);
   }
   listModels(task?: TaskRef): Promise<readonly DesktopModel[]> { return this.base.listModels(task); }
   async moveTask(task: TaskRef, projectId: string | null): Promise<void> {
@@ -425,7 +433,17 @@ export class RoutedCodexTasks implements CodexTasks {
     if (!this.base.continueGoal) throw new ActionRejectedError("Автоматическое продолжение цели недоступно в этом подключении.");
     return this.base.continueGoal(task, operationId);
   }
-  async revealTask(task: TaskRef): Promise<void> { this.refuseExclusive(task); return this.base.revealTask?.(task) ?? Promise.resolve(); }
+  async revealTask(task: TaskRef): Promise<void | "confirmed"> { this.refuseExclusive(task); return this.base.revealTask?.(task); }
+  async preparePairedInput(task: TaskRef, assertCurrent: () => void): Promise<void> {
+    if (!this.base.preparePairedInput || this.configuredOwner(task)) return;
+    const guard = () => {
+      assertCurrent();
+      if (this.configuredOwner(task)) throw new ActionRejectedError("Исполнитель задачи изменился. Сообщение не отправлено.");
+    };
+    guard();
+    await this.base.preparePairedInput(task, guard);
+    guard();
+  }
   async openNativeObservation(task: TaskRef, assertCurrent: () => void, reserveOpen: () => boolean = () => true): Promise<import("./codex-tasks.js").NativeObservationOpenResult> {
     const assertRoute = (): void => { assertCurrent(); this.refuseExclusive(task); };
     assertRoute();

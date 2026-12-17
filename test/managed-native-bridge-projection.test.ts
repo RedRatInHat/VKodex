@@ -57,6 +57,20 @@ test('native state becomes exact App Server bridge state with user/client, comme
     'conversion did not mutate the native projection');
 });
 
+test('an explicit idle status retires a live start even when the last history row lags', () => {
+  const started = applyNotification(base(), { method: 'turn/started', params: { threadId: taskId,
+    turn: turn('current', 'inProgress', []) } });
+  const live = projectManagedNativeBridgeState(started);
+  assert.equal(live.runtimeStatus, 'idle');
+  const observed = observeAppServerTaskState(live, null, 12_100);
+  assert.equal(observed.activeTurnId, 'current');
+  const idle = applyNotification(started, { method: 'thread/status/changed', params: { threadId: taskId, status: { type: 'idle' } } });
+  const next = observeAppServerTaskState(projectManagedNativeBridgeState(idle), observed.checkpoint, 12_500);
+  assert.equal(next.activeTurnId, null);
+  assert.equal(next.details.status, 'idle');
+  assert.deepEqual(next.events, []);
+});
+
 test('an agent-initiated turn is retained; ambiguous or unsupported visible content fails closed', () => {
   const native = applyNotification(base(), { method: 'turn/started', params: { threadId: taskId,
     turn: turn('agent-only', 'completed', [{ id: 'agent-only-item', type: 'agentMessage',

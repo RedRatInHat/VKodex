@@ -193,7 +193,8 @@ export class AppServerConnection implements AppServerRpc {
       clientInfo: { name: "vkodex", title: "VKodex", version: "0.1.0" }, capabilities: { experimentalApi: true },
     }, private readonly defaultTimeoutMs = 30_000,
     private readonly closeWire: (endpoint: AppServerWireEndpoint) => Promise<void> = endpoint =>
-      closeAppServer(endpoint as ChildProcessWithoutNullStreams)) {}
+      closeAppServer(endpoint as ChildProcessWithoutNullStreams),
+    private readonly inboundLimitBytes = MAX_BUFFER_BYTES) {}
 
   onNotification(listener: (notification: AppServerEnvelope) => void): () => void {
     this.notificationListeners.add(listener);
@@ -424,7 +425,7 @@ export class AppServerConnection implements AppServerRpc {
       const end = chunk.indexOf("\n", start);
       const fragment = chunk.slice(start, end < 0 ? undefined : end);
       this.fragmentBytes += Buffer.byteLength(fragment, "utf8");
-      if (this.fragmentBytes > MAX_BUFFER_BYTES) {
+      if (this.fragmentBytes > this.inboundLimitBytes) {
         this.failConnection(child, generation, new AppServerUnavailableError("Codex App Server прислал слишком большой пакет.")); return;
       }
       if (fragment) this.fragments.push(fragment);

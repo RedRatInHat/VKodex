@@ -69,7 +69,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     private readonly metadata?: DesktopMetadata,
     private readonly usage?: AccountUsageProvider,
     private readonly goals?: DesktopGoals,
-    private readonly live?: { readonly creator?: DesktopTaskCreator; readonly launcher?: DesktopTaskLauncher; readonly transfer?: DesktopTaskTransfer; readonly stateSettleMs?: number },
+    private readonly live?: { readonly creator?: DesktopTaskCreator; readonly launcher?: DesktopTaskLauncher; readonly transfer?: DesktopTaskTransfer;
+      readonly companions?: import("./companion.js").CompanionRoutes; readonly stateSettleMs?: number },
   ) {}
 
   private async withReadySubmission<T>(subscription: TaskSubscription, allowEmpty: boolean,
@@ -236,14 +237,18 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   async inspectTask(task: TaskRef) {
     const creating = this.live?.creator?.details(task);
     if (creating) return creating;
+    const link = this.live?.companions?.forTask(task);
+    if (link) return link.executor.inspectTask(task);
     return this.follow(task, async subscription => taskDetails(subscription.current!));
   }
 
   async pendingQuestions(task: TaskRef): Promise<readonly CodexQuestions[]> {
+    if (this.live?.companions?.forTask(task)) return [];
     return this.follow(task, async subscription => pendingCodexQuestions(subscription.current!));
   }
 
   async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: () => Promise<void>): Promise<void> {
+    if (this.live?.companions?.forTask(task)) throw new ActionRejectedError("Подтверди действие в приложении Codex.");
     await this.follow(task, async (subscription, client) => {
       await subscription.verifyOwner();
       await beforeSend();
@@ -281,22 +286,33 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     });
   }
 
-  async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
+  async selectModel(task: TaskRef, model: string, effort: string, assertCurrent: () => void = () => {}): Promise<void> {
     const available = (await this.listModels(task)).find(item => item.id === model);
+    assertCurrent();
     if (!available?.efforts.includes(effort)) throw new ActionRejectedError("Модель или уровень рассуждения больше не доступны. Обнови меню моделей.");
+    const link = this.live?.companions?.forTask(task);
+    if (link) {
+      const resolved = await this.pairedCatalogTask(task);
+      return link.selectModel(resolved, model, effort, () => this.launchPairedTask(resolved, assertCurrent),
+        assertCurrent, this.live?.stateSettleMs);
+    }
+    let entered = false;
     await this.follow(task, async (subscription, client) => {
+      entered = true;
       const params = {
         conversationId: task.threadId, threadSettings: { model, effort },
       };
       const options = { targetClientId: subscription.owner!, timeoutMs: 30_000, mutating: true };
       let version = 2;
       let reply: IpcObject;
+      assertCurrent();
       try { reply = await client.request("thread-follower-update-thread-settings", version, params, options); }
       catch (error) {
         // Version rejection happens before handler dispatch; never retry an uncertain write.
         if (!(error instanceof DesktopRequestRejectedError) || !["request-version-mismatch", "no-client-found"].includes(error.reason)) throw error;
         await subscription.verifyOwner();
         version = 1;
+        assertCurrent();
         reply = await client.request("thread-follower-update-thread-settings", version, params, options);
       }
       if (isObject(reply.result) && reply.result.applied === false) throw new ActionRejectedError("Codex не применил настройки модели. Обнови меню и повтори выбор.");
@@ -308,6 +324,12 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         await new Promise(resolve => setTimeout(resolve, 50));
       } while (Date.now() < deadline);
       throw new UncertainActionError();
+    }).catch((error: unknown) => {
+      if (!entered && error instanceof DesktopUnavailableError) {
+        throw new ActionRejectedError("Список моделей получен, но VKodex не подключился к настройкам этой задачи. "
+          + "Модель не менялась. Выбери её в клиенте Codex, где открыта задача.");
+      }
+      throw error;
     });
   }
 
@@ -406,6 +428,15 @@ export class ConnectedDesktopTasks implements DesktopTasks {
       await this.live.launcher.open(resolved);
       return;
     }
+    const link = this.live?.companions?.forTask(resolved);
+    if (link) {
+      const assertCurrent = () => {
+        if (this.live?.companions?.forTask(resolved) !== link)
+          throw new ActionRejectedError("Привязка задачи изменилась.");
+      };
+      await link.prepare(resolved, () => this.launchPairedTask(resolved, assertCurrent), assertCurrent, false, this.live?.stateSettleMs);
+      return;
+    }
     try {
       const { client, subscription } = await this.connect(resolved);
       subscription.close(); client.close();
@@ -418,7 +449,35 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     subscription.close(); client.close();
   }
 
-  async revealTask(task: TaskRef): Promise<void> {
+  private async pairedCatalogTask(task: TaskRef) {
+    const resolved = await this.catalogTask(task);
+    if (!resolved || !sameTask(task, resolved) || this.isCreationActive(task)
+      || task.rolloutPath && (!resolved.rolloutPath || !sameRolloutSource(task.rolloutPath, resolved.rolloutPath)))
+      throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex или её источник изменился.");
+    return resolved;
+  }
+
+  private async launchPairedTask(task: TaskRef, assertCurrent: () => void): Promise<void> {
+    const launcher = this.live?.launcher;
+    if (!launcher) throw new ActionRejectedError("Для каталога задачи не настроено приложение Codex.");
+    const resolved = await this.pairedCatalogTask(task);
+    assertCurrent();
+    await launcher.open(resolved);
+  }
+
+  private async preparePairedTask(task: TaskRef, assertCurrent: () => void, reveal: boolean): Promise<boolean> {
+    const link = this.live?.companions?.forTask(task);
+    if (!link || this.isCreationActive(task)) return false;
+    await link.prepare(task, () => this.launchPairedTask(task, assertCurrent), assertCurrent, reveal, this.live?.stateSettleMs);
+    return true;
+  }
+
+  async preparePairedInput(task: TaskRef, assertCurrent: () => void): Promise<void> {
+    await this.preparePairedTask(task, assertCurrent, false);
+  }
+
+  async revealTask(task: TaskRef): Promise<void | "confirmed"> {
+    if (await this.preparePairedTask(task, () => {}, true)) return "confirmed";
     const resolved = (await this.listTasks()).find(candidate => sameTask(candidate, task));
     if (!resolved) throw new ActionRejectedError("Задача не найдена в настроенных каталогах Codex.");
     if (!this.live?.launcher) throw new ActionRejectedError("Для каталога задачи не настроено приложение Codex.");
@@ -530,6 +589,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   }
 
   async interrupt(task: TaskRef): Promise<void> {
+    const link = this.live?.companions?.forTask(task);
+    if (link) return link.executor.interrupt(task);
     if (this.compatibilityState.state === "failed") throw new ActionRejectedError(this.compatibilityState.message);
     if (await this.live?.creator?.interrupt(task)) return;
     let expectedTurnId: string | undefined;
@@ -667,6 +728,11 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     }
     const task = await this.catalogTask(request.task);
     if (!task) throw new ActionRejectedError("Задача не найдена в каталоге Codex.");
+    const link = this.live?.companions?.forTask(request.task);
+    if (link) {
+      if (!sameTask(task, request.task)) throw new ActionRejectedError("Источник задачи изменился.");
+      return link.submit({ ...request, task });
+    }
     // A temporary subscription must not close the shared event client's follower.
     if (this.compatibilityState.state === "failed") throw new ActionRejectedError(this.compatibilityState.message);
     return this.submitLive(request, task, prepared);
@@ -678,6 +744,11 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     const task = await this.catalogTask(request.task);
     if (!task) throw new ActionRejectedError("Задача не найдена в каталоге Codex.");
     const prepared = taskInput(request);
+    const link = this.live?.companions?.forTask(request.task);
+    if (link) {
+      if (!sameTask(task, request.task)) throw new ActionRejectedError("Источник задачи изменился.");
+      return link.submit({ ...request, task });
+    }
     return this.submitLive(request, task, prepared, false, false);
   }
 
@@ -790,6 +861,14 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   compatibility(): DesktopCompatibility { return this.compatibilityState; }
 
   async checkCompatibility(): Promise<DesktopCompatibility> {
+    if (this.live?.companions) {
+      const clients = await this.live.companions.probeClients();
+      const unavailable = clients.filter(client => !client.ready).map(client => client.client);
+      this.compatibilityState = clients.length && !unavailable.length
+        ? { state: "ok", message: "VKodex-Codex v1 подтвердил подключение к выбранным клиентам." }
+        : { state: "unverified", message: `Проверь запуск VKodex-Codex и открой разрешённый чат в ${unavailable.join(", ") || "приложении"}.` };
+      return this.compatibilityState;
+    }
     this.compatibilityState = { state: "checking", message: "Проверяю подключение и совместимость live stream Codex (v11, v13)." };
     const probe = this.createClient();
     try { await probe.connect(); }

@@ -207,6 +207,42 @@ test("an idle resumed runtime ignores a stale in-progress history turn", async (
   } finally { executor.close(); }
 });
 
+test("late completion for an older turn cannot redirect steer or stop away from the live turn", async () => {
+  const rpc = new FakeRpc(); rpc.activeTurnId = "latest";
+  const executor = new AppServerTaskExecutor(rpc);
+  try {
+    executor.acceptResumedTask(task, { thread: { id: task.threadId, status: { type: "active" } },
+      initialTurnsPage: { data: [{ id: "latest", status: "inProgress" }, { id: "old", status: "inProgress" }] } });
+    rpc.emit({ method: "turn/completed", params: { threadId: task.threadId, turn: { id: "old", status: "interrupted" } } });
+    assert.deepEqual(await executor.submitWithReceipt(request()), { mode: "steer", turnId: "latest" });
+    await executor.interrupt(task);
+    assert.equal(rpc.requests.find(r => r.method === "turn/steer")?.params.expectedTurnId, "latest");
+    assert.equal(rpc.requests.find(r => r.method === "turn/interrupt")?.params.turnId, "latest");
+  } finally { executor.close(); }
+});
+
+test("an active runtime with no confirmed current turn never steers the previous turn or starts a duplicate", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  const page = { thread: { id: task.threadId, status: { type: "active" } },
+    initialTurnsPage: { data: [{ id: "latest", status: "completed" }, { id: "old", status: "inProgress" }] } };
+  const original = rpc.request.bind(rpc);
+  rpc.request = async (method, params, options) => {
+    if (method === "thread/read") return { thread: page.thread };
+    if (method === "thread/turns/list") return page.initialTurnsPage;
+    return original(method, params, options);
+  };
+  try {
+    executor.acceptResumedTask(task, page);
+    assert.equal(executor.executionSnapshot(task).activeTurnId, null);
+    await assert.rejects(executor.submitWithReceipt(request()), ActionRejectedError);
+    await assert.rejects(executor.interrupt(task), ActionRejectedError);
+    assert.deepEqual(rpc.requests, []);
+    rpc.activeTurnId = "confirmed";
+    rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "confirmed" } } });
+    assert.deepEqual(await executor.submitWithReceipt(request()), { mode: "steer", turnId: "confirmed" });
+  } finally { executor.close(); }
+});
+
 test("inspection of an owned active task never resumes and aborts it", async () => {
   const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
   try {

@@ -23,6 +23,12 @@ internal static class Program
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetConsoleWindow();
+    [DllImport("kernel32.dll")]
+    private static extern uint GetConsoleProcessList([Out] uint[] processes, uint count);
+    [DllImport("kernel32.dll")]
+    private static extern bool GetConsoleMode(SafeFileHandle input, out uint mode);
+    [DllImport("kernel32.dll")]
+    private static extern bool SetConsoleMode(SafeFileHandle input, uint mode);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern uint ExtractIconEx(string file, int index, out IntPtr large, out IntPtr small, uint count);
     [DllImport("user32.dll", SetLastError = true)]
@@ -31,8 +37,26 @@ internal static class Program
     // applying its icon. They are released with this process by Windows.
     private static IntPtr consoleLargeIcon, consoleSmallIcon;
 
-    private static void ApplyConsoleBranding()
+    // A mouse selection in conhost can block the bridge's next log write
+    // before the VK event reaches the inbox. Leave shared shells untouched.
+    private static void ConfigureSupervisorConsole()
     {
+        try
+        {
+            const uint QuickEdit = 0x40, ExtendedFlags = 0x80;
+            var attached = new uint[1];
+            if (GetConsoleProcessList(attached, 1) == 1 && attached[0] == (uint)Process.GetCurrentProcess().Id)
+            {
+                using (var input = CreateFile("CONIN$", 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                {
+                    uint mode;
+                    if (!input.IsInvalid && GetConsoleMode(input, out mode) && (mode & QuickEdit) != 0)
+                        SetConsoleMode(input, (mode | ExtendedFlags) & ~QuickEdit);
+                }
+            }
+        }
+        catch { /* Console setup is optional for headless and redirected launches. */ }
+
         // Cosmetic failures must never become a backend lifecycle operation.
         try
         {
@@ -74,7 +98,7 @@ internal static class Program
             return 2;
         }
 
-        ApplyConsoleBranding();
+        ConfigureSupervisorConsole();
         Console.ForegroundColor = ConsoleColor.Yellow;
         Console.WriteLine("VKodex Bridge - DO NOT CLOSE THIS WINDOW");
         Console.ResetColor();
@@ -134,7 +158,7 @@ internal static class Program
                 if (operation == "plan-only") { Console.OutputEncoding = new UTF8Encoding(false); Console.WriteLine(plan.Json); return 0; }
                 if (operation == "supervise" || operation == "supervise-once")
                 {
-                    ApplyConsoleBranding();
+                    ConfigureSupervisorConsole();
                     Console.WriteLine("VKodex - DO NOT CLOSE THIS WINDOW");
                 }
                 // Keep immutable bootstrap code/runtime open without write/delete

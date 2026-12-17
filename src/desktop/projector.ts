@@ -5,7 +5,7 @@ import { isObject, type IpcObject } from "./ipc-client.js";
 import { comparablePath } from "./paths.js";
 import { parseAsyncQuestionReply } from "./questions.js";
 import { isAutomationHeartbeatInput, visibleAutomationHeartbeatOutput } from "../core/automation-heartbeat.js";
-import { sentByNativeTool } from "./agent-communication.js";
+import { isNativeFunctionOutput, nativeAgentCommunication } from "./agent-communication.js";
 
 export type { ProjectionCheckpoint, ProjectionOptions };
 
@@ -214,16 +214,18 @@ export function projectSnapshot(state: IpcObject, previous: ProjectionCheckpoint
         const answers = parseAsyncQuestionReply(item.content);
         const text = answers.length ? answers.map(a => `Ответ на вопрос Codex «${a.question}»: ${a.answer}`).join("\n") : userText(item.content);
         if (text && !isAutomationHeartbeatInput(text)) emitSemantic({ type: "user", id, turnId, text, ...(operationId ? { operationId } : {}) }, startedWhileDisconnected);
-      } else if (item.type === "mcpToolCall" || item.type === "collabAgentToolCall") {
+      } else if (item.type === "mcpToolCall" || item.type === "collabAgentToolCall" || isNativeFunctionOutput(item)) {
         if (options.agentMessagesSince !== undefined && typeof state.id === "string") {
-          const sent = sentByNativeTool(item, turnId, state.id);
-          if (sent) {
+          const mail = nativeAgentCommunication(item, turnId, state.id);
+          if (mail) {
+            const since = isNativeFunctionOutput(item)
+              ? Math.max(options.agentMessagesSince, options.delegationsSince ?? 0) : options.agentMessagesSince;
             // Some snapshots omit item timestamps. Remember the initial contents of a running turn
             // so a newly appended send in that same turn is visible without replaying its older sends.
             const at = typeof item.completedAtMs === "number" ? item.completedAtMs : Number(turn.turnStartedAtMs);
             const observedLive = item.completedAtMs == null && !rebaseline && !historyRebuilt && previouslyActive.has(turnId)
-              && lastObservedAt !== undefined && lastObservedAt >= options.agentMessagesSince;
-            emitSemantic(sent, true, at >= options.agentMessagesSince || observedLive);
+              && lastObservedAt !== undefined && lastObservedAt >= since;
+            emitSemantic(mail, true, at >= since || observedLive);
           }
         }
       } else if (item.type === "agentMessage" && typeof item.text === "string") {

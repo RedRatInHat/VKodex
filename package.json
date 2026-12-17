@@ -6,6 +6,25 @@
   "description": "Open-source VK bot for remote control of OpenAI Codex. Бот для удалённого управления Codex через ВКонтакте.",
   "type": "module",
   "packageManager": "npm@11.12.1",
+  "vkodexCodex": {
+    "repository": "https://github.com/RedRatInHat/VKodex-Codex.git",
+    "ref": "vkodex/0.177.4",
+    "commit": "d7fa7cfcf5e7f9cc905381c923f199c9e95e4868",
+    "version": "0.177.4",
+    "additionalReleases": [
+      {
+        "ref": "vkodex/0.177.3",
+        "commit": "32cf26f68dc517a4f4a6475ab9572b7a964c0b37",
+        "version": "0.177.3"
+      },
+      {
+        "ref": "vkodex/0.177.1",
+        "commit": "768023d075afe5b4008304b91aba76906db8f949",
+        "version": "0.177.1"
+      }
+    ],
+    "protocol": 1
+  },
   "engines": {
     "node": ">=22"
   },
@@ -14,7 +33,14 @@
     "build": "tsc -p tsconfig.build.json && node scripts/assert-production-build.mjs",
     "start": "node --env-file=.env dist/src/index.js",
     "runtime:prepare": "node --import tsx src/desktop/launch.ts prepare",
+    "release:prepare": "node dist/src/desktop/release-preparation.js",
     "desktop:probe": "node --import tsx src/desktop/launch.ts probe",
+    "companion:install": "node scripts/companion.mjs install",
+    "companion:resolve": "node scripts/companion.mjs resolve",
+    "companion:pair": "node scripts/companion.mjs pair",
+    "companion:check": "node scripts/companion.mjs check",
+    "companion:launch": "node scripts/companion.mjs launch",
+    "companion:test": "node scripts/test-companion.mjs",
     "desktop:dev": "npm run build && node --import tsx src/desktop/launch.ts dev",
     "desktop:start": "node dist/src/desktop/launch.js start",
     "profile-server:launch": "node dist/src/profile-server-main.js",
@@ -33,7 +59,7 @@
     "check": "npm run typecheck && npm test && npm run integration:test"
   },
   "dependencies": {
-    "@openai/codex-sdk": "0.170.0",
+    "@openai/codex-sdk": "0.177.4",
     "better-sqlite3": "13.0.3",
     "pino": "10.3.1",
     "vk-io": "4.10.1",

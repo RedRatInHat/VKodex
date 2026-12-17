@@ -15,7 +15,7 @@ interface RolloutRecord {
   readonly quietTurnId?: string;
 }
 
-type RecordProjection = (recordType: string, payload: Record<string, unknown>) => TaskEvent | null;
+type RecordProjection = (recordType: string, payload: Record<string, unknown>, timestamp: number) => TaskEvent | null;
 
 /**
  * Incremental reader for the append-only Codex rollout. It is deliberately a
@@ -66,7 +66,8 @@ export class RolloutTailer {
   }
 
   /** Recover an unfinished turn at a verified cursor without replaying its transcript. */
-  async runningAtCursor(task: TaskRef, token: RolloutCursorCheckpoint, now: number): Promise<TaskEvent | null> {
+  async runningAtCursor(task: TaskRef, token: RolloutCursorCheckpoint, now: number,
+    window?: Readonly<{ since: number; activeTurnIds: readonly string[] }>): Promise<TaskEvent | null> {
     if (!task.rolloutPath || !validToken(token)) return null;
     const path = rolloutPath(task.rolloutPath);
     const length = Math.min(token.offset, 4 * 1024 * 1024);
@@ -89,8 +90,12 @@ export class RolloutTailer {
       for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i]!;
         if (!/"type"\s*:\s*"(?:task_started|task_complete|task_failed|task_aborted|turn_aborted)"|"phase"\s*:\s*"final(?:_answer)?"/u.test(line)) continue;
-        const event = parseRecord(line)?.event;
+        const record = parseRecord(line);
+        if (!record) continue;
+        const event = record.event;
         if (event?.type === "final") return null;
+        if (event?.type === "status" && window && record.timestamp < window.since
+          && !window.activeTurnIds.includes(event.turnId)) return null;
         if (event?.type === "status") return event.status === "running" ? event : null;
       }
       return null;
@@ -99,7 +104,8 @@ export class RolloutTailer {
   }
 
   async poll(task: TaskRef, since: number, knownQuietTurns: readonly string[] = [],
-    heartbeatProgressWindow: Readonly<{ since: number; activeTurnIds: readonly string[] }> = { since, activeTurnIds: [] },
+    window: Readonly<{ since: number; activeTurnIds: readonly string[]; acceptedTurnIds?: ReadonlySet<string>;
+      activitySince?: number }> = { since, activeTurnIds: [] },
     project?: RecordProjection): Promise<readonly TaskEvent[]> {
     const key = this.key(task);
     const generation = this.generations.get(key) ?? 0;
@@ -149,9 +155,16 @@ export class RolloutTailer {
       if (record?.quietTurnId) quietTurns.add(record.quietTurnId);
       if (record?.event && record.timestamp >= since) {
         const event = record.event;
+        const activity = event.type === "progress" || event.type === "status" && event.status === "running";
+        if (activity && window.activitySince !== undefined && record.timestamp < window.activitySince) continue;
+        if (record.timestamp < window.since && !window.activeTurnIds.includes(event.turnId)) {
+          // Only an outstanding operation can justify reading an older
+          // outcome. Replaying starts would create a new VK indicator for
+          // each historical turn, even when its answer was deduplicated.
+          if (!window.acceptedTurnIds?.has(event.turnId)
+            || !(event.type === "final" || event.type === "status" && event.status !== "running")) continue;
+        }
         if (event.type === "progress" && quietTurns.has(event.turnId)) {
-          if (record.timestamp < heartbeatProgressWindow.since
-            && !heartbeatProgressWindow.activeTurnIds.includes(event.turnId)) continue;
           const text = visibleAutomationHeartbeatOutput(event.text);
           if (text) events.push({ ...event, text });
         } else events.push(event);
@@ -245,7 +258,7 @@ function parseRecord(line: string, project?: RecordProjection, since = 0): Rollo
   if (!Number.isFinite(timestamp)) return null;
   const payload = record.payload;
   if (project) {
-    const event = timestamp >= since ? project(record.type, payload) : null;
+    const event = timestamp >= since ? project(record.type, payload, timestamp) : null;
     return event ? { timestamp, event } : null;
   }
   if (record.type === "response_item") {

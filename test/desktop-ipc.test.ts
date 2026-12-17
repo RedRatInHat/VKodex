@@ -389,25 +389,33 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
   return { access, peerId, server, store, binding, desktop, chat, sent, edits, runtime, follows, advance: (ms = 30_001) => { now += ms; } };
 }
 
-test("a live Desktop snapshot and the journal deliver the same outgoing agent message once", async t => {
+test("a live Desktop snapshot and the journal deliver sent and received agent messages once each", async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "vkodex-native-mail-"));
   const rolloutPath = path.join(directory, "rollout.jsonl");
   const nativeSend = (id: string, prompt: string) => ({ type: "collabAgentToolCall", id, status: "completed",
     tool: "sendInput", senderThreadId: ref.threadId, receiverThreadIds: ["qa"], receiverThreads: [{ threadId: "qa", thread: { agentNickname: "QA" } }], prompt });
   const old = nativeSend("old", "Old assignment.");
   const recent = nativeSend("confirmed", "Check the reports.");
-  const options = { agentMessagesSince: 100_000 };
-  const baseline = projectSnapshot(state([old]), null, 100_000, options);
+  const source = "11111111-1111-4111-8111-111111111111";
+  const incoming = { type: "functionCallOutput", id: "fco_1", namespace: "codex_app", name: "send_message_to_thread",
+    output: "<codex_delegation>\n  <source_thread_id>" + source + "</source_thread_id>\n  <input>Reports done.</input>\n</codex_delegation>",
+    completedAtMs: 100_500 };
+  const historical = { ...incoming, id: "historical", completedAtMs: 99_000 };
+  const options = { agentMessagesSince: 100_000, delegationsSince: 100_000 };
+  const baseline = projectSnapshot(state([old, historical]), null, 100_000, options);
   assert.ok(baseline.events.every(e => e.type !== "agentCommunication"));
-  const observed = projectSnapshot(state([old, recent]), baseline.checkpoint, 101_000, options);
+  const observed = projectSnapshot(state([old, historical, recent, incoming]), baseline.checkpoint, 101_000, options);
   const sends = observed.events.filter(e => e.type === "agentCommunication");
   assert.deepEqual(sends, [{ type: "agentCommunication", id: "agent-mail:confirmed", turnId: "fixture-turn",
-    text: "Агенты · этот агент → QA\n\nCheck the reports." }]);
+    text: "Агенты · этот агент → QA\n\nCheck the reports." },
+    { type: "agentCommunication", id: "agent-mail:fco_1", turnId: "fixture-turn",
+      text: "Агенты · " + source + " → этот чат\n\nReports done." }]);
   const record = { timestamp: new Date(101_000).toISOString(), type: "event_msg",
     payload: { type: "item_completed", thread_id: ref.threadId, turn_id: "fixture-turn",
       item: { ...recent, type: "CollabAgentToolCall", tool: "send_input", sender_thread_id: ref.threadId,
         receiver_thread_ids: ["qa"], receiver_agents: [{ thread_id: "qa", agent_nickname: "QA" }] } } };
-  await writeFile(rolloutPath, JSON.stringify(record) + "\n");
+  const received = { ...record, payload: { ...record.payload, item: { ...incoming, type: "FunctionCallOutput" } } };
+  await writeFile(rolloutPath, JSON.stringify(record) + "\n" + JSON.stringify(received) + "\n");
   const journal = await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", { ...ref, rolloutPath },
     { scope: "test", since: options.agentMessagesSince, rolloutPath }, 102_000);
   assert.deepEqual(journal?.events, sends);
@@ -415,6 +423,38 @@ test("a live Desktop snapshot and the journal deliver the same outgoing agent me
   const mirror = new TaskMirror(s.store);
   for (const event of [...sends, ...journal!.events]) mirror.accept(s.binding.id, event);
   assert.equal(s.store.pendingDeliveries().filter(d => d.view.text.includes("Check the reports.")).length, 1);
+  assert.equal(s.store.pendingDeliveries().filter(d => d.view.text.includes("Reports done.")).length, 1);
+});
+
+test("upgrading an agent mail cursor skips historical delegations but keeps pending sends", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "vkodex-mail-upgrade-"));
+  const rolloutPath = path.join(directory, "rollout.jsonl");
+  const source = "11111111-1111-4111-8111-111111111111";
+  const incoming = (id: string, at: number) => ({ id, type: "functionCallOutput", completedAtMs: at,
+    namespace: "codex_app", name: "send_message_to_thread",
+    output: "<codex_delegation>\n  <source_thread_id>" + source + "</source_thread_id>\n  <input>" + id + "</input>\n</codex_delegation>" });
+  const record = (item: IpcObject, at: number) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: "event_msg",
+    payload: { type: "item_completed", thread_id: ref.threadId, turn_id: "fixture-turn", item } }) + "\n";
+  const old = incoming("old-mail", 99_000);
+  await writeFile(rolloutPath, record({ ...old, type: "FunctionCallOutput" }, 99_000));
+  const s = runtimeSetup(t, undefined, new FakeStateTransport(state([old], "completed")));
+  s.store.ensureBinding({ ...ref, title: "Fixture", workspace: directory, updatedAt: 1, rolloutPath });
+  const key = "agent-mail-cursor:" + s.binding.id;
+  const scope = JSON.stringify([taskKey(s.binding), s.peerId, s.store.streamGeneration(s.binding.id)]);
+  s.store.setValue(key, { scope, since: 50_000, rolloutPath,
+    pending: [{ callId: "send", turnId: "fixture-turn", kind: "interacted", text: "queued-send" }] });
+  s.advance(2_000);
+  await s.runtime.tick();
+  const cursor = s.store.getValue<{ since: number; delegationsSince: number }>(key)!;
+  assert.equal(cursor.since, 50_000);
+  assert.equal(cursor.delegationsSince, 100_000);
+  await appendFile(rolloutPath, record({ type: "SubAgentActivity", id: "send", kind: "interacted", agent_path: "/root/qa" }, 102_001)
+    + record({ ...incoming("new-mail", 102_002), type: "FunctionCallOutput" }, 102_002));
+  s.advance(2_000);
+  await s.runtime.tick();
+  await s.runtime.tick();
+  assert.deepEqual(s.sent.filter(m => m.view.text.startsWith("Агенты ·")).map(m => m.view.text.split("\n\n")[1]),
+    ["queued-send", "new-mail"]);
 });
 
 test("a healthy Desktop follower mirrors agent mail once without replaying old mail or claiming a turn", async t => {
@@ -2762,6 +2802,28 @@ test("a VK prompt waits only for its own subscription, not another task's resume
   } finally { clearTimeout(timer); release(); await handling; }
 });
 
+test("only foreground VK input can load a cold paired chat, before one subscription and one send", async t => {
+  const calls: string[] = [];
+  const s = runtimeSetup(t, undefined, {
+    subscribe(task, onState) {
+      return { task, start: async () => { calls.push("subscribe"); onState(state(), true); }, verifyOwner: async () => {}, close: () => {} };
+    }, close() {},
+  });
+  s.desktop.preparePairedInput = async (task, guard) => {
+    assert.equal(task.threadId, s.binding.threadId);
+    guard(); calls.push("prepare");
+  };
+  s.desktop.submitWithReceipt = async () => {
+    calls.push("submit"); return { mode: "start", turnId: "accepted" };
+  };
+  await s.runtime.tick();
+  assert.deepEqual(calls, []);
+  const input = { eventId: "cold-paired", peerId: s.peerId, senderId: 101, text: "Continue" };
+  await s.runtime.handle(input);
+  await s.runtime.handle(input);
+  assert.deepEqual(calls, ["prepare", "subscribe", "submit"]);
+});
+
 test("a cold VK input does not wait for a stalled global panel tick", async t => {
   let release!: () => void; let entered!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });
@@ -4302,6 +4364,16 @@ test("interrupt targets the active desktop turn and requires a confirmed turn id
   assert.deepEqual(request.params, { conversationId: ref.threadId, mode: "user-stop", expectedTurnId: "fixture-turn" });
 });
 
+test("model listing alone cannot confirm a change when the client has no settings channel", async () => {
+  const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+  const adapter = new ConnectedDesktopTasks({
+    listTasks: async () => [task], listProjects: async () => [],
+    listModels: async () => [{ id: "gpt-6.3-astra", title: "Astra", efforts: ["high"], defaultEffort: "high" }],
+  }, () => { throw new DesktopUnavailableError(); });
+  await assert.rejects(adapter.selectModel(ref, "gpt-6.3-astra", "high"),
+    (e: unknown) => e instanceof ActionRejectedError && e.message.includes("Модель не менялась"));
+});
+
 test("model settings v2 refusal is rejected without retry or starting a turn", async () => {
   const server = new Server(); server.settingsReply = { applied: false };
   const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
@@ -4607,6 +4679,21 @@ test("a saved pre-dispatch route failure is probed until ownership recovers with
   assert.ok(s.follows().length >= 1);
   assert.equal(s.store.getValue(`route-failure:${s.binding.id}`), null);
   assert.equal(s.server.received.some(message => ["thread-follower-start-turn", "thread-follower-steer-turn"].includes(String(message.method))), false);
+});
+
+test("an observed live owner without input offers an explicit queue without opening or submitting", async t => {
+  const s = runtimeSetup(t, undefined, undefined, async () => "active");
+  s.server.rejectDiscovery = true;
+  let queued = 0;
+  Object.assign(s.desktop, { canQueueWithoutLiveConnection: () => true, queue: async () => { queued++; return "q"; } });
+  await s.runtime.handle({ eventId: "no-command-channel", peerId: s.peerId, senderId: 101, text: "Fixture" });
+  const response = s.sent.find(m => m.peerId === s.peerId)?.view.text ?? "";
+  assert.match(response, /канал ввода недоступен/u);
+  assert.match(response, /\/queue/u);
+  assert.doesNotMatch(response, /\/open/u);
+  assert.equal(queued, 0);
+  assert.equal(s.store.routeFailure(s.binding.id)?.origin, "command");
+  assert.ok(!s.server.received.some(m => String(m.method).includes("-turn")));
 });
 
 test("a closed idle task discovered in the background does not fabricate a rejected command", async t => {

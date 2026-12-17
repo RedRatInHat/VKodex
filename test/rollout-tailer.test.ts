@@ -98,6 +98,31 @@ test("rollout tailer ignores old history and incrementally reads new visible ass
   assert.deepEqual(await tailer.poll(task(rollout), Date.parse("2026-09-03T00:00:00.000Z")), []);
 });
 
+test("an old receipt recovers only its outcome without replaying finished activity across pages and restart", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-recovery-"));
+  const rollout = path.join(root, "rollout.jsonl");
+  const at = (n: number) => new Date(n * 1000).toISOString();
+  const status = (n: number, type: string, turn_id: string) =>
+    JSON.stringify({ timestamp: at(n), type: "event_msg", payload: { type, turn_id } }) + "\n";
+  const prefix = status(1, "task_started", "accepted") + status(2, "task_started", "other")
+    + line(at(3), message("progress", "other", "commentary", "obsolete"));
+  await writeFile(rollout, prefix + status(4, "task_complete", "other")
+    + line(at(5), message("old", "other", "final_answer", "other answer"))
+    + line(at(6), message("missed", "accepted", "final_answer", "missed answer"))
+    + status(11, "task_started", "fresh") + line(at(12), message("new", "fresh", "commentary", "new work")));
+  const accepted = new Set(["accepted"]);
+  const first = new RolloutTaskHistoryRecovery(new RolloutTailer(16384, Buffer.byteLength(prefix)));
+  first.enable("binding", 10_000);
+  const page = await first.poll("binding", task(rollout), null, 0, accepted, 15_000);
+  assert.deepEqual(page?.events, []);
+  const second = new RolloutTaskHistoryRecovery();
+  second.enable("binding", 16_000);
+  const result = await second.poll("binding", task(rollout), page!.checkpoint!, 0, accepted, 16_000);
+  assert.deepEqual(result?.events.map(e => [e.turnId, e.type]), [
+    ["accepted", "final"], ["fresh", "status"], ["fresh", "progress"],
+  ]);
+});
+
 test("heartbeat recovery separates old quiet backlog from live work across bounded reads and restart", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-heartbeat-migration-"));
   const rollout = path.join(root, "rollout.jsonl");
