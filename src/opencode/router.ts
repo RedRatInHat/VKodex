@@ -5,7 +5,7 @@ import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, Owne
 import { isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
-import { prepareText, type SessionSnapshot, type SessionTarget } from "./session.js";
+import { HistoryGap, prepareText, type SessionSnapshot, type SessionTarget } from "./session.js";
 import type { PilotClient } from "./pilot-client.js";
 
 type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close">;
@@ -20,7 +20,7 @@ type Decision = "bind" | "check" | "wait" | "warn" | "release";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number };
 class MembershipUnavailable extends Error {}
-type Status = { at: number; confirmed?: number; state: SessionSnapshot["status"] | "offline" | "permissions" | "checking" };
+type Status = { at: number; confirmed?: number; issue?: "history" | "ambiguous"; state: SessionSnapshot["status"] | "offline" | "permissions" | "checking" };
 
 const outcomeText = {
   unresolved: "Результат OpenCode требует сверки.",
@@ -113,7 +113,12 @@ export class OpenCodeRouter {
   }
 
   private queue(b: OpenCodeBinding, key: string, view: View) {
-    this.store.enqueue(["oc", b.id, b.revision, key].join(":"), b.peerId, view, b.id);
+    const id = ["oc", b.id, b.revision, key].join(":");
+    this.store.atomic(() => {
+      this.store.enqueue(id, b.peerId, view, b.id);
+      const since = "oc-queued:" + id;
+      if (this.store.getValue<number>(since) === null) this.store.setValue(since, this.now());
+    });
   }
 
   private button(label: string, kind: Decision, op?: Operation): Button {
@@ -129,28 +134,51 @@ export class OpenCodeRouter {
       this.button("Закрыть без повтора", "warn", op)];
   }
 
-  private status(b: OpenCodeBinding, state: Status["state"]) {
+  private status(b: OpenCodeBinding, state: Status["state"], issue?: Status["issue"]) {
     const key = "oc-state:" + b.id;
     const at = this.now();
-    const confirmed = state === "offline" || state === "permissions" || state === "checking"
-      ? this.store.getValue<Status>(key)?.confirmed : at;
-    this.store.setValue(key, { at, state, ...(confirmed !== undefined ? { confirmed } : {}) } satisfies Status);
+    const previous = this.store.getValue<Status>(key);
+    const verified = state === "idle" || state === "busy" || state === "retry";
+    const confirmed = verified ? at : previous?.confirmed;
+    // Only a successful observation of the original checkpoint clears a gap.
+    const current = verified ? issue : issue ?? previous?.issue;
+    this.store.setValue(key, { at, state, ...(current ? { issue: current } : {}),
+      ...(confirmed !== undefined ? { confirmed } : {}) } satisfies Status);
   }
 
   private lost(b: OpenCodeBinding, error: unknown) {
+    if (error instanceof HistoryGap) return this.status(b, "checking", "history");
     this.status(b, error instanceof MembershipUnavailable ? "permissions" : "offline");
   }
 
   private report(b: OpenCodeBinding): string {
+    return this.summary(b).detail;
+  }
+
+  private summary(b: OpenCodeBinding): HealthCheckResult {
     const last = this.store.getValue<Status>("oc-state:" + b.id);
-    const state = last && this.now() - last.at < 30_000 ? last.state : "checking";
+    const now = this.now();
+    const link = this.pilot.connection();
+    const fresh = last && now >= last.at && now - last.at < 30_000;
+    const state = fresh && last.state === "permissions" ? "permissions" : !link ? "offline" :
+      fresh && link === this.attached ? last.state : "checking";
     const text = { idle: "агент свободен", busy: "агент работает", retry: "агент ждёт повторного подключения",
       offline: "связь с приложением потеряна", permissions: "состав беседы не подтверждён", checking: "проверяется связь" };
     const unknown = this.blocking(b);
     const pending = this.store.pendingDeliveries().filter(d => d.bindingId === b.id);
-    return "OpenCode — " + text[state] + ". " + (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
-      (pending.some(d => d.firstView) ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
+    // OpenCode deliveries are all immutable sends ordered by their durable ID.
+    const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
+    const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
+    const unconfirmed = pending.some(d => d.firstView);
+    const ok = (state === "idle" || state === "busy") && !last?.issue && !unknown && !unconfirmed &&
+      (!pending.length || (age !== undefined && age < 30_000));
+    const issue = last?.issue === "history" ? "Историю нужно сверить. Ввод приостановлен. " :
+      last?.issue === "ambiguous" ? "Результат требует сверки. Ввод приостановлен. " : "";
+    const detail = "OpenCode — " + text[state] + ". " + issue + (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
+      (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
+      (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "") +
       (last?.confirmed !== undefined ? " Последнее подтверждение — " + new Date(last.confirmed).toLocaleString("ru-RU") + "." : "");
+    return { name: "opencode", state: ok ? "ok" : "degraded", detail };
   }
 
   private blocking(b: OpenCodeBinding) {
@@ -254,7 +282,7 @@ export class OpenCodeRouter {
       if (this.observedEpochs.has(client.epoch)) throw Error("Repeated connection");
       this.observedEpochs.add(client.epoch);
       const saved = this.journal.boundary(b.id);
-      if (!isDeepStrictEqual(await client.attach(saved), saved)) throw Error("Changed checkpoint");
+      if (!isDeepStrictEqual(await client.attach(saved), saved)) throw new HistoryGap("Changed checkpoint");
       this.requireLive(b, client);
       this.attached = client;
     }
@@ -269,7 +297,7 @@ export class OpenCodeRouter {
         if (op.state === "abandoned_unresolved") this.manager(op.id + ":late", "OpenCode подтвердил запись ранее закрытого запроса №" + op.id.slice(0, 8) + ".");
       }
       this.publish(b, snap);
-      this.status(b, snap.status);
+      this.status(b, snap.status, snap.unresolved ? "ambiguous" : undefined);
     });
     return { client, snap };
   }
@@ -286,7 +314,7 @@ export class OpenCodeRouter {
       const fact = item ? "final" : state!;
       const previous = this.store.getValue<string>(key);
       if (previous === fact) continue;
-      if (previous && previous !== "unresolved") throw Error("Changed final");
+      if (previous && previous !== "unresolved") throw new HistoryGap("Changed final");
       if (item) {
         const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(item.text);
         if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." });
@@ -380,14 +408,19 @@ export class OpenCodeRouter {
           if (!b || b.id !== r.bindingId || r.provider !== "opencode" || b.peerId !== input.peerId) throw Error("Wrong destination");
           await this.send(input, key, r, b);
         }
-      } catch {
+      } catch (error) {
         const op = this.journal.operation(r.operationId);
+        if (error instanceof HistoryGap) {
+          const b = this.binding();
+          if (b && (input.peerId === this.access.ownerId || b.id === r.bindingId)) this.lost(b, error);
+        }
         if (op?.state === "prepared") this.journal.move(op, "cancelled");
         if (op?.state === "dispatching") {
           this.journal.move(op, "still_unknown");
           this.store.finishInput(key, true);
         }
-        if (op?.state !== "recorded") this.manager(key, input.action ? "Действие недоступно. Проверь /opencode." :
+        if (op?.state !== "recorded") this.manager(key, error instanceof HistoryGap ?
+          "Историю нужно сверить. Открой /opencode в личном менеджере." : input.action ? "Действие недоступно. Проверь /opencode." :
           this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." : unavailable);
       } finally {
         if (!this.store.inputSettled(key)) this.store.finishInput(key);
@@ -427,10 +460,7 @@ export class OpenCodeRouter {
       const b = this.binding();
       if (!this.allowed()) return { name: "opencode", state: "degraded", detail: "Допуск OpenCode завершён. Отправка остановлена." };
       if (!b) return { name: "opencode", state: "degraded", detail: "Ожидается подключение в /opencode." };
-      const last = this.store.getValue<Status>("oc-state:" + b.id);
-      const ok = !!last && this.now() - last.at < 30_000 && ["idle", "busy"].includes(last.state) &&
-        !this.blocking(b) && !this.store.pendingDeliveries().some(d => d.bindingId === b.id && d.firstView);
-      return { name: "opencode", state: ok ? "ok" : "degraded", detail: this.report(b) };
+      return this.summary(b);
     } catch { return { name: "opencode", state: "failed", detail: "Назначение OpenCode требует проверки." }; }
   }
 

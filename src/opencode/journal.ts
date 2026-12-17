@@ -4,7 +4,7 @@ import type { Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
-import { boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
+import { HistoryGap, boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
 export type Destination = {
   peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number;
@@ -149,7 +149,7 @@ export class OpenCodeJournal {
     const prev = this.boundary(id);
     if (b.fingerprint !== prev.fingerprint || JSON.stringify(b.ids) !== JSON.stringify(prev.ids) ||
       prev.observed.some((m, i) => m.id !== b.observed[i]?.id || (m.settled && m.settled !== b.observed[i]?.settled)))
-      throw Error("Stale OpenCode checkpoint");
+      throw new HistoryGap("Stale OpenCode checkpoint");
     this.db.prepare("UPDATE opencode_sessions SET boundary=? WHERE binding_id=?").run(JSON.stringify(b), id);
   }
 

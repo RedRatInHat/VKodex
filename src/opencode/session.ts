@@ -50,6 +50,10 @@ const message = z.object({
     synthetic: z.boolean().optional(), time: z.object({ end: z.number().optional() }).optional() })),
 });
 type Message = z.infer<typeof message>;
+export class HistoryGap extends Error {
+  override readonly name = "HistoryGap";
+}
+
 const limit = 128;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sameDirectory = (a: string, b: string) => path.isAbsolute(a) && path.isAbsolute(b) && path.relative(a, b) === "";
@@ -82,13 +86,13 @@ function matches(input: TextInput, selection: Selection): boolean {
 function admission(messages: Message[], input: TextInput): "confirmed" | "unknown" {
   const part = input.parts[0];
   const entry = messages.find(m => m.info.id === input.messageID);
-  if (messages.some(m => m !== entry && m.parts.some(p => p.id === part.id))) throw Error("part conflict");
+  if (messages.some(m => m !== entry && m.parts.some(p => p.id === part.id))) throw new HistoryGap("part conflict");
   if (!entry) return "unknown";
-  if (entry.info.role !== "user" || !matches(input, context.parse(entry.info))) throw Error("input conflict");
+  if (entry.info.role !== "user" || !matches(input, context.parse(entry.info))) throw new HistoryGap("input conflict");
   if (!entry.parts.length) return "unknown";
   const [p] = entry.parts;
   if (entry.parts.length !== 1 || !p || p.type !== "text" || p.ignored || p.synthetic || p.id !== part.id ||
-    p.text !== part.text) throw Error("content conflict");
+    p.text !== part.text) throw new HistoryGap("content conflict");
   return "confirmed";
 }
 
@@ -153,14 +157,14 @@ export class OpenCodeSession {
     const result = await this.client.messages({ ...query, query: { limit: limit + 1 } });
     const values = data(result);
     if (!Array.isArray(values) || values.length > limit || result.response?.headers?.has("x-next-cursor") ||
-      Buffer.byteLength(JSON.stringify(values)) > 2_000_000) throw Error("history gap");
+      Buffer.byteLength(JSON.stringify(values)) > 2_000_000) throw new HistoryGap("history gap");
     const messages = z.array(message).parse(values);
     const ids = new Set<string>();
     for (const m of messages) {
-      if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw Error("history conflict");
+      if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
       ids.add(m.info.id);
       for (const part of m.parts) {
-        if (part.sessionID !== sessionID || part.messageID !== m.info.id || ids.has(part.id)) throw Error("part conflict");
+        if (part.sessionID !== sessionID || part.messageID !== m.info.id || ids.has(part.id)) throw new HistoryGap("part conflict");
         ids.add(part.id);
       }
     }
@@ -168,11 +172,11 @@ export class OpenCodeSession {
     const status = states[sessionID] === undefined ? "idle" as const :
       z.object({ type: z.enum(["busy", "idle", "retry"]) }).parse(states[sessionID]).type;
     const latest = messages.findLast(m => m.info.role === "user");
-    if (!latest) throw Error("history gap");
+    if (!latest) throw new HistoryGap("history gap");
     const selection = context.parse(latest.info);
     if (this.witness) {
       const prefix = this.witness.prefixIds ?? [];
-      if (prefix.some((id, i) => messages[i]?.info.id !== id)) throw Error("witness prefix mismatch");
+      if (prefix.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("witness prefix mismatch");
       const [start, end] = messages.slice(prefix.length, prefix.length + 2);
       const part = start?.parts[0];
       const answer = end && finalText(end);
@@ -180,7 +184,7 @@ export class OpenCodeSession {
         part.synthetic || part.ignored || part.text !== this.witness.prompt ||
         !answer || answer.text !== this.witness.answer || answer.parentID !== start.info.id ||
         digest(context.parse(start.info)) !== digest(context.parse(this.witness.selection)) ||
-        digest(selection) !== digest(context.parse(this.witness.selection))) throw Error("witness mismatch");
+        digest(selection) !== digest(context.parse(this.witness.selection))) throw new HistoryGap("witness mismatch");
     }
     return { messages, selection, status };
   }
@@ -190,13 +194,13 @@ export class OpenCodeSession {
     const expected = this.witness ? (this.witness.prefixIds?.length ?? 0) + 2 : undefined;
     if (saved) {
       const base = boundarySchema.parse(saved);
-      if (expected !== undefined && base.ids.length !== expected) throw Error("witness boundary mismatch");
+      if (expected !== undefined && base.ids.length !== expected) throw new HistoryGap("witness boundary mismatch");
       const { messages } = await this.history();
       this.validate(messages, base);
       if (uncertain) {
         const input = textInputSchema.parse(uncertain);
         if (messages.slice(0, base.ids.length).some(m => m.info.id === input.messageID ||
-          m.parts.some(p => p.id === input.parts[0].id))) throw Error("pre-existing input conflict");
+          m.parts.some(p => p.id === input.parts[0].id))) throw new HistoryGap("pre-existing input conflict");
         this.pending = input;
         this.attempted.add(input.messageID);
       }
@@ -220,11 +224,11 @@ export class OpenCodeSession {
 
   private validate(messages: Message[], base = this.boundary) {
     if (!base || !base.ids.length || this.fingerprint(messages.slice(0, base.ids.length)) !== base.fingerprint ||
-      base.ids.some((id, i) => messages[i]?.info.id !== id)) throw Error("history gap");
+      base.ids.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("history gap");
     const fresh = messages.slice(base.ids.length);
     for (const [i, entry] of base.observed.entries()) {
       const item = fresh[i];
-      if (item?.info.id !== entry.id || (entry.settled && digest(item) !== entry.settled)) throw Error("history gap");
+      if (item?.info.id !== entry.id || (entry.settled && digest(item) !== entry.settled)) throw new HistoryGap("history gap");
     }
     return fresh;
   }
@@ -235,7 +239,7 @@ export class OpenCodeSession {
     const first = this.validate(a.messages);
     const b = await this.history();
     const fresh = this.validate(b.messages);
-    if (first.some((m, i) => fresh[i]?.info.id !== m.info.id)) throw Error("history gap");
+    if (first.some((m, i) => fresh[i]?.info.id !== m.info.id)) throw new HistoryGap("history gap");
     const observed = fresh.map((m, i) => this.boundary?.observed[i] ?? { id: m.info.id });
     const settled = new Map(observed.map(entry => [entry.id, entry]));
     const finals: SessionSnapshot["finals"] = [];
@@ -263,7 +267,7 @@ export class OpenCodeSession {
     // manual Desktop input to the bridge. A released ID can still appear later.
     const confirmed: string[] = [];
     for (const { input, abandoned } of recoveryChecks.parse(checks)) {
-      if (this.boundary.ids.includes(input.messageID)) throw Error("pre-existing input conflict");
+      if (this.boundary.ids.includes(input.messageID)) throw new HistoryGap("pre-existing input conflict");
       if (admission(first, input) === "confirmed" && admission(fresh, input) === "confirmed") {
         confirmed.push(input.messageID);
         settled.set(input.messageID, { id: input.messageID, settled: digest(fresh.find(m => m.info.id === input.messageID)) });
@@ -295,7 +299,7 @@ export class OpenCodeSession {
       const current = await this.history();
       this.validate(current.messages);
       // Even a single-step reply needs space for a user and an assistant.
-      if (current.messages.length + 2 > limit) throw Error("pilot history capacity");
+      if (current.messages.length + 2 > limit) throw new HistoryGap("pilot history capacity");
       if (!matches(input, current.selection) || current.status === "retry" ||
         current.messages.some(m => m.info.id === input.messageID || m.parts.some(p => p.id === input.parts[0].id)))
         throw Error("stale selection or duplicate");

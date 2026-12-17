@@ -509,3 +509,72 @@ test("revoking the pilot stops new reads, writes and pending publications, even 
   assert.equal(s.state.router.health().state, "degraded");
   assert.ok(s.state.store.pendingDeliveries().some(d => d.view.text === "Ответ 1"));
 });
+
+test("history loss stays visible across downtime until the same checkpoint returns; no replay", async t => {
+  const s = await scenario(t);
+  await s.send(8, "only once");
+  await s.state.worker.flush();
+  const old = s.messages.pop();
+  await s.state.router.sync();
+  assert.match(s.state.router.health().detail, /историю нужно сверить/iu);
+  s.flags.offline = true;
+  s.jump();
+  s.reboot();
+  await s.state.router.sync();
+  await s.send(9, "/status");
+  await s.state.worker.flush();
+  assert.match(s.vk.at(-1)!.view.text, /историю нужно сверить/iu);
+  s.flags.offline = false;
+  await s.send(10, "unsafe");
+  assert.equal(s.inputs.length, 1);
+  s.messages.push(old);
+  s.reboot();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.equal(s.vk.filter(item => item.view.text === "Ответ 1").length, 1);
+  assert.equal(s.inputs.length, 1);
+});
+
+test("an idle session with an unresolved result remains degraded until the public result settles", async t => {
+  const s = await scenario(t);
+  const item = answer("msg_ambiguous", "complete");
+  item.info.finish = "unknown";
+  s.messages.push(item);
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.router.health().state, "degraded");
+  assert.match(s.state.router.health().detail, /результат требует сверки/iu);
+  item.info.finish = "stop";
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.equal(s.vk.filter(item => item.view.text === "complete").length, 1);
+});
+
+test("health distinguishes a stale unsent delivery from missing VK acknowledgement after restart", async t => {
+  const s = await scenario(t);
+  await s.send(8, "single");
+  assert.equal(s.state.router.health().state, "ok");
+  s.jump(45_000);
+  s.reboot();
+  await s.state.router.sync();
+  const waiting = s.state.router.health();
+  assert.equal(waiting.state, "degraded");
+  assert.match(waiting.detail, /45 с/);
+  assert.doesNotMatch(waiting.detail, /Доставка в VK требует сверки/);
+  s.flags.loseVK = true;
+  await s.state.worker.flush();
+  const lost = s.state.router.health();
+  assert.match(lost.detail, /Доставка в VK требует сверки/);
+  assert.match(lost.detail, /45 с/);
+  s.flags.loseVK = false;
+  s.jump();
+  await s.state.worker.flush();
+  await s.state.router.sync();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.equal(s.vk.filter(item => item.view.text === "Ответ 1").length, 1);
+  s.flags.offline = true;
+  assert.equal(s.state.router.health().state, "degraded");
+  assert.match(s.state.router.health().detail, /связь с приложением потеряна/);
+});

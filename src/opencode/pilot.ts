@@ -2,7 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import {
-  OpenCodeSession, boundarySchema, recoveryChecks, snapshotSchema, textInputSchema, type DesktopWitness,
+  HistoryGap, OpenCodeSession, boundarySchema, recoveryChecks, snapshotSchema, textInputSchema, type DesktopWitness,
   type SessionClient, type SessionTarget,
 } from "./session.js";
 
@@ -49,6 +49,7 @@ export const pilotFrame = z.discriminatedUnion("kind", [
   z.object({ epoch: identity.epoch, kind: z.literal("changed") }).strict(),
   z.object({ ...reply, kind: z.literal("attached"), boundary: boundarySchema }).strict(),
   z.object({ ...reply, kind: z.literal("attempted") }).strict(),
+  z.object({ ...reply, kind: z.literal("history-gap") }).strict(),
   z.object({ ...reply, kind: z.literal("snapshot"), snapshot: snapshotSchema }).strict(),
 ]);
 export type PilotFrame = z.infer<typeof pilotFrame>;
@@ -96,7 +97,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
   const session = new OpenCodeSession(host.client.session, target, pin.witness);
   const epoch = randomUUID();
-  let seq = 0, closed = false, running = false, attached = false, dirty = false;
+  let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
   const expiry = setTimeout(dispose, pin.expires - Date.now());
   expiry.unref();
   live.set(key, dispose);
@@ -109,7 +110,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
     link.close();
   }
   function valid() {
-    return !closed && live.get(key) === dispose && link.available() && Date.now() < pin.expires;
+    return !closed && !failed && live.get(key) === dispose && link.available() && Date.now() < pin.expires;
   }
   function event(raw: unknown) {
     if (closed || dirty || !concerns(raw, key)) return;
@@ -125,10 +126,14 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   async function receive(raw: unknown) {
     if (running || !valid()) return dispose();
     running = true;
+    let reportGap = false;
     try {
       const op = request.parse(raw);
       const authorized = () => valid() && op.epoch === epoch && op.until > Date.now();
       if (!authorized() || op.seq !== ++seq || op.until > Date.now() + 20_000) return dispose();
+      // A first-time pairing failure is deliberately indistinguishable from
+      // a closed link. Scope diagnostics only to an existing checkpoint.
+      reportGap = attached || (op.kind === "attach" && !!op.saved);
       const id = { epoch, seq };
       if (op.kind === "attach") {
         if (attached || (op.uncertain && !pin.texts.includes(op.uncertain.parts[0].text))) return dispose();
@@ -152,8 +157,14 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       await session.submit(op.input, authorized);
       if (!authorized()) return dispose();
       link.post({ ...id, kind: "attempted" });
-    } catch {
-      dispose();
+    } catch (error) {
+      if (!reportGap || !(error instanceof HistoryGap) || !valid()) return dispose();
+      // Fail closed but let the peer read the scoped error before it disconnects.
+      // Never serialize exception details, source messages or SDK responses.
+      failed = true;
+      setTimeout(dispose, 1000).unref();
+      try { link.post({ epoch, seq, kind: "history-gap" }); }
+      catch { dispose(); }
     } finally { running = false; }
   }
   return { epoch, receive, event, dispose };

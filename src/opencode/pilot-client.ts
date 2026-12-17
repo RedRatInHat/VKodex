@@ -1,5 +1,5 @@
 import { pilotFrame, pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
-import { boundarySchema, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
+import { HistoryGap, boundarySchema, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
 
 type Command<T> = T extends PilotRequest ? Omit<T, "protocol" | "epoch" | "seq" | "until"> : never;
 type Reply = Exclude<PilotFrame, { kind: "changed" }>;
@@ -28,7 +28,15 @@ export class PilotClient {
     const frame = parsed.data;
     if (frame.epoch !== this.epoch) return this.close();
     if (frame.kind === "changed") { this.wake(); return; }
-    if (!this.pending || this.pending.seq !== frame.seq || frame.kind !== this.pending.expected) return this.close();
+    if (!this.pending || this.pending.seq !== frame.seq) return this.close();
+    if (frame.kind === "history-gap") {
+      const { timer, reject } = this.pending;
+      clearTimeout(timer);
+      delete this.pending;
+      reject(new HistoryGap("history gap"));
+      return this.close();
+    }
+    if (frame.kind !== this.pending.expected) return this.close();
     const { timer, resolve } = this.pending;
     clearTimeout(timer);
     delete this.pending;

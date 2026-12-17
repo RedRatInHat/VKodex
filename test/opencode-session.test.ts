@@ -437,3 +437,28 @@ test("an existing chat cannot be accepted with a stale shorter checkpoint or an 
   }
   assert.equal(f.sent(), 0);
 });
+
+test("a missing checkpoint crosses the scoped IPC without returning private content or allowing a new submit", async t => {
+  const f = pilot();
+  const server = connectPilot(f.host, f.pin, f.link);
+  t.after(server.dispose);
+  const hello = { protocol: pilotProtocol, epoch: server.epoch, kind: "connected", pid: process.ppid };
+  const client = new PilotClient(hello, req => {
+    void server.receive(req).then(() => {
+      for (const frame of f.frames.splice(0)) {
+        assert.doesNotMatch(JSON.stringify(frame), /PRIVATE REPLACEMENT/);
+        client.receive(frame);
+      }
+      if (!f.link.available()) client.close();
+    });
+  }, () => {}, 2000);
+  await client.attach();
+  f.messages.push(assistant("msg_after"));
+  const before = await client.read();
+  f.messages[2] = assistant("msg_after", "stop", "PRIVATE REPLACEMENT");
+  await assert.rejects(client.read(), { name: "HistoryGap" });
+  assert.equal(f.sent(), 0);
+  assert.equal(before.checkpoint.observed.length, 1);
+  await assert.rejects(client.submit(input));
+  assert.equal(f.sent(), 0);
+});
