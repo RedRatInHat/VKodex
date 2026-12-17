@@ -9,12 +9,15 @@ import { copyReleaseInventory, prepareRelease, type ReleasePreparationOptions } 
 import { validateDeploymentBinding } from "../src/desktop/deployment-binding.js";
 
 const execFile = promisify(execFileCallback);
-const parent = await realpath(tmpdir());
+// GitHub Actions manages RUNNER_TEMP for the job. The Windows service
+// session does not reliably support the shell Recycle Bin.
+const runnerTemp = process.env.GITHUB_ACTIONS === "true" ? process.env.RUNNER_TEMP : undefined;
+const parent = await realpath(runnerTemp || tmpdir());
 const root = await mkdtemp(path.join(parent, "vkodex-release-preparation-fixture-"));
 const noopBuild = async () => {};
 
 after(async () => {
-  if (process.platform !== "win32") return; // Preserve files when no Recycle Bin exists.
+  if (runnerTemp || process.platform !== "win32") return;
   await execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     "$ErrorActionPreference='Stop'; $target=[IO.Path]::GetFullPath($env:VKODEX_TEST_RECYCLE_TARGET); $parent=[IO.Path]::GetFullPath($env:VKODEX_TEST_RECYCLE_PARENT).TrimEnd([char]92)+[char]92; if(-not $target.StartsWith($parent,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($target) -notlike 'vkodex-release-preparation-fixture-*'){throw 'Unexpected recycle target'}; Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($target,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin,[Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException)"],
   { windowsHide: true, env: { ...process.env, VKODEX_TEST_RECYCLE_TARGET: root, VKODEX_TEST_RECYCLE_PARENT: parent } });
