@@ -102,7 +102,7 @@ function bindingVector(db: Database, sources: readonly string[]): readonly Prede
     SELECT b.id, b.host_id, b.thread_id, b.source_id, v.value AS generation_value
     FROM bridge_bindings AS b
     LEFT JOIN bridge_values AS v ON v.key = 'stream-generation:' || b.id
-    WHERE b.source_id IN (${placeholders})
+    WHERE b.host_id <> '@opencode' AND b.source_id IN (${placeholders})
     ORDER BY b.id
   `).all(...sources) as BindingRow[];
   return Object.freeze(rows.map(row => {

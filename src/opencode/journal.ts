@@ -70,6 +70,9 @@ export class OpenCodeJournal {
       target.version !== "1.18.21" || !/^ses_[a-zA-Z0-9]+$/u.test(target.sessionID) ||
       !target.projectID || !path.isAbsolute(target.directory) || baseline.observed.length) throw Error("Invalid pilot destination");
     return this.store.atomic(() => {
+      // The pilot commissions one destination. A different source UUID must
+      // never allow another VK peer to observe the same Desktop history.
+      if (this.recoveryFailed || this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()) throw Error("OpenCode pilot already bound");
       const binding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor };
       // attached belongs to Codex. Preserve a hard off switch even for older
       // read-only helpers that don't know about the provider column.
@@ -83,7 +86,22 @@ export class OpenCodeJournal {
     });
   }
 
+  private recoveryFailed = false;
+
+  ownsPeer(peerId: number): boolean {
+    return !!this.db.prepare("SELECT 1 FROM bridge_bindings WHERE peer_id=? AND provider='opencode'").get(peerId);
+  }
+
+  // The global Codex recovery loop must not parse a broken optional destination.
+  // The router itself uses bindings() and still reports an unhealthy pilot.
+  gatewayBindings(): OpenCodeBinding[] {
+    if (!this.enabled) return [];
+    try { return this.bindings(); }
+    catch { return []; }
+  }
+
   bindings(): OpenCodeBinding[] {
+    if (this.recoveryFailed) throw Error("OpenCode recovery unavailable");
     const rows = this.db.prepare("SELECT s.destination, b.id, b.peer_id, b.source_id, b.thread_id FROM opencode_sessions s " +
       "JOIN bridge_bindings b ON b.id=s.binding_id WHERE b.provider='opencode'").all() as {
         destination: string; id: string; peer_id: number; source_id: string; thread_id: string }[];
@@ -164,8 +182,15 @@ export class OpenCodeJournal {
 
   recover() {
     if (!this.enabled) return;
-    for (const binding of this.bindings()) {
-      for (const op of this.pending(binding.id)) if (op.state === "dispatching") this.move(op, "still_unknown");
+    try {
+      this.store.atomic(() => {
+        for (const binding of this.bindings()) {
+          for (const op of this.pending(binding.id)) if (op.state === "dispatching") this.move(op, "still_unknown");
+        }
+      });
+    } catch {
+      // Fail closed for this provider. Never fall back to the Codex route.
+      this.recoveryFailed = true;
     }
   }
 

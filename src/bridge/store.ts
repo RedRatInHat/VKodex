@@ -597,13 +597,13 @@ export class BridgeStore {
 
   bindings(): Binding[] { return (this.db.prepare("SELECT * FROM bridge_bindings WHERE " + this.codexRows + " ORDER BY id").all() as BindingRow[]).map(binding); }
   gatewayPeers(): Pick<Binding, "id" | "peerId" | "attached">[] {
-    const peers = this.openCode?.enabled ? this.openCode.bindings().map(({ id, peerId }) => ({ id, peerId, attached: true })) : [];
+    const peers = this.openCode?.gatewayBindings().map(({ id, peerId }) => ({ id, peerId, attached: true })) ?? [];
     return [...this.bindings(), ...peers];
   }
   gatewayPeerCurrent(id: string, peer: number): boolean {
     const b = this.getBinding(id);
     if (b) return b.attached && b.peerId === peer;
-    return !!this.openCode?.enabled && this.openCode.bindings().some(x => x.id === id && x.peerId === peer);
+    return !!this.openCode?.gatewayBindings().some(x => x.id === id && x.peerId === peer);
   }
   setChatState(id: string, state: Binding["chatState"]): void { this.db.prepare("UPDATE bridge_bindings SET chat_state = ? WHERE id = ?").run(state, id); }
   claimChat(id: string): boolean { return this.db.prepare("UPDATE bridge_bindings SET chat_state = 'creating' WHERE id = ? AND chat_state = 'planned'").run(id).changes === 1; }

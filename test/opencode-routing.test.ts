@@ -33,6 +33,7 @@ test("explicit upgrade keeps Codex identity, unique peers and FK, including a su
   assert.throws(() => store.setAttached(oc.id, true));
   assert.throws(() => store.ensureBinding({ ...legacy, hostId: "@opencode" }));
   assert.throws(() => store.openCode!.bind({ ...initial, peerId: peerId + 2 }));
+  assert.throws(() => store.openCode!.bind({ ...initial, peerId: peerId + 2, source: randomUUID() }));
   assert.throws(() => store.openCode!.bind({ ...initial, peerId: peerId + 1, source: randomUUID() }));
   assert.equal(store.getValue("vk-inbound-cursor:" + peerId), 17);
   store.close();
@@ -83,4 +84,25 @@ test("an older unbound event and a Codex event from an earlier generation cannot
   store.stopStreaming(b.id);
   store.setAttached(b.id, true);
   assert.equal(store.currentInput(other), false);
+});
+
+test("a malformed optional session does not disable Codex startup, ingress or history recovery", t => {
+  const file = join(mkdtempSync(join(tmpdir(), "oc-")), "bridge.sqlite");
+  const before = new BridgeStore(file, { openCode: true });
+  const codex = before.ensureBinding(legacy);
+  before.setChat(codex.id, peerId + 1, 6);
+  const oc = before.openCode!.bind(initial);
+  before.close();
+  const sql = new Database(file);
+  sql.prepare("UPDATE opencode_sessions SET destination='corrupt' WHERE binding_id=?").run(oc.id);
+  sql.close();
+  const store = new BridgeStore(file, { openCode: true });
+  t.after(() => store.close());
+  store.recover();
+  assert.deepEqual(store.gatewayPeers().map(p => p.id), [codex.id]);
+  assert.equal(store.gatewayPeerCurrent(oc.id, peerId), false);
+  assert.equal(store.receiveInput({ ...input, peerId: peerId + 1 }), true);
+  assert.throws(() => store.receiveInput(input));
+  assert.equal(store.hasInput(id), false);
+  assert.equal(store.byPeer(peerId), null);
 });

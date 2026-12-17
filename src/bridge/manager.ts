@@ -140,7 +140,7 @@ export class TaskManager {
       const binding = store.byPeer(input.peerId);
       return !!binding?.attached && !store.bindingRepeaterRoute(binding.id);
     }, 1500, 3000, store);
-    this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions);
+    this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions, !!this.openCode);
     this.questions = new TaskQuestions(desktop, store, gate, access.ownerId);
   }
 
@@ -446,7 +446,7 @@ export class TaskManager {
     const binding = this.store.byPeer(input.peerId);
     const available = binding ? this.suggestions.availableId(binding) : undefined;
     const buttons = this.store.deliveredButtons(input.peerId, input.replyToMessageId)
-      .filter(button => button.action === MENU_BUTTON.action || available && suggestionCallback(button.action)?.id === available
+      .filter(button => button.action === MENU_BUTTON.action || this.openCode?.availableAction(input, button.action) || available && suggestionCallback(button.action)?.id === available
         || this.store.scopedAction(button.action, input.peerId, input.peerId === this.access.ownerId));
     if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
@@ -455,7 +455,10 @@ export class TaskManager {
 
   private async handleManager(input: BridgeInput): Promise<void> {
     const text = input.text.trim();
-    if (text === "/help") { this.reply(input, { text: managerHelp }); return; }
+    if (text === "/help") {
+      this.reply(input, { text: this.openCode ? managerHelp + "\n/opencode — подключение и статус пилота OpenCode" : managerHelp });
+      return;
+    }
     if (["/load", "/pc"].includes(text)) { this.reply(input, { text: await this.loadReport() }); return; }
     if (["/start", "/list"].includes(text)) { await this.chooseProject(input, 0); return; }
     if (/^\/list\s/u.test(text)) {

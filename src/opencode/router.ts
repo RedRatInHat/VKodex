@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { isTaskMenuRequest } from "../bridge/contracts.js";
@@ -17,7 +18,8 @@ export interface OpenCodePilot {
 type Decision = "bind" | "check" | "wait" | "warn" | "release";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number };
-type Status = { at: number; state: SessionSnapshot["status"] | "offline" | "permissions" | "checking" };
+class MembershipUnavailable extends Error {}
+type Status = { at: number; confirmed?: number; state: SessionSnapshot["status"] | "offline" | "permissions" | "checking" };
 
 const outcomeText = {
   unresolved: "Результат OpenCode требует сверки.",
@@ -42,8 +44,12 @@ function publicParts(text: string): string[] {
   return parts.length > maxParts || parts.some(p => !p.trim()) ? [] : parts;
 }
 
+function buttonCommand(input: BridgeInput) {
+  return input.action ?? /^\/button\s+(oc:(?:menu|[0-9a-f-]{36}))$/u.exec(input.text.trim())?.[1];
+}
+
 export function pilotCommand(input: BridgeInput): boolean {
-  return /^\/opencode(?:\s|$)/iu.test(input.text.trim()) || !!input.action?.startsWith("oc:");
+  return /^\/opencode(?:\s|$)/iu.test(input.text.trim()) || !!buttonCommand(input)?.startsWith("oc:");
 }
 
 // One dedicated owner-only peer per pilot. All SDK operations (including
@@ -74,9 +80,9 @@ export class OpenCodeRouter {
   }
 
   private async members() {
-    const result = await this.chat.pilotMembers!(this.pilot.peerId);
+    const result: readonly number[] = await this.chat.pilotMembers!(this.pilot.peerId).catch(() => []);
     if (this.stopped || result.length !== 2 || !result.includes(this.access.ownerId) || !result.includes(-this.access.groupId))
-      throw Error("Pilot membership unavailable");
+      throw new MembershipUnavailable("Pilot membership unavailable");
   }
 
   private serial(job: () => Promise<void>): Promise<void> {
@@ -107,7 +113,15 @@ export class OpenCodeRouter {
   }
 
   private status(b: OpenCodeBinding, state: Status["state"]) {
-    this.store.setValue("oc-state:" + b.id, { at: this.now(), state } satisfies Status);
+    const key = "oc-state:" + b.id;
+    const at = this.now();
+    const confirmed = state === "offline" || state === "permissions" || state === "checking"
+      ? this.store.getValue<Status>(key)?.confirmed : at;
+    this.store.setValue(key, { at, state, ...(confirmed !== undefined ? { confirmed } : {}) } satisfies Status);
+  }
+
+  private lost(b: OpenCodeBinding, error: unknown) {
+    this.status(b, error instanceof MembershipUnavailable ? "permissions" : "offline");
   }
 
   private report(b: OpenCodeBinding): string {
@@ -119,7 +133,7 @@ export class OpenCodeRouter {
     const pending = this.store.pendingDeliveries().filter(d => d.bindingId === b.id);
     return "OpenCode — " + text[state] + ". " + (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
       (pending.some(d => d.firstView) ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
-      (last ? " Проверка в " + new Date(last.at).toLocaleTimeString("ru-RU") + "." : "");
+      (last?.confirmed !== undefined ? " Последнее подтверждение — " + new Date(last.confirmed).toLocaleString("ru-RU") + "." : "");
   }
 
   private blocking(b: OpenCodeBinding) {
@@ -159,15 +173,27 @@ export class OpenCodeRouter {
     return { action, op };
   }
 
+  availableAction(input: BridgeInput, action: string) {
+    if (!action.startsWith("oc:") || input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId) return false;
+    if (action === "oc:menu") return true;
+    try { this.decision({ ...input, action }, this.binding()); return true; }
+    catch { return false; }
+  }
+
   private async manage(input: BridgeInput, key: string) {
     const b = this.binding();
-    if (!input.action) {
-      if (input.text.trim() !== "/opencode") return this.manager(key, "Для управления пилотом отправь /opencode.");
-      if (!b) return this.manager(key, "Подключить выделенную беседу " + this.pilot.peerId + " к OpenCode " +
-        this.pilot.target.sessionID + "? Старые сообщения останутся в приложении.", [this.button("Подключить", "bind")]);
+    const code = buttonCommand(input);
+    if (!code || code === "oc:menu") {
+      if (!code && input.text.trim() !== "/opencode") return this.manager(key, "Для управления пилотом отправь /opencode.");
+      const target = this.pilot.target;
+      const project = basename(target.directory).replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 100);
+      const card = ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
+      if (!b) return this.manager(key, card + "Подключить выделенную беседу? Старые сообщения останутся в приложении.",
+        [this.button("Подключить", "bind")]);
       const op = this.blocking(b);
-      return this.manager(key, this.report(b), op ? this.options(op) : undefined);
+      return this.manager(key, card + this.report(b), op ? this.options(op) : undefined);
     }
+    input = { ...input, action: code };
     const { action, op } = this.decision(input, b);
     if (action.kind === "bind") {
       await this.bind();
@@ -254,22 +280,23 @@ export class OpenCodeRouter {
   }
 
   private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {
-    const refuse = (text: string) => {
+    const refuse = (text: string, buttons?: Button[]) => {
       const pending = this.journal.operation(r.operationId);
       if (pending?.state === "prepared") this.journal.move(pending, "cancelled");
-      this.queue(b, r.operationId, { text });
+      this.queue(b, r.operationId, { text, ...(buttons ? { buttons } : {}) });
     };
     if (input.senderId !== b.owner || input.conversationTitle !== undefined) return;
-    if (!input.action) {
+    if (!input.action && input.editOfMessageId === undefined) {
       const id = /^message:(\d+)$/u.exec(input.eventId)?.[1];
       if (!id || !Number.isSafeInteger(Number(id)) || Number(id) <= b.floor) return;
     }
     if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined ||
       input.mergedEventIds || input.replyToMessageId !== undefined)
       return refuse("Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
-    if (isTaskMenuRequest(input)) {
-      await this.observe(b).catch(() => this.status(b, "offline"));
-      return refuse(this.report(b) + "\nДоступны /menu, /status и обычный текст.");
+    const refresh = "oc:status:" + b.id + ":" + b.revision;
+    if (isTaskMenuRequest(input) || input.action === refresh || (!input.action && input.text.trim() === "/button " + refresh)) {
+      await this.observe(b).catch(error => this.lost(b, error));
+      return refuse(this.report(b) + "\nДоступны /menu, /status и обычный текст.", [{ label: "Обновить", action: refresh }]);
     }
     if (input.action || input.text.trimStart().startsWith("/") || !input.text.trim() || input.text.length > 8192 ||
       this.pilot.permitsInput?.(input.text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
@@ -294,14 +321,23 @@ export class OpenCodeRouter {
       await client.submit(op.input);
       this.requireLive(b, client);
       await this.observe(b);
-    } catch { this.status(b, "offline"); }
+    } catch (error) { this.lost(b, error); }
     this.store.atomic(() => {
       const current = this.journal.operation(op.id)!;
       if (current.state !== "dispatching") return;
       const pending = this.journal.move(current, "still_unknown");
       this.store.finishInput(key, true);
-      this.manager(op.id + ":unknown", "Запись запроса OpenCode №" + op.id.slice(0, 8) +
-        " не подтверждена. Повторная отправка отключена.", this.options(pending));
+      this.notifyUnknown(pending);
+    });
+  }
+
+  private notifyUnknown(op: Operation) {
+    const key = op.id + ":unknown";
+    if (op.state !== "still_unknown" || this.store.getValue<boolean>("oc-alert:" + key)) return;
+    this.store.atomic(() => {
+      this.manager(key, "Запись запроса OpenCode №" + op.id.slice(0, 8) +
+        " не подтверждена. Повторная отправка отключена.", this.options(op));
+      this.store.setValue("oc-alert:" + key, true);
     });
   }
 
@@ -345,7 +381,10 @@ export class OpenCodeRouter {
       const b = this.binding();
       if (!b || this.stopped) return;
       try { await this.observe(b); }
-      catch { this.status(b, "offline"); }
+      catch (error) { this.lost(b, error); }
+      // A crash can leave dispatching without the normal interactive receipt.
+      const op = this.blocking(b);
+      if (op) this.notifyUnknown(op);
     });
   }
 

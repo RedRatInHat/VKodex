@@ -224,7 +224,7 @@ export class DesktopVkGateway implements BridgeChat {
     return response.groups[0]?.name ?? "";
   }
 
-  async start(onInput: (input: BridgeInput) => Promise<void>, actions?: Pick<BridgeStore, "scopedAction">): Promise<void> {
+  async start(onInput: (input: BridgeInput) => Promise<void>, actions?: Pick<BridgeStore, "scopedAction" | "openCode">): Promise<void> {
     // Membership service messages are irrelevant: a linked task chat accepts
     // prompts from every sender except the community itself.
     this.receiveMessage = async (context: MessageContext) => {
@@ -241,8 +241,16 @@ export class DesktopVkGateway implements BridgeChat {
       if ([this.config.access.groupId, -this.config.access.groupId].includes(context.senderId)) return;
       const id = context.conversationMessageId;
       if (!Number.isSafeInteger(id) || !id || id <= 0) return;
-      const senderName = await this.senderName(context.senderId);
       const edited = context.is(["message_edit"]);
+      // Never fetch VK file metadata or truncate forwarded context for the
+      // text-only pilot, even while the paired application is disconnected.
+      if (!edited && actions?.openCode?.ownsPeer(context.peerId) &&
+        (context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
+        await onInput({ eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId,
+          text: context.text ?? "", hasAttachments: true });
+        return;
+      }
+      const senderName = await this.senderName(context.senderId);
       if (edited) {
         const text = context.text ?? "";
         const digest = createHash("sha256").update(JSON.stringify([id, context.updatedAt ?? 0, text])).digest("hex").slice(0, 16);

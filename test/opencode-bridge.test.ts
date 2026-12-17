@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
 import { VK } from "vk-io";
@@ -33,7 +33,7 @@ function admitted(body: TextInput) {
     parts: [{ ...body.parts[0], sessionID, messageID: id }] };
 }
 
-async function scenario(t: { after(fn: () => void): void }) {
+async function scenario(t: { after(fn: () => void): void }, dashboard = false) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   const messages: unknown[] = [initial(), answer("msg_before", "do not deliver")];
   const inputs: TextInput[] = [];
@@ -79,7 +79,8 @@ async function scenario(t: { after(fn: () => void): void }) {
     const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer,
       connection: () => flags.offline ? undefined : link }, () => clock);
     const gate = new AccessGate(access, store);
-    const desktop = new Proxy({} as CodexTasks, { get(_, method) { throw Error("Unexpected Codex call " + String(method)); } });
+    const desktop = dashboard ? { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks :
+      new Proxy({} as CodexTasks, { get(_, method) { throw Error("Unexpected Codex call " + String(method)); } });
     const manager = new TaskManager(access, desktop, gateway, store, gate, undefined, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, router);
     const worker = new DeliveryWorker(gateway, store, gate, 0, () => clock, 100, router);
@@ -266,6 +267,11 @@ test("crash before dispatch reuses prepared IDs, crash after dispatch only recon
   await s.state.manager.idle();
   await s.state.router.sync();
   assert.equal(s.state.store.openCode!.operation(ambiguous.id)?.state, "still_unknown");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  const alerts = s.vk.filter(item => item.peerId === 42 && item.view.text.includes(ambiguous.id.slice(0, 8)));
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0]!.view.buttons?.length, 3);
   await s.send(10, "blocked");
   s.messages.push(admitted(ambiguous.input));
   await s.state.router.sync();
@@ -304,7 +310,8 @@ test("real VK event parser and history recovery share a single operation and ign
   const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
   t.after(() => gateway.stop());
   const { manager, store } = s.state;
-  await gateway.start(e => manager.handle(e), store);
+  const received: BridgeInput[] = [];
+  await gateway.start(async e => { received.push(e); await manager.handle(e); }, store);
   const update = { type: "message_new", group_id: 101, event_id: "lp", v: "5.199",
     object: { message: incoming, client_info: {} } };
   await vk.updates.handleWebhookUpdate(update);
@@ -317,6 +324,20 @@ test("real VK event parser and history recovery share a single operation and ign
   assert.equal(poll.mock.callCount(), 1);
   assert.deepEqual(s.inputs.map(a => a.parts[0].text), ["one", "one"]);
   assert.equal(store.inputSettled(JSON.stringify([peer, "message:10"])), true);
+  const forward = { ...msg(11, 42, "body without context"), fwd_messages: [msg(3, 42, "forwarded")] };
+  const doc = { ...msg(12, 42, "/queue file"), attachments: [{ type: "doc", doc: {
+    id: 1, owner_id: 42, title: "qa", url: "https://example.invalid/file", size: 5, ext: "txt", type: 1, date: 123,
+  } }] };
+  for (const message of [forward, doc]) {
+    await vk.updates.handleWebhookUpdate({ ...update, event_id: "test-" + message.conversation_message_id,
+      object: { message, client_info: {} } });
+    await manager.idle();
+    const original = received.find(e => e.eventId === "message:" + message.conversation_message_id);
+    assert.ok(original);
+    assert.equal(original.hasAttachments, true);
+    assert.equal(original.attachments?.length ?? 0, 0);
+  }
+  assert.equal(s.inputs.length, 2);
 });
 
 test("VK readback needs the exact sender, peer, text and random_id; permission checked in the write slot", async t => {
@@ -361,4 +382,50 @@ test("a private manager warning with a lost VK acknowledgment cannot be retried 
   const alerts = s.vk.filter(m => m.peerId === 42 && m.view.text.includes("не подтверждена"));
   assert.equal(alerts.length, 1);
   assert.equal(s.state.store.pendingDeliveries().length, 0);
+});
+
+test("the manager shows the opted-in provider, button and text lead to the same scoped session card", async t => {
+  const s = await scenario(t, true);
+  const dashboard = async (id: number, text: string, fields?: Partial<BridgeInput>) => {
+    await s.send(id, text, { peerId: 42, ...fields });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  const home = await dashboard(20, "/menu");
+  const oc = home.buttons?.find(item => item.label === "OpenCode");
+  assert.ok(oc, home.text);
+  const viaButton = await dashboard(21, "", { eventId: "callback:provider", action: oc.action });
+  assert.match(viaButton.text, /ses_Pilot/);
+  assert.ok(viaButton.text.includes(basename(target.directory)));
+  assert.equal((await dashboard(22, "/opencode")).text, viaButton.text);
+  assert.equal((await dashboard(23, "/button " + oc.action)).text, viaButton.text);
+  assert.match((await dashboard(24, "/help")).text, /\/opencode/);
+  assert.equal(s.inputs.length, 0);
+});
+
+test("status refresh stays local and a stale control or edited message never becomes a prompt", async t => {
+  const s = await scenario(t);
+  await s.send(9, "/menu");
+  await s.state.worker.flush();
+  const status = s.vk.at(-1)!.view;
+  assert.match(status.text, /агент свободен/);
+  const action = status.buttons?.[0]?.action;
+  assert.ok(action);
+  await s.send(10, "", { eventId: "callback:status", action });
+  await s.state.worker.flush();
+  assert.equal(s.vk.at(-1)!.view.text, status.text);
+  await s.send(11, "", { eventId: "callback:stale", action: action + "x" });
+  await s.send(12, "edit", { eventId: "message-edit:12:abc", editOfMessageId: 12 });
+  await s.state.worker.flush();
+  assert.match(s.vk.at(-2)!.view.text, /недоступн/);
+  assert.match(s.vk.at(-1)!.view.text, /не отправлен/);
+  s.flags.allowed = false;
+  await s.state.router.sync();
+  assert.match(s.state.router.health().detail, /состав беседы/);
+  s.flags.allowed = true;
+  s.flags.offline = true;
+  s.jump();
+  await s.state.router.sync();
+  assert.match(s.state.router.health().detail, /связь.+потеряна.*Последнее подтверждение/);
+  assert.equal(s.inputs.length, 0);
 });
