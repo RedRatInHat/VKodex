@@ -4,6 +4,9 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
+import { VK } from "vk-io";
+import { DesktopVkGateway } from "../src/platforms/vk/desktop-gateway.js";
+import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
@@ -283,4 +286,61 @@ test("an event received during uncertainty remains refused after late confirmati
   await s.state.manager.idle();
   assert.equal(s.inputs.length, 1);
   assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:9"])), "done");
+});
+
+test("real VK event parser and history recovery share a single operation and ignore an untrusted sender", async t => {
+  const s = await scenario(t);
+  const vk = new VK({ token: "test-only" });
+  const poll = t.mock.method(vk.updates, "startPolling", async () => {});
+  t.mock.method(vk.updates, "stop", async () => {});
+  const msg = (id: number, from: number, text: string) => ({
+    peer_id: peer, from_id: from, conversation_message_id: id, id: 0, date: 123, text, out: 0, attachments: [],
+  });
+  const incoming = msg(8, 42, "one");
+  const later = msg(9, 42, "one");
+  const user = msg(10, 53, "other");
+  t.mock.method(vk.api, "callWithRequest", async () => ({ count: 3, items: [later, user, incoming] }) as never);
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
+  t.after(() => gateway.stop());
+  const { manager, store } = s.state;
+  await gateway.start(e => manager.handle(e), store);
+  const update = { type: "message_new", group_id: 101, event_id: "lp", v: "5.199",
+    object: { message: incoming, client_info: {} } };
+  await vk.updates.handleWebhookUpdate(update);
+  gateway.startReconciliation(store);
+  await vk.updates.handleWebhookUpdate(update);
+  for (let i = 0; i < 100 && store.getValue("vk-inbound-cursor:" + peer) !== 10; ++i)
+    await new Promise(resolve => setTimeout(resolve, 5));
+  await manager.idle();
+  assert.equal(store.getValue("vk-inbound-cursor:" + peer), 10);
+  assert.equal(poll.mock.callCount(), 1);
+  assert.deepEqual(s.inputs.map(a => a.parts[0].text), ["one", "one"]);
+  assert.equal(store.inputSettled(JSON.stringify([peer, "message:10"])), true);
+});
+
+test("VK readback needs the exact sender, peer, text and random_id; permission checked in the write slot", async t => {
+  const vk = new VK({ token: "test-only" });
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const gateway = new DesktopVkGateway(config, vk, 0);
+  const receipt = { peer_id: peer, from_id: -101, random_id: 122, text: "marker", conversation_message_id: 350 };
+  let data: unknown;
+  let calls = 0;
+  t.mock.method(vk.api, "callWithRequest", async () => { calls++; return data as never; });
+  const view = { text: receipt.text };
+  await assert.rejects(gateway.sendChecked(peer, view, 122, async () => { throw Error("membership changed"); }));
+  assert.equal(calls, 0);
+  data = { count: 2, items: [{ member_id: 42 }, { member_id: -101 }] };
+  assert.deepEqual(await gateway.pilotMembers(peer), [42, -101]);
+  data = { count: 3, items: [{ member_id: 42 }, { member_id: -101 }] };
+  assert.deepEqual(await gateway.pilotMembers(peer), []);
+  for (const mismatch of [{ from_id: 42 }, { peer_id: peer + 1 }, { random_id: 12 }, { text: "wrong" }]) {
+    data = { items: [{ ...receipt, ...mismatch }] };
+    assert.equal(await gateway.findSent(peer, view, 122), null);
+  }
+  data = { items: [receipt, receipt] };
+  assert.equal(await gateway.findSent(peer, view, 122), null);
+  data = { items: [receipt] };
+  assert.deepEqual(await gateway.findSent(peer, view, 122), { peerId: peer, conversationMessageId: 350 });
+  assert.equal(await gateway.pilotFloor(peer), 350);
 });

@@ -1,0 +1,63 @@
+import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstat, readFile } from "node:fs/promises";
+import path from "node:path";
+import { bindPilotChild } from "./pilot-ipc.js";
+import { pilotPin, pinHash, type PilotPin, type PluginHost } from "./pilot.js";
+
+export type DesktopLoader = {
+  pin: PilotPin; pairing: string; executable: string; relay: string; relaySha256: string;
+};
+
+// The trusted project entry supplies fixed absolute paths. Incoming VK data
+// cannot select an executable, project, environment or session.
+export function desktopPilot(options: DesktopLoader) {
+  const pin = pilotPin.parse(options.pin);
+  const { pairing, executable, relay, relaySha256 } = options;
+  if (![pairing, executable, relay].every(p => /^[A-Za-z]:[\\/]/u.test(p)) ||
+    path.basename(executable).toLowerCase() !== "node.exe" || !/^[a-f0-9]{64}$/u.test(relaySha256))
+    throw Error("Invalid pilot loader");
+  return async (host: PluginHost) => {
+    const allowed = () => process.platform === "win32" && process.pid === pin.pid && process.ppid === pin.ppid &&
+      pin.expires > Date.now() && pin.expires - Date.now() <= 3_600_000 &&
+      host.project.id === pin.target.projectID && path.isAbsolute(host.directory) && !path.relative(pin.target.directory, host.directory);
+    if (!allowed()) return {};
+    let disposed = false, attempts = 0;
+    let child: ChildProcess | undefined;
+    let active: ReturnType<typeof bindPilotChild> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const dispose = async () => {
+      disposed = true;
+      clearTimeout(timer);
+      await active?.dispose();
+      if (child?.connected) child.disconnect();
+    };
+    const start = async () => {
+      if (disposed || child || !allowed()) return;
+      try {
+        const file = await lstat(relay);
+        if (!file.isFile() || file.isSymbolicLink() || file.size > 8_000_000 ||
+          createHash("sha256").update(await readFile(relay)).digest("hex") !== relaySha256 ||
+          disposed || !allowed()) return;
+        const launch: ForkOptions & { windowsHide: true } = { cwd: path.dirname(relay), execPath: executable, execArgv: [],
+          stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, env: { SystemRoot: process.env.SystemRoot } };
+        const next = fork(relay, [pairing, pinHash(pin)], launch);
+        child = next;
+        next.once("error", () => { void dispose(); });
+        next.once("exit", () => {
+          if (child !== next) return;
+          child = undefined;
+          active = undefined;
+          if (disposed || !allowed() || ++attempts > 10) return;
+          // Re-arm only the observation channel. No requests survive a
+          // disconnect; a new epoch must attach from the bridge checkpoint.
+          timer = setTimeout(() => { void start(); }, Math.min(30_000, 2000 * attempts));
+          timer.unref();
+        });
+        active = bindPilotChild(host, pin, next);
+      } catch { await dispose(); }
+    };
+    await start();
+    return { event: async (event: unknown) => { await active?.event(event); }, dispose };
+  };
+}

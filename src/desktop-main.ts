@@ -85,7 +85,15 @@ const diagnosticStatusTimer = setInterval(() => {
   }
 }, 60_000);
 diagnosticStatusTimer.unref();
-const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"));
+// A failed optional pilot must never take down the owner's Codex gateway.
+async function loadPilot() {
+  const directory = process.env.VKODEX_OPENCODE_PILOT_DIRECTORY?.trim();
+  if (!directory || process.env.VKODEX_PREDECESSOR_SNAPSHOT_SHA256) return;
+  try { return await (await import("./opencode/pipe.js")).openPilot(directory); }
+  catch { logger.warn("OpenCode pilot is unavailable. Check local pairing."); return; }
+}
+const pilot = await loadPilot();
+const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"), { openCode: !!pilot });
 store.assertPrimaryHome(config.codexHome);
 const gateway = new DesktopVkGateway(config, undefined, undefined, logger);
 const catalog = new MultiDesktopCatalog(config.codexHomes,
@@ -152,6 +160,7 @@ const observe = (state: import("./core/task-state.js").TaskState,
     ? observeAppServerTaskState(state, previous, now, options) : observeTaskState(state, previous, now, options);
 const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
   { states, ...(passiveStates ? { passiveStates } : {}), observe, history: new RolloutTaskHistoryRecovery(), suggestionSampling,
+    ...(pilot && !startupAdmission ? { openCode: pilot.pilot } : {}),
     ...(startupAdmission ? { startupAdmission } : {}),
     inspectExternalOwner: task => inspectThroughOwner(catalog.sourceHome(task), task.threadId),
     inspectManagedRestartTurn: (task, snapshot) => managedResolver.owns(task)
@@ -159,6 +168,7 @@ const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
       : Promise.resolve("unclaimed" as const) }, undefined,
   path.join(config.dataDir, "files"), path.join(config.dataDir, "health.json"), config.healthIntervalMs, undefined, config.projectlessRoot, config.inboundFileLimits,
   config.stagedFilePilot);
+pilot?.onChange(() => runtime.openCodeChanged());
 const startedAt = Date.now();
 let exitReason = "process_exit";
 let stopping = false;
@@ -170,6 +180,7 @@ const shutdown = async (): Promise<void> => {
   logger.info({ reason: exitReason }, "VKodex desktop bridge is stopping");
   await gateway.stop().catch(() => {});
   await runtime.stop().catch(() => {});
+  pilot?.close();
   await companions?.close();
   await suggestionCleanup;
   await Promise.allSettled(appServerOwners.map(owner => owner.close()));

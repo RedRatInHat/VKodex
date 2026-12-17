@@ -14,9 +14,10 @@ export class PilotClient {
   private pending?: Pending;
   readonly epoch: string;
   constructor(hello: unknown, private readonly post: (request: PilotRequest) => void,
-    private readonly wake: () => void, private readonly timeout = 15_000) {
+    private readonly wake: () => void, private readonly timeout = 15_000,
+    expectedParent = process.ppid, private readonly disconnect?: () => void) {
     const handshake = pilotHello.parse(hello);
-    if (handshake.pid !== process.ppid) throw Error("unexpected pilot parent");
+    if (handshake.pid !== expectedParent) throw Error("unexpected pilot parent");
     this.epoch = handshake.epoch;
   }
 
@@ -32,7 +33,9 @@ export class PilotClient {
   }
 
   close() {
+    if (this.closed) return;
     this.closed = true;
+    this.disconnect?.();
     if (this.pending) {
       clearTimeout(this.pending.timer);
       this.pending.reject(Error("pilot disconnected"));

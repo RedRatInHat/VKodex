@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -13,6 +13,22 @@ export type PilotPin = {
   pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
   expires: number; texts: readonly string[];
 };
+const positive = z.number().int().positive().safe();
+const label = z.string().min(1).max(256);
+const marker = z.string().min(1).max(2048);
+const markers = z.array(marker).min(1).max(32);
+export const pilotPin = z.object({
+  pid: positive, ppid: positive, expires: positive, texts: markers,
+  target: z.object({ sessionID: z.string().regex(/^ses_[a-zA-Z0-9]+$/), projectID: label,
+    directory: z.string().refine(v => path.isAbsolute(v)), version: z.literal("1.18.21") }).strict(),
+  witness: z.object({ prompt: marker, answer: marker, selection: z.object({ agent: label,
+    model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
+}).strict();
+
+export function pinHash(pin: PilotPin) {
+  return createHash("sha256").update(JSON.stringify(pilotPin.parse(pin))).digest("hex");
+}
+
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
 export const pilotProtocol = "vkodex.opencode/2";
