@@ -65,6 +65,8 @@ test("operator builds a separate project, waits for the exact control, pairs onc
     assert.equal(pipe.pilot.permitsInput!("anything else"), false);
     await assert.rejects(invoke(...args));
     await invoke("stop", root);
+    assert.equal(pipe.pilot.authorized?.(), false);
+    await assert.rejects(openPilot(pairing));
     for (let i = 0; i < 50 && pipe.pilot.connection(); i++) await delay(100);
     assert.equal(pipe.pilot.connection(), undefined);
     await assert.rejects(invoke(...args));

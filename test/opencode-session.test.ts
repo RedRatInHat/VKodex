@@ -275,7 +275,8 @@ test("OpenCode pilot: inherited IPC client can submit, observe and disconnect wi
     };
     const child = fork(new URL("./opencode-pilot-child.mjs", import.meta.url), options);
     const exit = once(child, "exit");
-    const hooks = bindPilotChild(f.host, f.pin, child);
+    let attached = 0;
+    const hooks = bindPilotChild(f.host, f.pin, child, () => { attached++; });
     t.after(() => hooks.dispose());
     f.client.promptAsync = async ({ body }) => {
       sent++;
@@ -289,6 +290,7 @@ test("OpenCode pilot: inherited IPC client can submit, observe and disconnect wi
     const [code] = await exit;
     assert.equal(code, 0);
     assert.equal(sent, 1);
+    assert.equal(attached, 1);
     assert.equal(child.connected, false);
     assert.equal(await hooks.dispose(), undefined);
   });

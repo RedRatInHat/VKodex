@@ -101,7 +101,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
       selection: { agent, model: { providerID, modelID } } },
   });
   const pairing = file("private");
-  await commission(pairing, { pin, source: stage.source, peerId: Number(peer), host: stage.host, app: stage.app, replies });
+  await commission(pairing, { pin, staged: true, source: stage.source, peerId: Number(peer), host: stage.host, app: stage.app, replies });
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
   await write(file("ready-" + token), "ready");

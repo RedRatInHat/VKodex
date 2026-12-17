@@ -1,9 +1,10 @@
 import type { ChildProcess } from "node:child_process";
-import { connectPilot, pilotProtocol, type PilotPin, type PluginHost } from "./pilot.js";
+import { connectPilot, pilotProtocol, type PilotFrame, type PilotPin, type PluginHost } from "./pilot.js";
 
 // The paired project loader provides its own fresh child with private IPC.
 // This module never resolves paths or starts executables from incoming data.
-export function bindPilotChild(host: PluginHost, pin: PilotPin, child: ChildProcess) {
+export function bindPilotChild(host: PluginHost, pin: PilotPin, child: ChildProcess,
+  onAttached?: () => void) {
   const close = () => { if (child.connected) child.disconnect(); };
   if (!child.pid || !child.connected || !child.channel) throw Error("pilot IPC unavailable");
   function post(payload: object) {
@@ -11,7 +12,10 @@ export function bindPilotChild(host: PluginHost, pin: PilotPin, child: ChildProc
   }
   const connection = (() => {
     try {
-      return connectPilot(host, pin, { available: () => child.connected, post, close });
+      return connectPilot(host, pin, { available: () => child.connected, close, post(frame: PilotFrame) {
+        post(frame);
+        if (frame.kind === "attached") onAttached?.();
+      } });
     } catch (error) {
       close();
       throw error;

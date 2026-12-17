@@ -38,7 +38,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false) {
   const messages: unknown[] = [initial(), answer("msg_before", "do not deliver")];
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
-  const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false };
+  const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true };
   let clock = Date.now();
   const sdk: SessionClient = {
     get: async () => ({ data: { ...target, id: sessionID } }), status: async () => ({ data: {} }),
@@ -77,7 +77,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false) {
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
     const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer,
-      connection: () => flags.offline ? undefined : link }, () => clock);
+      connection: () => flags.offline ? undefined : link, authorized: () => flags.authorized }, () => clock);
     const gate = new AccessGate(access, store);
     const desktop = dashboard ? { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks :
       new Proxy({} as CodexTasks, { get(_, method) { throw Error("Unexpected Codex call " + String(method)); } });
@@ -488,4 +488,24 @@ test("blocked OpenCode observation cannot delay independent Desktop and VS Code 
   await s.state.worker.flush();
   assert.deepEqual(s.inputs.map(c => c.parts[0].text), ["only OpenCode"]);
   assert.deepEqual(s.vk.filter(v => v.view.text === "Ответ 1").map(v => v.peerId), [peer]);
+});
+
+test("revoking the pilot stops new reads, writes and pending publications, even with a still-live client", async t => {
+  const s = await scenario(t);
+  await s.send(8, "existing");
+  assert.equal(s.inputs.length, 1);
+  const count = s.vk.length;
+  let reads = 0;
+  const messages = s.state.sdk.messages;
+  s.state.sdk.messages = async request => { reads++; return messages(request); };
+  s.flags.authorized = false;
+  await s.state.worker.flush();
+  await s.send(9, "after revocation");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.vk.length, count);
+  assert.equal(reads, 0);
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.state.router.health().state, "degraded");
+  assert.ok(s.state.store.pendingDeliveries().some(d => d.view.text === "Ответ 1"));
 });

@@ -54,7 +54,8 @@ export function desktopPilot(options: DesktopLoader) {
           timer = setTimeout(() => { void start(); }, Math.min(30_000, 2000 * attempts));
           timer.unref();
         });
-        active = bindPilotChild(host, pin, next);
+        // Count consecutive connection failures, not successful bridge restarts.
+        active = bindPilotChild(host, pin, next, () => { if (child === next) attempts = 0; });
       } catch { await dispose(); }
     };
     await start();

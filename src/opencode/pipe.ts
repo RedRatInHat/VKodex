@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat } from "node:fs/promises";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 import { createServer, connect, type TLSSocket } from "node:tls";
 import { z } from "zod";
@@ -17,7 +18,7 @@ const positive = z.number().int().positive().safe();
 const identity = z.object({ pid: positive, birthTicks: z.string().regex(/^\d{1,24}$/) }).strict();
 const markers = z.array(z.string().min(1).max(2048)).min(1).max(32);
 const config = z.object({ pin: pilotPin, host: identity, app: identity, source: z.string().uuid(),
-  peerId: positive.refine(v => v > 2_000_000_000), replies: markers }).strict();
+  peerId: positive.refine(v => v > 2_000_000_000), replies: markers, staged: z.literal(true).optional() }).strict();
 type Pair = z.infer<typeof config>;
 const sealed = z.object({ config, secret: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const file = "opencode-pilot.v1.dpapi";
@@ -51,6 +52,19 @@ export async function commission(directory: string, value: unknown): Promise<voi
   } finally { raw.fill(0); }
 }
 
+// The local stop marker and the project loader are independent of the
+// gateway's event loop. Recheck at the point of use, including delivery.
+function permitted(directory: string, pair: Pair): boolean {
+  if (Date.now() >= pair.pin.expires) return false;
+  if (!pair.staged) return true;
+  try {
+    return path.basename(directory) === "private" &&
+      path.basename(path.dirname(directory)) === "opencode-pilot-" + pair.source &&
+      lstatSync(path.join(directory, file)).isFile() &&
+      !lstatSync(path.join(path.dirname(directory), "stopped"), { throwIfNoEntry: false });
+  } catch { return false; }
+}
+
 async function readPair(directory: string) {
   checkPath(directory);
   const fs = new DefaultFilesystem();
@@ -62,6 +76,7 @@ async function readPair(directory: string) {
   try {
     const pair = sealed.parse(JSON.parse(Buffer.from(raw).toString("utf8")));
     await validate(pair.config);
+    if (!permitted(directory, pair.config)) throw Error("Revoked pilot");
     return { settings: pair.config, key: Buffer.from(pair.secret, "hex"),
       pipe: "\\\\.\\pipe\\vkodex-opencode-" + pair.config.source };
   } finally { raw.fill(0); }
@@ -102,9 +117,10 @@ export async function openPilot(directory: string) {
   const sockets = new Set<TLSSocket>();
   let current: PilotClient | undefined;
   let locked = false;
+  const authorized = () => !locked && permitted(directory, settings);
   let wake = () => {};
   const server = createServer({ ...tls, dhparam: "auto", handshakeTimeout: 5000,
-    pskCallback: (_, id) => id === source && !locked ? key : null }, socket => {
+    pskCallback: (_, id) => id === source && authorized() ? key : null }, socket => {
     socket.on("error", () => socket.destroy());
     if (locked || sockets.size > 0) {
       locked = true;
@@ -125,7 +141,7 @@ export async function openPilot(directory: string) {
     });
     try {
       const post = transport(socket, value => {
-        if (locked || Date.now() >= pin.expires) return void socket.destroy();
+        if (!authorized()) return void socket.destroy();
         if (!client) {
           const hello = pilotHello.parse(value);
           client = new PilotClient(hello, post, () => wake(), 15_000, pin.pid, () => socket.destroy());
@@ -152,7 +168,7 @@ export async function openPilot(directory: string) {
   const expiry = setTimeout(close, pin.expires - Date.now());
   expiry.unref();
   const pilot: OpenCodePilot = {
-    peerId, source, target: pin.target, connection: () => locked || Date.now() >= pin.expires ? undefined : current,
+    peerId, source, target: pin.target, authorized, connection: () => authorized() ? current : undefined,
     permitsInput: text => pin.texts.includes(text), permitsOutput: text => settings.replies.includes(text),
   };
   return { pilot, onChange(fn: () => void) { wake = fn; }, close() { clearTimeout(expiry); close(); } };
@@ -180,7 +196,7 @@ export async function relay(directory: string, digest: string) {
   socket.setTimeout(0);
   if (!socket.authorized || !process.connected) return close();
   const post = transport(socket, frame => {
-    if (!process.send || !process.connected || Date.now() >= settings.pin.expires) return close();
+    if (!process.send || !process.connected || !permitted(directory, settings)) return close();
     process.send(frame as object, (error: Error | null) => { if (error) close(); });
   });
   process.on("message", data => { try { post(data); } catch { close(); } });

@@ -12,6 +12,7 @@ type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close">;
 export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
   readonly connection: () => Link | undefined;
+  readonly authorized?: () => boolean;
   readonly permitsInput?: (text: string) => boolean;
   readonly permitsOutput?: (text: string) => boolean;
 }
@@ -84,6 +85,10 @@ export class OpenCodeRouter {
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId]);
   }
 
+  private allowed() {
+    return !this.stopped && this.pilot.authorized?.() !== false;
+  }
+
   private binding() {
     const b = this.journal.bindings().find(item => item.peerId === this.pilot.peerId);
     if (b && (b.owner !== this.access.ownerId || b.group !== this.access.groupId || b.source !== this.pilot.source ||
@@ -93,7 +98,7 @@ export class OpenCodeRouter {
 
   private async members() {
     const result: readonly number[] = await this.chat.pilotMembers!(this.pilot.peerId).catch(() => []);
-    if (this.stopped || result.length !== 2 || !result.includes(this.access.ownerId) || !result.includes(-this.access.groupId))
+    if (!this.allowed() || result.length !== 2 || !result.includes(this.access.ownerId) || !result.includes(-this.access.groupId))
       throw new MembershipUnavailable("Pilot membership unavailable");
   }
 
@@ -162,7 +167,7 @@ export class OpenCodeRouter {
     try {
       const boundary = await client.attach();
       await this.members();
-      if (floor !== await this.chat.pilotFloor!(this.pilot.peerId) || client !== this.pilot.connection() || this.stopped)
+      if (floor !== await this.chat.pilotFloor!(this.pilot.peerId) || client !== this.pilot.connection() || !this.allowed())
         throw Error("Changed pilot");
       this.store.atomic(() => {
         const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
@@ -235,7 +240,7 @@ export class OpenCodeRouter {
 
   private requireLive(b: OpenCodeBinding, client: Link) {
     const current = this.binding();
-    if (this.stopped || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision)
+    if (!this.allowed() || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision)
       throw Error("Stale pilot link");
   }
 
@@ -364,7 +369,7 @@ export class OpenCodeRouter {
         return true;
       })) return;
       try {
-        if (this.stopped || !this.store.currentInput(input)) throw Error("Stale route");
+        if (!this.allowed() || !this.store.currentInput(input)) throw Error("Stale route");
         if (input.senderId !== this.access.ownerId) return;
         if (input.peerId === this.access.ownerId) {
           if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
@@ -393,7 +398,7 @@ export class OpenCodeRouter {
   sync() {
     return this.serial(async () => {
       const b = this.binding();
-      if (!b || this.stopped) return;
+      if (!b || !this.allowed()) return;
       try { await this.observe(b); }
       catch (error) { this.lost(b, error); }
       // A crash can leave dispatching without the normal interactive receipt.
@@ -403,7 +408,7 @@ export class OpenCodeRouter {
   }
 
   tick(wake = false) {
-    if (this.stopped) return;
+    if (!this.allowed()) return;
     if (wake) this.nextCheck = 0;
     if (this.checking || this.now() < this.nextCheck) return;
     this.checking = true;
@@ -420,6 +425,7 @@ export class OpenCodeRouter {
   health(): HealthCheckResult {
     try {
       const b = this.binding();
+      if (!this.allowed()) return { name: "opencode", state: "degraded", detail: "Допуск OpenCode завершён. Отправка остановлена." };
       if (!b) return { name: "opencode", state: "degraded", detail: "Ожидается подключение в /opencode." };
       const last = this.store.getValue<Status>("oc-state:" + b.id);
       const ok = !!last && this.now() - last.at < 30_000 && ["idle", "busy"].includes(last.state) &&
@@ -431,7 +437,7 @@ export class OpenCodeRouter {
   async deliver(d: Delivery) {
     const manager = d.key.startsWith("oc-private:");
     const active = () => {
-      if (this.stopped || d.kind !== "send" || d.revision !== 1 || !this.store.isPending(d)) return false;
+      if (!this.allowed() || d.kind !== "send" || d.revision !== 1 || !this.store.isPending(d)) return false;
       if (manager) return d.bindingId === null && d.peerId === this.access.ownerId;
       const b = this.binding();
       return b && b.id === d.bindingId && b.peerId === d.peerId && d.key.startsWith(["oc", b.id, b.revision, ""].join(":"));
