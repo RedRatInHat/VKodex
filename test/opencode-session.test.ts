@@ -396,3 +396,42 @@ test("private IPC rejects a forged receipt and an unexpected snapshot field befo
     await assert.rejects(peer.read(), /unavailable/);
   }
 });
+
+test("an explicitly pinned existing history stays entirely behind the control pair after a reconnect", async () => {
+  const f = pilot();
+  f.messages.unshift(user("msg_earlier", "private prompt", "prt_earlier"), assistant("msg_old", "stop", "private answer"));
+  const witness = { ...f.pin.witness, prefixIds: ["msg_earlier", "msg_old"] };
+  await assert.rejects(new OpenCodeSession(f.client, target, f.pin.witness).attach());
+  await assert.rejects(new OpenCodeSession(f.client, target, { ...witness, prefixIds: ["msg_other", "msg_old"] }).attach());
+  const session = new OpenCodeSession(f.client, target, witness);
+  const boundary = await session.attach();
+  assert.deepEqual(boundary.ids, ["msg_earlier", "msg_old", "msg_base", "msg_control"]);
+  assert.equal(JSON.stringify(boundary).includes("private"), false);
+  assert.equal((await session.read()).finals.length, 0);
+  f.messages.push(user(), assistant("msg_after", "stop", "visible"));
+  await assert.rejects(new OpenCodeSession(f.client, target, witness).attach());
+  const replay = new OpenCodeSession(f.client, target, witness);
+  await replay.attach(boundary);
+  const snapshot = await replay.read();
+  assert.deepEqual(snapshot.finals.map(m => m.text), ["visible"]);
+  assert.equal(JSON.stringify(snapshot).includes("private"), false);
+  f.messages[0] = user("msg_earlier", "changed prompt", "prt_earlier");
+  await assert.rejects(replay.read(), /gap/);
+});
+
+test("an existing chat cannot be accepted with a stale shorter checkpoint or an unverified control pair", async () => {
+  const f = pilot();
+  const boundary = await new OpenCodeSession(f.client, target, f.pin.witness).attach();
+  const witness = { ...f.pin.witness, prefixIds: ["msg_base", "msg_control"] };
+  const pair = [user("msg_new_control", "control", "prt_new_control"), {
+    ...assistant("msg_new_answer"), info: { ...assistant("msg_new_answer").info, parentID: "msg_new_control" },
+  }];
+  f.messages.push(...pair);
+  await assert.rejects(new OpenCodeSession(f.client, target, witness).attach(boundary));
+  assert.equal((await new OpenCodeSession(f.client, target, witness).attach()).ids.length, 4);
+  for (const data of [{ parentID: "ses_else" }, { time: { archived: 11 } }, { revert: {} }, { version: "changed" }]) {
+    f.client.get = async () => ({ data: { ...f.origin, ...data } });
+    await assert.rejects(new OpenCodeSession(f.client, target, witness).attach());
+  }
+  assert.equal(f.sent(), 0);
+});

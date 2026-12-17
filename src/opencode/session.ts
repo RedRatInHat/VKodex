@@ -29,7 +29,11 @@ export const textInputSchema = z.object({
 }).strict();
 export type TextInput = z.infer<typeof textInputSchema>;
 export type Selection = z.infer<typeof context>;
-export type DesktopWitness = { prompt: string; answer: string; selection: Selection };
+export type DesktopWitness = {
+  prompt: string; answer: string; selection: Selection;
+  /** Only for a pre-approved short session, in the order shown before the control pair. */
+  prefixIds?: readonly string[] | undefined;
+};
 const scope = z.object({ id: z.string(), projectID: z.string(), directory: z.string(), version: z.string(),
   parentID: z.never().optional(), revert: z.never().optional(),
   time: z.object({ archived: z.never().optional(), compacting: z.never().optional() }).optional() });
@@ -167,7 +171,9 @@ export class OpenCodeSession {
     if (!latest) throw Error("history gap");
     const selection = context.parse(latest.info);
     if (this.witness) {
-      const [start, end] = messages;
+      const prefix = this.witness.prefixIds ?? [];
+      if (prefix.some((id, i) => messages[i]?.info.id !== id)) throw Error("witness prefix mismatch");
+      const [start, end] = messages.slice(prefix.length, prefix.length + 2);
       const part = start?.parts[0];
       const answer = end && finalText(end);
       if (!start || start.info.role !== "user" || start.parts.length !== 1 || !part || part.type !== "text" ||
@@ -181,8 +187,10 @@ export class OpenCodeSession {
 
   async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
     if (this.boundary) throw Error("already attached");
+    const expected = this.witness ? (this.witness.prefixIds?.length ?? 0) + 2 : undefined;
     if (saved) {
       const base = boundarySchema.parse(saved);
+      if (expected !== undefined && base.ids.length !== expected) throw Error("witness boundary mismatch");
       const { messages } = await this.history();
       this.validate(messages, base);
       if (uncertain) {
@@ -197,7 +205,7 @@ export class OpenCodeSession {
       if (uncertain) throw Error("missing boundary");
       const a = await this.history();
       const b = await this.history();
-      if ((this.witness && b.messages.length !== 2) || a.status !== "idle" || b.status !== "idle" ||
+      if ((expected !== undefined && b.messages.length !== expected) || a.status !== "idle" || b.status !== "idle" ||
         digest(a.messages) !== digest(b.messages) ||
         b.messages.some(m => m.info.role === "assistant" && !m.info.time?.completed)) throw Error("unstable baseline");
       this.boundary = { ids: b.messages.map(m => m.info.id), fingerprint: this.fingerprint(b.messages), observed: [] };

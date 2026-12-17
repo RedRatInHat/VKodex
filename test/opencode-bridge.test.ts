@@ -429,3 +429,18 @@ test("status refresh stays local and a stale control or edited message never bec
   assert.match(s.state.router.health().detail, /связь.+потеряна.*Последнее подтверждение/);
   assert.equal(s.inputs.length, 0);
 });
+
+test("provider-specific refusals are actionable, private, and never call the session", async t => {
+  const s = await scenario(t);
+  const commands = ["/stop", "/queue later", "/model gpt-6", "/open", "/compact", "/goal", "/limits", "/suggest", "/new"];
+  for (const [index, command] of commands.entries()) {
+    await s.send(index + 8, command);
+    await s.state.worker.flush();
+    const last = s.vk.at(-1)!;
+    assert.equal(last.peerId, peer);
+    assert.ok(last.view.text.includes(command.split(" ")[0]!));
+    assert.match(last.view.text, /OpenCode/);
+    assert.doesNotMatch(last.view.text, /later|gpt-6/);
+  }
+  assert.equal(s.inputs.length, 0);
+});

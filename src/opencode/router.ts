@@ -28,6 +28,18 @@ const outcomeText = {
   failed: "OpenCode сообщил об ошибке хода.",
 };
 const unavailable = "OpenCode сейчас недоступен. Запрос не отправлен.";
+// An unsupported command is never a prompt. Do not echo its parameters.
+const unsupported = new Map([
+  ["/stop", "Остановить конкретный ход безопасно можно только в приложении."],
+  ["/queue", "Отложенный запуск после текущего хода не подтверждён. Запрос не поставлен в очередь."],
+  ["/open", "Перейди к сессии в приложении. Мост не может подтвердить открытие нужной вкладки."],
+  ["/model", "Меняй модель в приложении. Для продолжения нужна проверка выбора модели."],
+  ["/compact", "Сжатие через мост недоступно. После изменения истории нужна повторная сверка."],
+  ["/new", "Пилот поддерживает только выбранную сессию. Новый чат не создан."],
+  ["/goal", "Управление целью недоступно."],
+  ["/limits", "Нет проверенных данных о лимитах этой сессии."],
+  ["/suggest", "Подсказки для этой сессии недоступны."],
+]);
 const maxParts = 32;
 function publicParts(text: string): string[] {
   // Refuse the whole message before splitting so a credential spanning a
@@ -298,7 +310,9 @@ export class OpenCodeRouter {
       await this.observe(b).catch(error => this.lost(b, error));
       return refuse(this.report(b) + "\nДоступны /menu, /status и обычный текст.", [{ label: "Обновить", action: refresh }]);
     }
-    if (input.action || input.text.trimStart().startsWith("/") || !input.text.trim() || input.text.length > 8192 ||
+    const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
+    if (!input.action && unsupported.has(command)) return refuse("OpenCode · " + command + "\n" + unsupported.get(command));
+    if (input.action || command.startsWith("/") || !input.text.trim() || input.text.length > 8192 ||
       this.pilot.permitsInput?.(input.text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
     if (this.now() >= r.at + 120_000) return refuse("Срок отправки истёк. Запрос не отправлен.");

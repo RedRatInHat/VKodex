@@ -20,7 +20,10 @@ export const pilotPin = z.object({
   pid: positive, ppid: positive, expires: positive, texts: markers,
   target: z.object({ sessionID: z.string().regex(/^ses_[a-zA-Z0-9]+$/), projectID: label,
     directory: z.string().refine(v => path.isAbsolute(v)), version: z.literal("1.18.21") }).strict(),
-  witness: z.object({ prompt: marker, answer: marker, selection: z.object({ agent: label,
+  witness: z.object({ prompt: marker, answer: marker,
+    prefixIds: z.array(z.string().regex(/^msg_[a-zA-Z0-9_]+$/u).max(128)).min(1).max(124)
+      .refine(ids => new Set(ids).size === ids.length).optional(),
+    selection: z.object({ agent: label,
     model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
 }).strict();
 
@@ -30,7 +33,7 @@ export function pinHash(pin: PilotPin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/2";
+export const pilotProtocol = "vkodex.opencode/3";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
