@@ -31,7 +31,8 @@ function sameRolloutPath(a: string, b: string): boolean {
 }
 
 export interface BridgeRuntimeAdapters {
-  readonly openCode?: OpenCodePilot;
+  readonly openCode?: OpenCodePilot | readonly OpenCodePilot[];
+  readonly unavailableOpenCode?: number;
   readonly suggestionSampling?: SuggestionSampling;
   /** Trusted startup gate, installed before any command callback. No unlock API. */
   readonly startupAdmission?: Readonly<{ readonly kind: "predecessor-maintenance"; readonly fenceId: string;
@@ -62,6 +63,7 @@ const intervalElapsed = (now: number, previous: number, intervalMs: number): boo
 export class BridgeRuntime {
   private readonly gate: AccessGate;
   private readonly openCode?: OpenCodeRouter;
+  private readonly unavailableOpenCode: number;
   private readonly delivery: DeliveryWorker;
   private readonly manager: TaskManager;
   private readonly mirror: TaskMirror;
@@ -352,6 +354,7 @@ export class BridgeRuntime {
     for (const binding of store.bindings()) this.observedTasks.set(binding.id, binding);
     this.gate = new AccessGate(access, store);
     this.files = fileRoot ? new TaskFiles(fileRoot, store, chat, this.gate, inboundFileLimits, stagedFilePilot) : undefined;
+    this.unavailableOpenCode = this.startupAdmission ? 0 : adapters.unavailableOpenCode ?? 0;
     if (adapters.openCode && !this.startupAdmission) this.openCode = new OpenCodeRouter(access, store, chat, adapters.openCode, now);
     this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now, undefined, this.openCode);
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
@@ -463,7 +466,9 @@ export class BridgeRuntime {
     const actionableFailure = (binding: (typeof bindings)[number]): boolean => binding.failure !== null
       && (binding.connected || binding.streamMode !== "detached" || ["running", "approval"].includes(binding.status));
     return { startedAt: this.startedAt, lastTickAt: this.lastTickAt, updateStartedAt: this.updateStartedAt, stopped: this.stopped, stagedFilePilot: this.stagedFilePilot,
-      ...(this.openCode ? { openCode: this.openCode.health() } : {}),
+      ...(this.unavailableOpenCode ? { openCode: { name: "opencode", state: "degraded" as const,
+        detail: "Недоступно подключений OpenCode при запуске — " + this.unavailableOpenCode + ". " +
+          (this.openCode?.health().detail ?? "") } } : this.openCode ? { openCode: this.openCode.health() } : {}),
       ...(this.startupAdmission ? { startupAdmission: this.startupAdmission,
         predecessorExitObservation: predecessorExitObservationSummary(this.store, this.startupAdmission),
         predecessorMaintenanceRestoration: predecessorMaintenanceRestorationSummary(this.store, this.startupAdmission) } : {}),
@@ -702,7 +707,7 @@ export class BridgeRuntime {
     this.managedReceiptReconciliation = work;
   }
 
-  openCodeChanged(): void { this.openCode?.tick(true); }
+  openCodeChanged(source?: string): void { this.openCode?.tick(true, source); }
 
   async handle(input: BridgeInput): Promise<void> {
     if (this.stopped) return;

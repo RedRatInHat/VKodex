@@ -62,11 +62,13 @@ export class DeliveryWorker {
   private async deliver(): Promise<void> {
     if (this.now() < (this.store.getValue<number>("vk-delivery-paused-until") ?? 0)) return;
     let attempted = 0;
-    const held = new Set<number>();
+    const held = new Set<string>();
     for (const delivery of this.store.pendingDeliveries()) {
       if (delivery.key.startsWith("oc:") || delivery.key.startsWith("oc-private:")) {
-        if (!this.openCode || held.has(delivery.peerId)) continue;
-        if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(delivery.peerId); continue; }
+        if (!this.openCode || !this.openCode.accepts(delivery)) continue;
+        const lane = this.openCode.deliveryLane(delivery);
+        if (held.has(lane)) continue;
+        if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(lane); continue; }
         if (attempted >= this.maxDeliveriesPerFlush) return;
         attempted++;
         try {
@@ -78,7 +80,7 @@ export class DeliveryWorker {
           this.store.recordDeliverySuccess(this.now());
           this.retries.delete(delivery.id);
         } catch (error) {
-          held.add(delivery.peerId);
+          held.add(lane);
           this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
           if (error instanceof ChatRateLimitError) {
             this.store.setValue("vk-delivery-paused-until", this.now() + error.retryAfterMs);

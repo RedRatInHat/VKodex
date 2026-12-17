@@ -88,12 +88,20 @@ diagnosticStatusTimer.unref();
 // A failed optional pilot must never take down the owner's Codex gateway.
 async function loadPilot() {
   const directory = process.env.VKODEX_OPENCODE_PILOT_DIRECTORY?.trim();
-  if (!directory || process.env.VKODEX_PREDECESSOR_SNAPSHOT_SHA256) return;
-  try { return await (await import("./opencode/pipe.js")).openPilot(directory); }
-  catch { logger.warn("OpenCode pilot is unavailable. Check local pairing."); return; }
+  const list = process.env.VKODEX_OPENCODE_PILOT_DIRECTORIES?.trim();
+  if ((!directory && !list) || process.env.VKODEX_PREDECESSOR_SNAPSHOT_SHA256) return;
+  try {
+    const { openPilotSet, pilotDirectories } = await import("./opencode/pipe.js");
+    const result = await openPilotSet(pilotDirectories(directory, list));
+    if (result.unavailable) logger.warn("One or more OpenCode pilots are unavailable. Check local pairing.");
+    return result;
+  } catch {
+    logger.warn("OpenCode catalog is unavailable. Check local pairing.");
+    return { pilots: [], unavailable: 1, onChange(_wake: (source: string) => void) {}, close() {} };
+  }
 }
 const pilot = await loadPilot();
-const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"), { openCode: !!pilot });
+const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"), { openCode: !!pilot?.pilots.length });
 store.assertPrimaryHome(config.codexHome);
 const gateway = new DesktopVkGateway(config, undefined, undefined, logger);
 const catalog = new MultiDesktopCatalog(config.codexHomes,
@@ -160,7 +168,8 @@ const observe = (state: import("./core/task-state.js").TaskState,
     ? observeAppServerTaskState(state, previous, now, options) : observeTaskState(state, previous, now, options);
 const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
   { states, ...(passiveStates ? { passiveStates } : {}), observe, history: new RolloutTaskHistoryRecovery(), suggestionSampling,
-    ...(pilot && !startupAdmission ? { openCode: pilot.pilot } : {}),
+    ...(pilot?.pilots.length && !startupAdmission ? { openCode: pilot.pilots } : {}),
+    ...(pilot?.unavailable && !startupAdmission ? { unavailableOpenCode: pilot.unavailable } : {}),
     ...(startupAdmission ? { startupAdmission } : {}),
     inspectExternalOwner: task => inspectThroughOwner(catalog.sourceHome(task), task.threadId),
     inspectManagedRestartTurn: (task, snapshot) => managedResolver.owns(task)
@@ -168,7 +177,7 @@ const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
       : Promise.resolve("unclaimed" as const) }, undefined,
   path.join(config.dataDir, "files"), path.join(config.dataDir, "health.json"), config.healthIntervalMs, undefined, config.projectlessRoot, config.inboundFileLimits,
   config.stagedFilePilot);
-pilot?.onChange(() => runtime.openCodeChanged());
+pilot?.onChange(source => runtime.openCodeChanged(source));
 const startedAt = Date.now();
 let exitReason = "process_exit";
 let stopping = false;

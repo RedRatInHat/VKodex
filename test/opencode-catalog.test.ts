@@ -1,0 +1,261 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { BridgeStore } from "../src/bridge/store.js";
+import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
+import { TaskManager } from "../src/bridge/manager.js";
+import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
+import type { CodexTasks } from "../src/core/codex-tasks.js";
+import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
+import { OpenCodeSession, type TextInput } from "../src/opencode/session.js";
+
+const access = { ownerId: 42, groupId: 101 };
+function endpoint(name: string, peerId: number) {
+  const source = randomUUID(), sessionID = "ses_" + name;
+  const target = { sessionID, directory: join(process.cwd(), name, "same"), version: "1.18.21", projectID: "global" };
+  const selection = { agent: "build", model: { providerID: "qa", modelID: "tiny" } };
+  const messages: unknown[] = [{ info: { id: "msg_control", sessionID, role: "user", ...selection }, parts: [] }];
+  const inputs: string[] = [];
+  const flags = { paused: false, authorized: true, record: true, reads: 0 };
+  let release!: () => void, observed!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { observed = resolve; });
+  function connect(): OpenCodePilot {
+    const session = new OpenCodeSession({
+      get: async () => ({ data: { id: sessionID, ...target } }), status: async () => ({ data: {} }),
+      messages: async () => {
+        flags.reads++;
+        if (flags.paused) { observed(); await pause; }
+        return { data: messages };
+      },
+      promptAsync: async ({ body }) => {
+        inputs.push(body.parts[0].text);
+        if (flags.record) {
+          const id = "msg_result" + inputs.length;
+          messages.push({ info: { sessionID, id: body.messageID, role: "user", ...selection },
+            parts: [{ ...body.parts[0], sessionID, messageID: body.messageID }] },
+          { info: { sessionID, id, role: "assistant", finish: "stop", time: { completed: 2 } },
+            parts: [{ id: "prt_reply" + inputs.length, sessionID, messageID: id, type: "text",
+              text: "answer-" + name + inputs.length, time: { end: 1 } }] });
+        }
+        return { response: { status: 204 } };
+      },
+    }, target);
+    const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
+      submit: (input: TextInput) => session.submit(input, () => true), close() {} };
+    return { source, peerId, target, authorized: () => flags.authorized, connection: () => link };
+  }
+  return { source, target, peerId, connect, flags, inputs, release, entered };
+}
+
+function fixture(t: TestContext) {
+  const file = join(mkdtempSync(join(tmpdir(), "oc-catalog-")), "bridge.sqlite");
+  const a = endpoint("Alpha", 2000000041), b = endpoint("Bravo", 2000000042);
+  const sent: { peerId: number; view: View }[] = [];
+  let loseOwnerReceipt = false;
+  const chat = {
+    pilotMembers: async () => [42, -101], pilotFloor: async () => 5,
+    sendChecked: async (peerId: number, view: View, _id: number, check: () => Promise<void>) => {
+      await check();
+      sent.push({ peerId, view });
+      if (peerId === 42 && loseOwnerReceipt) { loseOwnerReceipt = false; throw Error("Receipt lost"); }
+      return { peerId, conversationMessageId: sent.length + 5 };
+    },
+    findSent: async () => null,
+  } as unknown as BridgeChat;
+  function boot(entries: ReturnType<typeof endpoint>[]) {
+    const store = new BridgeStore(file, { openCode: true });
+    t.after(() => store.close());
+    store.recover();
+    const pilots = entries.map(e => e.connect());
+    const router = new OpenCodeRouter(access, store, chat, pilots);
+    const gate = new AccessGate(access, store);
+    const desktop = new Proxy({} as CodexTasks, { get(_, method) { throw Error("Unexpected Codex call " + String(method)); } });
+    const manager = new TaskManager(access, desktop, chat, store, gate, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, router);
+    const worker = new DeliveryWorker(chat, store, gate, 0, Date.now, 100, router);
+    return { store, router, manager, worker };
+  }
+  let state = boot([a, b]);
+  let n = 20;
+  const send = async (peerId: number, text: string, fields?: Partial<BridgeInput>) => {
+    await state.manager.handle({ senderId: 42, peerId, eventId: "message:" + ++n, text, ...fields });
+    await state.worker.flush();
+  };
+  const menu = async (text = "/opencode", action?: string) => {
+    const count = sent.length;
+    await send(42, text, action ? { action, eventId: "callback:" + ++n } : {});
+    assert.ok(sent.length > count);
+    assert.equal(sent.at(-1)!.peerId, 42);
+    return sent.at(-1)!.view;
+  };
+  const link = async () => {
+    const chooser = await menu();
+    assert.equal(chooser.buttons?.length, 2);
+    assert.notEqual(chooser.buttons![0]!.label, chooser.buttons![1]!.label);
+    assert.ok(chooser.buttons!.every(x => x.label.length <= 40));
+    assert.doesNotMatch(chooser.text, /\\|\/Alpha\/|\/Bravo\//);
+    assert.equal(a.flags.reads + b.flags.reads, 0);
+    for (const button of chooser.buttons!) {
+      const card = await menu("", button.action);
+      const token = /^oc:pick:([0-9a-f]{16})$/u.exec(button.action)?.[1];
+      assert.ok(token);
+      assert.equal((await menu("/opencode " + token)).text, card.text);
+      assert.match(card.text, /ses_(Alpha|Bravo)/);
+      assert.equal(card.buttons?.length, 1);
+      await menu("", card.buttons![0]!.action);
+    }
+    assert.equal(state.store.openCode!.bindings().length, 2);
+    assert.equal(state.store.bindings().length, 0);
+    return chooser;
+  };
+  return { a, b, sent, file, chat, link, menu, send, loseReceipt() { loseOwnerReceipt = true; }, get state() { return state; },
+    reboot(entries = [b, a], edit?: () => void) { state.store.close(); edit?.(); state = boot(entries); } };
+}
+
+test("two homonymous OpenCode projects use explicit destinations and separate input lanes", { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const chooser = await f.link();
+  f.a.flags.paused = true;
+  const slow = f.send(f.a.peerId, "first", { eventId: "message:77" });
+  await f.a.entered;
+  try {
+    await f.send(f.b.peerId, "second", { eventId: "message:77" });
+    assert.deepEqual(f.b.inputs, ["second"]);
+    assert.deepEqual(f.a.inputs, []);
+    assert.equal(f.sent.at(-1)!.view.text, "answer-Bravo1");
+    assert.equal(f.sent.at(-1)!.peerId, f.b.peerId);
+  } finally { f.a.release(); }
+  await slow;
+  f.reboot();
+  await f.state.router.sync();
+  await f.send(f.a.peerId, "first", { eventId: "message:77" });
+  assert.deepEqual(f.a.inputs, ["first"]);
+  assert.equal(f.sent.filter(m => m.view.text.startsWith("answer-")).length, 2);
+  const first = chooser.buttons![0]!.action;
+  const opened = await f.menu("/button " + first);
+  assert.match(opened.text, /ses_Alpha/);
+  assert.equal(f.state.router.health().state, "ok");
+});
+
+test("revoking one destination stops its pending delivery, never readdresses its buttons or old input", async t => {
+  const f = fixture(t);
+  const chooser = await f.link();
+  await f.state.manager.handle({ peerId: f.a.peerId, senderId: 42, eventId: "message:70", text: "pending" });
+  f.a.flags.authorized = false;
+  await f.send(f.b.peerId, "new");
+  assert.deepEqual(f.sent.filter(s => s.view.text.startsWith("answer-")).map(s => s.view.text), ["answer-Bravo1"]);
+  assert.equal(f.state.router.health().state, "degraded");
+  assert.deepEqual(f.state.store.gatewayPeers().map(p => p.peerId), [f.b.peerId]);
+  f.reboot([f.b]);
+  const stale = await f.menu("", chooser.buttons![0]!.action);
+  assert.doesNotMatch(stale.text, /ses_Bravo/);
+  await f.send(f.a.peerId, "retired");
+  await f.send(f.b.peerId, "live");
+  assert.deepEqual(f.b.inputs, ["new", "live"]);
+  assert.deepEqual(f.a.inputs, ["pending"]);
+  assert.equal(f.sent.filter(s => s.peerId === f.a.peerId && s.view.text.startsWith("answer-")).length, 0);
+});
+
+test("a corrupt partial registration cannot suppress the other agent or admit a new sender", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.reboot([f.a, f.b], () => {
+    const sqlite = new Database(f.file);
+    sqlite.prepare("UPDATE opencode_sessions SET destination='corrupt' WHERE binding_id=(SELECT id FROM bridge_bindings WHERE peer_id=?)").run(f.a.peerId);
+    sqlite.close();
+  });
+  assert.equal(f.state.router.health().state, "degraded");
+  assert.deepEqual(f.state.store.gatewayPeers().map(b => b.peerId), [f.b.peerId]);
+  await f.send(f.b.peerId, "hello");
+  await f.send(f.b.peerId, "intruder", { senderId: 64 });
+  assert.deepEqual(f.b.inputs, ["hello"]);
+  assert.equal(f.sent.at(-1)!.view.text, "answer-Bravo1");
+  assert.deepEqual(f.a.inputs, []);
+});
+
+test("one uncertain session cannot block the other, including manager controls after restart", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.a.flags.record = false;
+  await f.send(f.a.peerId, "uncertain");
+  const alert = f.sent.find(m => m.peerId === 42 && m.view.buttons?.some(b => b.label === "Ждать"))!;
+  assert.ok(alert);
+  f.reboot();
+  const waiting = await f.menu("", alert.view.buttons!.find(b => b.label === "Ждать")!.action);
+  assert.match(waiting.text, /сверку/);
+  await f.send(f.b.peerId, "next");
+  await f.send(f.a.peerId, "blocked");
+  assert.deepEqual(f.b.inputs, ["next"]);
+  assert.deepEqual(f.a.inputs, ["uncertain"]);
+});
+
+test("a duplicate identity, peer or source cannot acquire a second session", t => {
+  const f = fixture(t);
+  const a = f.a.connect(), b = f.b.connect();
+  for (const entry of [{ ...b, peerId: a.peerId }, { ...b, source: a.source }, { ...b, target: a.target }]) {
+    const store = new BridgeStore(":memory:", { openCode: true });
+    try { assert.throws(() => new OpenCodeRouter(access, store, f.chat, [a, entry])); }
+    finally { store.close(); }
+  }
+});
+
+test("the owner can inspect an empty catalog without reviving a session or publishing a stale list", async t => {
+  const f = fixture(t);
+  await f.state.manager.handle({ eventId: "message:10", senderId: 42, peerId: 42, text: "/opencode" });
+  f.a.flags.authorized = f.b.flags.authorized = false;
+  const view = await f.menu();
+  assert.match(view.text, /нет доступных подключений/iu);
+  assert.equal(view.buttons, undefined);
+  assert.equal(f.sent.length, 1);
+  await f.state.router.stop();
+  await f.state.worker.flush();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.a.flags.reads + f.b.flags.reads, 0);
+});
+
+test("a configured destination removed on restart remains reserved including messages received during absence", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.reboot([f.b]);
+  const event = { senderId: 42, peerId: f.a.peerId, eventId: "message:142", text: "must stay blocked" };
+  f.state.store.receiveInput(event);
+  f.reboot();
+  await f.state.manager.handle(event);
+  assert.equal(f.a.inputs.length + f.b.inputs.length, 0);
+  await f.send(f.a.peerId, "fresh", { eventId: "message:143" });
+  assert.deepEqual(f.a.inputs, ["fresh"]);
+});
+
+test("startup has no implicit precedence between two different operator configurations", async () => {
+  const { pilotDirectories } = await import("../src/opencode/pipe.js");
+  const first = join(process.cwd(), "one");
+  const both = JSON.stringify([first, join(process.cwd(), "two")]);
+  assert.throws(() => pilotDirectories(first, both));
+  assert.throws(() => pilotDirectories(undefined, JSON.stringify([])));
+  assert.throws(() => pilotDirectories(undefined, JSON.stringify(Array(11).fill(first))));
+  assert.deepEqual(pilotDirectories(first), [first]);
+  assert.deepEqual(pilotDirectories(undefined, both), JSON.parse(both));
+});
+
+test("an unconfirmed private alert for one agent must not suppress navigation or a different agent", async t => {
+  const f = fixture(t);
+  const list = await f.link();
+  f.a.flags.record = false;
+  f.loseReceipt();
+  await f.send(f.a.peerId, "wait");
+  const waiting = f.sent.at(-1)!.view;
+  assert.match(waiting.text, /не подтверждена/);
+  const current = await f.menu();
+  assert.deepEqual(current.buttons, list.buttons);
+  const a = await f.menu("", current.buttons![0]!.action);
+  assert.match(a.text, /проса требует сверки/);
+  const b = await f.menu("", current.buttons![1]!.action);
+  assert.match(b.text, /ses_Bravo/);
+  assert.equal(f.sent.filter(s => s.view.text === waiting.text).length, 1);
+  assert.equal(f.a.inputs.length, 1);
+});

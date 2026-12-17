@@ -1,0 +1,45 @@
+import { createHash } from "node:crypto";
+import { basename, isAbsolute } from "node:path";
+import { z } from "zod";
+import { VK_MAX_INLINE_BUTTONS, type OwnerAccess, type View } from "../bridge/contracts.js";
+import type { OpenCodePilot } from "./router.js";
+
+// An operator pin is the only discovery source. No listing of unapproved
+// projects, and no fallback to a similarly named project after a restart.
+export function checkCatalog(pilots: readonly Pick<OpenCodePilot, "source" | "target" | "peerId">[]) {
+  const peers = new Set<number>(), sources = new Set<string>(), sessions = new Set<string>();
+  if (!pilots.length || pilots.length > VK_MAX_INLINE_BUTTONS) throw Error("Invalid OpenCode catalog size");
+  for (const pilot of pilots) {
+    const { peerId, source, target } = pilot;
+    if (!Number.isSafeInteger(peerId) || peerId <= 2_000_000_000 || !z.string().uuid().safeParse(source).success ||
+        !isAbsolute(target.directory) || !target.projectID || target.version !== "1.18.21" ||
+        !/^ses_[a-zA-Z0-9]{1,124}$/u.test(target.sessionID) || peers.has(peerId) || sources.has(source) ||
+        sessions.has(target.sessionID)) throw Error("Ambiguous or invalid OpenCode catalog");
+    peers.add(peerId);
+    sources.add(source);
+    sessions.add(target.sessionID);
+  }
+}
+
+export function entryCode(pilot: OpenCodePilot, access: OwnerAccess) {
+  const { directory, projectID, sessionID, version } = pilot.target;
+  const identity = [access.ownerId, access.groupId, pilot.peerId, pilot.source, directory, projectID, sessionID, version];
+  return createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16);
+}
+
+export function projectLabel(pilot: OpenCodePilot) {
+  const name = basename(pilot.target.directory).replace(/[\p{Cc}\p{Cf}]/gu, "").trim() || "Проект";
+  return [...name].slice(0, 50).join("");
+}
+
+export function catalogView(entries: ReadonlyArray<{ pilot: OpenCodePilot; code: string }>): View {
+  if (!entries.length) return { text: "Нет доступных подключений OpenCode." };
+  const lines = ["OpenCode · выбери проект и сессию"];
+  const buttons = entries.map(({ pilot, code }, index) => {
+    const project = projectLabel(pilot);
+    const number = index + 1;
+    lines.push("", number + ". " + project + " · " + pilot.target.sessionID, "/opencode " + code);
+    return { label: number + ". " + [...project].slice(0, 17).join(""), action: "oc:pick:" + code };
+  });
+  return { text: lines.join("\n"), buttons };
+}

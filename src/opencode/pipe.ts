@@ -10,6 +10,8 @@ import { readWindowsProcessIdentityAsync } from "../desktop/windows-process-iden
 import { PilotClient } from "./pilot-client.js";
 import { pilotHello, pilotPin, pinHash } from "./pilot.js";
 import type { OpenCodePilot } from "./router.js";
+import { checkCatalog } from "./catalog.js";
+import { VK_MAX_INLINE_BUTTONS } from "../bridge/contracts.js";
 
 // One bounded Windows commissioning, separate from both providers' credentials.
 // The inherited child and the bridge read the same user-protected local pin.
@@ -111,8 +113,53 @@ function transport(socket: TLSSocket, receive: (value: unknown) => void) {
   };
 }
 
+export function pilotDirectories(single?: string, list?: string): string[] {
+  if (single && list) throw Error("Conflicting OpenCode configuration");
+  const dirs = list ? JSON.parse(list) as unknown : single ? [single] : [];
+  return z.array(z.string().min(1)).min(1).max(VK_MAX_INLINE_BUTTONS).parse(dirs);
+}
+
+type LoadedPair = Awaited<ReturnType<typeof readPair>>;
+
+export async function openPilotSet(directories: readonly string[]) {
+  if (!directories.length || directories.length > VK_MAX_INLINE_BUTTONS ||
+      new Set(directories.map(d => path.resolve(d).toLowerCase())).size !== directories.length)
+    throw Error("Duplicate or invalid OpenCode pilot paths");
+  const prepared: { directory: string; pair: LoadedPair }[] = [];
+  for (const directory of directories) {
+    try { prepared.push({ directory, pair: await readPair(directory) }); }
+    catch { /* Missing/revoked slots do not widen the scope of any other slot. */ }
+  }
+  try {
+    if (prepared.length) checkCatalog(prepared.map(({ pair: { settings } }) => ({
+      peerId: settings.peerId, source: settings.source, target: settings.pin.target,
+    })));
+  } catch (error) {
+    for (const { pair } of prepared) pair.key.fill(0);
+    throw error;
+  }
+  const handles: Awaited<ReturnType<typeof listen>>[] = [];
+  for (const { directory, pair } of prepared) {
+    try {
+      if (!permitted(directory, pair.settings)) throw Error("Expired pilot");
+      handles.push(await listen(directory, pair));
+    } catch { pair.key.fill(0); }
+  }
+  return {
+    pilots: handles.map(handle => handle.pilot),
+    unavailable: directories.length - handles.length,
+    onChange(wake: (source: string) => void) {
+      for (const handle of handles) handle.onChange(() => wake(handle.pilot.source));
+    },
+    close() { for (const handle of handles) handle.close(); },
+  };
+}
+
 export async function openPilot(directory: string) {
-  const { settings, key, pipe } = await readPair(directory);
+  return listen(directory, await readPair(directory));
+}
+
+async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
   const { source, peerId, pin } = settings;
   const sockets = new Set<TLSSocket>();
   let current: PilotClient | undefined;

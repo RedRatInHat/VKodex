@@ -70,9 +70,14 @@ export class OpenCodeJournal {
       target.version !== "1.18.21" || !/^ses_[a-zA-Z0-9]+$/u.test(target.sessionID) ||
       !target.projectID || !path.isAbsolute(target.directory) || baseline.observed.length) throw Error("Invalid pilot destination");
     return this.store.atomic(() => {
-      // The pilot commissions one destination. A different source UUID must
-      // never allow another VK peer to observe the same Desktop history.
-      if (this.recoveryFailed || this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()) throw Error("OpenCode pilot already bound");
+      // Only an explicitly configured catalog can admit multiple destinations.
+      // The persistent identities still reserve their slots when a pin is
+      // absent, revoked, or unreadable. A new key must not duplicate a chat.
+      const conflict = this.db.prepare("SELECT 1 FROM bridge_bindings WHERE provider='opencode' " +
+        "AND (source_id=? OR thread_id=? OR peer_id=?) LIMIT 1").get(source, target.sessionID, peerId);
+      if (this.recoveryFailed || conflict || !this.admitted(value) ||
+        (!this.catalog && this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()))
+        throw Error("OpenCode pilot already bound or unavailable");
       const binding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor };
       // attached belongs to Codex. Preserve a hard off switch even for older
       // read-only helpers that don't know about the provider column.
@@ -87,16 +92,27 @@ export class OpenCodeJournal {
   }
 
   private recoveryFailed = false;
+  private readonly quarantined = new Set<string>();
+  private catalog?: (destination: Destination) => boolean;
+
+  scopeToCatalog(admit: (destination: Destination) => boolean) {
+    if (!this.enabled || this.catalog) throw Error("OpenCode catalog already configured or disabled");
+    this.catalog = admit;
+  }
+
+  private admitted(destination: Destination) {
+    return this.enabled && (this.catalog?.(destination) ?? true);
+  }
 
   ownsPeer(peerId: number): boolean {
     return !!this.db.prepare("SELECT 1 FROM bridge_bindings WHERE peer_id=? AND provider='opencode'").get(peerId);
   }
 
-  // The global Codex recovery loop must not parse a broken optional destination.
-  // The router itself uses bindings() and still reports an unhealthy pilot.
+  // Optional corrupt destinations stay reserved, but never prevent recovery
+  // of a different peer. The affected route reports the failure via byPeer.
   gatewayBindings(): OpenCodeBinding[] {
     if (!this.enabled) return [];
-    try { return this.bindings(); }
+    try { return this.bindings().filter(b => this.admitted(b)); }
     catch { return []; }
   }
 
@@ -105,12 +121,23 @@ export class OpenCodeJournal {
     const rows = this.db.prepare("SELECT s.destination, b.id, b.peer_id, b.source_id, b.thread_id FROM opencode_sessions s " +
       "JOIN bridge_bindings b ON b.id=s.binding_id WHERE b.provider='opencode'").all() as {
         destination: string; id: string; peer_id: number; source_id: string; thread_id: string }[];
-    return rows.map(row => {
-      const b = JSON.parse(row.destination) as OpenCodeBinding;
-      if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id)
-        throw Error("Pilot destination mismatch");
-      return b;
-    });
+    const valid: OpenCodeBinding[] = [];
+    for (const row of rows) {
+      if (this.quarantined.has(row.id)) continue;
+      try {
+        const b = JSON.parse(row.destination) as OpenCodeBinding;
+        if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id ||
+          b.revision !== 1 || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
+        valid.push(b);
+      } catch { this.quarantined.add(row.id); }
+    }
+    return valid;
+  }
+
+  byPeer(peer: number) {
+    const current = this.bindings().find(b => b.peerId === peer);
+    if (!current && this.ownsPeer(peer)) throw Error("OpenCode destination quarantined");
+    return current;
   }
 
   private route(peer: number): InputRoute {
@@ -118,8 +145,8 @@ export class OpenCodeJournal {
       .get(peer) as { id: string; provider: "opencode" | "codex"; host_id: string; source_id: string; thread_id: string } | undefined;
     if (!row) return { provider: "unbound", bindingId: null, revision: 0, address: "" };
     if (row.provider === "opencode") {
-      const b = this.bindings().find(x => x.id === row.id);
-      if (!b) throw Error("Pilot destination missing");
+      const b = this.byPeer(peer);
+      if (!b || b.id !== row.id) throw Error("Pilot destination missing");
       return { provider: row.provider, bindingId: row.id, revision: b.revision, address: JSON.stringify(b) };
     }
     return { provider: row.provider, bindingId: row.id, revision: this.store.streamGeneration(row.id),
@@ -128,7 +155,7 @@ export class OpenCodeJournal {
 
   capture(id: string, input: BridgeInput, at: number) {
     const route = this.route(input.peerId);
-    const blocked = route.provider === "opencode" && (!this.enabled ||
+    const blocked = route.provider === "opencode" && (!this.admitted(this.byPeer(input.peerId)!) ||
       this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
     const receipt: Receipt = { ...route, blocked, peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
     this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(id, JSON.stringify(receipt));
@@ -182,15 +209,24 @@ export class OpenCodeJournal {
 
   recover() {
     if (!this.enabled) return;
-    try {
-      this.store.atomic(() => {
-        for (const binding of this.bindings()) {
-          for (const op of this.pending(binding.id)) if (op.state === "dispatching") this.move(op, "still_unknown");
-        }
-      });
-    } catch {
-      // Fail closed for this provider. Never fall back to the Codex route.
+    let bindings: OpenCodeBinding[];
+    try { bindings = this.bindings(); }
+    catch {
+      // Failure of the entire optional table still must not prevent Codex
+      // from opening its own journal. No OpenCode fallback in this process.
       this.recoveryFailed = true;
+      return;
+    }
+    for (const binding of bindings) {
+      try {
+        this.store.atomic(() => {
+          this.boundary(binding.id);
+          for (const op of this.pending(binding.id)) {
+            if (op.bindingId !== binding.id || op.generation !== binding.revision) throw Error("Stale OpenCode operation");
+            if (op.state === "dispatching") this.move(op, "still_unknown");
+          }
+        });
+      } catch { this.quarantined.add(binding.id); }
     }
   }
 

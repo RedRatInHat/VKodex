@@ -86,3 +86,63 @@ test("paired Windows pipe carries only a pinned session, wakes, closes, and reco
     await next.hooks.dispose();
     await next.exited;
   });
+
+test("catalog startup detects colliding pins before listening and preserves two independent Windows channels",
+  { skip: process.platform !== "win32", timeout: 60_000 }, async t => {
+    const { openPilotSet } = await import("../src/opencode/pipe.js");
+    const host = await readWindowsProcessIdentityAsync(process.pid);
+    const app = await readWindowsProcessIdentityAsync(process.ppid);
+    assert.ok(host && app);
+    const selection = { agent: "build", model: { providerID: "test", modelID: "small" } };
+    const provision = async (slot: number, peerId: number) => {
+      const directory = join(tmpdir(), "oc-slot-" + randomUUID());
+      const target = { projectID: "global", sessionID: "ses_P" + slot, version: "1.18.21", directory: process.cwd() };
+      const pin = { pid: process.pid, ppid: process.ppid, target, expires: Date.now() + 120_000, texts: ["check"],
+        witness: { prompt: "begin", answer: "ok", selection } };
+      const source = randomUUID();
+      await commission(directory, { source, peerId, pin, host, app, replies: ["done"] });
+      return { pin, source, directory };
+    };
+    const a = await provision(1, 2000000041), b = await provision(2, 2000000042), conflict = await provision(3, 2000000042);
+    const missing = join(tmpdir(), "oc-absent-" + randomUUID());
+    await assert.rejects(openPilotSet([b.directory, conflict.directory]));
+    const listeners = await openPilotSet([a.directory, missing, b.directory]);
+    t.after(() => listeners.close());
+    assert.equal(listeners.unavailable, 1);
+    assert.deepEqual(listeners.pilots.map(p => p.source), [a.source, b.source]);
+    const changed: string[] = [];
+    listeners.onChange(source => { changed.push(source); });
+    const run = async ({ directory, pin, source }: typeof a) => {
+      const { sessionID } = pin.target;
+      const messages = [{ info: { id: "msg_a", sessionID, role: "user", ...selection },
+        parts: [{ id: "prt_a", messageID: "msg_a", sessionID, type: "text", text: "begin" }] },
+      { info: { id: "msg_b", sessionID, role: "assistant", parentID: "msg_a", finish: "stop", time: { completed: 2 } },
+        parts: [{ id: "prt_b", messageID: "msg_b", sessionID, type: "text", text: "ok", time: { end: 1 } }] }];
+      const sdk = { directory: pin.target.directory, project: { id: pin.target.projectID }, client: { session: {
+        get: async () => ({ data: { ...pin.target, id: sessionID } }), status: async () => ({ data: {} }),
+        messages: async () => ({ data: messages }), promptAsync: async () => { throw Error("read-only test"); },
+      } } };
+      const child = fork(resolve("dist/src/opencode/relay.js"), [directory, pinHash(pin)], {
+        execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+        env: { SystemRoot: process.env.SystemRoot },
+      } as import("node:child_process").ForkOptions);
+      const exited = once(child, "exit");
+      const hooks = bindPilotChild(sdk, pin, child);
+      t.after(async () => { await hooks.dispose(); await exited; });
+      const paired = listeners.pilots.find(p => p.source === source)!;
+      for (let i = 0; i < 240 && !paired.connection(); i++) await delay(50);
+      const client = paired.connection();
+      assert.ok(client);
+      const checkpoint = await client.attach();
+      return { hooks, exited, checkpoint, client };
+    };
+    const first = await run(a), second = await run(b);
+    assert.notEqual(first.checkpoint.fingerprint, second.checkpoint.fingerprint);
+    changed.length = 0;
+    await first.hooks.event({ event: { type: "session.idle", properties: { sessionID: a.pin.target.sessionID } } });
+    for (let i = 0; i < 120 && !changed.length; i++) await delay(50);
+    assert.deepEqual(changed, [a.source]);
+    await first.hooks.dispose();
+    await first.exited;
+    assert.equal((await second.client.read()).status, "idle");
+  });

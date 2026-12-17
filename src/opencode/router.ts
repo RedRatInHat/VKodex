@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { basename } from "node:path";
+import { catalogView, checkCatalog, entryCode, projectLabel } from "./catalog.js";
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
-import type { OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
+import type { Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
 import { HistoryGap, prepareText, type SessionSnapshot, type SessionTarget } from "./session.js";
 import type { PilotClient } from "./pilot-client.js";
 
@@ -58,7 +58,7 @@ function publicParts(text: string): string[] {
 }
 
 function buttonCommand(input: BridgeInput) {
-  return input.action ?? /^\/button\s+(oc:(?:menu|[0-9a-f-]{36}))$/u.exec(input.text.trim())?.[1];
+  return input.action ?? /^\/button\s+(oc:(?:menu|pick:[0-9a-f]{16}|[0-9a-f-]{36}))$/u.exec(input.text.trim())?.[1];
 }
 
 export function pilotCommand(input: BridgeInput): boolean {
@@ -67,7 +67,8 @@ export function pilotCommand(input: BridgeInput): boolean {
 
 // One dedicated owner-only peer per pilot. All SDK operations (including
 // event-driven resync) share a lane, independent of every Codex conversation.
-export class OpenCodeRouter {
+class SessionRoute {
+  readonly code: string;
   private readonly journal: OpenCodeJournal;
   private readonly destination: string;
   private tail = Promise.resolve();
@@ -78,25 +79,33 @@ export class OpenCodeRouter {
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
-    private readonly pilot: OpenCodePilot, private readonly now: () => number = Date.now) {
+    readonly pilot: OpenCodePilot, private readonly now: () => number = Date.now) {
     if (!store.openCode?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.sendChecked || !chat.findSent ||
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
     this.journal = store.openCode;
+    this.code = entryCode(pilot, access);
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId]);
   }
 
-  private allowed() {
-    return !this.stopped && this.pilot.authorized?.() !== false;
+  allowed() {
+    try { return !this.stopped && this.pilot.authorized?.() !== false; }
+    catch { return false; }
   }
 
+  matches(b: Destination) {
+    return b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
+      b.source === this.pilot.source && isDeepStrictEqual(b.target, this.pilot.target);
+  }
+
+  owns(action: Action) { return action.destination === this.destination; }
+
   private binding() {
-    const b = this.journal.bindings().find(item => item.peerId === this.pilot.peerId);
-    if (b && (b.owner !== this.access.ownerId || b.group !== this.access.groupId || b.source !== this.pilot.source ||
-      !isDeepStrictEqual(b.target, this.pilot.target))) throw Error("Different OpenCode destination");
+    const b = this.journal.byPeer(this.pilot.peerId);
+    if (b && !this.matches(b)) throw Error("Different OpenCode destination");
     return b;
   }
 
-  private async members() {
+  async members() {
     const result: readonly number[] = await this.chat.pilotMembers!(this.pilot.peerId).catch(() => []);
     if (!this.allowed() || result.length !== 2 || !result.includes(this.access.ownerId) || !result.includes(-this.access.groupId))
       throw new MembershipUnavailable("Pilot membership unavailable");
@@ -109,7 +118,7 @@ export class OpenCodeRouter {
   }
 
   private manager(key: string, text: string, buttons?: Button[]) {
-    this.store.enqueue("oc-private:" + key, this.access.ownerId, { text, ...(buttons ? { buttons } : {}) });
+    this.store.enqueue("oc-private:" + this.code + ":" + key, this.access.ownerId, { text, ...(buttons ? { buttons } : {}) });
   }
 
   private queue(b: OpenCodeBinding, key: string, view: View) {
@@ -231,7 +240,7 @@ export class OpenCodeRouter {
     if (!code || code === "oc:menu") {
       if (!code && input.text.trim() !== "/opencode") return this.manager(key, "Для управления пилотом отправь /opencode.");
       const target = this.pilot.target;
-      const project = basename(target.directory).replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 100);
+      const project = projectLabel(this.pilot);
       const card = ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       if (!b) return this.manager(key, card + "Подключить выделенную беседу? Старые сообщения останутся в приложении.",
         [this.button("Подключить", "bind")]);
@@ -464,17 +473,116 @@ export class OpenCodeRouter {
     } catch { return { name: "opencode", state: "failed", detail: "Назначение OpenCode требует проверки." }; }
   }
 
+  ownsDelivery(d: Delivery) {
+    const b = this.binding();
+    return !!b && b.id === d.bindingId && b.peerId === d.peerId &&
+      d.key.startsWith(["oc", b.id, b.revision, ""].join(":"));
+  }
+}
+
+// Exactly one shared VK gateway. Each selected session has its own serialized
+// writer, checkpoint and observer. Navigation never queues a read of another
+// session, and the order of entries in configuration has no authority.
+export class OpenCodeRouter {
+  private readonly routes: SessionRoute[];
+  private stopped = false;
+  private readonly peers = new Map<number, SessionRoute>();
+  private readonly codes = new Map<string, SessionRoute>();
+
+  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
+    config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
+    const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
+    checkCatalog(pilots);
+    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, now));
+    for (const route of this.routes) {
+      if (this.codes.has(route.code)) throw Error("Ambiguous OpenCode selection");
+      this.peers.set(route.pilot.peerId, route);
+      this.codes.set(route.code, route);
+    }
+    store.openCode!.scopeToCatalog(destination => {
+      const route = this.peers.get(destination.peerId);
+      return !!route && route.matches(destination) && route.allowed();
+    });
+  }
+
+  private entries() { return this.routes.filter(route => route.allowed()); }
+
+  private control(action: string) {
+    if (!/^oc:[0-9a-f-]{36}$/u.test(action)) return;
+    const saved = this.store.getValue<Action>(action);
+    return saved ? this.routes.find(route => route.owns(saved) && route.allowed()) : undefined;
+  }
+
+  availableAction(input: BridgeInput, action: string) {
+    if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId) return false;
+    if (action === "oc:menu") return true;
+    if (action.startsWith("oc:pick:")) return !!this.codes.get(action.slice(8))?.allowed();
+    return this.control(action)?.availableAction(input, action) ?? false;
+  }
+
+  private listKey(routes: readonly SessionRoute[]) {
+    return "oc-private:list:" + routes.map(r => r.code).sort().join(",") + ":";
+  }
+
+  private finish(input: BridgeInput, key: string, view?: View) {
+    this.store.atomic(() => {
+      if (!this.store.claimInput(key)) return;
+      if (view && input.peerId === this.access.ownerId && input.senderId === this.access.ownerId &&
+          this.store.currentInput(input)) this.store.enqueue(this.listKey(this.entries()) + key, this.access.ownerId, view);
+      this.store.finishInput(key);
+    });
+    return Promise.resolve();
+  }
+
+  handle(input: BridgeInput, key: string): Promise<void> {
+    if (input.peerId !== this.access.ownerId) {
+      const route = this.peers.get(input.peerId);
+      return route ? route.handle(input, key) : this.finish(input, key);
+    }
+    if (input.senderId !== this.access.ownerId) return this.finish(input, key);
+    const action = buttonCommand(input);
+    const code = action?.startsWith("oc:pick:") ? action.slice(8) :
+      !action ? /^\/opencode\s+([0-9a-f]{16})$/iu.exec(input.text.trim())?.[1]?.toLowerCase() : undefined;
+    if (code) {
+      const selected = this.codes.get(code);
+      if (selected?.allowed()) return selected.handle({ ...input, action: "oc:menu" }, key);
+    } else if (action && action !== "oc:menu") {
+      const selected = this.control(action);
+      if (selected) return selected.handle(input, key);
+    } else if (this.routes.length === 1 && this.routes[0]!.allowed()) {
+      return this.routes[0]!.handle(input, key);
+    } else if (action === "oc:menu" || input.text.trim() === "/opencode") {
+      if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
+        return this.finish(input, key, { text: "Отправь /opencode отдельным сообщением." });
+      return this.finish(input, key, catalogView(this.entries()));
+    }
+    return this.finish(input, key, { text: "Выбор недоступен. Открой /opencode." });
+  }
+
+  deliveryLane(d: Delivery): string {
+    // Public fragments stay in peer order. An unacknowledged private alert
+    // may hold later alerts about that operation, never a new owner command.
+    if (d.bindingId) return d.bindingId;
+    const alert = /^(oc-private:[0-9a-f]{16}:[0-9a-f-]{36}):(?:unknown|late)$/u.exec(d.key);
+    return alert?.[1] ?? d.key;
+  }
+
+  accepts(d: Delivery): boolean {
+    if (this.stopped || d.kind !== "send" || d.revision !== 1) return false;
+    if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.allowed() ?? false;
+    if (d.peerId !== this.access.ownerId || d.bindingId !== null) return false;
+    // Owner navigation is independent of any one session, including the
+    // neutral response to an empty catalog. Never relay an outdated list.
+    if (d.key.startsWith("oc-private:list:")) return d.key.startsWith(this.listKey(this.entries()));
+    return this.codes.get(d.key.split(":", 3)[1] ?? "")?.allowed() ?? false;
+  }
+
   async deliver(d: Delivery) {
-    const manager = d.key.startsWith("oc-private:");
-    const active = () => {
-      if (!this.allowed() || d.kind !== "send" || d.revision !== 1 || !this.store.isPending(d)) return false;
-      if (manager) return d.bindingId === null && d.peerId === this.access.ownerId;
-      const b = this.binding();
-      return b && b.id === d.bindingId && b.peerId === d.peerId && d.key.startsWith(["oc", b.id, b.revision, ""].join(":"));
-    };
+    const route = d.key.startsWith("oc-private:") ? undefined : this.peers.get(d.peerId);
+    const active = () => this.accepts(d) && this.store.isPending(d) && (!route || route.ownsDelivery(d));
     if (!active()) throw Error("Inactive OpenCode delivery");
     const check = async () => {
-      if (!manager) await this.members();
+      await route?.members();
       if (!active()) throw Error("Stale delivery");
     };
     if (d.firstView) {
@@ -485,7 +593,27 @@ export class OpenCodeRouter {
     }
     return this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
       await check();
-      if (!this.journal.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
+      if (!this.store.openCode!.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
     });
+  }
+
+  async sync() {
+    await Promise.all(this.routes.map(route => route.sync()));
+  }
+
+  tick(wake = false, source?: string) {
+    for (const route of this.routes) if (!source || route.pilot.source === source) route.tick(wake);
+  }
+
+  async stop() {
+    this.stopped = true;
+    await Promise.all(this.routes.map(route => route.stop()));
+  }
+
+  health(): HealthCheckResult {
+    if (this.routes.length === 1) return this.routes[0]!.health();
+    const checks = this.routes.map(route => ({ code: route.code, ...route.health() }));
+    return { name: "opencode", state: checks.every(item => item.state === "ok") ? "ok" : "degraded",
+      detail: checks.map(item => item.code + " · " + item.detail).join("\n") };
   }
 }

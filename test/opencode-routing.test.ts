@@ -106,3 +106,22 @@ test("a malformed optional session does not disable Codex startup, ingress or hi
   assert.equal(store.hasInput(id), false);
   assert.equal(store.byPeer(peerId), null);
 });
+
+test("an unreadable optional session table cannot block Codex restart and fail over into a Codex chat", t => {
+  const file = join(mkdtempSync(join(tmpdir(), "oc-")), "store.sqlite");
+  const before = new BridgeStore(file, { openCode: true });
+  const codex = before.ensureBinding(legacy);
+  before.setChat(codex.id, peerId + 1, 6);
+  before.openCode!.bind(initial);
+  before.close();
+  const sqlite = new Database(file);
+  sqlite.exec("ALTER TABLE opencode_sessions RENAME TO unreadable_pilot_fixture");
+  sqlite.close();
+  const store = new BridgeStore(file, { openCode: true });
+  t.after(() => store.close());
+  store.recover();
+  assert.deepEqual(store.gatewayPeers().map(entry => entry.id), [codex.id]);
+  assert.throws(() => store.receiveInput(input));
+  assert.equal(store.hasInput(id), false);
+  assert.equal(store.receiveInput({ ...input, peerId: peerId + 1 }), true);
+});
