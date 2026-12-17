@@ -13,7 +13,12 @@ export type PilotPin = {
   pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
   expires: number; texts: readonly string[];
 };
-const header = { epoch: z.string().uuid(), seq: z.number().int().positive(), until: z.number().int().positive() };
+// The Desktop module cache can survive a project reload. Negotiate the
+// checkpoint contract in both directions before reading a session.
+export const pilotProtocol = "vkodex.opencode/1";
+const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
+export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
+const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
 const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("attach"), saved: boundarySchema.optional(),
     uncertain: textInputSchema.optional() }).strict(),

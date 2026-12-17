@@ -7,7 +7,7 @@ const [hello] = await once(process, "message");
 assert.equal(hello.kind, "connected");
 assert.equal(hello.pid, process.ppid);
 let wakes = 0;
-const client = new PilotClient(hello.epoch, msg => process.send(msg), () => { wakes++; }, 5_000);
+const client = new PilotClient(hello, msg => process.send(msg), () => { wakes++; }, 5_000);
 process.on("message", frame => client.receive(frame));
 process.once("disconnect", () => client.close());
 try {

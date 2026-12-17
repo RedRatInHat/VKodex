@@ -1,7 +1,7 @@
-import type { PilotFrame, PilotRequest } from "./pilot.js";
-import type { SessionBoundary, SessionSnapshot, TextInput } from "./session.js";
+import { pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
+import { boundarySchema, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
 
-type Command<T> = T extends PilotRequest ? Omit<T, "epoch" | "seq" | "until"> : never;
+type Command<T> = T extends PilotRequest ? Omit<T, "protocol" | "epoch" | "seq" | "until"> : never;
 type Reply = Exclude<PilotFrame, { kind: "changed" }>;
 type Pending = { seq: number; expected: Reply["kind"]; resolve: (reply: Reply) => void; reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout> };
@@ -12,8 +12,13 @@ export class PilotClient {
   private seq = 0;
   private closed = false;
   private pending?: Pending;
-  constructor(readonly epoch: string, private readonly post: (request: PilotRequest) => void,
-    private readonly wake: () => void, private readonly timeout = 15_000) {}
+  readonly epoch: string;
+  constructor(hello: unknown, private readonly post: (request: PilotRequest) => void,
+    private readonly wake: () => void, private readonly timeout = 15_000) {
+    const handshake = pilotHello.parse(hello);
+    if (handshake.pid !== process.ppid) throw Error("unexpected pilot parent");
+    this.epoch = handshake.epoch;
+  }
 
   receive(frame: PilotFrame) {
     if (this.closed) return;
@@ -41,7 +46,7 @@ export class PilotClient {
     const reply = await new Promise<Reply>((resolve, reject) => {
       const timer = setTimeout(() => this.close(), this.timeout);
       this.pending = { seq, expected, resolve, reject, timer };
-      try { this.post({ ...body, epoch: this.epoch, seq, until: Date.now() + this.timeout }); }
+      try { this.post({ ...body, protocol: pilotProtocol, epoch: this.epoch, seq, until: Date.now() + this.timeout }); }
       catch { this.close(); }
     });
     return reply as Extract<Reply, { kind: T }>;
@@ -49,7 +54,7 @@ export class PilotClient {
 
   async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
     const reply = await this.call({ kind: "attach", saved, uncertain }, "attached");
-    return reply.boundary;
+    return boundarySchema.parse(reply.boundary);
   }
 
   async read(): Promise<SessionSnapshot> {

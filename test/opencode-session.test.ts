@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { fork, type ForkOptions } from "node:child_process";
 import { once } from "node:events";
 import { OpenCodeSession, prepareText, type SessionClient, type SessionTarget } from "../src/opencode/session.js";
-import { connectPilot, type PilotFrame } from "../src/opencode/pilot.js";
+import { connectPilot, pilotProtocol, type PilotFrame } from "../src/opencode/pilot.js";
 import { PilotClient } from "../src/opencode/pilot-client.js";
 import { bindPilotChild } from "../src/opencode/pilot-ipc.js";
 
@@ -151,7 +151,7 @@ test("OpenCode pilot: exact pairing, serialized operations and bounded wakeups f
   const f = pilot();
   const p = connectPilot(f.host, f.pin, f.link);
   let seq = 0;
-  const request = (body: object) => p.receive({ epoch: p.epoch, seq: ++seq, until: Date.now() + 5000, ...body });
+  const request = (body: object) => p.receive({ protocol: pilotProtocol, epoch: p.epoch, seq: ++seq, until: Date.now() + 5000, ...body });
   await request({ kind: "attach" });
   assert.equal(f.frames.at(-1)?.kind, "attached");
   const wake = (id: string) => p.event({ event: { type: "message.part.updated", properties: {
@@ -182,7 +182,7 @@ test("OpenCode pilot: foreign process, workspace, marker or overlapping instance
   assert.throws(() => connectPilot(f.host, { ...f.pin, target: { ...target, version: "2.0.0" } }, f.link));
   assert.throws(() => connectPilot({ ...f.host, directory: directory + "2" }, f.pin, f.link));
   const p = connectPilot(f.host, { ...f.pin, witness: { ...f.pin.witness, prompt: "wrong" } }, f.link);
-  await p.receive({ kind: "attach", epoch: p.epoch, seq: 1, until: Date.now() + 5000 });
+  await p.receive({ kind: "attach", protocol: pilotProtocol, epoch: p.epoch, seq: 1, until: Date.now() + 5000 });
   assert.equal(f.link.available(), false);
   assert.equal(f.sent(), 0);
   const a = pilot();
@@ -198,7 +198,7 @@ test("OpenCode pilot: stale, expired, unsupported and out-of-order frames fail b
     { input: prepareText("not allowed", { model, agent }) }]) {
     const f = pilot();
     const p = connectPilot(f.host, f.pin, f.link);
-    const header = { epoch: p.epoch, until: Date.now() + 5000 };
+    const header = { protocol: pilotProtocol, epoch: p.epoch, until: Date.now() + 5000 };
     await p.receive({ kind: "attach", seq: 1, ...header });
     await p.receive({ kind: "submit", seq: 2, input, ...header, ...bad });
     assert.equal(f.sent(), 0);
@@ -209,7 +209,7 @@ test("OpenCode pilot: stale, expired, unsupported and out-of-order frames fail b
 test("OpenCode pilot: loss of authority while reading the preflight prevents the write", async () => {
   const f = pilot();
   const p = connectPilot(f.host, f.pin, f.link);
-  const header = { epoch: p.epoch, until: Date.now() + 5000 };
+  const header = { protocol: pilotProtocol, epoch: p.epoch, until: Date.now() + 5000 };
   await p.receive({ kind: "attach", seq: 1, ...header });
   f.client.status = async () => { p.dispose(); return { data: {} }; };
   await p.receive({ kind: "submit", seq: 2, input, ...header });
@@ -223,7 +223,7 @@ test("OpenCode pilot: activity during baseline, missing history and changed fina
     p.event({ event: { type: "session.status", properties: { sessionID: target.sessionID } } });
     return { data: {} };
   };
-  await p.receive({ kind: "attach", seq: 1, epoch: p.epoch, until: Date.now() + 5000 });
+  await p.receive({ kind: "attach", protocol: pilotProtocol, seq: 1, epoch: p.epoch, until: Date.now() + 5000 });
   assert.equal(f.link.available(), false);
   assert.equal(f.frames.length, 0);
   const g = fixture();
@@ -238,13 +238,27 @@ test("OpenCode pilot: activity during baseline, missing history and changed fina
   await assert.rejects(new OpenCodeSession(h.client, changed).attach(boundary), /gap/);
 });
 
+test("OpenCode pilot: a cached pre-checkpoint plugin and an old client cannot exchange commands", async () => {
+  const f = pilot();
+  const peer = connectPilot(f.host, f.pin, f.link);
+  let reads = 0;
+  f.client.get = async () => { reads++; return { data: f.origin }; };
+  await peer.receive({ epoch: peer.epoch, kind: "attach", seq: 1, until: Date.now() + 5000 });
+  assert.equal(reads, 0);
+  assert.equal(f.link.available(), false);
+  const old = { kind: "connected", pid: process.ppid, epoch: peer.epoch };
+  assert.throws(() => new PilotClient(old, () => {}, () => {}));
+  assert.throws(() => new PilotClient({ ...old, protocol: 999 }, () => {}, () => {}));
+});
+
 test("OpenCode pilot: a timeout or a late response from the old connection cannot cause a second call", async () => {
   let sends = 0;
-  const lost = new PilotClient("epoch", () => { sends++; }, () => {}, 15);
+  const hello = { kind: "connected", protocol: pilotProtocol, epoch: crypto.randomUUID(), pid: process.ppid };
+  const lost = new PilotClient(hello, () => { sends++; }, () => {}, 15);
   await assert.rejects(lost.submit(input), /disconnected/);
-  lost.receive({ epoch: "epoch", seq: 1, kind: "attempted" });
+  lost.receive({ epoch: hello.epoch, seq: 1, kind: "attempted" });
   await assert.rejects(lost.submit(input), /unavailable/);
-  const next = new PilotClient("new", () => { sends++; }, () => {});
+  const next = new PilotClient({ ...hello, epoch: crypto.randomUUID() }, () => { sends++; }, () => {});
   const read = next.read();
   next.receive({ epoch: "old", seq: 1, kind: "attempted" });
   await assert.rejects(read, /disconnected/);
