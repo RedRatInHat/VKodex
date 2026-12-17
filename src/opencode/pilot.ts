@@ -1,0 +1,134 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { z } from "zod";
+import {
+  OpenCodeSession, boundarySchema, textInputSchema, type DesktopWitness,
+  type SessionBoundary, type SessionClient, type SessionSnapshot, type SessionTarget,
+} from "./session.js";
+
+// P0 only. A trusted, private child IPC channel is supplied by the operator's
+// test harness. No public listener, VK configuration, or production routes.
+export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient } };
+export type PilotPin = {
+  pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
+  expires: number; texts: readonly string[];
+};
+const header = { epoch: z.string().uuid(), seq: z.number().int().positive(), until: z.number().int().positive() };
+const request = z.discriminatedUnion("kind", [
+  z.object({ ...header, kind: z.literal("attach"), saved: boundarySchema.optional(),
+    uncertain: textInputSchema.optional() }).strict(),
+  z.object({ ...header, kind: z.literal("read") }).strict(),
+  z.object({ ...header, kind: z.literal("submit"), input: textInputSchema }).strict(),
+]);
+export type PilotRequest = z.infer<typeof request>;
+export type PilotFrame =
+  | { epoch: string; kind: "changed" }
+  | { epoch: string; seq: number; kind: "attached"; boundary: SessionBoundary }
+  | { epoch: string; seq: number; kind: "attempted" }
+  | { epoch: string; seq: number; kind: "snapshot"; snapshot: SessionSnapshot };
+export interface PilotLink {
+  available(): boolean;
+  post(frame: PilotFrame): void;
+  close(): void;
+}
+
+const eventScope = z.object({ sessionID: z.string() });
+const notification = z.object({ event: z.object({
+  type: z.string(),
+  properties: z.object({
+    sessionID: z.string().optional(), info: z.unknown().optional(), part: z.unknown().optional(),
+  }),
+}) });
+function concerns(raw: unknown, sessionID: string): boolean {
+  const result = notification.safeParse(raw);
+  if (!result.success) return false;
+  const { type, properties: props } = result.data.event;
+  if (type.startsWith("session.")) {
+    return props.sessionID === sessionID || z.object({ id: z.literal(sessionID) }).safeParse(props.info).success;
+  }
+  if (!type.startsWith("message.")) return false;
+  return props.sessionID === sessionID || eventScope.safeParse(props.info).data?.sessionID === sessionID ||
+    eventScope.safeParse(props.part).data?.sessionID === sessionID;
+}
+
+// Refuse both ends on a second activation. This is a process-local fence;
+// the harness must also pin the Desktop process and authorize only one load.
+const live = new Map<string, () => void>();
+
+export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink) {
+  const pin = structuredClone(config);
+  const { target } = pin;
+  if (!link.available() || target.version !== "1.18.21" || process.pid !== pin.pid || process.ppid !== pin.ppid ||
+    !Number.isSafeInteger(pin.expires) || pin.expires <= Date.now() || pin.expires > Date.now() + 3_600_000 ||
+    !path.isAbsolute(target.directory) || !path.isAbsolute(host.directory) ||
+    path.relative(target.directory, host.directory) !== "" || host.project.id !== target.projectID ||
+    !/^ses_[a-zA-Z0-9]+$/.test(target.sessionID) || !pin.witness.prompt || !pin.witness.answer) {
+    throw Error("unpaired host");
+  }
+  const key = target.sessionID;
+  const prev = live.get(key);
+  if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
+  const session = new OpenCodeSession(host.client.session, target, pin.witness);
+  const epoch = randomUUID();
+  let seq = 0, closed = false, running = false, attached = false, dirty = false;
+  const expiry = setTimeout(dispose, pin.expires - Date.now());
+  expiry.unref();
+  live.set(key, dispose);
+
+  function dispose() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(expiry);
+    if (live.get(key) === dispose) live.delete(key);
+    link.close();
+  }
+  function valid() {
+    return !closed && live.get(key) === dispose && link.available() && Date.now() < pin.expires;
+  }
+  function event(raw: unknown) {
+    if (closed || dirty || !concerns(raw, key)) return;
+    dirty = true;
+    if (attached && valid()) {
+      try { link.post({ epoch, kind: "changed" }); }
+      catch { dispose(); }
+    }
+  }
+
+  // One outstanding command. Replays, malformed requests and ambiguous state
+  // close the channel. A lost reply never authorizes a replacement submit.
+  async function receive(raw: unknown) {
+    if (running || !valid()) return dispose();
+    running = true;
+    try {
+      const op = request.parse(raw);
+      const authorized = () => valid() && op.epoch === epoch && op.until > Date.now();
+      if (!authorized() || op.seq !== ++seq || op.until > Date.now() + 20_000) return dispose();
+      const id = { epoch, seq };
+      if (op.kind === "attach") {
+        if (attached || (op.uncertain && !pin.texts.includes(op.uncertain.parts[0].text))) return dispose();
+        dirty = false;
+        const boundary = await session.attach(op.saved, op.uncertain);
+        if (!authorized() || (dirty && !op.saved)) return dispose();
+        attached = true;
+        link.post({ ...id, kind: "attached", boundary });
+        if (dirty) link.post({ epoch, kind: "changed" });
+        return;
+      }
+      if (!attached) return dispose();
+      if (op.kind === "read") {
+        dirty = false;
+        const snapshot = await session.read();
+        if (!authorized()) return dispose();
+        link.post({ ...id, kind: "snapshot", snapshot });
+        return;
+      }
+      if (!pin.texts.includes(op.input.parts[0].text)) return dispose();
+      await session.submit(op.input, authorized);
+      if (!authorized()) return dispose();
+      link.post({ ...id, kind: "attempted" });
+    } catch {
+      dispose();
+    } finally { running = false; }
+  }
+  return { epoch, receive, event, dispose };
+}

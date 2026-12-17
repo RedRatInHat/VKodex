@@ -1,0 +1,279 @@
+import { createHash, randomBytes } from "node:crypto";
+import path from "node:path";
+import { z } from "zod";
+
+// Narrow view of the V1 client supplied to a project plugin. No credentials,
+// server discovery, owner acquisition, session creation, or unrestricted RPC.
+export interface SessionTarget {
+  readonly directory: string;
+  readonly sessionID: string;
+  readonly projectID: string;
+  readonly version: string;
+}
+type Result = { data?: unknown; error?: unknown; response?: { status: number; headers?: Headers } };
+type Query = { path: { id: string }; signal: AbortSignal };
+export interface SessionClient {
+  get(options: Query): Promise<Result>;
+  status(options: { signal: AbortSignal }): Promise<Result>;
+  messages(options: Query & { query: { limit: number } }): Promise<Result>;
+  promptAsync(options: Query & { body: TextInput }): Promise<Result>;
+}
+
+const model = z.object({ providerID: z.string().min(1), modelID: z.string().min(1), variant: z.string().optional() });
+const context = z.object({ agent: z.string().min(1), model });
+export const textInputSchema = z.object({
+  messageID: z.string().regex(/^msg_[a-f0-9]{12}[a-zA-Z0-9]{14}$/),
+  agent: context.shape.agent, model: model.omit({ variant: true }).strict(),
+  parts: z.tuple([z.object({ type: z.literal("text"), text: z.string().min(1).max(8192),
+    id: z.string().regex(/^prt_[a-f0-9]{12}[a-zA-Z0-9]{14}$/) }).strict()]),
+}).strict();
+export type TextInput = z.infer<typeof textInputSchema>;
+export type Selection = z.infer<typeof context>;
+export type DesktopWitness = { prompt: string; answer: string; selection: Selection };
+const scope = z.object({ id: z.string(), projectID: z.string(), directory: z.string(), version: z.string(),
+  parentID: z.never().optional(), revert: z.never().optional(),
+  time: z.object({ archived: z.never().optional(), compacting: z.never().optional() }).optional() });
+const message = z.object({
+  info: z.object({ id: z.string().startsWith("msg_"), sessionID: z.string(), role: z.enum(["user", "assistant"]),
+    agent: z.string().optional(), model: model.optional(), parentID: z.string().optional(),
+    summary: z.unknown().optional().transform(v => v === true),
+    error: z.unknown().optional().transform(v => v == null ? null :
+      z.object({ name: z.literal("MessageAbortedError") }).safeParse(v).success ? "aborted" as const : "failed" as const),
+    finish: z.string().optional(),
+    time: z.object({ completed: z.number().optional() }).optional() }),
+  parts: z.array(z.object({ id: z.string().startsWith("prt_"), type: z.string(), sessionID: z.string(),
+    messageID: z.string(), text: z.string().optional(), ignored: z.boolean().optional(),
+    synthetic: z.boolean().optional(), time: z.object({ end: z.number().optional() }).optional() })),
+});
+type Message = z.infer<typeof message>;
+const limit = 128;
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const sameDirectory = (a: string, b: string) => path.isAbsolute(a) && path.isAbsolute(b) && path.relative(a, b) === "";
+
+function data(result: Result): unknown {
+  if (result.error !== undefined || (result.response && result.response.status !== 200)) throw Error("unavailable");
+  return result.data;
+}
+
+// V1 sorts equal timestamps by ID. A caller-provided ID is a correlation
+// key, never authority to replay an uncertain call.
+let lastPrefix = 0;
+function identifier(prefix: "msg_" | "prt_"): string {
+  lastPrefix = Math.max(Date.now() * 4096 + 1, lastPrefix + 1);
+  const time = lastPrefix.toString(16).slice(-12).padStart(12, "0");
+  const suffix = randomBytes(14).reduce((acc, b) => acc + "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[b % 62], "");
+  return prefix + time + suffix;
+}
+
+export function prepareText(text: string, selection: Selection): TextInput {
+  return textInputSchema.parse({ messageID: identifier("msg_"), agent: selection.agent, model: selection.model,
+    parts: [{ type: "text", id: identifier("prt_"), text }] });
+}
+
+function matches(input: TextInput, selection: Selection): boolean {
+  return input.agent === selection.agent && !selection.model.variant &&
+    input.model.modelID === selection.model.modelID && input.model.providerID === selection.model.providerID;
+}
+
+function admission(messages: Message[], input: TextInput): "confirmed" | "unknown" {
+  const part = input.parts[0];
+  const entry = messages.find(m => m.info.id === input.messageID);
+  if (messages.some(m => m !== entry && m.parts.some(p => p.id === part.id))) throw Error("part conflict");
+  if (!entry) return "unknown";
+  if (entry.info.role !== "user" || !matches(input, context.parse(entry.info))) throw Error("input conflict");
+  if (!entry.parts.length) return "unknown";
+  const [p] = entry.parts;
+  if (entry.parts.length !== 1 || !p || p.type !== "text" || p.ignored || p.synthetic || p.id !== part.id ||
+    p.text !== part.text) throw Error("content conflict");
+  return "confirmed";
+}
+
+function finalText(m: Message) {
+  const { info, parts } = m;
+  if (info.role !== "assistant" || info.error || info.summary || !info.time?.completed ||
+    info.finish !== "stop" || parts.some(p => p.type === "tool")) return null;
+  const visible = parts.filter(p => p.type === "text" && !p.synthetic && !p.ignored);
+  if (!visible.length || visible.some(p => !p.time?.end || p.text === undefined)) return null;
+  const text = visible.map(p => p.text).join("");
+  if (!text.trim()) return null;
+  return { id: info.id, ...(info.parentID ? { parentID: info.parentID } : {}), text };
+}
+
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+export const boundarySchema = z.object({
+  ids: z.array(z.string().startsWith("msg_")).min(1).max(limit),
+  fingerprint: hash,
+  observed: z.array(z.object({ id: z.string().startsWith("msg_"), settled: hash.optional() }).strict()).max(limit),
+}).strict();
+export type SessionBoundary = z.infer<typeof boundarySchema>;
+export type SessionSnapshot = {
+  checkpoint: SessionBoundary;
+  status: "busy" | "idle" | "retry";
+  selection: Selection;
+  admission: "none" | "confirmed" | "unknown";
+  finals: NonNullable<ReturnType<typeof finalText>>[];
+  outcomes: { id: string; state: "aborted" | "failed" | "no_text" | "unresolved" }[];
+  unresolved: number;
+  count: number;
+};
+
+// One small, existing V1 session. The caller serializes requests and owns
+// persistence. A snapshot may repeat finals; their IDs are stable outbox keys.
+export class OpenCodeSession {
+  private boundary?: SessionBoundary;
+  private pending?: TextInput;
+  private readonly attempted = new Set<string>();
+  private inFlight = false;
+  constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
+    private readonly witness?: DesktopWitness) {}
+
+  private async history() {
+    const { sessionID, projectID, version, directory } = this.target;
+    const signal = AbortSignal.timeout(5000);
+    const query = { path: { id: sessionID }, signal };
+    const actual = scope.parse(data(await this.client.get(query)));
+    if (actual.id !== sessionID || actual.projectID !== projectID || actual.version !== version ||
+      !sameDirectory(actual.directory, directory)) throw Error("scope mismatch");
+    const result = await this.client.messages({ ...query, query: { limit: limit + 1 } });
+    const values = data(result);
+    if (!Array.isArray(values) || values.length > limit || result.response?.headers?.has("x-next-cursor") ||
+      Buffer.byteLength(JSON.stringify(values)) > 2_000_000) throw Error("history gap");
+    const messages = z.array(message).parse(values);
+    const ids = new Set<string>();
+    for (const m of messages) {
+      if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw Error("history conflict");
+      ids.add(m.info.id);
+      for (const part of m.parts) {
+        if (part.sessionID !== sessionID || part.messageID !== m.info.id || ids.has(part.id)) throw Error("part conflict");
+        ids.add(part.id);
+      }
+    }
+    const states = z.record(z.string(), z.unknown()).parse(data(await this.client.status({ signal })));
+    const status = states[sessionID] === undefined ? "idle" as const :
+      z.object({ type: z.enum(["busy", "idle", "retry"]) }).parse(states[sessionID]).type;
+    const latest = messages.findLast(m => m.info.role === "user");
+    if (!latest) throw Error("history gap");
+    const selection = context.parse(latest.info);
+    if (this.witness) {
+      const [start, end] = messages;
+      const part = start?.parts[0];
+      const answer = end && finalText(end);
+      if (!start || start.info.role !== "user" || start.parts.length !== 1 || !part || part.type !== "text" ||
+        part.synthetic || part.ignored || part.text !== this.witness.prompt ||
+        !answer || answer.text !== this.witness.answer || answer.parentID !== start.info.id ||
+        digest(context.parse(start.info)) !== digest(context.parse(this.witness.selection)) ||
+        digest(selection) !== digest(context.parse(this.witness.selection))) throw Error("witness mismatch");
+    }
+    return { messages, selection, status };
+  }
+
+  async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
+    if (this.boundary) throw Error("already attached");
+    if (saved) {
+      const base = boundarySchema.parse(saved);
+      const { messages } = await this.history();
+      this.validate(messages, base);
+      if (uncertain) {
+        const input = textInputSchema.parse(uncertain);
+        if (messages.slice(0, base.ids.length).some(m => m.info.id === input.messageID ||
+          m.parts.some(p => p.id === input.parts[0].id))) throw Error("pre-existing input conflict");
+        this.pending = input;
+        this.attempted.add(input.messageID);
+      }
+      this.boundary = base;
+    } else {
+      if (uncertain) throw Error("missing boundary");
+      const a = await this.history();
+      const b = await this.history();
+      if ((this.witness && b.messages.length !== 2) || a.status !== "idle" || b.status !== "idle" ||
+        digest(a.messages) !== digest(b.messages) ||
+        b.messages.some(m => m.info.role === "assistant" && !m.info.time?.completed)) throw Error("unstable baseline");
+      this.boundary = { ids: b.messages.map(m => m.info.id), fingerprint: this.fingerprint(b.messages), observed: [] };
+    }
+    return structuredClone(this.boundary);
+  }
+
+  private fingerprint(messages: Message[]) {
+    const { sessionID, directory, projectID, version } = this.target;
+    return digest([sessionID, path.normalize(directory), projectID, version, messages]);
+  }
+
+  private validate(messages: Message[], base = this.boundary) {
+    if (!base || !base.ids.length || this.fingerprint(messages.slice(0, base.ids.length)) !== base.fingerprint ||
+      base.ids.some((id, i) => messages[i]?.info.id !== id)) throw Error("history gap");
+    const fresh = messages.slice(base.ids.length);
+    for (const [i, entry] of base.observed.entries()) {
+      const item = fresh[i];
+      if (item?.info.id !== entry.id || (entry.settled && digest(item) !== entry.settled)) throw Error("history gap");
+    }
+    return fresh;
+  }
+
+  async read(): Promise<SessionSnapshot> {
+    if (!this.boundary) throw Error("missing boundary");
+    const a = await this.history();
+    const first = this.validate(a.messages);
+    const b = await this.history();
+    const fresh = this.validate(b.messages);
+    if (first.some((m, i) => fresh[i]?.info.id !== m.info.id)) throw Error("history gap");
+    const observed = fresh.map((m, i) => this.boundary?.observed[i] ?? { id: m.info.id });
+    const settled = new Map(observed.map(entry => [entry.id, entry]));
+    const finals: SessionSnapshot["finals"] = [];
+    const outcomes: SessionSnapshot["outcomes"] = [];
+    let unresolved = 0;
+    for (const [i, m] of fresh.entries()) {
+      const { info, parts } = m;
+      if (info.role !== "assistant" || info.summary) continue;
+      const item = finalText(m);
+      const stable = first[i] !== undefined && digest(first[i]) === digest(m);
+      if (item && stable) {
+        finals.push(item);
+        settled.set(item.id, { id: item.id, settled: digest(m) });
+      } else if (stable && info.error) {
+        outcomes.push({ id: info.id, state: info.error });
+      } else if (stable && b.status === "idle" && info.time?.completed && info.finish === "stop" &&
+        !parts.some(p => p.type === "tool" || (p.type === "text" && !p.ignored && !p.synthetic))) {
+        outcomes.push({ id: info.id, state: "no_text" });
+      } else if ((info.time?.completed || b.status === "idle") && info.finish !== "tool-calls") {
+        outcomes.push({ id: info.id, state: "unresolved" });
+        unresolved++;
+      }
+    }
+    let proof: SessionSnapshot["admission"] = "none";
+    if (this.pending) {
+      const input = this.pending;
+      const initial = admission(first, input);
+      const latest = admission(fresh, input);
+      proof = initial === "confirmed" && latest === "confirmed" ? "confirmed" : "unknown";
+      if (proof === "confirmed") {
+        const entry = fresh.find(m => m.info.id === input.messageID);
+        settled.set(input.messageID, { id: input.messageID, settled: digest(entry) });
+        delete this.pending;
+      }
+    }
+    this.boundary.observed = Array.from(settled.values());
+    return { checkpoint: structuredClone(this.boundary), status: b.status, selection: b.selection,
+      count: b.messages.length, admission: proof, finals, outcomes, unresolved };
+  }
+
+  async submit(candidate: TextInput, authorized: () => boolean): Promise<void> {
+    const input = textInputSchema.parse(candidate);
+    if (!this.boundary || this.pending || this.inFlight || this.attempted.has(input.messageID)) throw Error("input blocked");
+    this.inFlight = true;
+    try {
+      const current = await this.history();
+      this.validate(current.messages);
+      // Even a single-step reply needs space for a user and an assistant.
+      if (current.messages.length + 2 > limit) throw Error("pilot history capacity");
+      if (!matches(input, current.selection) || current.status === "retry" ||
+        current.messages.some(m => m.info.id === input.messageID || m.parts.some(p => p.id === input.parts[0].id)))
+        throw Error("stale selection or duplicate");
+      if (!authorized()) throw Error("expired authority");
+      this.attempted.add(input.messageID);
+      this.pending = input;
+      try {
+        await this.client.promptAsync({ path: { id: this.target.sessionID }, body: input, signal: AbortSignal.timeout(5000) });
+      } catch { /* A timeout can follow successful admission. Only the next exact read can confirm. */ }
+    } finally { this.inFlight = false; }
+  }
+}

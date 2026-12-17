@@ -1,0 +1,345 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { resolve } from "node:path";
+import { fork, type ForkOptions } from "node:child_process";
+import { once } from "node:events";
+import { OpenCodeSession, prepareText, type SessionClient, type SessionTarget } from "../src/opencode/session.js";
+import { connectPilot, type PilotFrame } from "../src/opencode/pilot.js";
+import { PilotClient } from "../src/opencode/pilot-client.js";
+import { bindPilotChild } from "../src/opencode/pilot-ipc.js";
+
+const directory = resolve("opencode-qa");
+const target: SessionTarget = { directory, projectID: "project-1", sessionID: "ses_A", version: "1.18.21" };
+const model = { providerID: "test", modelID: "small" };
+const agent = "plan";
+const input = prepareText("marker", { model, agent });
+function user(id = input.messageID, text = input.parts[0].text, part = input.parts[0].id) {
+  return { info: { id, sessionID: "ses_A", role: "user", model, agent },
+    parts: [{ type: "text", id: part, text, sessionID: "ses_A", messageID: id }] };
+}
+function assistant(id: string, finish = "stop", text = "ok") {
+  return { info: { role: "assistant", id, sessionID: "ses_A", parentID: input.messageID,
+      finish, time: { completed: 100 } },
+    parts: [{ type: "text", text, id: "prt_" + id, sessionID: "ses_A", messageID: id, time: { end: 91 } }] };
+}
+function fixture() {
+  const messages: unknown[] = [user("msg_base", "control", "prt_base")];
+  const origin = { id: "ses_A", directory, projectID: "project-1", version: "1.18.21" };
+  let sent = 0;
+  const client: SessionClient = {
+    get: async () => ({ data: origin }),
+    status: async () => ({ data: {} }),
+    messages: async () => ({ data: messages }),
+    promptAsync: async options => {
+      assert.equal(options.path.id, target.sessionID);
+      assert.deepEqual(options.body, input);
+      sent++;
+      return { response: { status: 204 } };
+    },
+  };
+  const session = new OpenCodeSession(client, target);
+  return { session, messages, client, origin, sent: () => sent };
+}
+
+test("OpenCode V1: transport acceptance and a partial header do not acknowledge user text", async () => {
+  const f = fixture();
+  await f.session.attach();
+  await f.session.submit(input, () => true);
+  assert.equal(f.sent(), 1);
+  assert.equal((await f.session.read()).admission, "unknown");
+  f.messages.push({ ...user(), parts: [] });
+  assert.equal((await f.session.read()).admission, "unknown");
+  await assert.rejects(f.session.submit(input, () => true));
+  f.messages[1] = user();
+  assert.equal((await f.session.read()).admission, "confirmed");
+  await assert.rejects(f.session.submit(input, () => true));
+  assert.equal(f.sent(), 1);
+});
+
+test("OpenCode V1: no retry after ambiguous call, exact history required on recovery", async () => {
+  const f = fixture();
+  let attempts = 0;
+  f.client.promptAsync = async () => { attempts++; throw Error("not public"); };
+  await f.session.attach();
+  await f.session.submit(input, () => true);
+  f.messages.push(user("msg_other", "marker", "prt_other"));
+  assert.equal((await f.session.read()).admission, "unknown");
+  await assert.rejects(f.session.submit(prepareText("another", { agent, model }), () => true));
+  assert.equal(attempts, 1);
+  f.messages.push(user(input.messageID, "different"));
+  await assert.rejects(f.session.read(), /conflict/);
+});
+
+test("OpenCode V1: isolate scope, context, duration of authority and identity", async () => {
+  for (const change of [{ id: "ses_B" }, { projectID: "other" }, { directory: directory + "2" },
+    { parentID: "ses_parent" }, { version: "1.20.0" }, { time: { archived: 42 } }]) {
+    const f = fixture();
+    Object.assign(f.origin, change);
+    await assert.rejects(f.session.attach());
+    assert.equal(f.sent(), 0);
+  }
+  const f = fixture();
+  await f.session.attach();
+  await assert.rejects(f.session.submit(input, () => false));
+  await assert.rejects(f.session.submit(prepareText("oops", { agent: "build", model }), () => true));
+  f.messages.push({ ...assistant("msg_other"), info: { ...assistant("msg_other").info, sessionID: "ses_B" } });
+  await assert.rejects(f.session.read());
+  assert.equal(f.sent(), 0);
+});
+
+test("OpenCode V1: no old messages, secret parts, summaries, tool results or false finals", async () => {
+  const f = fixture();
+  f.messages.push(assistant("msg_prior", "stop", "old"));
+  await f.session.attach();
+  f.messages.push(assistant("msg_step", "tool-calls", "not final"), assistant("msg_wait", "unknown", "ambiguous"),
+    { ...assistant("msg_summary"), info: { ...assistant("msg_summary").info, summary: true } },
+    { ...assistant("msg_error"), info: { ...assistant("msg_error").info, error: { message: "private" } } });
+  const end = assistant("msg_end");
+  f.messages.push({ ...end, parts: [...end.parts, { ...end.parts[0], id: "prt_h", synthetic: true, text: "hidden" },
+    { ...end.parts[0], id: "prt_r", type: "reasoning", text: "secret" }] });
+  const snapshot = await f.session.read();
+  assert.deepEqual(snapshot.finals, [{ id: "msg_end", parentID: input.messageID, text: "ok" }]);
+  assert.equal(snapshot.unresolved, 1);
+  assert.doesNotMatch(JSON.stringify(snapshot), /secret|hidden|old|private|not final|ambiguous/);
+  f.messages.shift();
+  await assert.rejects(f.session.read(), /gap/);
+});
+
+test("OpenCode V1: reject unstable, busy, truncated or failed baseline", async () => {
+  const f = fixture();
+  let i = 0;
+  f.client.messages = async () => ({ data: [user("msg_" + ++i)] });
+  await assert.rejects(f.session.attach());
+  f.client.messages = async () => ({ data: [user()], response: { status: 200, headers: new Headers({ "X-Next-Cursor": "next" }) } });
+  await assert.rejects(f.session.attach());
+  f.client.messages = async () => ({ data: [user()] });
+  f.client.status = async () => ({ data: { ses_A: { type: "busy" } } });
+  await assert.rejects(f.session.attach());
+  f.client.status = async () => ({ data: {}, error: "failed" });
+  await assert.rejects(f.session.attach());
+});
+
+test("OpenCode V1: unknown after disconnect only reconciles beyond the original boundary", async () => {
+  const f = fixture();
+  const boundary = await f.session.attach();
+  await f.session.submit(input, () => true);
+  const next = new OpenCodeSession(f.client, target);
+  await next.attach(boundary, input);
+  assert.equal((await next.read()).admission, "unknown");
+  await assert.rejects(next.submit(input, () => true));
+  f.messages.push(user(), assistant("msg_1"));
+  assert.equal((await next.read()).admission, "confirmed");
+  f.messages.splice(1, 1);
+  await assert.rejects(next.read(), /gap/);
+  assert.equal(f.sent(), 1);
+});
+
+function pilot() {
+  const f = fixture();
+  f.messages.push({ ...assistant("msg_control"), info: { ...assistant("msg_control").info, parentID: "msg_base" } });
+  const host = { directory, project: { id: target.projectID }, client: { session: f.client } };
+  const pin = { target, pid: process.pid, ppid: process.ppid, expires: Date.now() + 60_000, texts: ["marker"],
+    witness: { prompt: "control", answer: "ok", selection: { model, agent } } };
+  const frames: PilotFrame[] = [];
+  let connected = true;
+  const link = { available: () => connected, post: (frame: PilotFrame) => { frames.push(frame); },
+    close: () => { connected = false; } };
+  return { ...f, host, pin, frames, link };
+}
+
+test("OpenCode pilot: exact pairing, serialized operations and bounded wakeups for one session", async () => {
+  const f = pilot();
+  const p = connectPilot(f.host, f.pin, f.link);
+  let seq = 0;
+  const request = (body: object) => p.receive({ epoch: p.epoch, seq: ++seq, until: Date.now() + 5000, ...body });
+  await request({ kind: "attach" });
+  assert.equal(f.frames.at(-1)?.kind, "attached");
+  const wake = (id: string) => p.event({ event: { type: "message.part.updated", properties: {
+    part: { sessionID: id, text: "never serialize this" } } } });
+  wake("ses_B");
+  assert.equal(f.frames.length, 1);
+  for (let i = 0; i < 1000; i++) wake("ses_A");
+  assert.equal(f.frames.filter(frame => frame.kind === "changed").length, 1);
+  await request({ kind: "submit", input });
+  assert.equal(f.frames.at(-1)?.kind, "attempted");
+  assert.equal(f.sent(), 1);
+  f.messages.push(user(), assistant("msg_1"));
+  await request({ kind: "read" });
+  const last = f.frames.at(-1);
+  assert.ok(last?.kind === "snapshot");
+  assert.equal(last.snapshot.admission, "confirmed");
+  assert.equal(last.snapshot.finals[0]?.text, "ok");
+  wake("ses_A");
+  assert.equal(f.frames.filter(frame => frame.kind === "changed").length, 2);
+  p.dispose();
+  assert.equal(f.link.available(), false);
+  assert.doesNotMatch(JSON.stringify(f.frames), /never serialize|"control"|prt_base/);
+});
+
+test("OpenCode pilot: foreign process, workspace, marker or overlapping instance cannot send", async () => {
+  const f = pilot();
+  assert.throws(() => connectPilot(f.host, { ...f.pin, pid: 0 }, f.link));
+  assert.throws(() => connectPilot(f.host, { ...f.pin, target: { ...target, version: "2.0.0" } }, f.link));
+  assert.throws(() => connectPilot({ ...f.host, directory: directory + "2" }, f.pin, f.link));
+  const p = connectPilot(f.host, { ...f.pin, witness: { ...f.pin.witness, prompt: "wrong" } }, f.link);
+  await p.receive({ kind: "attach", epoch: p.epoch, seq: 1, until: Date.now() + 5000 });
+  assert.equal(f.link.available(), false);
+  assert.equal(f.sent(), 0);
+  const a = pilot();
+  const first = connectPilot(a.host, a.pin, a.link);
+  const b = pilot();
+  assert.throws(() => connectPilot(b.host, b.pin, b.link));
+  assert.equal(a.link.available(), false);
+  first.dispose();
+});
+
+test("OpenCode pilot: stale, expired, unsupported and out-of-order frames fail before side effects", async () => {
+  for (const bad of [{ epoch: "old" }, { seq: 1 }, { until: 0 }, { kind: "abort" }, { path: "untrusted" },
+    { input: prepareText("not allowed", { model, agent }) }]) {
+    const f = pilot();
+    const p = connectPilot(f.host, f.pin, f.link);
+    const header = { epoch: p.epoch, until: Date.now() + 5000 };
+    await p.receive({ kind: "attach", seq: 1, ...header });
+    await p.receive({ kind: "submit", seq: 2, input, ...header, ...bad });
+    assert.equal(f.sent(), 0);
+    assert.equal(f.link.available(), false);
+  }
+});
+
+test("OpenCode pilot: loss of authority while reading the preflight prevents the write", async () => {
+  const f = pilot();
+  const p = connectPilot(f.host, f.pin, f.link);
+  const header = { epoch: p.epoch, until: Date.now() + 5000 };
+  await p.receive({ kind: "attach", seq: 1, ...header });
+  f.client.status = async () => { p.dispose(); return { data: {} }; };
+  await p.receive({ kind: "submit", seq: 2, input, ...header });
+  assert.equal(f.sent(), 0);
+});
+
+test("OpenCode pilot: activity during baseline, missing history and changed final invalidate the connection", async () => {
+  const f = pilot();
+  const p = connectPilot(f.host, f.pin, f.link);
+  f.client.status = async () => {
+    p.event({ event: { type: "session.status", properties: { sessionID: target.sessionID } } });
+    return { data: {} };
+  };
+  await p.receive({ kind: "attach", seq: 1, epoch: p.epoch, until: Date.now() + 5000 });
+  assert.equal(f.link.available(), false);
+  assert.equal(f.frames.length, 0);
+  const g = fixture();
+  const boundary = await g.session.attach();
+  g.messages.push(user(), assistant("msg_1"));
+  await g.session.read();
+  g.messages[2] = assistant("msg_1", "stop", "edited");
+  await assert.rejects(g.session.read(), /gap/);
+  const h = fixture();
+  const changed = { ...target, directory: directory + "2" };
+  h.origin.directory = changed.directory;
+  await assert.rejects(new OpenCodeSession(h.client, changed).attach(boundary), /gap/);
+});
+
+test("OpenCode pilot: a timeout or a late response from the old connection cannot cause a second call", async () => {
+  let sends = 0;
+  const lost = new PilotClient("epoch", () => { sends++; }, () => {}, 15);
+  await assert.rejects(lost.submit(input), /disconnected/);
+  lost.receive({ epoch: "epoch", seq: 1, kind: "attempted" });
+  await assert.rejects(lost.submit(input), /unavailable/);
+  const next = new PilotClient("new", () => { sends++; }, () => {});
+  const read = next.read();
+  next.receive({ epoch: "old", seq: 1, kind: "attempted" });
+  await assert.rejects(read, /disconnected/);
+  assert.equal(sends, 2);
+});
+
+test("OpenCode pilot: inherited IPC client can submit, observe and disconnect without a public listener",
+  { timeout: 15_000 }, async t => {
+    const f = pilot();
+    let sent = 0;
+    const options: ForkOptions & { windowsHide: true } = {
+      execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "inherit", "ipc"], windowsHide: true,
+      env: process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {},
+    };
+    const child = fork(new URL("./opencode-pilot-child.mjs", import.meta.url), options);
+    const exit = once(child, "exit");
+    const hooks = bindPilotChild(f.host, f.pin, child);
+    t.after(() => hooks.dispose());
+    f.client.promptAsync = async ({ body }) => {
+      sent++;
+      assert.equal(body.parts[0].text, "marker");
+      const end = assistant("msg_reply");
+      end.info.parentID = body.messageID;
+      f.messages.push(user(body.messageID, body.parts[0].text, body.parts[0].id), end);
+      await hooks.event({ event: { type: "message.updated", properties: { info: { sessionID: target.sessionID } } } });
+      return { response: { status: 204 } };
+    };
+    const [code] = await exit;
+    assert.equal(code, 0);
+    assert.equal(sent, 1);
+    assert.equal(child.connected, false);
+    assert.equal(await hooks.dispose(), undefined);
+  });
+
+test("OpenCode V1: distinguish error, abort, unfinished text and a real completion without public text", async () => {
+  const f = fixture();
+  await f.session.attach();
+  for (const [id, name] of [["msg_fail", "ApiError"], ["msg_stop", "MessageAbortedError"]] as const) {
+    f.messages.push({ ...assistant(id), info: { ...assistant(id).info, error: { name, message: "private" } } });
+  }
+  f.messages.push({ ...assistant("msg_empty"), parts: [] });
+  const partial = assistant("msg_partial");
+  f.messages.push({ ...partial, parts: [{ ...partial.parts[0], time: {} }] });
+  const snapshot = await f.session.read();
+  assert.deepEqual(snapshot.outcomes, [
+    { id: "msg_fail", state: "failed" }, { id: "msg_stop", state: "aborted" },
+    { id: "msg_empty", state: "no_text" }, { id: "msg_partial", state: "unresolved" },
+  ]);
+  assert.deepEqual(snapshot.finals, []);
+  assert.doesNotMatch(JSON.stringify(snapshot), /private/);
+});
+
+test("OpenCode V1: persisted checkpoint detects a missing or replaced confirmed item after a reconnect", async () => {
+  const f = fixture();
+  await f.session.attach();
+  await f.session.submit(input, () => true);
+  f.messages.push(user(), assistant("msg_final"));
+  const state = await f.session.read();
+  assert.equal(state.admission, "confirmed");
+  assert.ok(state.checkpoint);
+  assert.doesNotMatch(JSON.stringify(state.checkpoint), /marker|control|"ok"/);
+  const next = new OpenCodeSession(f.client, target);
+  await next.attach(state.checkpoint);
+  assert.deepEqual((await next.read()).finals, state.finals);
+  f.messages[2] = assistant("msg_final", "stop", "substituted");
+  await assert.rejects(new OpenCodeSession(f.client, target).attach(state.checkpoint), /gap/);
+  f.messages.splice(1);
+  await assert.rejects(new OpenCodeSession(f.client, target).attach(state.checkpoint), /gap/);
+});
+
+test("OpenCode V1: an item that disappears between samples is a gap, a new header is not proof", async () => {
+  const f = fixture();
+  await f.session.attach();
+  await f.session.submit(input, () => true);
+  let reads = 0;
+  f.client.messages = async () => ({ data: [...f.messages, ++reads === 1 ? { ...user(), parts: [] } : user()] });
+  assert.equal((await f.session.read()).admission, "unknown");
+  assert.equal((await f.session.read()).admission, "confirmed");
+  f.client.messages = async () => ({ data: [...f.messages, user(), ...(reads++ === 4 ? [assistant("msg_vanish")] : [])] });
+  await assert.rejects(f.session.read(), /gap/);
+});
+
+test("OpenCode V1: replay cannot bind to a pre-existing identical control input", async () => {
+  const f = fixture();
+  f.messages.push(user());
+  const saved = await f.session.attach();
+  const next = new OpenCodeSession(f.client, target);
+  await assert.rejects(next.attach(saved, input), /conflict/);
+  assert.equal(f.sent(), 0);
+});
+
+test("OpenCode V1: exhausted snapshot budget blocks dispatch before growing beyond readable history", async () => {
+  const f = fixture();
+  await f.session.attach();
+  for (let i = 1; i < 128; i++) f.messages.push(user("msg_" + i, "other", "prt_" + i));
+  await assert.rejects(f.session.submit(input, () => true), /capacity/);
+  assert.equal(f.sent(), 0);
+});
