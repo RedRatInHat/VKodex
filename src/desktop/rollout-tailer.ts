@@ -15,7 +15,7 @@ interface RolloutRecord {
   readonly quietTurnId?: string;
 }
 
-type RecordProjection = (recordType: string, payload: Record<string, unknown>) => TaskEvent | null;
+type RecordProjection = (recordType: string, payload: Record<string, unknown>, timestamp: number) => TaskEvent | null;
 
 /**
  * Incremental reader for the append-only Codex rollout. It is deliberately a
@@ -258,7 +258,7 @@ function parseRecord(line: string, project?: RecordProjection, since = 0): Rollo
   if (!Number.isFinite(timestamp)) return null;
   const payload = record.payload;
   if (project) {
-    const event = timestamp >= since ? project(record.type, payload) : null;
+    const event = timestamp >= since ? project(record.type, payload, timestamp) : null;
     return event ? { timestamp, event } : null;
   }
   if (record.type === "response_item") {

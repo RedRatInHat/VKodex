@@ -3,7 +3,7 @@ import type { CodexQuestion, CodexQuestions } from "../core/codex-questions.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, ProjectAssignmentUnconfirmedError, TaskNotOpenError, TaskOwnedByClientError, UncertainActionError, taskKey,
   type PromptRejectionContext, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskDetails, type TaskGoal, type TaskGoalUpdate, type TaskRef, type TaskRenameResult } from "../core/codex-tasks.js";
 import { goalMatchesUpdate, normalizeTaskGoalUpdate, parseTaskGoal } from "../core/task-goals.js";
-import { taskInput } from "../core/task-input.js";
+import { taskInput, type TaskFileMode } from "../core/task-input.js";
 import { AppServerRejectedError, AppServerUnavailableError, AppServerUncertainError,
   type AppServerEnvelope, type AppServerRpc } from "./app-server-connection.js";
 
@@ -63,7 +63,7 @@ export class AppServerTaskExecutor {
         || this.uncertainReleases.has(taskKey(task)) || this.archiving.has(task.threadId) };
   }
 
-  constructor(private readonly rpc: AppServerRpc) {
+  constructor(private readonly rpc: AppServerRpc, private readonly fileMode: TaskFileMode = "native") {
     this.unsubscribe = rpc.onNotification(notification => this.observe(notification));
     this.unsubscribeDisconnect = rpc.onDisconnect?.(error => this.connectionLost(error)) ?? (() => {});
     rpc.onServerRequest(request => this.serverRequest(request));
@@ -174,7 +174,7 @@ export class AppServerTaskExecutor {
 
   async submitWithReceipt(request: SubmitTaskRequest): Promise<SubmitTaskReceipt> {
     this.assertWritable(request.task.threadId);
-    const prepared = taskInput(request);
+    const prepared = taskInput(request, this.fileMode);
     const loaded = await this.resume(request.task);
     if (loaded.awaitingTurnId)
       throw new ActionRejectedError("Codex ещё не подтвердил номер текущего хода. Сообщение не отправлено.");
@@ -247,7 +247,7 @@ export class AppServerTaskExecutor {
 
   async queue(request: SubmitTaskRequest): Promise<string> {
     this.assertWritable(request.task.threadId);
-    const prepared = taskInput(request);
+    const prepared = taskInput(request, this.fileMode);
     await this.resume(request.task);
     await request.beforeSend?.();
     this.assertWritable(request.task.threadId);

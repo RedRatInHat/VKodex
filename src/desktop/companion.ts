@@ -58,7 +58,9 @@ class Link {
     startGate: AppServerStartGate,
     private readonly allowModelSelection: boolean,
   ) {
-    this.executor = new AppServerTaskExecutor(rpc);
+    // Companion v1 accepts exactly one text item. The primary runs on the
+    // same machine and can open the files already staged in the VK inbox.
+    this.executor = new AppServerTaskExecutor(rpc, "paths");
     this.states = new AppServerTaskStateTransport(
       rpc,
       () => [],
@@ -73,8 +75,10 @@ class Link {
   }
 
   async submit(request: SubmitTaskRequest) {
-    if (request.inputFiles?.length || !request.text.trim() || request.text.length > 64_000)
-      throw new ActionRejectedError("VKodex-Codex v1 принимает только текст до 64000 символов.");
+    if (!request.text.trim() && !request.inputFiles?.length)
+      throw new ActionRejectedError("Пришли текст или вложение для этой задачи.");
+    if (request.text.length > 64_000)
+      throw new ActionRejectedError("Текст запроса превышает 64 000 символов. Сократи его и отправь ещё раз.");
     return this.executor.submitWithReceipt(request);
   }
 

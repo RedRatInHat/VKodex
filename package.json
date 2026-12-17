@@ -33,6 +33,7 @@
     "build": "tsc -p tsconfig.build.json && node scripts/assert-production-build.mjs",
     "start": "node --env-file=.env dist/src/index.js",
     "runtime:prepare": "node --import tsx src/desktop/launch.ts prepare",
+    "release:prepare": "node dist/src/desktop/release-preparation.js",
     "desktop:probe": "node --import tsx src/desktop/launch.ts probe",
     "companion:install": "node scripts/companion.mjs install",
     "companion:resolve": "node scripts/companion.mjs resolve",

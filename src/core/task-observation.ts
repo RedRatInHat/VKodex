@@ -33,6 +33,7 @@ export interface TaskObservationCheckpoint {
 export interface TaskObservationOptions {
   /** Activation/attachment boundary for confirmed inter-agent sends exposed by the native client. */
   readonly agentMessagesSince?: number;
+  readonly delegationsSince?: number;
   readonly rebaseline?: boolean;
   readonly recoverFinalTurnIds?: readonly string[];
   readonly finalRecorded?: (eventId: string) => boolean;

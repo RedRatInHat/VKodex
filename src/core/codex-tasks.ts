@@ -98,6 +98,8 @@ export interface SubmitTaskRequest {
   readonly operationId: string;
   readonly task: TaskRef;
   readonly text: string;
+  /** A complete relay dispatch contract, not an ordinary task prompt. */
+  readonly repeaterTransport?: true;
   readonly author?: { readonly id: number; readonly name: string };
   readonly inputFiles?: readonly LocalInputFile[];
   readonly outboxDir?: string;

@@ -14,6 +14,8 @@ export interface PendingAgentMessage {
 export interface AgentMessageCheckpoint {
   readonly scope: string;
   readonly since: number;
+  /** First activation of incoming cross-thread mail for this binding. */
+  readonly delegationsSince?: number;
   readonly rolloutPath: string;
   readonly rolloutCursor?: RolloutCursorCheckpoint;
   readonly pending?: readonly PendingAgentMessage[];

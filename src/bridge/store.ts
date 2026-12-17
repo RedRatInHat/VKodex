@@ -4,7 +4,7 @@ import { statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
-import type { Binding, BindingDisplayMode, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, TaskTransferRecord, View } from "./contracts.js";
+import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { comparablePath } from "../core/paths.js";
 import type { LocalInputFile } from "../domain/models.js";
@@ -599,6 +599,18 @@ export class BridgeStore {
 
   bindingDisplayMode(id: string): BindingDisplayMode {
     return this.getValue<BindingDisplayMode>(`binding-display-mode:${id}`) === "final-only" ? "final-only" : "standard";
+  }
+
+  bindingRepeaterRoute(id: string): BindingRepeaterRoute | null {
+    return this.getValue<BindingRepeaterRoute>(`binding-repeater-route:${id}`);
+  }
+
+  /** Explicit per-binding configuration; messages never select a destination. */
+  setBindingRepeaterRoute(id: string, route: BindingRepeaterRoute | null): void {
+    if (!this.getBinding(id)) throw new TypeError("Unknown binding");
+    if (route !== null && (route.hostId !== "durable" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(route.threadId)))
+      throw new TypeError("Invalid repeater route");
+    this.setValue(`binding-repeater-route:${id}`, route === null ? null : { hostId: route.hostId, threadId: route.threadId });
   }
 
   /** Assistant presentation only; input routing and final text are unchanged. */

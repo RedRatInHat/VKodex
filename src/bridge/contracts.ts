@@ -2,6 +2,11 @@ import type { DesktopTask, TaskRef, TaskGoal, TransferCheckpoint, TaskDetails } 
 import type { RemoteAttachment } from "../domain/models.js";
 import type { BridgeStore } from "./store.js";
 
+export interface BindingRepeaterRoute {
+  readonly hostId: "durable";
+  readonly threadId: string;
+}
+
 export interface MessageHandle { readonly peerId: number; readonly conversationMessageId: number }
 export interface Button { readonly label: string; readonly action: string }
 export interface View {

@@ -1,4 +1,5 @@
 import type { AgentCommunication, PendingAgentMessage } from "../core/task-history.js";
+import { validThreadId } from "./companion-profile.js";
 import { isObject, type IpcObject } from "./ipc-client.js";
 
 const nonblank = (value: unknown): value is string => typeof value === "string" && !!value.trim();
@@ -49,7 +50,26 @@ function nativeSubagentReply(item: IpcObject, meta: IpcObject, turnId: string): 
   return reply && isObject(reply.status) ? message(item.id, turnId, reply.agent_path, "этот агент", reply.status.completed) : null;
 }
 
-export function sentByNativeTool(item: IpcObject, turnId: string, threadId: string): AgentCommunication | null {
+export function isNativeFunctionOutput(item: IpcObject): boolean {
+  return item.type === "FunctionCallOutput" || item.type === "functionCallOutput";
+}
+
+// Desktop delivers cross-thread input as a completed function output in the
+// recipient's transcript. Never treat pasted XML or a tool's return value as mail.
+function delegatedInput(item: IpcObject, turnId: string, threadId: string): AgentCommunication | null {
+  if ((item.namespace !== "codex_app" && item.namespace !== "codex_tui") || item.name !== "send_message_to_thread"
+    || item.callId != null || item.call_id != null || typeof item.output !== "string"
+    || (item.status != null && item.status !== "completed")) return null;
+  const envelope = /^<codex_delegation>\r?\n  <source_thread_id>([^<>\r\n]+)<\/source_thread_id>\r?\n  <input>([^<>]*)<\/input>\r?\n<\/codex_delegation>$/u.exec(item.output);
+  const source = envelope?.[1];
+  if (!validThreadId(source) || source === threadId || !envelope?.[2]) return null;
+  // Match Codex's single XML escaping pass. Leave literal "&lt;" intact.
+  const text = envelope[2].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+  return message(item.id, turnId, source, "этот чат", text);
+}
+
+export function nativeAgentCommunication(item: IpcObject, turnId: string, threadId: string): AgentCommunication | null {
+  if (isNativeFunctionOutput(item)) return delegatedInput(item, turnId, threadId);
   if (item.status !== "completed") return null;
   if (item.type === "CollabAgentToolCall" || item.type === "collabAgentToolCall") {
     const live = item.type === "collabAgentToolCall";
@@ -78,7 +98,7 @@ export function sentByNativeTool(item: IpcObject, turnId: string, threadId: stri
 /** Project only communication in this transcript. Tool calls and their acknowledgements
  * can straddle a file read or a bridge restart; only a confirmed call becomes a VK message. */
 export function readAgentCommunication(threadId: string, pending: Map<string, PendingAgentMessage>,
-  recordType: string, payload: IpcObject): AgentCommunication | null {
+  recordType: string, payload: IpcObject, includeDelegations = true): AgentCommunication | null {
   if (recordType === "response_item") {
     const meta = payload.internal_chat_message_metadata_passthrough;
     if (!isObject(meta) || !nonblank(meta.turn_id)) return null;
@@ -96,6 +116,7 @@ export function readAgentCommunication(threadId: string, pending: Map<string, Pe
   } else if (recordType === "event_msg" && nonblank(payload.turn_id)) {
     if (payload.type === "item_completed" && payload.thread_id === threadId && isObject(payload.item)) {
       const item = payload.item;
+      if (!includeDelegations && isNativeFunctionOutput(item)) return null;
       if (item.type === "SubAgentActivity" && nonblank(item.id)) {
         const call = pending.get(item.id);
         if (call?.turnId === payload.turn_id && item.kind === call.kind && label(item.agent_path)) {
@@ -103,7 +124,7 @@ export function readAgentCommunication(threadId: string, pending: Map<string, Pe
           return message(item.id, call.turnId, "этот агент", item.agent_path, call.text);
         }
       }
-      return sentByNativeTool(item, payload.turn_id, threadId);
+      return nativeAgentCommunication(item, payload.turn_id, threadId);
     }
     if (payload.type === "task_complete" || payload.type === "task_failed" || payload.type === "turn_aborted" || payload.type === "task_aborted")
       for (const [id, call] of pending) if (call.turnId === payload.turn_id) pending.delete(id);

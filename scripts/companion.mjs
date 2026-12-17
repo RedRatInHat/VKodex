@@ -67,27 +67,26 @@ async function install({ commit, base, binary, version }, [source, ...extra]) {
   }
   const cwd = path.join(dir, "codex-rs");
   const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(base, "target"));
-  const build = ["build", "--locked", "--target-dir", target];
-  run("cargo", [...build, "-p", "codex-cli", "--bin", "codex"], cwd);
+  // With debug assertions, a late tool result after compaction panics in
+  // codex-core instead of being filtered from the next model request.
+  const build = [
+    "build", "--locked", "--release",
+    "--config", "profile.release.debug-assertions=false",
+    "--target-dir", target,
+    "-p", "codex-cli", "--bin", "codex",
+  ];
   if (win) {
-    run(
-      "cargo",
-      [
-        ...build,
-        "-p",
-        "codex-windows-sandbox",
-        "-p",
-        "codex-windows-sandbox-service",
-        "-p",
-        "codex-code-mode-host",
-        ...helpers.flatMap((name) => ["--bin", name]),
-      ],
-      cwd,
+    build.push(
+      "-p", "codex-windows-sandbox",
+      "-p", "codex-windows-sandbox-service",
+      "-p", "codex-code-mode-host",
+      ...helpers.flatMap((name) => ["--bin", name]),
     );
   }
+  run("cargo", build, cwd);
   // A shared Cargo target can be rebuilt for another client's CLI. Keep each
   // installed executable and its Windows helpers in the matching revision.
-  const built = path.join(target, "debug");
+  const built = path.join(target, "release");
   if (cliVersion(path.join(built, cli)) !== version) throw new Error("Unexpected build version.");
   const dest = path.dirname(binary);
   mkdirSync(dest, { recursive: true });

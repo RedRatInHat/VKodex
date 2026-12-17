@@ -70,6 +70,39 @@ test("a live App Server stream emits only acknowledged agent sends, once, includ
   } finally { stream.close(); transport.close(); }
 });
 
+test("App Server accepts a new delegation in a running turn without replaying pre-upgrade inputs or tool context", async () => {
+  const rpc = new FakeRpc();
+  const source = "11111111-1111-4111-8111-111111111111";
+  const incoming = { type: "functionCallOutput", id: "fco_1", namespace: "codex_app", name: "send_message_to_thread",
+    output: "<codex_delegation>\n  <source_thread_id>" + source + "</source_thread_id>\n  <input>Check &lt;main&gt;.</input>\n</codex_delegation>",
+    metadata: { sender_user_messages: { text: "unrelated sender history" } } };
+  const initial = resume([turn("one", "inProgress", [{ ...incoming, id: "old", completedAtMs: 2_000 }])]);
+  initial.thread.status.type = "active";
+  rpc.responses.set("thread/resume", [initial]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const transport = new AppServerTaskStateTransport(rpc);
+  const states: TaskState[] = [];
+  const stream = transport.subscribe({ hostId: "local", threadId: "task" }, state => states.push(state), assert.fail);
+  try {
+    await stream.start();
+    const options = { agentMessagesSince: 0, delegationsSince: 3_000 };
+    const baseline = observeAppServerTaskState(states.at(-1)!, null, 3_000, options);
+    assert.ok(baseline.events.every(e => e.type !== "agentCommunication"));
+    const notify = (method: string, item: JsonObject) => rpc.notify(method, { threadId: "task", turnId: "one", item });
+    notify("item/started", incoming);
+    notify("item/completed", { ...incoming, name: "read_thread", output: "unrelated output" });
+    assert.deepEqual(observeAppServerTaskState(states.at(-1)!, baseline.checkpoint, 3_001, options).events, []);
+    notify("item/completed", incoming);
+    const observed = observeAppServerTaskState(states.at(-1)!, baseline.checkpoint, 3_002, options);
+    assert.deepEqual(observed.events, [{ type: "agentCommunication", id: "agent-mail:fco_1", turnId: "one",
+      text: "Агенты · " + source + " → этот чат\n\nCheck <main>." }]);
+    assert.deepEqual(observed.inputTurnIds, []);
+    assert.doesNotMatch(JSON.stringify(states), /unrelated|codex_delegation/);
+    notify("item/completed", incoming);
+    assert.deepEqual(observeAppServerTaskState(states.at(-1)!, observed.checkpoint, 3_003, options).events, []);
+  } finally { stream.close(); transport.close(); }
+});
+
 test("a ready prediction is projected separately from the transcript on the existing subscription", async () => {
   const rpc = new FakeRpc();
   rpc.responses.set("thread/resume", [resume([turn("one", "completed", [item("answer", "Done")])])]);

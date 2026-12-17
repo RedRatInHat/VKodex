@@ -84,6 +84,7 @@ Object.assign(env, {
 const version = execFileSync(exe, ["--version"], { env, cwd: wd, windowsHide: true }).toString().trim();
 console.log("Testing", version, "history", historyMode, "Node", process.version);
 const calls = [];
+const lateCallId = "call_" + randomUUID();
 let serial = 0,
   instant = false;
 function reply(res, id) {
@@ -119,10 +120,12 @@ const mock = createServer(async (req, res) => {
   const body = JSON.parse(bytes.toString()),
     n = ++serial;
   const text = JSON.stringify(body.input);
-  const labels = ["alpha-origin", "bravo-steer", "charlie-next", "delta-alone", "echo-return"].filter((label) =>
-    text.includes(label),
-  );
-  calls.push({ n, labels, model: body.model, res, reply: () => reply(res, n) });
+  const labels = [
+    "history-seed", "after-compaction", "alpha-origin", "bravo-steer", "charlie-next", "delta-alone", "echo-return",
+  ].filter((label) => text.includes(label));
+  calls.push({
+    n, labels, hasLateOutput: text.includes(lateCallId), model: body.model, res, reply: () => reply(res, n),
+  });
   console.log("Local mock", n, labels.join(","));
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   res.write(
@@ -267,8 +270,27 @@ try {
   );
   // A real operator selects existing chats. Seed one in the temporary profile.
   instant = true;
-  const seed = (await A.request("turn/start", { threadId, input: txt("seed") })).turn.id;
+  const seed = (await A.request("turn/start", { threadId, input: txt("history-seed") })).turn.id;
   await until("persist test history", () => seen(seenA, "turn/completed", seed, "completed"));
+  // Simulate a result arriving after compaction dropped the original call.
+  // Only the synthetic primary can append history. Reopen it from disk.
+  await A.request("thread/inject_items", {
+    threadId,
+    items: [{ type: "custom_tool_call_output", name: "exec", call_id: lateCallId, output: "late test result" }],
+  });
+  await A.close();
+  await exited;
+  A = await openPrimary();
+  await A.request("thread/resume", { threadId });
+  const recovered = (await A.request("turn/start", { threadId, input: txt("after-compaction") })).turn.id;
+  await until("completion after a late tool result", () => seen(seenA, "turn/completed", recovered, "completed"));
+  check(
+    "resumed history keeps the prompt and filters the orphan output",
+    calls.length === 2 &&
+      calls[1].labels.includes("history-seed") &&
+      calls[1].labels.includes("after-compaction") &&
+      !calls[1].hasLateOutput,
+  );
   await A.close();
   await exited;
   seenA.length = 0;

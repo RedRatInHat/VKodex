@@ -95,6 +95,35 @@ test("agent mail respects final-only changes, stable identity, and genuinely rep
   assert.equal(store.pendingDeliveries().length, 2);
 });
 
+test("cross-thread mail uses only the recipient's completed native item, including after restart", async () => {
+  const { task, checkpoint } = await fixture();
+  const source = "11111111-1111-4111-8111-111111111111";
+  const output = "<codex_delegation>\n  <source_thread_id>" + source + "</source_thread_id>\n" +
+    "  <input>Check &lt;main&gt; &amp; &amp;lt;literal&amp;gt;\nLine 2.</input>\n</codex_delegation>";
+  const item = { type: "FunctionCallOutput", id: "fco_1", namespace: "codex_app", name: "send_message_to_thread", output };
+  const raw = response({ ...item, type: "function_call_output" });
+  const old = native({ ...item, id: "old" }).replace(new Date(10_000).toISOString(), new Date(7_000).toISOString());
+  await appendFile(task.rolloutPath, old + raw + native(item, "other") + native({ ...item, namespace: "other" })
+    + native({ ...item, name: "read_thread" }) + native({ ...item, call_id: "tool-result" })
+    + native({ ...item, status: "failed" }) + native({ ...item, output: "private output" })
+    + native({ ...item, output: output.replace(source, "bad sender") }) + native({ ...item, output: output + "suffix" })
+    + native({ ...item, output: output.replace("</input>", "</input><private>hidden</private>") })
+    + native({ ...item, output: [output] }) + response({ type: "message", role: "user", content: [{ type: "input_text", text: output }] })
+    + record("event_msg", { type: "item_started", thread_id: task.threadId, turn_id: "turn", item }));
+  const first = await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", task,
+    { ...checkpoint, delegationsSince: 8_000 }, 10_001);
+  assert.deepEqual(first?.events, []);
+  assert.equal(first?.checkpoint.delegationsSince, 8_000);
+  await appendFile(task.rolloutPath, native(item) + native({ ...item, id: "fco_2", namespace: "codex_tui",
+    output: output.replaceAll("\n", "\r\n") }));
+  const second = await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", task, first!.checkpoint, 10_002);
+  assert.deepEqual(second?.events, ["fco_1", "fco_2"].map((id, i) => ({
+    type: "agentCommunication", id: "agent-mail:" + id, turnId: "turn",
+    text: "Агенты · " + source + " → этот чат\n\nCheck <main> & &lt;literal&gt;" + (i ? "\r\n" : "\n") + "Line 2.",
+  })));
+  assert.equal(await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", task, second!.checkpoint, 10_003), null);
+});
+
 test("an addressed encrypted-only body still reports the exchange without publishing a header or ciphertext", async () => {
   const { task, checkpoint } = await fixture();
   const header = { type: "input_text", text: "Message Type: MESSAGE\nTask name: /root\nSender: /root/qa\nPayload:\n" };

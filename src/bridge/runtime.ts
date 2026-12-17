@@ -1365,8 +1365,15 @@ export class BridgeRuntime {
     if (binding.attached && binding.peerId !== null) {
       const key = "agent-mail-cursor:" + binding.id;
       const scope = this.agentMessageScope(binding);
-      if (this.store.getValue<AgentMessageCheckpoint>(key)?.scope !== scope) {
-        this.store.setValue(key, { scope, since: this.now(), rolloutPath: binding.rolloutPath ? comparablePath(binding.rolloutPath) : "" } satisfies AgentMessageCheckpoint);
+      const mail = this.store.getValue<AgentMessageCheckpoint>(key);
+      if (mail?.scope !== scope) {
+        const since = this.now();
+        this.store.setValue(key, { scope, since, delegationsSince: since,
+          rolloutPath: binding.rolloutPath ? comparablePath(binding.rolloutPath) : "" } satisfies AgentMessageCheckpoint);
+      } else if (mail.delegationsSince === undefined) {
+        // Older bridges already scanned these inputs without recording their IDs.
+        // Preserve pending outgoing calls and the cursor across the upgrade.
+        this.store.setValue(key, { ...mail, delegationsSince: Math.max(mail.since, this.startedAt) });
       }
     } else this.historyRecovery.forgetAgentMessages?.(binding.id);
     const previousTask = this.observedTasks.get(binding.id);
@@ -1596,11 +1603,13 @@ export class BridgeRuntime {
           if (!currentGeneration() || !this.connections.matches(binding.id, task) || !current?.attached || !sameTask(current, task)) return;
           this.store.atomic(() => {
             const mail = this.store.getValue<AgentMessageCheckpoint>("agent-mail-cursor:" + binding.id);
-            const agentMessagesSince = mail?.scope === this.agentMessageScope(current) ? mail.since : this.now();
+            const mailOptions = mail?.scope === this.agentMessageScope(current)
+              ? { agentMessagesSince: mail.since, delegationsSince: mail.delegationsSince ?? this.startedAt }
+              : { agentMessagesSince: this.now() };
             if (this.startupAdmission) {
               const previous = this.store.getValue<TaskObservationCheckpoint>(checkpointKey);
               const observation = this.observeTaskState(state, previous, this.now(), {
-                agentMessagesSince,
+                ...mailOptions,
                 rebaseline: initial && previous === null,
                 finalRecorded: eventId => this.store.hasEvent(binding.id, eventId),
               });
@@ -1627,7 +1636,7 @@ export class BridgeRuntime {
             const reconnectingOnDemand = this.demanded.has(binding.id) || this.releasedIdle.has(binding.id)
               || intent === "observe" && previous !== null;
             const observation = this.observeTaskState(state, previous, this.now(), {
-              agentMessagesSince,
+              ...mailOptions,
               // A task released after a completed turn must reconcile direct
               // Desktop/VS Code changes made while VKodex was detached.
               rebaseline: initial && !reconnectingOnDemand,

@@ -6,7 +6,7 @@ import type { TaskState, TaskStateStream, TaskStateTransport } from "../core/tas
 import { AppServerRejectedError, AppServerUnavailableError, type AppServerEnvelope, type AppServerRpc } from "./app-server-connection.js";
 import { isAutomationHeartbeatInput, visibleAutomationHeartbeatOutput } from "../core/automation-heartbeat.js";
 import { readComposerPrediction, readPredictionUpdate, type ComposerPrediction } from "../core/composer-prediction.js";
-import { sentByNativeTool } from "../desktop/agent-communication.js";
+import { isNativeFunctionOutput, nativeAgentCommunication } from "../desktop/agent-communication.js";
 
 type JsonObject = Record<string, unknown>;
 const isObject = (value: unknown): value is JsonObject => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -49,8 +49,9 @@ interface NativeSnapshot extends TaskState {
 function conversationItem(item: unknown, threadId: string, turnId: string, completedAtMs?: number): JsonObject | null {
   if (!isObject(item)) return null;
   if (item.type === "userMessage" || item.type === "agentMessage") return item;
-  const sent = sentByNativeTool(item, turnId, threadId);
-  return sent ? { ...sent, completedAtMs: item.completedAtMs ?? completedAtMs } : null;
+  const mail = nativeAgentCommunication(item, turnId, threadId);
+  return mail ? { ...mail, completedAtMs: item.completedAtMs ?? completedAtMs,
+    ...(isNativeFunctionOutput(item) ? { delegation: true } : {}) } : null;
 }
 
 function parseTurn(value: unknown, threadId: string): NativeTurn | null {
@@ -133,9 +134,11 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
         const text = textInput(item.content);
         if (eligible && text && !isAutomationHeartbeatInput(text)) emit({ type: "user", id, turnId: turn.id, text, ...(operationId ? { operationId } : {}) }, false, startedWhileDisconnected);
       } else if (item.type === "agentCommunication" && (eligible || staleProgress && typeof item.completedAtMs === "number")
-        && typeof item.text === "string" && options.agentMessagesSince !== undefined
-        && (typeof item.completedAtMs === "number" ? item.completedAtMs : turn.startedAt) >= options.agentMessagesSince) {
-        emit({ type: "agentCommunication", id, turnId: turn.id, text: item.text }, previous === null, true);
+        && typeof item.text === "string" && options.agentMessagesSince !== undefined) {
+        const at = typeof item.completedAtMs === "number" ? item.completedAtMs : turn.startedAt;
+        if (at >= options.agentMessagesSince && (!item.delegation || at >= (options.delegationsSince ?? options.agentMessagesSince))) {
+          emit({ type: "agentCommunication", id, turnId: turn.id, text: item.text }, previous === null, true);
+        }
       } else if (item.type === "agentMessage" && typeof item.text === "string" && item.delivery !== "async" && eligible) {
         // Codex streams final_answer text before the turn completes. Its first
         // delta must not be mirrored as a separate VK commentary message.
@@ -317,6 +320,8 @@ class AppServerTaskStream implements TaskStateStream {
     };
     if (notification.method === "turn/started" || notification.method === "turn/completed") upsert(notification.params.turn);
     else if (notification.method === "item/started" || notification.method === "item/completed") {
+      if (notification.method === "item/started" && isObject(notification.params.item)
+        && isNativeFunctionOutput(notification.params.item)) return;
       const turnId = string(notification.params.turnId);
       const item = turnId && conversationItem(notification.params.item, this.task.threadId, turnId,
         notification.method === "item/completed" ? Date.now() : undefined);

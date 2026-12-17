@@ -15,6 +15,7 @@ import os from "node:os";
 import { comparablePath } from "../core/paths.js";
 import { TaskQuestions } from "./questions.js";
 import { diagnosticEvent, diagnosticError, diagnosticScope, diagnosticOperation, diagnosticHasOperation, diagnosticUpdate } from "./diagnostics.js";
+import { repeaterInput } from "./repeater-input.js";
 import { commandModel, commandPage, commandProject, commandSource } from "./command-selectors.js";
 
 // Leave room for both page arrows, the two special scopes and refresh.
@@ -132,9 +133,11 @@ export class TaskManager {
     private readonly beforeTaskInput?: (binding: Binding, mode: TaskInputMode) => Promise<TaskInputScope>,
     private readonly suggestions = new TaskSuggestions(store),
   ) {
-    this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => input.peerId !== access.ownerId
-      && ![access.groupId, -access.groupId].includes(input.senderId) && !!store.byPeer(input.peerId)?.attached,
-      1500, 3000, store);
+    this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => {
+      if (input.peerId === access.ownerId || [access.groupId, -access.groupId].includes(input.senderId)) return false;
+      const binding = store.byPeer(input.peerId);
+      return !!binding?.attached && !store.bindingRepeaterRoute(binding.id);
+    }, 1500, 3000, store);
     this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions);
     this.questions = new TaskQuestions(desktop, store, gate, access.ownerId);
   }
@@ -278,11 +281,14 @@ export class TaskManager {
           this.inactiveInput(input, binding); finish(); return;
         }
         if (!await this.gate.check(input.peerId)) { finish(); return; }
+        this.assertRepeaterTextInput(binding, input);
         const buttonCode = input.senderId === this.access.ownerId ? /^\/button (\S+)$/u.exec(text)?.[1] : undefined;
         const suggestion = suggestionCallback(input.action ?? buttonCode);
         const suggestionInput = input.conversationTitle === undefined && input.editOfMessageId === undefined
           && (suggestion || !input.action && text === "/suggest");
         if (suggestionInput) {
+          if (input.senderId !== this.access.ownerId && this.store.bindingRepeaterRoute(binding.id))
+            throw new ActionRejectedError("Пересылка доступна только владельцу.");
           if (input.hasAttachments || input.attachments?.length) throw new ActionRejectedError("Пришли /suggest отдельным сообщением.");
           if (suggestion?.kind !== "send") {
             await this.suggestions.preview(binding, input, suggestion?.id);
@@ -899,9 +905,20 @@ export class TaskManager {
     this.reply(input, { text: `${task.title}\n${url}${handoffNote}`, buttons: [this.button("Отключить трансляцию", { type: "detach", bindingId: binding.id })] });
   }
 
+  private assertRepeaterTextInput(binding: Binding, input: BridgeInput): void {
+    if (!this.store.bindingRepeaterRoute(binding.id) || input.action || input.conversationTitle !== undefined) return;
+    if (input.editOfMessageId !== undefined)
+      throw new ActionRejectedError("В этом ретрансляторе нельзя редактировать доставленный запрос. Отправь новое сообщение.");
+    if (input.attachments?.length || input.hasAttachments || input.attachmentError)
+      throw new ActionRejectedError("Этот маршрут ретранслятора сейчас поддерживает только текст. Вложения не отправлены.");
+    if (/^\/queue\s+\S[\s\S]*$/u.test(input.text.trim()))
+      throw new ActionRejectedError("В этом ретрансляторе /queue с текстом недоступен. Отправь текст обычным сообщением.");
+  }
+
   private async handleTask(input: BridgeInput, queuePrefix: string | undefined, assertReady: () => void, nativeQueue: boolean): Promise<void> {
     const binding: Binding | null = this.store.byPeer(input.peerId);
     if (!binding || input.action) return;
+    this.assertRepeaterTextInput(binding, input);
     const queued = queuePrefix !== undefined;
     const text = input.text.trim().slice(queuePrefix?.length ?? 0);
     const ownerCommand = input.senderId === this.access.ownerId;
@@ -1001,7 +1018,14 @@ export class TaskManager {
 
   private async submitPrompt(binding: Binding, input: BridgeInput, text: string, mode: PromptDeliveryMode, assertReady: () => void,
     suggestionId?: string): Promise<void> {
+    const queued = mode !== "send";
     const nativeQueue = mode === "native-queue";
+    const repeaterRoute = this.store.bindingRepeaterRoute(binding.id);
+    if (queued && repeaterRoute)
+      throw new ActionRejectedError("Штатная очередь не обслуживает этот маршрут ретрансляции.");
+    if (repeaterRoute && input.senderId !== this.access.ownerId) throw new ActionRejectedError("Пересылка доступна только владельцу.");
+    const dispatchText = repeaterRoute ? repeaterInput(repeaterRoute, suggestionId ? { ...input, text } : input) : text;
+    if (repeaterRoute && dispatchText.length > 64_000) throw new ActionRejectedError("Транспортное поручение превышает лимит Codex. Текст не обрезан и не отправлен.");
     const operationId = randomUUID();
     diagnosticOperation(operationId);
     const generation = this.store.streamGeneration(binding.id);
@@ -1023,11 +1047,14 @@ export class TaskManager {
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
     try {
       const author = this.sharedAuthor(binding, input);
-      const request = { task: binding, operationId, text, ...(author ? { author } : {}), ...prepared,
+      const request = { task: binding, operationId, text: dispatchText,
+        ...(repeaterRoute ? { repeaterTransport: true as const } : {}), ...(author ? { author } : {}), ...prepared,
         ...(nativeQueue ? { queueWithoutLiveConnection: true as const } : {}), beforeSend: async () => {
         assertReady();
         if (this.store.transferBlocksInput(binding.id) || generation !== this.store.streamGeneration(binding.id) || !await this.gate.check(input.peerId, true) || generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
         assertReady();
+        if (JSON.stringify(this.store.bindingRepeaterRoute(binding.id)) !== JSON.stringify(repeaterRoute))
+          throw new ActionRejectedError("Маршрут ретранслятора изменился во время подготовки. Сообщение не отправлено.");
         if (suggestionId) await this.suggestions.verifyGeneratedTurn(binding, suggestionId, operationId);
       } };
       // A single edited VK fragment must never replace the complete merged turn.

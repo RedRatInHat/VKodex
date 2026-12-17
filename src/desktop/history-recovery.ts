@@ -28,6 +28,7 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
     const rotated = comparablePath(checkpoint.rolloutPath) !== path;
     const continuous = !rotated || await safePaginatedRotation(task, checkpoint);
     const since = continuous ? checkpoint.since : now;
+    const delegationsSince = Math.max(since, checkpoint.delegationsSince ?? since);
     const cursor = rotated ? undefined : checkpoint.rolloutCursor;
     let reader = this.mailReaders.get(id);
     let recoverPending = continuous;
@@ -40,12 +41,12 @@ export class RolloutTaskHistoryRecovery implements TaskHistoryRecovery {
     }
     const pending = new Map((recoverPending ? checkpoint.pending : undefined)?.map(call => [call.callId, call]));
     const events = await reader.tailer.poll(task, since, [], undefined,
-      (type, payload) => readAgentCommunication(task.threadId, pending, type, payload));
+      (type, payload, timestamp) => readAgentCommunication(task.threadId, pending, type, payload, timestamp >= delegationsSince));
     const nextCursor = reader.tailer.durableCursor(task);
     reader.offset = nextCursor?.offset;
     if (!rotated && !events.length && nextCursor?.offset === cursor?.offset && nextCursor?.anchorSha256 === cursor?.anchorSha256) return null;
     return { events: events.filter((event): event is AgentCommunication => event.type === "agentCommunication"),
-      checkpoint: { scope: checkpoint.scope, since, rolloutPath: path,
+      checkpoint: { scope: checkpoint.scope, since, delegationsSince, rolloutPath: path,
         ...(nextCursor ? { rolloutCursor: nextCursor } : {}), ...(pending.size ? { pending: [...pending.values()] } : {}) } };
   }
 
