@@ -3,6 +3,7 @@
 // project only a separate configuration fragment is prepared outside it.
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
@@ -10,11 +11,12 @@ import { z } from "zod";
 import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-state.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
 import { commission, directoryId } from "../dist/src/opencode/pipe.js";
+import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { pilotPin, pilotProtocol } from "../dist/src/opencode/pilot.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
 const fs = new DefaultFilesystem();
-const relay = path.join(base, "dist", "src", "opencode", "relay.js");
+
 const sha = data => createHash("sha256").update(data).digest("hex");
 const shape = z.object({ pid: z.number().int().positive(), birthTicks: z.string().regex(/^\d+$/) }).strict();
 const projectScope = z.object({
@@ -48,6 +50,32 @@ async function external(directory) {
   return root;
 }
 
+// No child of a loaded plugin may import code from a later checkout build.
+// SQLite is imported by a separate claim reader, never used in the relay.
+// If a runtime dependency on that reader appears, the builtin check fails.
+async function bundle(input) {
+  const result = await build({ ...input, absWorkingDir: base,
+    platform: "node", format: "esm", target: "es2023", bundle: true, write: false, logLevel: "silent", metafile: true,
+    plugins: [{ name: "no-bridge-db", setup(api) {
+      api.onResolve({ filter: /^better-sqlite3$/ }, ({ path }) => ({ path, external: true, sideEffects: false }));
+    } }],
+  });
+  check(!result.warnings.length && result.outputFiles.length === 1 &&
+    Object.values(result.metafile.outputs).every(output => output.imports.every(item => isBuiltin(item.path))));
+  return result.outputFiles[0].contents;
+}
+
+async function stageRelay(root) {
+  const directory = path.join(root, "runtime");
+  await mkdir(directory);
+  const relay = path.join(directory, "relay.mjs");
+  const helper = "managed-worker-powershell-worker.js";
+  await json(path.join(directory, "package.json"), { type: "module" });
+  await fs.writeExclusive(path.join(directory, helper), await bundle({ entryPoints: ["dist/src/desktop/" + helper] }));
+  await fs.writeExclusive(relay, await bundle({ entryPoints: ["dist/src/opencode/relay.js"] }));
+  return { relay, relaySha256: await relayDigest(relay) };
+}
+
 async function prepare(parent, hostId, appId, existingProject, projectID, sessionID, prefix) {
   const dir = await external(parent);
   let existing;
@@ -69,14 +97,11 @@ async function prepare(parent, hostId, appId, existingProject, projectID, sessio
   const project = existing?.directory ?? path.join(root, "project");
   if (!existing) await mkdir(project);
   const stage = { root, project, existing, pid: host.pid, ppid: app.pid, expires: Date.now() + 3_600_000,
-    pairing: path.join(root, "private"), executable: process.execPath, relay, relaySha256: sha(await readFile(relay)) };
-  const result = await build({
+    pairing: path.join(root, "private"), executable: process.execPath, ...await stageRelay(root) };
+  const data = await bundle({
     stdin: { resolveDir: base, contents: 'import { projectPlugin } from "./dist/src/opencode/project-plugin.js";' +
       "export const VKodexPilot = projectPlugin(" + JSON.stringify(stage) + ");" },
-    platform: "node", format: "esm", target: "es2023", bundle: true, write: false, logLevel: "silent",
   });
-  check(result.outputFiles.length === 1);
-  const data = result.outputFiles[0].contents;
   const pluginSha256 = sha(data);
   const module = path.join(root, entryName(pluginSha256));
   await fs.writeExclusive(module, data);
@@ -111,7 +136,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   };
   check(await running() && stage.expires > Date.now() && /^[1-9]\d{9}$/.test(peer));
   const token = z.string().uuid().parse(await read("detected"));
-  check(sha(await readFile(relay)) === stage.relaySha256 &&
+  check(await relayDigest(file("runtime/relay.mjs")) === stage.relaySha256 &&
     sha(await readFile(file(entryName(stage.pluginSha256)))) === stage.pluginSha256);
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
   const compact = command === "pair-owner-compact";

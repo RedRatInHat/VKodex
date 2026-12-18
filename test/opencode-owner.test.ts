@@ -217,3 +217,26 @@ test("an incompatible project plugin stays closed for pairing but the operator c
     assert.equal(await readFile(path.join(root, "stopped"), "utf8"), "operator");
     assert.ok(!(await readdir(root)).includes("private"));
   });
+
+test("the project carries a pinned relay with its private helper and rejects modified dependencies before pairing",
+  { skip: process.platform !== "win32", timeout: 30_000 }, async () => {
+    const { root, project } = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
+    const runtime = path.join(root, "runtime");
+    assert.deepEqual((await readdir(runtime)).sort(), ["managed-worker-powershell-worker.js", "package.json", "relay.mjs"]);
+    assert.deepEqual(JSON.parse(await readFile(path.join(runtime, "package.json"), "utf8")), { type: "module" });
+    const config = JSON.parse(await readFile(path.join(project, "opencode.json"), "utf8"));
+    const code = await readFile(new URL(config.plugin[0]), "utf8");
+    assert.ok(code.includes("relay.mjs"));
+    assert.ok(!code.includes(JSON.stringify(path.resolve("dist/src/opencode/relay.js"))));
+    const pair = ["pair-owner", root, String(peerId), sessionID, "build", "qa", "v1", "42", "101"];
+    await writeFile(path.join(root, "detected"), crypto.randomUUID(), { flag: "wx" });
+    const helper = path.join(runtime, "managed-worker-powershell-worker.js");
+    const contents = await readFile(helper);
+    await writeFile(helper, "// invalid helper");
+    await assert.rejects(invoke(...pair));
+    await writeFile(helper, contents);
+    await writeFile(path.join(runtime, "managed-worker-powershell-worker.ts"), "// source-mode shadow", { flag: "wx" });
+    await assert.rejects(invoke(...pair));
+    assert.ok(!(await readdir(root)).includes("private"));
+    assert.equal((await invoke("stop", root)).requested, "stop");
+  });

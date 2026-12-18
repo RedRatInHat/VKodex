@@ -1,6 +1,6 @@
 import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { bindPilotChild } from "./pilot-ipc.js";
 import { pilotPin, pinHash, type PilotPin, type PluginHost } from "./pilot.js";
@@ -8,6 +8,26 @@ import { pilotPin, pinHash, type PilotPin, type PluginHost } from "./pilot.js";
 export type DesktopLoader = {
   pin: PilotPin; pairing: string; executable: string; relay: string; relaySha256: string;
 };
+
+// The worker is resolved relative to import.meta.url. Pin the complete set,
+// including the module type, and disallow a sibling .ts selecting source mode.
+export async function relayDigest(relay: string) {
+  const directory = path.dirname(relay);
+  const expected = ["managed-worker-powershell-worker.js", "package.json", "relay.mjs"];
+  const root = await lstat(directory);
+  if (!root.isDirectory() || root.isSymbolicLink() || path.basename(relay) !== "relay.mjs" ||
+    JSON.stringify((await readdir(directory)).sort()) !== JSON.stringify(expected))
+    throw Error("Unexpected OpenCode relay layout");
+  const digest = createHash("sha256");
+  for (const name of expected) {
+    const file = path.join(directory, name);
+    const meta = await lstat(file);
+    if (!meta.isFile() || meta.isSymbolicLink() || meta.nlink !== 1 || !meta.size || meta.size > 8_000_000)
+      throw Error("Invalid OpenCode relay component");
+    digest.update(createHash("sha256").update(await readFile(file)).digest());
+  }
+  return digest.digest("hex");
+}
 
 // The trusted project entry supplies fixed absolute paths. Incoming VK data
 // cannot select an executable, project, environment or session.
@@ -35,10 +55,7 @@ export function desktopPilot(options: DesktopLoader) {
     const start = async () => {
       if (disposed || child || !allowed()) return;
       try {
-        const file = await lstat(relay);
-        if (!file.isFile() || file.isSymbolicLink() || file.size > 8_000_000 ||
-          createHash("sha256").update(await readFile(relay)).digest("hex") !== relaySha256 ||
-          disposed || !allowed()) return;
+        if (await relayDigest(relay) !== relaySha256 || disposed || !allowed()) return;
         const launch: ForkOptions & { windowsHide: true } = { cwd: path.dirname(relay), execPath: executable, execArgv: [],
           stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, env: { SystemRoot: process.env.SystemRoot } };
         const next = fork(relay, [pairing, pinHash(pin)], launch);
