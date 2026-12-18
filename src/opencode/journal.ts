@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import type { Database } from "better-sqlite3";
+import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
@@ -186,6 +186,18 @@ export class OpenCodeJournal {
     return row ? JSON.parse(row.data) as Operation : null;
   }
 
+  deliveryFloor(b: OpenCodeBinding, key: string): number {
+    const parent = this.store.getValue<string>("oc-parent:" + key);
+    if (!parent) return b.floor;
+    const row = this.db.prepare("SELECT inbox_id FROM opencode_operations WHERE binding_id=? AND message_id=?")
+      .get(b.id, parent) as { inbox_id: string } | undefined;
+    if (!row) return b.floor; // The parent was sent directly in Desktop.
+    const [, event] = z.tuple([z.literal(b.peerId), z.string().regex(/^message:\d+$/u)]).parse(JSON.parse(row.inbox_id));
+    const cmid = Number(event.slice("message:".length));
+    if (!Number.isSafeInteger(cmid) || cmid <= b.floor) throw Error("Invalid VK origin");
+    return cmid;
+  }
+
   recordedIds(id: string): Set<string> {
     const rows = this.db.prepare("SELECT message_id FROM opencode_operations WHERE binding_id=? AND state='recorded'")
       .all(id) as { message_id: string }[];
@@ -251,4 +263,44 @@ export class OpenCodeJournal {
         r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address;
     });
   }
+}
+
+// Local acceptance probe. Use a single read-only snapshot, never open the
+// migrating BridgeStore, and select only metadata, including on an active WAL.
+export function traceOpenCode(file: string, peer: number, cmid: number) {
+  if (!path.isAbsolute(file) || !Number.isSafeInteger(peer) || peer <= 2_000_000_000 ||
+      !Number.isSafeInteger(cmid) || cmid < 1) throw Error("Invalid OpenCode trace selector");
+  const db = new DatabaseConstructor(file, { readonly: true, fileMustExist: true });
+  try {
+    return db.transaction(() => {
+      const raw = db.prepare("SELECT o.id AS operation, o.message_id AS input, o.state, o.binding_id AS binding, " +
+        "json_extract(r.receipt,'$.revision') AS generation FROM opencode_operations o " +
+        "JOIN bridge_bindings b ON b.id=o.binding_id JOIN bridge_input_routes r ON r.inbox_id=o.inbox_id " +
+        "WHERE o.inbox_id=? AND b.peer_id=? AND b.provider='opencode' " +
+        "AND json_extract(r.receipt,'$.bindingId')=b.id AND json_extract(r.receipt,'$.operationId')=o.id")
+        .get(JSON.stringify([peer, "message:" + cmid]), peer);
+      if (!raw) return null;
+      const op = z.object({ operation: z.string().uuid(), binding: z.string().uuid(), generation: z.number().int().positive(),
+        input: z.string().regex(/^msg_[a-z0-9_]{1,124}$/iu), state: z.enum(["prepared", "dispatching", "recorded",
+          "still_unknown", "abandoned_unresolved", "cancelled"]) }).parse(raw);
+      const prefix = "oc:" + op.binding + ":" + op.generation + ":";
+      const rows = op.state !== "recorded" ? [] : db.prepare(
+        "SELECT d.id, substr(d.key,?) AS suffix, d.first_view IS NOT NULL AS attempted, " +
+        "d.revision=d.delivered_revision AS done, json_extract(d.handle,'$.peerId') AS recipient, " +
+        "json_extract(d.handle,'$.conversationMessageId') AS cmid FROM bridge_delivery d " +
+        "JOIN bridge_values proof ON proof.key='oc-parent:'||d.key AND proof.value=? " +
+        "WHERE d.binding_id=? AND d.peer_id=? AND substr(d.key,1,?)=? AND d.kind='send' ORDER BY d.id")
+        .all(prefix.length + 1, JSON.stringify(op.input), op.binding, peer, prefix.length, prefix) as {
+          id: number; suffix: string; attempted: number; done: number; recipient: unknown; cmid: number | null }[];
+      const fragments = rows.map(row => {
+        const match = /^(msg_[a-z0-9_]{1,124}):(?:(progress|final):([0-9]{1,2})|(aborted|failed|no_text|withheld))$/iu.exec(row.suffix);
+        if (!match) throw Error("Invalid OpenCode fragment");
+        const delivered = row.done && row.recipient === peer && row.cmid !== null && Number.isSafeInteger(row.cmid) && row.cmid > cmid;
+        return { message: match[1]!, kind: match[2] ?? match[4]!, part: Number(match[3] ?? 0), randomId: row.id,
+          state: delivered ? "delivered" : row.attempted || row.done ? "unknown" : "queued",
+          cmid: delivered ? row.cmid : null };
+      });
+      return { peer, cmid, ...op, fragments };
+    })();
+  } finally { db.close(); }
 }

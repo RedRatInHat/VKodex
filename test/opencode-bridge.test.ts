@@ -9,6 +9,7 @@ import { DesktopVkGateway } from "../src/platforms/vk/desktop-gateway.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { BridgeRuntime } from "../src/bridge/runtime.js";
+import { traceOpenCode } from "../src/opencode/journal.js";
 import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
@@ -39,7 +40,8 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   const messages: unknown[] = [initial(), answer("msg_before", "do not deliver")];
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
-  const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true };
+  const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true,
+    staleReceipt: 0 };
   let clock = Date.now();
   const sdk: SessionClient = {
     get: async () => ({ data: { ...target, id: sessionID } }), status: async () => ({ data: {} }),
@@ -59,7 +61,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     send: async (peerId: number, view: View, randomId: number) => {
       vk.push({ peerId, randomId, view });
       if (flags.loseVK) throw Error("lost response");
-      return { peerId, conversationMessageId: vk.length + 7 };
+      return { peerId, conversationMessageId: flags.staleReceipt || vk.length + 7 };
     },
     sendChecked: async (peerId: number, view: View, id: number, authorize: () => Promise<void>) => {
       await authorize();
@@ -67,7 +69,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     },
     findSent: async (peerId: number, view: View, id: number) => {
       const at = vk.findIndex(m => m.randomId === id && m.peerId === peerId && m.view.text === view.text);
-      return at < 0 || flags.dropReceipt ? null : { peerId, conversationMessageId: at + 8 };
+      return at < 0 || flags.dropReceipt ? null : { peerId, conversationMessageId: flags.staleReceipt || at + 8 };
     },
   };
   const source = randomUUID();
@@ -101,7 +103,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   await state.worker.flush();
   assert.equal(state.store.openCode!.bindings().length, 1);
   assert.equal(state.store.bindings().length, 0);
-  return { get state() { return state; }, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
+  return { get state() { return state; }, file, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     reboot() { state.store.close(); state = boot(); } };
 }
 
@@ -693,6 +695,8 @@ test("idle after a recorded VK input needs a matched outcome, not a tool step or
   await s.send(9, "/status");
   await s.state.worker.flush();
   assert.match(s.vk.at(-1)!.view.text, /итог не сопоставлен.*не повторялся/iu);
+  assert.deepEqual(traceOpenCode(s.file, peer, 8)?.fragments.map(m => [m.message, m.kind]),
+    [["msg_work", "progress"]]);
   const result = answer("msg_vk", "actual answer");
   s.messages.push({ ...result, info: { ...result.info, parentID: input.messageID } });
   await flush();
@@ -700,6 +704,8 @@ test("idle after a recorded VK input needs a matched outcome, not a tool step or
   assert.doesNotMatch(s.state.router.health().detail, /не сопоставлен/);
   assert.equal(s.inputs.length, 1);
   assert.equal(s.vk.filter(v => v.view.text === "actual answer").length, 1);
+  assert.deepEqual(traceOpenCode(s.file, peer, 8)?.fragments.map(m => [m.message, m.kind]),
+    [["msg_work", "progress"], ["msg_vk", "final"]]);
 });
 
 test("busy OpenCode is not a missing result; an explicit interruption also settles the observation", async t => {
@@ -707,6 +713,9 @@ test("busy OpenCode is not a missing result; an explicit interruption also settl
   s.flags.record = false;
   await s.send(8, "record once");
   const body = s.inputs[0]!;
+  const uncertain = traceOpenCode(s.file, peer, 8)!;
+  assert.equal(uncertain.state, "still_unknown");
+  assert.deepEqual(uncertain.fragments, []);
   s.messages.push(admitted(body));
   s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
   const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
@@ -727,6 +736,7 @@ test("busy OpenCode is not a missing result; an explicit interruption also settl
   assert.equal(s.state.router.health().state, "ok");
   assert.equal(s.inputs.length, 1);
   assert.match(s.vk.at(-1)!.view.text, /прерван/);
+  assert.deepEqual(traceOpenCode(s.file, peer, 8)?.fragments.map(m => m.kind), ["aborted"]);
 });
 
 test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK ACK and cold restart", { timeout: 12_000 }, async t => {
@@ -769,7 +779,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
       assert.ok(destination === peer || destination === 42);
       if (destination === peer) assert.equal(calls.at(-2), "messages.getConversationMembers");
       const message = { peer_id: destination, from_id: -101, random_id: Number(params.random_id),
-        conversation_message_id: sent.length + 8, text: String(params.message),
+        conversation_message_id: sent.length + 12, text: String(params.message),
         ...(params.keyboard ? { keyboard: String(params.keyboard) } : {}) };
       sent.push(message);
       if (message.text.startsWith("я") && message.text.length > 3000) throw Error("ACK lost after VK recorded the fragment");
@@ -816,6 +826,11 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   await first.send(11, "hello");
   assert.deepEqual(submitted, ["hello"]);
   assert.equal(first.store.pendingDeliveries().filter(d => d.firstView).length, 1);
+  const before = traceOpenCode(file, peer, 11);
+  assert.equal(before?.state, "recorded");
+  assert.deepEqual(before.fragments.map(m => m.state), ["unknown", "queued"]);
+  assert.equal(traceOpenCode(file, peer + 1, 11), null);
+  assert.equal(traceOpenCode(file, peer, 12), null);
   assert.equal(sent.filter(m => m.text.startsWith("я")).length, 1);
   await first.shutdown();
   const second = await boot();
@@ -827,10 +842,35 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   const fragments = sent.filter(m => m.text.startsWith("я"));
   assert.equal(fragments.length, 2);
   assert.equal(fragments.map(m => m.text).join(""), reply);
-  assert.ok(fragments.every(m => m.peer_id === peer));
+  const after = traceOpenCode(file, peer, 11)!;
+  assert.equal(after.operation, before.operation);
+  assert.equal(after.input, before.input);
+  assert.deepEqual(after.fragments.map(m => [m.state, m.message, m.part, m.randomId, m.cmid]),
+    fragments.map((m, i) => ["delivered", "msg_full", i, m.random_id, m.conversation_message_id]));
+  assert.doesNotMatch(JSON.stringify(after), /hello|яя|keyboard|QA|project/);
+  assert.ok(fragments.every(m => m.peer_id === peer && m.conversation_message_id > 11));
   assert.equal(new Set(sent.map(m => m.random_id)).size, sent.length);
   assert.ok(calls.includes("messages.sendMessageEventAnswer"));
   assert.equal(second.store.bindings().length, 0);
   await second.shutdown();
   assert.equal(active, 0);
+});
+
+test("a matching VK receipt at the admission floor cannot settle a new answer on send or readback", async t => {
+  const s = await scenario(t, false, true);
+  await s.send(8, "new request");
+  s.flags.staleReceipt = 7;
+  await s.state.worker.flush();
+  const trace = () => traceOpenCode(s.file, peer, 8)!.fragments[0]!.state;
+  assert.equal(trace(), "unknown");
+  s.reboot();
+  s.flags.staleReceipt = 8; // Newer than admission, but not than this exact prompt.
+  await s.state.worker.flush();
+  assert.equal(trace(), "unknown");
+  assert.equal(s.state.store.pendingDeliveries().length, 1);
+  s.flags.staleReceipt = 0;
+  s.jump();
+  await s.state.worker.flush();
+  assert.equal(trace(), "delivered");
+  assert.equal(s.vk.filter(m => m.view.text === "Ответ 1").length, 1);
 });

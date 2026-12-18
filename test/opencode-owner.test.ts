@@ -85,13 +85,14 @@ test("a local owner-text commission and separate manager approval admit an ordin
     assert.ok(client);
     const sent: { peerId: number; text: string; action?: string | undefined }[] = [];
     let alone = true;
+    let id = 6;
     const chat = {
       pilotMembers: async () => alone ? [42, -101] : [42, -101, 75],
       pilotFloor: async () => 3,
       sendChecked: async (peerId: number, view: View, _id: number, verify: () => Promise<void>) => {
         await verify();
         sent.push({ peerId, text: view.text, action: view.buttons?.[0]?.action });
-        return { peerId, conversationMessageId: sent.length + 3 };
+        return { peerId, conversationMessageId: ++id };
       },
       findSent: async () => null,
     } as unknown as BridgeChat;
@@ -109,7 +110,6 @@ test("a local owner-text commission and separate manager approval admit an ordin
     const worker = new DeliveryWorker(chat, store, gate, 0, Date.now, 100, router);
     const manager = new TaskManager(access, {} as CodexTasks, chat, store, gate, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, undefined, router);
-    let id = 6;
     const send = async (text: string, changes: Partial<BridgeInput> = {}) => {
       await manager.handle({ peerId, senderId: 42, eventId: "message:" + ++id, text, ...changes });
       await worker.flush();
@@ -125,6 +125,7 @@ test("a local owner-text commission and separate manager approval admit an ordin
     assert.equal(store.gatewayPeers().length, 1);
     assert.equal(store.openCode!.bindings()[0]!.ownerText, true);
     const original = "Сначала проверь первую строку.\nЗатем вторую.";
+    id = 60;
     await send(original, { eventId: "message:60" });
     await send(original, { eventId: "message:60" });
     await send("Уточнение в тот же ход");

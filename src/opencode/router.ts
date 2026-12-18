@@ -134,10 +134,11 @@ class SessionRoute {
     this.store.enqueue("oc-private:" + this.code + ":" + key, this.access.ownerId, { text, ...(buttons ? { buttons } : {}) });
   }
 
-  private queue(b: OpenCodeBinding, key: string, view: View) {
+  private queue(b: OpenCodeBinding, key: string, view: View, parent?: string) {
     const id = ["oc", b.id, b.revision, key].join(":");
     this.store.atomic(() => {
       this.store.enqueue(id, b.peerId, view, b.id);
+      if (parent) this.store.setValue("oc-parent:" + id, parent);
       const since = "oc-queued:" + id;
       if (this.store.getValue<number>(since) === null) this.store.setValue(since, this.now());
     });
@@ -363,11 +364,18 @@ class SessionRoute {
     const finished = new Set(snap.finals.filter(m => m.parentID && this.store.getValue(factKey(m.id)) === "final")
       .map(m => m.parentID));
     const posted = new Set<string>();
-    const other = new Map(snap.outcomes.map(m => [m.id, m.state]));
+    const other = new Map(snap.outcomes.map(m => [m.id, m]));
+    const earlier = new Set<string>();
     for (const id of keys) {
       const step = steps.get(id);
       const item = sent.get(id);
-      const state = other.get(id);
+      const outcome = other.get(id);
+      const state = outcome?.state;
+      // A parent from before the admission boundary, or an unresolved
+      // partial message, is insufficient to attribute an outbound fragment.
+      const parentID = step?.parentID ?? item?.parentID ?? outcome?.parentID;
+      const parent = parentID && earlier.has(parentID) && state !== "unresolved" ? parentID : undefined;
+      earlier.add(id);
       if (!item && !step && !state) continue;
       const key = factKey(id);
       const previous = this.store.getValue<string>(key);
@@ -378,7 +386,7 @@ class SessionRoute {
           this.pilot.permitsOutput?.(step.text) === false) continue;
         const parts = publicParts("OpenCode · ход работы\n\n" + step.text);
         if (!parts.length) continue;
-        parts.forEach((text, i) => this.queue(b, id + ":progress:" + i, { text }));
+        parts.forEach((text, i) => this.queue(b, id + ":progress:" + i, { text }, parent));
         this.store.setValue(key, "progress");
         posted.add(signature);
         continue;
@@ -391,9 +399,9 @@ class SessionRoute {
         const text = item.parentID && posted.has(body(item)) ?
           "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
         const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(text);
-        if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." });
-        parts.forEach((text, i) => this.queue(b, id + ":final:" + i, { text }));
-      } else if (state) this.queue(b, id + ":" + state, { text: outcomeText[state] });
+        if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." }, parent);
+        parts.forEach((text, i) => this.queue(b, id + ":final:" + i, { text }, parent));
+      } else if (state) this.queue(b, id + ":" + state, { text: outcomeText[state] }, parent);
       this.store.setValue(key, fact);
     }
   }
@@ -541,10 +549,11 @@ class SessionRoute {
     } catch { return { name: "opencode", state: "failed", detail: "Назначение OpenCode требует проверки." }; }
   }
 
-  ownsDelivery(d: Delivery) {
+  ownsDelivery(d: Delivery, cmid?: number) {
     const b = this.binding();
     return !!b && b.id === d.bindingId && b.peerId === d.peerId &&
-      d.key.startsWith(["oc", b.id, b.revision, ""].join(":"));
+      d.key.startsWith(["oc", b.id, b.revision, ""].join(":")) &&
+      (cmid === undefined || cmid > this.journal.deliveryFloor(b, d.key));
   }
 }
 
@@ -653,16 +662,14 @@ export class OpenCodeRouter {
       await route?.members();
       if (!active()) throw Error("Stale delivery");
     };
-    if (d.firstView) {
-      await check();
-      const receipt = await this.chat.findSent!(d.peerId, d.firstView, d.id);
-      if (!receipt) throw Error("Unconfirmed VK delivery");
-      return receipt;
-    }
-    return this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
-      await check();
-      if (!this.store.openCode!.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
-    });
+    if (d.firstView) await check();
+    const receipt = d.firstView ? await this.chat.findSent!(d.peerId, d.firstView, d.id) :
+      await this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
+        await check();
+        if (!this.store.openCode!.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
+      });
+    if (!receipt || (route && !route.ownsDelivery(d, receipt.conversationMessageId))) throw Error("Unconfirmed VK delivery");
+    return receipt;
   }
 
   async sync() {

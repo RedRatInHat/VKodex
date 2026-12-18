@@ -116,9 +116,11 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
 
 try {
   const [command, ...args] = process.argv.slice(2);
-  check((command === "prepare" && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
+  check((["prepare", "trace"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner" && [8, 9].includes(args.length)) || (command === "stop" && args.length === 1));
-  const result = command === "prepare" ? await prepare(...args) : await activate(command, ...args);
+  const result = command === "trace"
+    ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
+    : command === "prepare" ? await prepare(...args) : await activate(command, ...args);
   console.log(JSON.stringify(result));
 } catch {
   console.error("OpenCode pilot refused. Check build, directory, process identities, project load and one-time pairing.");
