@@ -32,6 +32,9 @@ function Test-FixtureReference([string]$Exe, [string]$Line) {
   }
   return $false
 }
+function Test-CompleteMetadata($Row) {
+  return -not ([string]::IsNullOrWhiteSpace($Row.ExecutablePath) -or [string]::IsNullOrWhiteSpace($Row.CommandLine))
+}
 $remaining = New-Object 'System.Collections.Generic.List[object]'
 $uncertainties = New-Object 'System.Collections.Generic.List[object]'
 $gone = New-Object 'System.Collections.Generic.List[object]'
@@ -56,22 +59,26 @@ try {
     $exe = [string]$candidate.ExecutablePath
     $line = [string]$candidate.CommandLine
     $matched = Test-FixtureReference $exe $line
-    $relevantMissing = ([string]$candidate.Name -iin $knownNames) -and
-      ([string]::IsNullOrWhiteSpace($exe) -or [string]::IsNullOrWhiteSpace($line))
+    $relevantMissing = ([string]$candidate.Name -iin $knownNames) -and -not (Test-CompleteMetadata $candidate)
     if (-not $matched -and -not $relevantMissing) { continue }
     if (-not $candidate.CreationDate) {
       $uncertainties.Add(@{pid=$candidatePid;reason='relevant-birth-missing'})
       continue
     }
     $birth = Birth $candidate
-    # CIM can enumerate another starting or exiting PowerShell before its
-    # command line is readable. Allow one grace period per inventory, then
-    # require a fresh exact-generation lookup. Never stop a process here.
-    if ($relevantMissing -and -not $waitedForMetadata) {
-      Start-Sleep -Milliseconds 250
-      $waitedForMetadata = $true
-    }
     $fresh = Get-CimInstance Win32_Process -Filter "ProcessId=$candidatePid" -OperationTimeoutSec 3 -ErrorAction Stop
+    # CIM may list a PowerShell born during this inventory before its command
+    # line is available. Give only that case one settling window per audit.
+    # A fixture reference in either observation must never be cleared here.
+    if (-not $waitedForMetadata -and $relevantMissing -and -not $matched -and
+        ([DateTime]$candidate.CreationDate).ToUniversalTime() -ge $selfStart -and
+        $fresh -and $fresh.ProcessId -eq $candidatePid -and $fresh.Name -ieq $candidate.Name -and
+        $fresh.CreationDate -and (Birth $fresh) -eq $birth -and -not (Test-CompleteMetadata $fresh) -and
+        -not (Test-FixtureReference $fresh.ExecutablePath $fresh.CommandLine)) {
+      $waitedForMetadata = $true
+      Start-Sleep -Milliseconds 2500
+      $fresh = Get-CimInstance Win32_Process -Filter "ProcessId=$candidatePid" -OperationTimeoutSec 3 -ErrorAction Stop
+    }
     if ($fresh -and ($fresh.ProcessId -ne $candidatePid -or -not $fresh.CreationDate)) {
       $uncertainties.Add(@{pid=$candidatePid;reason='fresh-relevant-identity-incomplete'})
       continue
@@ -80,8 +87,7 @@ try {
       $gone.Add(@{pid=$candidatePid;birthUtc=$birth;state='original-generation-absent'})
       continue
     }
-    if (-not $fresh.Name -or $fresh.Name -ine $candidate.Name -or
-        [string]::IsNullOrWhiteSpace($fresh.ExecutablePath) -or [string]::IsNullOrWhiteSpace($fresh.CommandLine)) {
+    if (-not $fresh.Name -or $fresh.Name -ine $candidate.Name -or -not (Test-CompleteMetadata $fresh)) {
       $uncertainties.Add(@{pid=$candidatePid;birthUtc=$birth;name=[string]$candidate.Name;reason='live-relevant-metadata-incomplete'})
     } elseif ($matched -or (Test-FixtureReference $fresh.ExecutablePath $fresh.CommandLine)) {
       $remaining.Add(@{pid=$candidatePid;birthUtc=$birth;name=[string]$candidate.Name;executable=[string]$fresh.ExecutablePath;reason='fixture-path-still-in-use'})

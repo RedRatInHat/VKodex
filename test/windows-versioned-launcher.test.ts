@@ -217,11 +217,13 @@ test("fixture audit rechecks incomplete metadata without clearing an observed pa
         [CmdletBinding()]param([string]$ClassName, [string]$Filter, [int]$OperationTimeoutSec)
         if ($Filter -eq "ProcessId=$PID") { return $selfRow }
         $row = @{ ProcessId=$other; Name='powershell.exe'; CreationDate=$when; ExecutablePath=$me.Path; CommandLine='' }
+        if ($scenario -eq 'starting') { $row.CreationDate=$me.StartTime.AddMilliseconds(10) }
         if (!$Filter) {
           if ($scenario -eq 'matched') { $row.ExecutablePath='C:\fixture\app.exe' }
           return $selfRow,$row
         }
         if ($Filter -ne "ProcessId=$other" -or $scenario -eq 'error') { throw 'lookup failed' }
+        if ($scenario -eq 'starting' -and ++$calls.count -eq 1) { return $row }
         $row.CommandLine='run unrelated'
         if ($scenario -eq 'related') { $row.CommandLine='run C:\other\supervisor.ps1' }
         if ($scenario -eq 'incomplete') { $row.CommandLine=' ' }
@@ -231,7 +233,8 @@ test("fixture audit rechecks incomplete metadata without clearing an observed pa
         if ($scenario -eq 'gone') { return }
         return $row
       }
-      foreach ($scenario in 'unrelated','matched','related','incomplete','missing-birth','different-name','wrong-pid','gone','error') {
+      foreach ($scenario in 'unrelated','matched','related','incomplete','missing-birth','different-name','wrong-pid','gone','error','starting') {
+        $calls = @{count=0}
         $r = & $env:VKODEX_TEST_AUDIT_SOURCE @auditParams | ConvertFrom-Json
         Write-Output "$scenario $($r.querySucceeded) $($r.safe) $($r.remaining.Count) $($r.uncertainties.Count)"
       }
@@ -245,6 +248,7 @@ test("fixture audit rechecks incomplete metadata without clearing an observed pa
     assert.deepEqual(result.stdout.trim().split(/\r?\n/u), [
       "unrelated True True 0 0", "matched True False 1 0", "related True False 1 0", "incomplete True False 0 1",
       "missing-birth True False 0 1", "different-name True False 0 1", "wrong-pid True False 0 1", "gone True True 0 0", "error False False 0 1",
+      "starting True True 0 0",
     ]);
   });
 
