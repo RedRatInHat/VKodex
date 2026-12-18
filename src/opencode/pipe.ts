@@ -260,7 +260,7 @@ async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
   const pilot: OpenCodePilot = {
     peerId, source, target: pin.target, authorized, connection: () => authorized() ? current : undefined,
     ...(pin.renewal ? { renewal: { bindingId: pin.renewal.bindingId, checkpoint: pin.renewal.checkpoint,
-      previous: pin.renewal.previous, tag: pinHash(pin) } } : {}),
+      previous: pin.renewal.previous, tag: pinHash(pin), prefixIds: pin.witness.prefixIds } } : {}),
     ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
     permitsInput: text => permitsInput(pin, text),
     permitsOutput: text => pin.ownerText ? !protectedText(text) : settings.replies.includes(text),

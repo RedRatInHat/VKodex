@@ -367,8 +367,15 @@ class SessionRoute {
         const b = this.binding();
         if (!b || !this.allowed() || client !== this.pilot.connection()) throw Error("Changed pilot");
         this.journal.renew(b, this.pilot.renewal, floor);
+        // Keep the session's actual model and the durable ordering fence.
+        // A one-use VK choice and its buttons belong to the previous window.
+        if (b.models) {
+          this.store.setValue("oc-model-card:" + b.id, null);
+          this.store.setValue("oc-model-choice:" + b.id, null);
+        }
         this.status(b, "idle");
-        this.queue(b, "resume:" + this.pilot.renewal.tag, { text: "Доступ OpenCode возобновлён. Принимаются только новые сообщения." });
+        this.queue(b, "resume:" + this.pilot.renewal.tag, { text: "Доступ OpenCode возобновлён. Принимаются только новые сообщения." +
+          (b.models ? " Разовый выбор модели сброшен. Для смены модели отправь /model." : "") });
         return;
       }
       const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
@@ -719,7 +726,7 @@ class SessionRoute {
     const deadline = this.journal.dispatchDeadline(r);
     const expired = () => reply("Срок команды /model истёк. Выбор модели не изменён.");
     if (this.now() >= deadline) return expired();
-    const button = action && action !== "oc:models:" + b.id ? action : undefined;
+    const button = action?.startsWith("oc:model:") ? action : undefined;
     const card = button && this.store.getValue<ModelCard>(cardKey);
     if (button && (!card || !card.actions.includes(button) || card.until <= this.now())) return stale();
     if (r.blocked || this.blocking(b)) return unavailable();
@@ -742,7 +749,7 @@ class SessionRoute {
       if (!card.delivery || card.epoch !== client.epoch) return stale();
       const handle = this.store.deliveryHandle(card.delivery);
       if (handle?.peerId !== b.peerId || !Number.isSafeInteger(handle.conversationMessageId) ||
-          handle.conversationMessageId <= b.floor || handle.conversationMessageId > position ||
+          handle.conversationMessageId <= (this.journal.window(b)?.floor ?? b.floor) || handle.conversationMessageId > position ||
           (!input.action && handle.conversationMessageId === position)) return stale();
     }
     this.requireLive(b, client);
@@ -791,13 +798,14 @@ class SessionRoute {
       return refuse("Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
     const refresh = "oc:status:" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
+    const models = "oc:models:" + (tag?.slice(0, 36) ?? b.id);
     if ((input.action?.startsWith("oc:status:") && input.action !== refresh) ||
         (!input.action && input.text.trim().startsWith("/button oc:status:") && input.text.trim() !== "/button " + refresh))
       return refuse("Кнопка недоступна. Открой /status в этой беседе.");
     if (isTaskMenuRequest(input) || input.action === refresh || (!input.action && input.text.trim() === "/button " + refresh)) {
       const current = await this.observe(b).catch(error => this.lost(b, error));
       const buttons: Button[] = [{ label: "Обновить", action: refresh }];
-      if (b.models) buttons.push({ label: "Модель", action: "oc:models:" + b.id });
+      if (b.models) buttons.push({ label: "Модель", action: models });
       const after = current && this.readyForCompact(b, current.client, current.snap);
       if (current && after) {
         const action = "oc:compact:" + randomUUID();
@@ -810,7 +818,7 @@ class SessionRoute {
     }
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
     const button = input.action ?? /^\/button\s+(oc:(?:compact|model|models):[0-9a-f-]{36})$/u.exec(input.text.trim())?.[1];
-    if (b.models && ((!input.action && command === "/model") || button === "oc:models:" + b.id ||
+    if (b.models && ((!input.action && command === "/model") || button === models ||
         (button && /^oc:model:[0-9a-f-]{36}$/u.test(button)))) return this.chooseModel(input, key, r, b, button);
     if (b.compact && ((!input.action && input.text.trim() === "/compact") || (button && /^oc:compact:[0-9a-f-]{36}$/u.test(button))))
       return this.compact(input, key, r, b, button);

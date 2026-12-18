@@ -125,7 +125,8 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     onMembers(check: () => void) { onMembers = check; },
     renew(floor: number | "hidden", previous: string | null = null) {
       const b = state.store.openCode!.bindings()[0]!;
-      const { digest: checkpoint, observed } = inspectOpenCodeJournal(file, target, { ...access, source, peerId: peer }).checkpoint;
+      const { digest: checkpoint, observed } = inspectOpenCodeJournal(file, target,
+        { ...access, source, peerId: peer, compact: b.compact }).checkpoint;
       grant = { checkpoint, observed, legacy: [] };
       renewal = { bindingId: b.id, checkpoint, previous, tag: randomUUID().replaceAll("-", "").repeat(2) };
       position = floor;
@@ -1491,6 +1492,40 @@ test("the VK deadline survives a restart and an old compact cannot summarize the
   assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:8"])), "done");
   await s.send(9, "/compact");
   assert.equal(calls, 1);
+});
+
+test("renewal preserves verified compaction, refuses the previous menu and delivers only new replies", async t => {
+  const s = await scenario(t, false, true, true);
+  let calls = 0;
+  s.state.sdk.summarize = async () => { calls++; s.messages.push(...compactRecords()); return { data: true }; };
+  await s.send(8, "/compact");
+  await s.send(9, "continue after compact");
+  await s.state.router.sync();
+  await s.send(10, "/menu");
+  await s.state.worker.flush();
+  const old = s.vk.at(-1)!.view.buttons?.find(button => button.action.startsWith("oc:compact:"));
+  assert.ok(old);
+  assert.equal(calls, 1);
+  const before = s.state.store.openCode!.bindings()[0]!;
+  const checkpoint = s.state.store.openCode!.boundary(before.id);
+  const fence = s.vk.length;
+  s.renew(1200);
+  await s.send(11, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const resume = s.vk.at(-1)!.view.buttons![0]!;
+  await s.send(12, "", { peerId: 42, action: resume.action, eventId: "callback:renew" });
+  await s.state.worker.flush();
+  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), [before]);
+  assert.deepEqual(s.state.store.openCode!.boundary(before.id), checkpoint);
+  await s.send(13, "", { eventId: "callback:old-menu", action: old.action });
+  await s.send(1201, "fresh");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(calls, 1);
+  assert.deepEqual(s.inputs.map(input => input.parts[0].text), ["continue after compact", "fresh"]);
+  const published = s.vk.slice(fence).map(m => m.view.text);
+  assert.equal(published.filter(text => text === "Ответ 2").length, 1);
+  assert.doesNotMatch(published.join("\n"), /private summary|Ответ 1|подтверждено завершение сжатия/iu);
 });
 
 test("compact survives a lost reply and a restart, refuses concurrent inputs and confirms one pair before continuation", async t => {

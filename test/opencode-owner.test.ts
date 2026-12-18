@@ -15,7 +15,7 @@ import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { openPilot } from "../src/opencode/pipe.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
 import { pilotPin, pinHash, type PluginHost } from "../src/opencode/pilot.js";
-import { OpenCodeSession, prepareText } from "../src/opencode/session.js";
+import { checkpointDigest, OpenCodeSession, prepareText } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
 const peerId = 2_000_000_025;
@@ -40,9 +40,40 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
 });
 
-for (const mode of ["owner-text", "compact", "existing-project", "model", "renewal"]) test("local approval through the real relay: " + mode,
+test("a project renewal checks the exact prefix, capabilities and pending work again before activation", t => {
+  const store = new BridgeStore(":memory:", { openCode: true });
+  t.after(() => store.close());
+  const journal = store.openCode!;
+  journal.scopeToCatalog(() => true);
+  const target = { sessionID, directory: process.cwd(), version: "1.18.21", projectID: "b".repeat(40) };
+  const prefixIds = ["msg_old", "msg_reply"];
+  const boundary = { ids: [...prefixIds, "msg_control", "msg_answer"], fingerprint: "a".repeat(64), observed: [] };
+  const b = journal.bind({ target, ownerText: true, compact: true, source: crypto.randomUUID(),
+    owner: 42, group: 101, floor: 5, peerId, boundary });
+  store.setValue("oc-state:" + b.id, { state: "idle" });
+  const grant = { checkpoint: checkpointDigest(boundary), previous: null, tag: "b".repeat(64), prefixIds, bindingId: b.id };
+  assert.deepEqual(journal.checkRenewal(b, grant), boundary);
+  assert.throws(() => journal.renew(b, { ...grant, prefixIds: [...prefixIds].reverse() }, 10));
+  assert.throws(() => journal.renew(b, { ...grant, prefixIds: [] }, 10));
+  assert.throws(() => journal.renew({ ...b, models: { providerID: "qa", ids: ["v1"] } }, grant, 10));
+  store.setValue("oc-compact:" + b.id, { id: crypto.randomUUID() });
+  assert.throws(() => journal.renew(b, grant, 10));
+  assert.equal(journal.window(b), null);
+  assert.equal(store.getValue("vk-inbound-cursor:" + peerId), 5);
+  store.setValue("oc-compact:" + b.id, null);
+  journal.renew(b, grant, 10);
+  assert.deepEqual(journal.bindings(), [b]);
+  assert.equal(journal.window(b)?.floor, 10);
+  assert.throws(() => journal.renew(b, grant, 11));
+});
+
+for (const mode of ["owner-text", "compact", "existing-project", "model", "renewal", "renewal-project-model", "renewal-compact"])
+  test("local approval through the real relay: " + mode,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
-    const compact = mode === "compact", existing = mode === "existing-project", model = mode === "model";
+    const renewal = mode.startsWith("renewal"), compact = mode.endsWith("compact");
+    const existing = mode.includes("project"), model = mode.endsWith("model");
+    const scope = model ? { models: { providerID: "qa", ids: ["v1", "v2"] } } : compact ? { compact: true as const } : {};
+    const prefixIds = existing ? ["msg_old", "msg_old_answer"] : undefined;
     const projectID = existing ? "a".repeat(40) : "global";
     const argsBase = [realpathSync.native(tmpdir()), String(process.pid), String(process.ppid)];
     const repo = existing ? await mkdtemp(path.join(realpathSync.native(tmpdir()), "opencode-sample-")) : "";
@@ -55,7 +86,6 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     }
     const first = existing ? await invoke("prepare-project", ...argsBase, repo, projectID, sessionID, "msg_old,msg_old_answer")
       : await invoke("prepare", ...argsBase);
-    const renewal = mode === "renewal";
     let stage = first;
     if (renewal) {
       // An expired, synthetic public receipt. No previous key is issued.
@@ -64,8 +94,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       const token = crypto.randomUUID();
       const approval = path.join(first.root, "approval-" + token + ".json");
       const old = { target: { sessionID, directory: first.project, version: "1.18.21", projectID },
-        witness: { prompt: first.prompt, answer: first.answer, selection }, texts: [],
-        pid: process.pid, ppid: process.ppid, expires: meta.expires, ownerText: { source: meta.source, ...access, peerId } };
+        witness: { prompt: first.prompt, answer: first.answer, selection, prefixIds }, texts: [],
+        pid: process.pid, ppid: process.ppid, expires: meta.expires, ownerText: { source: meta.source, ...access, peerId, ...scope } };
       await writeFile(path.join(first.root, "detected"), token, { flag: "wx" });
       await writeFile(approval, JSON.stringify(old), { flag: "wx" });
       const parent = await mkdtemp(path.join(realpathSync.native(tmpdir()), "second-"));
@@ -78,6 +108,15 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       assert.notEqual(stage.root, first.root);
       assert.equal(stage.project, first.project);
       assert.equal(stage.prompt, first.prompt);
+      const next = path.join(stage.root, "stage.json");
+      const prepared = JSON.parse(await readFile(next, "utf8"));
+      assert.deepEqual(prepared.existing.prefixIds, prefixIds ?? []);
+      assert.equal(prepared.renewalOf, pinHash(pilotPin.parse(old)));
+      if (mode === "renewal") {
+        // Public descriptor of an already prepared V1 global renewal.
+        delete prepared.renewalOf;
+        await writeFile(next, JSON.stringify(prepared));
+      }
       await assert.rejects(prepare());
     }
     const { root, project, prompt, answer } = stage;
@@ -154,15 +193,20 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     if (model) await assert.rejects(invoke(...args, "42", "101", "v2"));
     const file = renewal ? path.join(first.root, "fixture.sqlite") : ":memory:";
     if (renewal) {
-      await assert.rejects(invoke(...args, "42", "101"));
+      await assert.rejects(invoke("pair-owner", ...args.slice(1), "42", "101"));
       const source = JSON.parse(await readFile(path.join(first.root, "stage.json"), "utf8")).source;
       const target = { sessionID, projectID, directory: project, version: "1.18.21" };
       const b = new BridgeStore(file, { openCode: true });
       try {
         b.openCode!.scopeToCatalog(() => true);
-        const original = new OpenCodeSession(host.client.session, target, undefined, true);
+        const original = new OpenCodeSession(host.client.session, target, undefined, true, compact,
+          scope.models && { grant: scope.models, provider: host.client.provider! });
         const boundary = await original.attach();
-        const old = b.openCode!.bind({ source, target, peerId, ownerText: true, owner: 42, group: 101, floor: 1, boundary });
+        const old = b.openCode!.bind({ source, target, peerId, ownerText: true, owner: 42, group: 101, floor: 1, boundary, ...scope });
+        if (model) {
+          b.setValue("oc-model-card:" + old.id, { actions: ["oc:model:" + crypto.randomUUID()] });
+          b.setValue("oc-model-choice:" + old.id, { epoch: crypto.randomUUID(), after: "msg_done", id: "v2", until: Date.now() + 120_000 });
+        }
         // Use a real saved checkpoint, then let the freshly staged plugin
         // verify it independently across the relay and pair-renewal.
         const part = (type: string) => ({ type, id: "prt_prev_" + type, sessionID, messageID: "msg_work" });
@@ -181,6 +225,18 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
         reads = 0;
       } finally { b.close(); }
       await writeFile(path.join(first.root, "proof.json"), "[]", { flag: "wx" });
+      if (existing) {
+        // A changed Desktop witness can have the same source and database route.
+        const token = await readFile(path.join(first.root, "detected"), "utf8");
+        const approval = path.join(first.root, "approval-" + token + ".json");
+        const original = await readFile(approval, "utf8");
+        const changed = JSON.parse(original);
+        changed.witness.selection.agent = "another";
+        await writeFile(approval, JSON.stringify(changed));
+        await assert.rejects(invoke("pair-renewal", root, String(peerId), first.root, file, path.join(first.root, "proof.json")));
+        assert.ok(!(await readdir(root)).includes("private"));
+        await writeFile(approval, original);
+      }
     }
     const result = renewal ? await invoke("pair-renewal", root, String(peerId), first.root, file, path.join(first.root, "proof.json"))
       : await invoke(...args, "42", "101", ...(model ? ["v1,v2"] : []));
@@ -190,7 +246,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     for (let i = 0; i < 200 && !pipe.pilot.connection(); i++) await delay(100);
     const client = pipe.pilot.connection();
     assert.ok(client);
-    const sent: { peerId: number; text: string; action?: string | undefined }[] = [];
+    const sent: { peerId: number; text: string; action?: string | undefined; models?: string | undefined }[] = [];
     let alone = true;
     let id = 6;
     const chat = {
@@ -198,7 +254,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       pilotFloor: async () => 3,
       sendChecked: async (peerId: number, view: View, _id: number, verify: () => Promise<void>) => {
         await verify();
-        sent.push({ peerId, text: view.text, action: view.buttons?.[0]?.action });
+        sent.push({ peerId, text: view.text, action: view.buttons?.[0]?.action,
+          models: view.buttons?.find(button => button.action.startsWith("oc:models:"))?.action });
         return { peerId, conversationMessageId: ++id };
       },
       findSent: async () => null,
@@ -233,6 +290,29 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     await send("", { peerId: 42, eventId: "callback:owner", action: card.action });
     assert.equal(store.gatewayPeers().length, 1);
     assert.equal(store.openCode!.bindings()[0]!.ownerText, true);
+    if (renewal) {
+      const [binding] = store.openCode!.bindings();
+      assert.ok(binding);
+      assert.equal(binding.target.projectID, projectID);
+      assert.equal(binding.target.sessionID, sessionID);
+      assert.deepEqual(binding.models, scope.models);
+      assert.equal(binding.compact, scope.compact);
+      assert.deepEqual(store.openCode!.boundary(binding.id).ids, [...(prefixIds ?? []), "msg_0", "msg_1"]);
+      assert.equal(store.openCode!.window(binding)?.floor, 3);
+      assert.equal(calls.length, 0);
+      if (model) {
+        assert.equal(store.getValue("oc-model-choice:" + binding.id), null);
+        assert.equal(store.getValue("oc-model-card:" + binding.id), null);
+        assert.ok(sent.some(m => m.peerId === peerId && m.text.includes("/model")));
+        await send("", { eventId: "callback:stale-model", action: "oc:models:" + binding.id });
+        assert.match(sent.at(-1)!.text, /недоступн/);
+        await send("/status");
+        const action = sent.at(-1)!.models;
+        assert.ok(action && action !== "oc:models:" + binding.id);
+        await send("", { eventId: "callback:current-model", action });
+        assert.match(sent.at(-1)!.text, /qa\/v2/);
+      }
+    }
     await send("/compact");
     assert.deepEqual(commands, compact ? [{ path: { id: sessionID }, body: selection.model }] : []);
     assert.equal(sent.some(m => m.text.includes("подтверждено завершение сжатия")), compact);
@@ -275,6 +355,12 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     } else await assert.rejects(client.submit(prepareText("/stop", selection)));
     assert.equal(calls.length, 2);
     await invoke("stop", root);
+    if (renewal) {
+      const report = await invoke("inspect", file, root, String(peerId));
+      assert.equal(report.operations.recorded, 2);
+      assert.equal(report.operations.inconsistent, 0);
+      assert.equal(report.operations.unresolved, 0);
+    }
     assert.equal(pipe.pilot.authorized!(), false);
   });
 

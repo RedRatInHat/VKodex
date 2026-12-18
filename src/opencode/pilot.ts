@@ -23,6 +23,7 @@ const positive = z.number().int().positive().safe();
 const label = z.string().min(1).max(256);
 const marker = z.string().min(1).max(2048);
 const markers = z.array(marker).max(32);
+export const existingProjectID = z.string().regex(/^[a-f0-9]{40}$/u);
 const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v => v > 2_000_000_000),
   ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive, compact: z.literal(true).optional(),
   models: modelGrant.optional() }).strict().refine(a => !a.models || !a.compact);
@@ -37,8 +38,8 @@ export const pilotPin = z.object({
     selection: z.object({ agent: label,
     model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
 }).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0)
-  .refine(pin => !pin.renewal || (pin.ownerText && !pin.ownerText.compact && !pin.ownerText.models &&
-    pin.target.projectID === "global" && !pin.witness.prefixIds))
+  .refine(pin => !pin.renewal || (pin.ownerText && (pin.target.projectID === "global" ||
+    (pin.witness.prefixIds && existingProjectID.safeParse(pin.target.projectID).success))))
   .refine(pin => !pin.ownerText?.models || permittedModel(pin.ownerText.models, pin.witness.selection.model));
 
 export function permitsInput(pin: PilotPin, text: string): boolean {

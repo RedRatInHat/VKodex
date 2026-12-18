@@ -12,7 +12,8 @@ export type Destination = {
   peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true; models?: ModelGrant;
 };
 export type OpenCodeBinding = Destination & { id: string; revision: number };
-export type Renewal = { bindingId: string; checkpoint: string; previous: string | null; tag: string };
+export type Renewal = { bindingId: string; checkpoint: string; previous: string | null; tag: string;
+  prefixIds?: readonly string[] | undefined };
 const admission = z.object({ tag: z.string().regex(/^[a-f0-9]{64}$/u), floor: z.number().int().safe().positive(),
   observed: z.number().int().nonnegative() }).strict();
 type InputRoute = {
@@ -247,10 +248,11 @@ export class OpenCodeJournal {
 
   checkRenewal(b: OpenCodeBinding, grant: Renewal, floor?: number) {
     const previous = this.window(b);
-    if (!b.ownerText || b.compact || b.models || b.id !== grant.bindingId ||
+    if (!b.ownerText || b.id !== grant.bindingId ||
         (previous?.tag ?? null) !== grant.previous || grant.previous === grant.tag) throw Error("Stale OpenCode grant");
     const { summary, id, checkpoint, last } = inspectBinding(this.db, b.target,
-      { ownerId: b.owner, groupId: b.group, peerId: b.peerId, source: b.source });
+      { ownerId: b.owner, groupId: b.group, peerId: b.peerId, source: b.source,
+        compact: b.compact, models: b.models }, grant.prefixIds);
     requireIdle(summary);
     if (id !== b.id || summary.checkpoint.digest !== grant.checkpoint ||
         (floor !== undefined && (floor < last || floor <= (previous?.floor ?? b.floor) ||

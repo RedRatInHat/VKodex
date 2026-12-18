@@ -13,7 +13,7 @@ import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
 import { commission, directoryId } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
-import { pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
+import { existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
 const fs = new DefaultFilesystem();
@@ -22,11 +22,13 @@ const sha = data => createHash("sha256").update(data).digest("hex");
 const shape = z.object({ pid: z.number().int().positive(), birthTicks: z.string().regex(/^\d+$/) }).strict();
 const projectScope = z.object({
   directory: z.string(), directoryId: z.string().regex(/^\d+:\d+$/u),
-  projectID: z.string().regex(/^[a-f0-9]{40}$/u), sessionID: pilotPin.shape.target.shape.sessionID,
+  projectID: existingProjectID, sessionID: pilotPin.shape.target.shape.sessionID,
   prefixIds: pilotPin.shape.witness.shape.prefixIds.unwrap(),
 }).strict();
-const renewedProject = projectScope.extend({ projectID: z.literal("global"), prefixIds: z.tuple([]) });
+const renewedProject = projectScope.extend({ projectID: z.literal("global"),
+  prefixIds: z.union([z.tuple([]), projectScope.shape.prefixIds]) });
 const header = z.object({ existing: z.union([projectScope, renewedProject]).optional(), source: z.string().uuid(), app: shape, host: shape,
+  renewalOf: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   protocol: z.literal(pilotProtocol), expires: z.number().int().positive(),
   relaySha256: z.string().regex(/^[0-9a-f]{64}$/), pluginSha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
 function check(ok) { if (!ok) throw Error("Invalid pilot environment"); }
@@ -118,9 +120,8 @@ async function inspect(file, directory, peer) {
 
 async function expired(directory, peer) {
   const { pin, root, stage } = await priorApproval(directory, peer);
-  const { target, ownerText } = pin;
-  check(pin.expires <= Date.now() && target.projectID === "global" && !pin.witness.prefixIds &&
-    !ownerText.models && !ownerText.compact && await external(target.directory) === target.directory);
+  const { target } = pin;
+  check(pin.expires <= Date.now() && await external(target.directory) === target.directory);
   try { await lstat(path.join(root, "stopped")); throw Error("Revoked"); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
   if (stage.existing) check(directoryId(target.directory) === stage.existing.directoryId);
@@ -139,7 +140,7 @@ async function pairRenewal(directory, peer, previous, file, evidence) {
   let renewal;
   try {
     renewal = db.transaction(() => {
-      const { summary, id, checkpoint } = inspectBinding(db, old.target, old.ownerText);
+      const { summary, id, checkpoint } = inspectBinding(db, old.target, old.ownerText, old.witness.prefixIds);
       requireIdle(summary);
       const priorTag = old.renewal ? pinHash(old) : null;
       const active = db.prepare("SELECT json_extract(value,'$.tag') FROM bridge_values WHERE key=?").pluck().get("oc-window:" + id);
@@ -159,8 +160,9 @@ async function prepare(parent, hostId, appId, previous, existingProject, project
   let existing;
   if (previous) {
     const { target } = previous;
-    existing = renewedProject.parse({ directory: target.directory, projectID: target.projectID, sessionID: target.sessionID,
-      directoryId: directoryId(target.directory), prefixIds: [] });
+    const scope = target.projectID === "global" ? renewedProject : projectScope;
+    existing = scope.parse({ directory: target.directory, projectID: target.projectID, sessionID: target.sessionID,
+      directoryId: directoryId(target.directory), prefixIds: previous.witness.prefixIds ?? [] });
   }
   if (existingProject !== undefined) {
     const directory = await external(existingProject);
@@ -196,6 +198,7 @@ async function prepare(parent, hostId, appId, previous, existingProject, project
   const module = path.join(root, entryName(pluginSha256));
   await fs.writeExclusive(module, data);
   await json(path.join(root, "stage.json"), header.parse({ existing, source, host, app, expires: stage.expires,
+    ...(previous ? { renewalOf: pinHash(previous) } : {}),
     protocol: pilotProtocol, relaySha256: stage.relaySha256, pluginSha256 }));
   const config = existing ? path.join(root, "plugin-fragment.json") : path.join(project, "opencode.json");
   await json(config, { $schema: "https://opencode.ai/config.json", plugin: [pathToFileURL(module).href] });
@@ -229,15 +232,24 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   check(await relayDigest(file("runtime/relay.mjs")) === stage.relaySha256 &&
     sha(await readFile(file(entryName(stage.pluginSha256)))) === stage.pluginSha256);
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
-  const compact = command === "pair-owner-compact";
-  const models = command === "pair-owner-model";
   const resume = command === "pair-renewal" ? options[0] : undefined;
+  const compact = resume ? !!resume.old.ownerText.compact : command === "pair-owner-compact";
+  const models = resume ? !!resume.old.ownerText.models : command === "pair-owner-model";
   const normal = compact || models || command === "pair-owner" || !!resume;
   if (normal && !resume) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
   const prefix = options[models ? 3 : normal ? 2 : 0];
   const existing = stage.existing;
-  check((existing?.projectID === "global") === !!resume);
-  if (resume) check(resume.old.ownerText.source === stage.source && resume.old.target.directory === existing.directory);
+  // Earlier global renewal stages had no digest. A prepared project renewal
+  // must never be mistaken for a fresh pairing of the same directory.
+  const legacy = existing?.projectID === "global" && !stage.renewalOf && !existing.prefixIds.length;
+  check((!!stage.renewalOf || legacy) === !!resume);
+  if (resume) {
+    const old = resume.old;
+    check(existing && old.ownerText.source === stage.source && old.target.directory === existing.directory &&
+      old.target.projectID === existing.projectID &&
+      JSON.stringify(old.witness.prefixIds ?? []) === JSON.stringify(existing.prefixIds) &&
+      (legacy ? !compact && !models : stage.renewalOf === pinHash(old)));
+  }
   if (existing) check(sessionID === existing.sessionID && prefix === undefined &&
     directoryId(existing.directory) === existing.directoryId);
   const prefixIds = existing?.prefixIds ?? prefix?.split(",");
