@@ -202,13 +202,15 @@ export class TaskManager {
     const work = previous.then(() => {
       diagnosticEvent("input.started", { queueWaitMs: performance.now() - queuedAt });
       const key = JSON.stringify([input.peerId, input.eventId]);
-      const pilot = this.store.openCode?.receipt(key)?.provider === "opencode";
+      const receipt = this.store.openCode?.receipt(key);
+      const pilot = receipt?.provider === "opencode";
       if (!this.store.currentInput(input) || (pilot && !this.openCode)) {
         const ids = [key, ...(input.mergedEventIds ?? []).map(event => JSON.stringify([input.peerId, event]))];
         this.store.atomic(() => {
           if (!this.store.claimInput(key)) return;
           this.store.finishInputs(ids);
-          this.reply(input, { text: "Назначение недоступно или изменилось. Сообщение не отправлено." });
+          if (!pilot || this.store.openCode!.declineInactive(input, receipt, this.access))
+            this.reply(input, { text: "Назначение недоступно или изменилось. Сообщение не отправлено." });
         });
         return;
       }

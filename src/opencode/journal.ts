@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
-import type { BridgeInput } from "../bridge/contracts.js";
+import type { BridgeInput, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import { HistoryGap, boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
@@ -25,7 +25,7 @@ const compactAttempt = z.object({
   at: z.number().int().positive(),
 }).strict();
 export type CompactAttempt = z.infer<typeof compactAttempt>;
-export type Receipt = InputRoute & { blocked: boolean; operationId: string; at: number; peerId: number; senderId: number };
+export type Receipt = InputRoute & { inactive?: true; blocked: boolean; operationId: string; at: number; peerId: number; senderId: number };
 
 // No schema changes on the default path. A disabled installation that has
 // previously opted in still needs to recognise its peers and reject replay.
@@ -164,15 +164,32 @@ export class OpenCodeJournal {
 
   capture(id: string, input: BridgeInput, at: number) {
     const route = this.route(input.peerId);
-    const blocked = route.provider === "opencode" && (!this.admitted(this.byPeer(input.peerId)!) ||
+    const inactive = route.provider === "opencode" && !this.admitted(this.byPeer(input.peerId)!);
+    const blocked = route.provider === "opencode" && (inactive ||
       !!this.compaction(route.bindingId!) || this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
-    const receipt: Receipt = { ...route, blocked, peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
+    const receipt: Receipt = { ...route, ...(inactive ? { inactive: true } : {}), blocked,
+      peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
     this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(id, JSON.stringify(receipt));
   }
 
   receipt(id: string): Receipt | null {
     const row = this.db.prepare("SELECT receipt FROM bridge_input_routes WHERE inbox_id=?").get(id) as { receipt: string } | undefined;
     return row ? JSON.parse(row.receipt) as Receipt : null;
+  }
+
+  // An owner may still write to a reserved VK conversation while the
+  // corresponding project is not admitted. No catalog data is needed to
+  // decline a fresh message privately. Never decline a possible dispatch.
+  declineInactive(input: BridgeInput, receipt: Receipt, access: OwnerAccess): boolean {
+    if (receipt.provider !== "opencode" || input.senderId !== access.ownerId || input.action ||
+        input.conversationTitle !== undefined || input.editOfMessageId !== undefined || !this.current(input)) return false;
+    const b = this.byPeer(input.peerId);
+    const cmid = Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
+    if (!b || b.owner !== access.ownerId || b.group !== access.groupId || b.id !== receipt.bindingId ||
+        !Number.isSafeInteger(cmid) || cmid <= b.floor || this.compaction(b.id)?.id === receipt.operationId) return false;
+    const op = this.operation(receipt.operationId);
+    if (op?.state === "prepared") this.move(op, "cancelled");
+    return !op || op.state === "prepared" || op.state === "cancelled";
   }
 
   boundary(id: string): SessionBoundary {

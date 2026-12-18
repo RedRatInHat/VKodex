@@ -37,7 +37,9 @@ function admitted(body: TextInput) {
 
 async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
-  const vkFloor = compact ? 1000 : 7;
+  // Normal receipts follow all synthetic inbound positions. Individual
+  // staleReceipt tests explicitly simulate an older response or readback.
+  const vkFloor = 1000;
   const baseline = answer("msg_before", "do not deliver");
   const messages: unknown[] = [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
   const inputs: TextInput[] = [];
@@ -514,7 +516,8 @@ test("revoking the pilot stops new reads, writes and pending publications, even 
   await s.send(9, "after revocation");
   await s.state.router.sync();
   await s.state.worker.flush();
-  assert.equal(s.vk.length, count);
+  assert.deepEqual(s.vk.slice(count).map(m => m.peerId), [access.ownerId]);
+  assert.match(s.vk.at(-1)!.view.text, /OpenCode.*не отправлен/u);
   assert.equal(reads, 0);
   assert.equal(s.inputs.length, 1);
   assert.equal(s.state.router.health().state, "degraded");
@@ -1047,4 +1050,22 @@ test("compact delivery cannot use a VK receipt from before the command", async t
   await s.state.worker.flush();
   assert.equal(s.state.store.pendingDeliveries().length, 0);
   assert.equal(s.vk.filter(m => m.view.text.includes("подтверждено завершение сжатия")).length, 1);
+});
+
+test("a reply to a VK command requires proof after that command, also on readback", async t => {
+  const s = await scenario(t);
+  await s.send(10, "/status");
+  s.flags.staleReceipt = 9;
+  await s.state.worker.flush();
+  assert.equal(s.state.store.pendingDeliveries().length, 1);
+  s.reboot();
+  s.flags.staleReceipt = 10;
+  await s.state.worker.flush();
+  assert.equal(s.state.store.pendingDeliveries().length, 1);
+  s.flags.staleReceipt = 11;
+  s.jump();
+  await s.state.worker.flush();
+  assert.equal(s.state.store.pendingDeliveries().length, 0);
+  assert.equal(s.vk.filter(d => d.peerId === peer && d.view.text.includes("Доступны /menu, /status")).length, 1);
+  assert.equal(s.inputs.length, 0);
 });

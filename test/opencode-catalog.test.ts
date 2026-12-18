@@ -64,7 +64,7 @@ function fixture(t: TestContext) {
       await check();
       sent.push({ peerId, view });
       if (peerId === 42 && loseOwnerReceipt) { loseOwnerReceipt = false; throw Error("Receipt lost"); }
-      return { peerId, conversationMessageId: sent.length + 5 };
+      return { peerId, conversationMessageId: sent.length + 1000 };
     },
     findSent: async () => null,
   } as unknown as BridgeChat;
@@ -346,4 +346,69 @@ test("both local approval and a new manager selection are required to add compac
   f.a.flags.compact = true;
   f.reboot();
   assert.deepEqual(f.state.store.gatewayPeers().map(x => x.peerId), [f.b.peerId]);
+});
+
+test("an absent route declines only the owner's new VK input, privately and once across restarts", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.reboot([f.b]);
+  const first = f.sent.length;
+  await f.send(f.a.peerId, "not an owner", { senderId: 64 });
+  await f.send(f.a.peerId, "before enrollment", { eventId: "message:5" });
+  await f.send(f.a.peerId, "", { conversationTitle: "changed" });
+  await f.send(f.a.peerId, "", { eventId: "callback:stale", action: "oc:menu" });
+  assert.equal(f.sent.length, first);
+  const event = { senderId: 42, peerId: f.a.peerId, eventId: "message:144", text: "sensitive request" };
+  await f.state.manager.handle(event);
+  f.reboot();
+  await f.state.manager.handle(event);
+  await f.state.worker.flush();
+  const alerts = f.sent.slice(first);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0]!.peerId, 42);
+  assert.match(alerts[0]!.view.text, /OpenCode.*не отправлен/u);
+  assert.doesNotMatch(alerts[0]!.view.text, /sensitive|ses_|Alpha|Bravo/u);
+  assert.equal(alerts[0]!.view.buttons, undefined);
+  assert.deepEqual(f.a.inputs, []);
+  await f.send(f.b.peerId, "available");
+  assert.deepEqual(f.b.inputs, ["available"]);
+});
+
+test("restart cannot convert a request observed outside the catalog into a command on a live route", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.reboot([f.b]);
+  const event = { senderId: 42, peerId: f.a.peerId, eventId: "message:147", text: "/status" };
+  f.state.store.receiveInput(event);
+  f.reboot();
+  const reads = f.a.flags.reads;
+  await f.send(f.a.peerId, event.text, event);
+  assert.equal(f.a.flags.reads, reads);
+  assert.equal(f.sent.at(-1)!.peerId, 42);
+  assert.match(f.sent.at(-1)!.view.text, /не отправлен/u);
+});
+
+test("disabled gateway keeps the owner refusal private and ignores stale, foreign or wrong-community input", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.state.store.close();
+  const store = new BridgeStore(f.file);
+  t.after(() => store.close());
+  const start = (groupId: number) => {
+    const owner = { ...access, groupId };
+    return new TaskManager(owner, {} as CodexTasks, f.chat, store, new AccessGate(owner, store));
+  };
+  const manager = start(access.groupId);
+  const event = { senderId: 42, peerId: f.a.peerId, text: "private", eventId: "message:31" };
+  await manager.handle({ ...event, eventId: "message:4" });
+  await manager.handle({ ...event, eventId: "message:29", senderId: 61 });
+  await start(102).handle({ ...event, eventId: "message:30" });
+  assert.equal(store.pendingDeliveries().length, 0);
+  await manager.handle(event);
+  await manager.handle(event);
+  const pending = store.pendingDeliveries();
+  assert.deepEqual(pending.map(d => d.peerId), [access.ownerId]);
+  assert.match(pending[0]!.view.text, /не отправлено/u);
+  assert.doesNotMatch(pending[0]!.view.text, /private|ses_/u);
+  assert.deepEqual(f.a.inputs, []);
 });

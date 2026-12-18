@@ -39,6 +39,14 @@ const outcomeText = {
   failed: "OpenCode сообщил об ошибке хода.",
 };
 const unavailable = "OpenCode сейчас недоступен. Запрос не отправлен.";
+const notAdmitted = "При обработке сообщения подключение OpenCode было недоступно. Запрос не отправлен.";
+// This fixed owner receipt is independent of the revoked route. It contains
+// neither session data nor actions, and cannot unlock any prior delivery.
+function declineInactive(store: BridgeStore, access: OwnerAccess, input: BridgeInput, receipt: Receipt) {
+  if (store.openCode!.declineInactive(input, receipt, access))
+    store.enqueue("oc-private:inactive:" + access.groupId + ":" + receipt.operationId, access.ownerId, { text: notAdmitted });
+}
+
 // An unsupported command is never a prompt. Do not echo its parameters.
 const unsupported = new Map([
   ["/stop", "Остановить конкретный ход безопасно можно только в приложении."],
@@ -455,7 +463,7 @@ class SessionRoute {
   }
 
   private async compact(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, button?: string) {
-    const refuse = () => this.queue(b, r.operationId, { text: "Сжатие не запущено. Проверь свободную сессию и обнови /menu." });
+    const refuse = () => this.commandReply(b, input, key, r, { text: "Сжатие не запущено. Проверь свободную сессию и обнови /menu." });
     if (r.blocked || this.blocking(b) || this.journal.compaction(b.id) || this.now() >= r.at + 120_000) return refuse();
     const { client, snap } = await this.observe(b);
     const after = this.readyForCompact(b, client, snap);
@@ -488,11 +496,18 @@ class SessionRoute {
       { text: "Проверяю завершение сжатия в OpenCode. До подтверждения ввод приостановлен. Повторять команду не нужно." });
   }
 
+  private commandReply(b: OpenCodeBinding, input: BridgeInput, key: string, r: Receipt, view: View) {
+    this.store.atomic(() => {
+      if (!input.action && input.editOfMessageId === undefined) this.store.setValue("oc-command:" + r.operationId, key);
+      this.queue(b, r.operationId, view);
+    });
+  }
+
   private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {
     const refuse = (text: string, buttons?: Button[]) => {
       const pending = this.journal.operation(r.operationId);
       if (pending?.state === "prepared") this.journal.move(pending, "cancelled");
-      this.queue(b, r.operationId, { text, ...(buttons ? { buttons } : {}) });
+      this.commandReply(b, input, key, r, { text, ...(buttons ? { buttons } : {}) });
     };
     if (input.senderId !== b.owner || input.conversationTitle !== undefined) return;
     if (!input.action && input.editOfMessageId === undefined) {
@@ -578,7 +593,10 @@ class SessionRoute {
         return true;
       })) return;
       try {
-        if (!this.allowed() || !this.store.currentInput(input)) throw Error("Stale route");
+        const allowed = this.allowed();
+        if (r.provider === "opencode" && (r.inactive || !allowed))
+          return declineInactive(this.store, this.access, input, r);
+        if (!allowed || !this.store.currentInput(input)) throw Error("Stale route");
         if (input.senderId !== this.access.ownerId) return;
         if (input.peerId === this.access.ownerId) {
           if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
@@ -600,6 +618,8 @@ class SessionRoute {
           this.journal.move(op, "still_unknown");
           this.store.finishInput(key, true);
         }
+        if (r.provider === "opencode" && !this.allowed())
+          return declineInactive(this.store, this.access, input, r);
         if (op?.state !== "recorded") this.manager(key, error instanceof HistoryGap ?
           "Историю нужно сверить. Открой /opencode в личном менеджере." : input.action ? "Действие недоступно. Проверь /opencode." :
           this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." : unavailable);
@@ -705,6 +725,8 @@ export class OpenCodeRouter {
   private finish(input: BridgeInput, key: string, view?: View) {
     this.store.atomic(() => {
       if (!this.store.claimInput(key)) return;
+      const receipt = this.store.openCode!.receipt(key);
+      if (receipt?.provider === "opencode") declineInactive(this.store, this.access, input, receipt);
       if (view && input.peerId === this.access.ownerId && input.senderId === this.access.ownerId &&
           this.store.currentInput(input)) this.store.enqueue(this.listKey(this.entries()) + key, this.access.ownerId, view);
       this.store.finishInput(key);
@@ -749,6 +771,8 @@ export class OpenCodeRouter {
     if (this.stopped || d.kind !== "send" || d.revision !== 1) return false;
     if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.allowed() ?? false;
     if (d.peerId !== this.access.ownerId || d.bindingId !== null) return false;
+    if (d.key.startsWith("oc-private:inactive:" + this.access.groupId + ":"))
+      return d.view.text === notAdmitted && !d.view.buttons;
     // Owner navigation is independent of any one session, including the
     // neutral response to an empty catalog. Never relay an outdated list.
     if (d.key.startsWith("oc-private:list:")) return d.key.startsWith(this.listKey(this.entries()));
