@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -55,6 +56,30 @@ test("OpenCode V1: transport acceptance and a partial header do not acknowledge 
   assert.equal((await f.session.read()).admission, "confirmed");
   await assert.rejects(f.session.submit(input, () => true));
   assert.equal(f.sent(), 1);
+});
+
+test("OpenCode V1: a renewed grant compares legacy Desktop evidence on every read, without retroactive settlement", async () => {
+  const f = fixture();
+  const s = new OpenCodeSession(f.client, target, undefined, true);
+  await s.attach();
+  f.messages.push(user(), assistant("msg_old"));
+  const saved = (await s.read()).checkpoint;
+  delete saved.observed[0]!.settled;
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const proof = { id: input.messageID, partId: input.parts[0].id, sha256: sha(input.parts[0].text) };
+  const renew = (legacy = [proof]) => new OpenCodeSession(f.client, target, undefined, true, false, undefined,
+    { checkpoint: sha(JSON.stringify(saved)), observed: 2, legacy });
+  await assert.rejects(renew([]).attach(saved), /history gap/);
+  await assert.rejects(renew([proof, proof]).attach(saved), /history gap/);
+  await assert.rejects(renew().attach(), /history gap/);
+  const current = renew();
+  await current.attach(saved);
+  assert.deepEqual((await current.read()).checkpoint, saved);
+  f.messages[1] = user(input.messageID, input.parts[0].text + " ");
+  await assert.rejects(current.read(), /history gap/);
+  f.messages[1] = user(input.messageID, input.parts[0].text, "prt_changed");
+  await assert.rejects(renew().attach(saved), /history gap/);
+  assert.equal(f.sent(), 0);
 });
 
 test("OpenCode V1: an answered manual prompt cannot change under its original ID on reconnect", async () => {

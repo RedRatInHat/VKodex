@@ -4,16 +4,20 @@ import { ordinaryInput } from "./text.js";
 import { modelGrant, permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
 import { z } from "zod";
 import {
-  HistoryGap, OpenCodeSession, boundarySchema, recoveryChecks, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
+  HistoryGap, OpenCodeSession, boundarySchema, recoveryChecks, renewalEvidence, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
   type SessionClient, type SessionTarget,
 } from "./session.js";
 
 // Only the pinned project and inherited IPC child are visible to this module.
 export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient; provider?: ModelProvider } };
 export type OwnerText = { source: string; peerId: number; ownerId: number; groupId: number; compact?: true | undefined; models?: ModelGrant | undefined };
+export const renewalScope = renewalEvidence.extend({
+  bindingId: z.string().uuid(), previous: z.string().regex(/^[0-9a-f]{64}$/u).nullable(),
+});
 export type PilotPin = {
   pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
   expires: number; texts: readonly string[]; ownerText?: OwnerText | undefined;
+  renewal?: z.infer<typeof renewalScope> | undefined;
 };
 const positive = z.number().int().positive().safe();
 const label = z.string().min(1).max(256);
@@ -24,6 +28,7 @@ const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v
   models: modelGrant.optional() }).strict().refine(a => !a.models || !a.compact);
 export const pilotPin = z.object({
   pid: positive, ppid: positive, expires: positive, texts: markers, ownerText: audience.optional(),
+  renewal: renewalScope.optional(),
   target: z.object({ sessionID: z.string().regex(/^ses_[a-zA-Z0-9]+$/), projectID: label,
     directory: z.string().refine(v => path.isAbsolute(v)), version: z.literal("1.18.21") }).strict(),
   witness: z.object({ prompt: marker, answer: marker,
@@ -32,6 +37,8 @@ export const pilotPin = z.object({
     selection: z.object({ agent: label,
     model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
 }).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0)
+  .refine(pin => !pin.renewal || (pin.ownerText && !pin.ownerText.compact && !pin.ownerText.models &&
+    pin.target.projectID === "global" && !pin.witness.prefixIds))
   .refine(pin => !pin.ownerText?.models || permittedModel(pin.ownerText.models, pin.witness.selection.model));
 
 export function permitsInput(pin: PilotPin, text: string): boolean {
@@ -113,7 +120,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const models = grant && host.client.provider && { grant, provider: host.client.provider };
   if (grant && !models) throw Error("Model catalog unavailable");
   const session = new OpenCodeSession(host.client.session, target, pin.witness, !!pin.ownerText,
-    pin.ownerText?.compact === true, models);
+    pin.ownerText?.compact === true, models, pin.renewal);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
   const expiry = setTimeout(dispose, pin.expires - Date.now());

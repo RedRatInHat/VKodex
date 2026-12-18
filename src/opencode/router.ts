@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
-import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
+import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt, Renewal } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
@@ -13,6 +13,7 @@ import { protectedText } from "./text.js";
 type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact">>;
 export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
+  readonly renewal?: Renewal;
   readonly ownerText?: OwnerText;
   readonly connection: () => Link | undefined;
   readonly authorized?: () => boolean;
@@ -38,6 +39,7 @@ class MembershipUnavailable extends Error {}
 class ChatBoundaryUnavailable extends Error {}
 const offlinePilot = "Нет связи с плагином OpenCode. Подключение не выполнено. После восстановления связи открой /opencode.";
 const checkingMarker = "Сверка служебной отметки VK занимает до 90 секунд. Состояние подключения — /opencode.";
+const awaitingRenewal = "Срок прежнего доступа завершён. Подтверди новый допуск в личном менеджере через /opencode.";
 const reservedByCodex = "Эта беседа уже привязана к Codex. Для OpenCode нужна свободная беседа. Прежняя связь сохранена.";
 type Status = {
   at: number;
@@ -109,6 +111,7 @@ class SessionRoute {
   private pairing?: { key: string; text: string; client: Link; boundary: SessionBoundary; until: number; failed?: true };
   private stopped = false;
   private nextCheck = 0;
+  private changes = 0;
   private checking = false;
   private readonly observedEpochs = new Set<string>();
 
@@ -120,7 +123,8 @@ class SessionRoute {
     this.code = entryCode(pilot, access);
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId,
       ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : []),
-      ...(pilot.ownerText?.models ? ["models", pilot.ownerText.models] : [])]);
+      ...(pilot.ownerText?.models ? ["models", pilot.ownerText.models] : []),
+      ...(pilot.renewal ? ["window", pilot.renewal.tag] : [])]);
   }
 
   allowed() {
@@ -145,8 +149,19 @@ class SessionRoute {
 
   private binding() {
     const b = this.journal.byPeer(this.pilot.peerId);
-    if (b && !this.matches(b)) throw Error("Different OpenCode destination");
+    const grant = this.pilot.renewal;
+    if ((b && !this.matches(b)) || (grant && b?.id !== grant.bindingId)) throw Error("Different OpenCode destination");
+    if (b && !this.active(b) && (!grant || (this.journal.window(b)?.tag ?? null) !== grant.previous))
+      throw Error("Wrong OpenCode window");
     return b;
+  }
+
+  // The private manager is available during review. Observation, public
+  // delivery, recovery and fresh input require the same committed window.
+  active(b: Destination) {
+    const grant = this.pilot.renewal;
+    if (!("id" in b)) return !grant;
+    return (!grant || grant.bindingId === b.id) && this.journal.window(b as OpenCodeBinding)?.tag === grant?.tag;
   }
 
   async members() {
@@ -178,6 +193,7 @@ class SessionRoute {
   private button(label: string, kind: Decision, op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">): Button {
     const action = "oc:" + randomUUID();
     const value: Action = { kind, until: this.now() + 600_000, owner: this.access.ownerId, destination: this.destination,
+      ...(kind === "bind" && this.pilot.renewal ? { bindingId: this.pilot.renewal.bindingId, generation: 1 } : {}),
       ...(op ? { operation: op.id, revision: op.revision, bindingId: op.bindingId, generation: op.generation } : {}) };
     this.store.setValue(action, value);
     return { label, action };
@@ -254,6 +270,7 @@ class SessionRoute {
       if (this.store.byPeer(this.pilot.peerId)) return "беседа занята Codex";
       const b = this.binding();
       if (this.pairing) return "проверяется отметка VK";
+      if (b && !this.active(b)) return "нужно подтвердить новый допуск";
       if (!b) return this.readyToBind() ? "плагин на связи · подключить" : "нет связи с плагином";
       if (this.blocking(b) || this.journal.compaction(b.id)) return "требуется сверка · открыть карточку";
       const { state, text, last } = this.currentStatus(b);
@@ -303,18 +320,24 @@ class SessionRoute {
   }
 
   private async bind(action: string, until: number) {
-    if (this.binding() || this.store.byPeer(this.pilot.peerId)) throw Error("Bound peer");
+    const b = this.binding(), grant = this.pilot.renewal;
+    if ((b && (!grant || this.active(b))) || this.store.byPeer(this.pilot.peerId)) throw Error("Bound peer");
+    const prior = b && grant ? this.journal.checkRenewal(b, grant) : undefined;
     await this.members();
     const floor = await this.chatBoundary();
     const client = this.pilot.connection();
     if (!client || this.observedEpochs.has(client.epoch)) throw Error("Missing paired plugin");
     this.observedEpochs.add(client.epoch);
     try {
-      const boundary = await client.attach();
+      const boundary = await client.attach(prior);
+      if (prior && !isDeepStrictEqual(boundary, prior)) throw new HistoryGap("Changed checkpoint");
       await this.members();
       if (floor !== await this.chatBoundary()) throw new ChatBoundaryUnavailable();
+      // Last async operation, after VK. Do not let Desktop input during
+      // audience/cursor checks become the first publication of a new grant.
+      if (prior) await this.confirmIdle(client, boundary);
       if (client !== this.pilot.connection() || !this.allowed() || this.now() >= until ||
-          this.binding() || this.store.byPeer(this.pilot.peerId)) throw Error("Changed pilot");
+          this.binding()?.id !== b?.id || this.store.byPeer(this.pilot.peerId)) throw Error("Changed pilot");
       if (floor === "hidden") {
         // No subscription or address is granted by a zero counter. The
         // ordinary worker sends one neutral, non-replayable service marker.
@@ -333,6 +356,14 @@ class SessionRoute {
 
   private activate(client: Link, boundary: SessionBoundary, floor: number) {
     this.store.atomic(() => {
+      if (this.pilot.renewal) {
+        const b = this.binding();
+        if (!b || !this.allowed() || client !== this.pilot.connection()) throw Error("Changed pilot");
+        this.journal.renew(b, this.pilot.renewal, floor);
+        this.status(b, "idle");
+        this.queue(b, "resume:" + this.pilot.renewal.tag, { text: "Доступ OpenCode возобновлён. Принимаются только новые сообщения." });
+        return;
+      }
       const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
         target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
         ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}),
@@ -347,7 +378,10 @@ class SessionRoute {
     const p = this.pairing;
     if (!p || p.key !== key || p.failed) return false;
     if (this.now() < p.until && p.client === this.pilot.connection() &&
-        this.allowed() && !this.store.byPeer(this.pilot.peerId) && !this.binding()) return true;
+        this.allowed() && !this.store.byPeer(this.pilot.peerId)) {
+      const b = this.binding();
+      if (b ? this.pilot.renewal && !this.active(b) : !this.pilot.renewal) return true;
+    }
     this.markerFailed(key);
     return false;
   }
@@ -359,6 +393,14 @@ class SessionRoute {
     }
   }
 
+  private async confirmIdle(client: Link, boundary: SessionBoundary) {
+    const changes = this.changes;
+    const snapshot = await client.read([]);
+    if (this.changes !== changes || snapshot.status !== "idle" || snapshot.unresolved ||
+        !isDeepStrictEqual(snapshot.checkpoint, boundary))
+      throw new HistoryGap("Changed checkpoint");
+  }
+
   private async settleMarker() {
     const p = this.pairing!;
     try {
@@ -367,10 +409,9 @@ class SessionRoute {
       if (!receipt) return;
       if (receipt.peerId !== this.pilot.peerId) throw new ChatBoundaryUnavailable();
       await this.members();
-      const snapshot = await p.client.read([]);
-      await this.members();
-      if (!this.markerCurrent(p.key) || snapshot.status !== "idle" ||
-          !isDeepStrictEqual(snapshot.checkpoint, p.boundary)) throw new ChatBoundaryUnavailable();
+      await this.confirmIdle(p.client, p.boundary);
+      if (!this.pilot.renewal) await this.members();
+      if (!this.markerCurrent(p.key)) throw new ChatBoundaryUnavailable();
       this.activate(p.client, p.boundary, receipt.conversationMessageId);
     } catch {
       const pending = this.store.pendingDeliveries().find(d => d.key === p.key);
@@ -387,6 +428,7 @@ class SessionRoute {
     if (!action || input.senderId !== this.access.ownerId || input.peerId !== this.access.ownerId ||
       action.owner !== this.access.ownerId || action.destination !== this.destination || action.until <= this.now() ||
       b?.id !== action.bindingId || b?.revision !== action.generation) throw Error("Expired OpenCode button");
+    if (b && this.active(b) !== (action.kind !== "bind")) throw Error("Stale OpenCode window");
     if (action.kind === "compact-warn" || action.kind === "compact-release") {
       const compact = b?.compact && this.journal.compaction(b.id);
       if (!compact || compact.id !== action.operation || this.now() < compact.at + 150_000) throw Error("Stale compaction");
@@ -415,13 +457,16 @@ class SessionRoute {
       const project = projectLabel(this.pilot);
       const card = this.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       if (this.pairing) return this.manager(key, card + checkingMarker);
-      if (!b && !this.readyToBind()) return this.manager(key, card + offlinePilot);
+      if ((!b || !this.active(b)) && !this.readyToBind()) return this.manager(key, card + offlinePilot);
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
           (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "") +
           (this.pilot.ownerText.models ? " Выбор модели через /model у провайдера " +
             this.pilot.ownerText.models.providerID + " — " + this.pilot.ownerText.models.ids.join(", ") + "." : "")
         : "Разрешены только контрольные сообщения пилота.";
+      if (b && !this.active(b)) return this.manager(key, card + mode +
+        "\nВозобновить доступ к прежней сессии? Сообщения за паузу не отправятся. До подтверждения не пиши в беседу. Возможна проверочная отметка VK.",
+        [this.button("Возобновить пилот", "bind")]);
       if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? При необходимости бот пришлёт служебную отметку. Старые сообщения останутся в приложении.",
         [this.button(this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
       const op = this.blocking(b);
@@ -439,6 +484,8 @@ class SessionRoute {
       if (!this.readyToBind()) return this.manager(key, offlinePilot);
       try { await this.bind(code, action.until); }
       catch (error) {
+        if (this.pilot.renewal && error instanceof HistoryGap)
+          return this.manager(key, "Сохранённая история или граница VK изменилась. Новый допуск не включён. Нужна сверка.");
         if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
         if (error instanceof ChatBoundaryUnavailable)
           return this.manager(key, "Не удалось подтвердить номер последнего сообщения VK. Беседа не подключена. Проверь доступ бота и наличие сообщения в свободной беседе. Во время подключения ничего туда не отправляй.");
@@ -475,7 +522,7 @@ class SessionRoute {
 
   private requireLive(b: OpenCodeBinding, client: Link) {
     const current = this.binding();
-    if (!this.allowed() || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision)
+    if (!this.allowed() || !this.active(b) || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision)
       throw Error("Stale pilot link");
   }
 
@@ -521,7 +568,8 @@ class SessionRoute {
   }
 
   private publish(b: OpenCodeBinding, snap: SessionSnapshot) {
-    const keys = new Set(snap.checkpoint.observed.map(x => x.id));
+    const window = this.journal.window(b);
+    const keys = new Set(snap.checkpoint.observed.slice(window?.observed ?? 0).map(x => x.id));
     const sent = new Map(snap.finals.map(m => [m.id, m]));
     const steps = new Map((b.ownerText ? snap.progress : []).map(m => [m.id, m]));
     const factKey = (id: string) => "oc-fact:" + b.id + ":" + b.revision + ":" + id;
@@ -540,6 +588,10 @@ class SessionRoute {
       // A parent from before the admission boundary, or an unresolved
       // partial message, is insufficient to attribute an outbound fragment.
       const parentID = step?.parentID ?? item?.parentID ?? outcome?.parentID;
+      if (window && (!parentID || !earlier.has(parentID))) {
+        if (!step && !item && !outcome) earlier.add(id);
+        continue;
+      }
       const parent = parentID && earlier.has(parentID) && state !== "unresolved" ? parentID : undefined;
       earlier.add(id);
       if (!item && !step && !state) continue;
@@ -716,12 +768,16 @@ class SessionRoute {
     if (input.senderId !== b.owner || input.conversationTitle !== undefined) return;
     if (!input.action && input.editOfMessageId === undefined) {
       const id = messagePosition(input);
-      if (!Number.isSafeInteger(id) || id <= b.floor) return;
+      if (!Number.isSafeInteger(id) || id <= (this.journal.window(b)?.floor ?? b.floor)) return;
     }
     if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined ||
       input.mergedEventIds || input.replyToMessageId !== undefined)
       return refuse("Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
-    const refresh = "oc:status:" + b.id + ":" + b.revision;
+    const tag = this.journal.window(b)?.tag;
+    const refresh = "oc:status:" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
+    if ((input.action?.startsWith("oc:status:") && input.action !== refresh) ||
+        (!input.action && input.text.trim().startsWith("/button oc:status:") && input.text.trim() !== "/button " + refresh))
+      return refuse("Кнопка недоступна. Открой /status в этой беседе.");
     if (isTaskMenuRequest(input) || input.action === refresh || (!input.action && input.text.trim() === "/button " + refresh)) {
       const current = await this.observe(b).catch(error => this.lost(b, error));
       const buttons: Button[] = [{ label: "Обновить", action: refresh }];
@@ -841,6 +897,7 @@ class SessionRoute {
         } else {
           const b = this.binding();
           if (!b || b.id !== r.bindingId || r.provider !== "opencode" || b.peerId !== input.peerId) throw Error("Wrong destination");
+          if (!this.active(b)) return declineInactive(this.store, this.access, input, r);
           await this.send(input, key, r, b);
         }
       } catch (error) {
@@ -869,7 +926,7 @@ class SessionRoute {
     return this.serial(async () => {
       if (this.pairing) return this.settleMarker();
       const b = this.binding();
-      if (!b || !this.allowed()) return;
+      if (!b || !this.allowed() || !this.active(b)) return;
       try { await this.observe(b); }
       catch (error) { this.lost(b, error); }
       // A crash can leave dispatching without the normal interactive receipt.
@@ -878,7 +935,7 @@ class SessionRoute {
     });
   }
 
-  invalidate() { this.nextCheck = 0; }
+  invalidate() { this.nextCheck = 0; this.changes++; }
 
   pollIfDue(): boolean {
     const now = this.now();
@@ -903,9 +960,10 @@ class SessionRoute {
 
   health(): HealthCheckResult {
     try {
-      const b = this.binding();
       if (!this.allowed()) return { name: "opencode", state: "degraded", detail: "Допуск OpenCode завершён. Отправка остановлена." };
+      const b = this.binding();
       if (this.pairing) return { name: "opencode", state: "degraded", detail: checkingMarker };
+      if (b && !this.active(b)) return { name: "opencode", state: "degraded", detail: awaitingRenewal };
       if (!b) return { name: "opencode", state: "degraded",
         detail: this.store.byPeer(this.pilot.peerId) ? reservedByCodex : "Ожидается подключение в /opencode." };
       return this.summary(b);
@@ -917,9 +975,9 @@ class SessionRoute {
       isDeepStrictEqual(d.view, { text: this.pairing!.text, silent: true }) &&
       (cmid === undefined || (Number.isSafeInteger(cmid) && cmid > 0));
     const b = this.binding();
-    return !!b && b.id === d.bindingId && b.peerId === d.peerId &&
+    return !!b && this.active(b) && b.id === d.bindingId && b.peerId === d.peerId &&
       d.key.startsWith(["oc", b.id, b.revision, ""].join(":")) &&
-      (cmid === undefined || cmid > this.journal.deliveryFloor(b, d.key));
+      (cmid === undefined || cmid > Math.max(this.journal.window(b)?.floor ?? 0, this.journal.deliveryFloor(b, d.key)));
   }
 }
 
@@ -945,7 +1003,7 @@ export class OpenCodeRouter {
     }
     store.openCode!.scopeToCatalog(destination => {
       const route = this.peers.get(destination.peerId);
-      return !!route && route.matches(destination) && route.allowed();
+      return !!route && route.matches(destination) && route.allowed() && route.active(destination);
     });
   }
 

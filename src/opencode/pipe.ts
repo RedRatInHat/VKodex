@@ -23,7 +23,8 @@ const markers = z.array(z.string().min(1).max(2048)).max(32);
 const config = z.object({ pin: pilotPin, host: identity, app: identity, source: z.string().uuid(),
   peerId: positive.refine(v => v > 2_000_000_000), replies: markers, staged: z.literal(true).optional(),
   directoryId: z.string().regex(/^\d+:\d+$/u).optional() }).strict()
-  .refine(pair => !pair.directoryId || !!pair.staged && !!pair.pin.witness.prefixIds?.length)
+  .refine(pair => !pair.directoryId || !!pair.staged && (!!pair.pin.witness.prefixIds?.length || !!pair.pin.renewal))
+  .refine(pair => !pair.pin.renewal || !!pair.directoryId)
   .refine(pair => pair.pin.ownerText ? pair.staged === true && pair.replies.length === 0 &&
     pair.pin.ownerText.source === pair.source && pair.pin.ownerText.peerId === pair.peerId : pair.replies.length > 0);
 type Pair = z.infer<typeof config>;
@@ -258,6 +259,8 @@ async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
   expiry.unref();
   const pilot: OpenCodePilot = {
     peerId, source, target: pin.target, authorized, connection: () => authorized() ? current : undefined,
+    ...(pin.renewal ? { renewal: { bindingId: pin.renewal.bindingId, checkpoint: pin.renewal.checkpoint,
+      previous: pin.renewal.previous, tag: pinHash(pin) } } : {}),
     ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
     permitsInput: text => permitsInput(pin, text),
     permitsOutput: text => pin.ownerText ? !protectedText(text) : settings.replies.includes(text),

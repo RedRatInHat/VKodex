@@ -5,15 +5,20 @@ import { z } from "zod";
 import type { BridgeInput, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import { modelGrant, type ModelGrant } from "./models.js";
+import { inspectBinding, requireIdle } from "./inspection.js";
 import { HistoryGap, boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
 export type Destination = {
   peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true; models?: ModelGrant;
 };
 export type OpenCodeBinding = Destination & { id: string; revision: number };
+export type Renewal = { bindingId: string; checkpoint: string; previous: string | null; tag: string };
+const admission = z.object({ tag: z.string().regex(/^[a-f0-9]{64}$/u), floor: z.number().int().safe().positive(),
+  observed: z.number().int().nonnegative() }).strict();
 type InputRoute = {
   provider: "codex" | "opencode" | "unbound";
   bindingId: string | null; revision: number; address: string;
+  window?: string;
 };
 export type Operation = {
   id: string; key: string; bindingId: string; generation: number; revision: number;
@@ -182,7 +187,9 @@ export class OpenCodeJournal {
     if (row.provider === "opencode") {
       const b = this.byPeer(peer);
       if (!b || b.id !== row.id) throw Error("Pilot destination missing");
-      return { provider: row.provider, bindingId: row.id, revision: b.revision, address: JSON.stringify(b) };
+      const window = this.window(b)?.tag;
+      return { provider: row.provider, bindingId: row.id, revision: b.revision, address: JSON.stringify(b),
+        ...(window ? { window } : {}) };
     }
     return { provider: row.provider, bindingId: row.id, revision: this.store.streamGeneration(row.id),
       address: JSON.stringify([row.host_id, row.source_id, row.thread_id, this.store.bindingRepeaterRoute(row.id)]) };
@@ -221,6 +228,37 @@ export class OpenCodeJournal {
   boundary(id: string): SessionBoundary {
     const row = this.db.prepare("SELECT boundary FROM opencode_sessions WHERE binding_id=?").get(id) as { boundary: string };
     return boundarySchema.parse(JSON.parse(row.boundary));
+  }
+
+  // A grant may end while the address and all previous receipts remain
+  // immutable. Never rewrite the binding, its original floor or its history.
+  window(b: OpenCodeBinding) {
+    const value = this.store.getValue<unknown>("oc-window:" + b.id);
+    if (value === null) return null;
+    const window = admission.parse(value);
+    if (window.floor <= b.floor) throw Error("Invalid OpenCode window");
+    return window;
+  }
+
+  checkRenewal(b: OpenCodeBinding, grant: Renewal, floor?: number) {
+    const previous = this.window(b);
+    if (!b.ownerText || b.compact || b.models || b.id !== grant.bindingId ||
+        (previous?.tag ?? null) !== grant.previous || grant.previous === grant.tag) throw Error("Stale OpenCode grant");
+    const { summary, id, checkpoint, last } = inspectBinding(this.db, b.target,
+      { ownerId: b.owner, groupId: b.group, peerId: b.peerId, source: b.source });
+    requireIdle(summary);
+    if (id !== b.id || summary.checkpoint.digest !== grant.checkpoint ||
+        (floor !== undefined && (floor < last || floor <= (previous?.floor ?? b.floor) ||
+          floor < (this.store.getValue<number>("vk-inbound-cursor:" + b.peerId) ?? 0)))) throw new HistoryGap("Stale pilot");
+    return checkpoint;
+  }
+
+  renew(b: OpenCodeBinding, grant: Renewal, floor: number) {
+    this.store.atomic(() => {
+      const checkpoint = this.checkRenewal(b, grant, floor);
+      this.store.setValue("oc-window:" + b.id, admission.parse({ tag: grant.tag, floor, observed: checkpoint.observed.length }));
+      this.store.setValue("vk-inbound-cursor:" + b.peerId, floor);
+    });
   }
 
   advance(id: string, next: SessionBoundary): void {
@@ -369,7 +407,8 @@ export class OpenCodeJournal {
     return (input.mergedEventIds ?? [input.eventId]).every(event => {
       const r = this.receipt(JSON.stringify([input.peerId, event]));
       return !!r && r.peerId === input.peerId && r.senderId === input.senderId && r.provider === current.provider &&
-        r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address;
+        r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address &&
+        r.window === current.window;
     });
   }
 }

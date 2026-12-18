@@ -16,7 +16,7 @@ import { ChatHistoryDeniedError, type BridgeChat, type BridgeInput, type View } 
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
-import { OpenCodeRouter } from "../src/opencode/router.js";
+import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
 import { OpenCodeSession, prepareText, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
@@ -41,7 +41,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
-  const vkFloor = 1000;
+  let vkFloor = 1000;
   const baseline = answer("msg_before", "do not deliver");
   const messages: unknown[] = [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
   const inputs: TextInput[] = [];
@@ -61,12 +61,17 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       return { response: { status: 204 } };
     },
   };
+  let renewal: OpenCodePilot["renewal"];
+  let position: number | "hidden" = 7;
+  let onMembers: (() => void) | undefined;
   const chat = {
     pilotMembers: async () => {
       ++flags.memberChecks;
+      onMembers?.();
       return flags.allowed ? [42, -101] : [42, -101, 3];
     },
-    pilotFloor: async () => 7,
+    pilotFloor: async () => position,
+    verifyPilotMarker: async () => true,
     send: async (peerId: number, view: View, randomId: number) => {
       vk.push({ peerId, randomId, view });
       if (flags.loseVK) throw Error("lost response");
@@ -92,7 +97,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       compact: (after: string) => session.compact(after, () => true),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
-    const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer,
+    const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer, ...(renewal ? { renewal } : {}),
       ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}) } } : {}),
       connection: () => flags.offline ? undefined : link, authorized: () => flags.authorized }, () => clock);
     const gate = new AccessGate(access, store);
@@ -116,8 +121,113 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   assert.equal(state.store.openCode!.bindings().length, 1);
   assert.equal(state.store.bindings().length, 0);
   return { get state() { return state; }, file, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
+    onMembers(check: () => void) { onMembers = check; },
+    renew(floor: number | "hidden", previous: string | null = null) {
+      const b = state.store.openCode!.bindings()[0]!;
+      const checkpoint = inspectOpenCodeJournal(file, target, { ...access, source, peerId: peer }).checkpoint.digest;
+      renewal = { bindingId: b.id, checkpoint, previous, tag: randomUUID().replaceAll("-", "").repeat(2) };
+      position = floor;
+      if (typeof floor === "number") vkFloor = floor;
+      state.store.close();
+      state = boot();
+      return renewal.tag;
+    },
     reboot() { state.store.close(); state = boot(); } };
 }
+
+test("renewing an expired OpenCode pilot fences old inputs, late replies and callbacks across a gateway restart", async t => {
+  const s = await scenario(t, false, true);
+  await s.send(10, "first");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  await s.send(11, "/status");
+  await s.state.worker.flush();
+  const stale = s.vk.at(-1)!.view.buttons![0]!.action;
+  const before = s.state.store.openCode!.bindings()[0]!;
+  const last = s.vk.length;
+  s.renew(1200);
+  await s.state.router.sync();
+  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  await s.send(12, "paused");
+  await s.send(12, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const button = s.vk.at(-1)!.view.buttons![0]!;
+  assert.equal(button.label, "Возобновить пилот");
+  await s.send(13, "", { peerId: 42, eventId: "callback:resume", action: button.action });
+  await s.state.worker.flush();
+  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), [before]);
+  await s.send(14, "", { peerId: 42, eventId: "callback:again", action: button.action });
+  s.reboot();
+  const checks = s.flags.memberChecks;
+  await s.send(19, "", { eventId: "callback:previous", action: stale });
+  assert.equal(s.flags.memberChecks, checks);
+  const late = answer("msg_late", "old answer");
+  s.messages.push({ ...late, info: { ...late.info, parentID: s.inputs[0]!.messageID } });
+  await s.state.router.sync();
+  await s.send(1199, "before cursor");
+  await s.send(1200, "cursor");
+  await s.send(1201, "fresh");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.deepEqual(s.inputs.map(m => m.parts[0].text), ["first", "fresh"]);
+  assert.deepEqual(s.vk.slice(last).filter(m => m.peerId === peer && /Ответ|old answer/.test(m.view.text))
+    .map(m => m.view.text), ["Ответ 2"]);
+});
+
+test("a renewed OpenCode pilot with a hidden VK counter requires its own receipt and unchanged Desktop history", async t => {
+  const s = await scenario(t, false, true);
+  s.renew("hidden");
+  await s.send(20, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const button = s.vk.at(-1)!.view.buttons![0]!;
+  await s.send(21, "", { peerId: 42, eventId: "callback:resume", action: button.action });
+  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  await s.state.worker.flush();
+  assert.ok(s.vk.at(-1)!.view.silent);
+  s.messages.push(admitted(prepareText("written while paused", selection)));
+  await s.state.router.sync();
+  await s.send(1210, "blocked");
+  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(s.inputs.length, 0);
+});
+
+test("Desktop input during the last VK membership lookup cannot cross a renewed OpenCode boundary", async t => {
+  const s = await scenario(t, false, true);
+  s.renew(1200);
+  await s.send(21, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const button = s.vk.at(-1)!.view.buttons![0]!;
+  const checks = s.flags.memberChecks;
+  s.onMembers(() => {
+    if (s.flags.memberChecks !== checks + 2) return;
+    const m = prepareText("private", selection), reply = answer("msg_pause", "paused reply");
+    s.messages.push(admitted(m), { ...reply, info: { ...reply.info, parentID: m.messageID } });
+  });
+  await s.send(22, "", { peerId: 42, eventId: "callback:resume", action: button.action });
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(s.vk.some(m => m.view.text === "paused reply"), false);
+});
+
+test("a fresh VK marker opens exactly one OpenCode window, old permits cannot reopen it", async t => {
+  const s = await scenario(t, false, true);
+  s.renew("hidden");
+  await s.send(21, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const action = s.vk.at(-1)!.view.buttons![0]!.action;
+  await s.send(22, "", { peerId: 42, eventId: "callback:resume", action });
+  await s.state.worker.flush();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.store.openCode!.gatewayBindings().length, 1);
+  assert.equal(s.vk.filter(m => m.view.silent).length, 1);
+  s.renew(1300);
+  await s.send(23, "", { peerId: 42, eventId: "callback:old", action });
+  await s.send(1301, "stale permit");
+  assert.equal(s.inputs.length, 0);
+  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+});
 
 test("read-only pilot inspection checks the original route, history and receipt without exposing a prompt", async t => {
   const s = await scenario(t, false, true);

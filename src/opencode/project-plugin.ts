@@ -54,7 +54,7 @@ export function projectPlugin(stage: Stage) {
           if (pin.expires !== stage.expires || pin.pid !== stage.pid || pin.ppid !== stage.ppid ||
             pin.target.directory !== stage.project || pin.target.projectID !== host.project.id ||
             (stage.existing && (pin.target.sessionID !== stage.existing.sessionID ||
-              JSON.stringify(pin.witness.prefixIds) !== JSON.stringify(stage.existing.prefixIds))) ||
+              JSON.stringify(pin.witness.prefixIds ?? []) !== JSON.stringify(stage.existing.prefixIds))) ||
             stopped || !current() || await exists(revoke)) return await dispose();
           active = await desktopPilot({ pin, pairing: stage.pairing, relay: stage.relay,
             relaySha256: stage.relaySha256, executable: stage.executable })(host);

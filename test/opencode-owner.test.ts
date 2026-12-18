@@ -15,7 +15,7 @@ import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { openPilot } from "../src/opencode/pipe.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
 import { pilotPin, pinHash, type PluginHost } from "../src/opencode/pilot.js";
-import { prepareText } from "../src/opencode/session.js";
+import { OpenCodeSession, prepareText } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
 const peerId = 2_000_000_025;
@@ -40,7 +40,7 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
 });
 
-for (const mode of ["owner-text", "compact", "existing-project", "model"]) test("local approval through the real relay: " + mode,
+for (const mode of ["owner-text", "compact", "existing-project", "model", "renewal"]) test("local approval through the real relay: " + mode,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
     const compact = mode === "compact", existing = mode === "existing-project", model = mode === "model";
     const projectID = existing ? "a".repeat(40) : "global";
@@ -53,8 +53,33 @@ for (const mode of ["owner-text", "compact", "existing-project", "model"]) test(
       await assert.rejects(invoke("prepare-project", ...argsBase, repo, "global", sessionID, "msg_old"));
       await assert.rejects(invoke("prepare-project", repo, ...argsBase.slice(1), repo, projectID, sessionID, "msg_old"));
     }
-    const stage = existing ? await invoke("prepare-project", ...argsBase, repo, projectID, sessionID, "msg_old,msg_old_answer")
+    const first = existing ? await invoke("prepare-project", ...argsBase, repo, projectID, sessionID, "msg_old,msg_old_answer")
       : await invoke("prepare", ...argsBase);
+    const renewal = mode === "renewal";
+    let stage = first;
+    if (renewal) {
+      // An expired, synthetic public receipt. No previous key is issued.
+      const doc = path.join(first.root, "stage.json");
+      const meta = JSON.parse(await readFile(doc, "utf8"));
+      const token = crypto.randomUUID();
+      const approval = path.join(first.root, "approval-" + token + ".json");
+      const old = { target: { sessionID, directory: first.project, version: "1.18.21", projectID },
+        witness: { prompt: first.prompt, answer: first.answer, selection }, texts: [],
+        pid: process.pid, ppid: process.ppid, expires: meta.expires, ownerText: { source: meta.source, ...access, peerId } };
+      await writeFile(path.join(first.root, "detected"), token, { flag: "wx" });
+      await writeFile(approval, JSON.stringify(old), { flag: "wx" });
+      const parent = await mkdtemp(path.join(realpathSync.native(tmpdir()), "second-"));
+      const prepare = () => invoke("prepare-renewal", parent, ...argsBase.slice(1), first.root, String(peerId));
+      await assert.rejects(prepare());
+      old.expires = meta.expires = Date.now() - 5000;
+      await writeFile(doc, JSON.stringify(meta));
+      await writeFile(approval, JSON.stringify(old));
+      stage = await prepare();
+      assert.notEqual(stage.root, first.root);
+      assert.equal(stage.project, first.project);
+      assert.equal(stage.prompt, first.prompt);
+      await assert.rejects(prepare());
+    }
     const { root, project, prompt, answer } = stage;
     if (existing) {
       assert.equal(path.relative(repo, project), "");
@@ -127,7 +152,23 @@ for (const mode of ["owner-text", "compact", "existing-project", "model"]) test(
       await assert.rejects(invoke(...args.map(a => a === sessionID ? "ses_Another" : a), "42", "101"));
     }
     if (model) await assert.rejects(invoke(...args, "42", "101", "v2"));
-    const result = await invoke(...args, "42", "101", ...(model ? ["v1,v2"] : []));
+    const file = renewal ? path.join(first.root, "fixture.sqlite") : ":memory:";
+    if (renewal) {
+      await assert.rejects(invoke(...args, "42", "101"));
+      const source = JSON.parse(await readFile(path.join(first.root, "stage.json"), "utf8")).source;
+      const target = { sessionID, projectID, directory: project, version: "1.18.21" };
+      const b = new BridgeStore(file, { openCode: true });
+      try {
+        b.openCode!.scopeToCatalog(() => true);
+        const boundary = await new OpenCodeSession(host.client.session, target).attach();
+        const old = b.openCode!.bind({ source, target, peerId, ownerText: true, owner: 42, group: 101, floor: 1, boundary });
+        b.setValue("oc-state:" + old.id, { state: "idle" });
+        reads = 0;
+      } finally { b.close(); }
+      await writeFile(path.join(first.root, "proof.json"), "[]", { flag: "wx" });
+    }
+    const result = renewal ? await invoke("pair-renewal", root, String(peerId), first.root, file, path.join(first.root, "proof.json"))
+      : await invoke(...args, "42", "101", ...(model ? ["v1,v2"] : []));
     assert.equal(result.mode, model ? "owner-text-model" : compact ? "owner-text-compact" : "owner-text");
     const pipe = await openPilot(result.pairing);
     t.after(() => pipe.close());
@@ -154,7 +195,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model"]) test(
       assert.match(invalid.health().detail, /допуск|полномочия/iu);
       store.close();
     }
-    const store = new BridgeStore(":memory:", { openCode: true });
+    const store = new BridgeStore(file, { openCode: true });
     t.after(() => store.close());
     const router = new OpenCodeRouter(access, store, chat, pipe.pilot);
     const gate = new AccessGate(access, store);
@@ -168,6 +209,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model"]) test(
     await send("/opencode", { peerId: 42 });
     const card = sent.at(-1)!;
     assert.match(card.text, /обычный текст/iu);
+    if (renewal) assert.match(card.text, /возобновить доступ/iu);
     assert.match(card.text, /ходе работы/iu);
     assert.ok(card.action);
     assert.equal(card.text.includes("/compact"), compact);

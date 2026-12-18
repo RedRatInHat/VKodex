@@ -154,6 +154,34 @@ export const boundarySchema = z.object({
   observed: z.array(z.object({ id: z.string().startsWith("msg_"), settled: hash.optional() }).strict()).max(limit),
 }).strict();
 export type SessionBoundary = z.infer<typeof boundarySchema>;
+// Scope of a fresh, local, operator-issued grant. The checkpoint remains
+// immutable. Old manual inputs are checked separately, never backfilled.
+export const renewalEvidence = z.object({
+  checkpoint: hash, observed: z.number().int().min(0).max(limit),
+  legacy: z.array(z.object({
+    id: z.string().startsWith("msg_").max(128), partId: z.string().startsWith("prt_").max(128), sha256: hash,
+  }).strict()).max(limit),
+}).strict();
+type RenewalEvidence = z.infer<typeof renewalEvidence>;
+export const checkpointDigest = (boundary: SessionBoundary) => digest(boundarySchema.parse(boundary));
+
+function verifyPreviousWindow(base: SessionBoundary, fresh: Message[], evidence: RenewalEvidence) {
+  const observed = base.observed.slice(0, evidence.observed);
+  const legacy = new Map(evidence.legacy.map(item => [item.id, item]));
+  if (observed.length !== evidence.observed || checkpointDigest({ ...base, observed }) !== evidence.checkpoint ||
+      legacy.size !== evidence.legacy.length || legacy.size !== observed.filter(row => !row.settled).length)
+    throw new HistoryGap("history gap");
+  for (const [i, row] of observed.entries()) {
+    if (row.settled) continue;
+    const claim = legacy.get(row.id);
+    const m = fresh[i], p = m?.parts[0];
+    if (!claim || !m || m.info.role !== "user" || m.parts.length !== 1 ||
+        !p || p.type !== "text" || p.ignored || p.synthetic || p.id !== claim.partId || !p.text?.trim() ||
+        createHash("sha256").update(p.text).digest("hex") !== claim.sha256 ||
+        !observed.some((child, j) => j > i && child.settled && fresh[j] && finalText(fresh[j])?.parentID === row.id))
+      throw new HistoryGap("history gap");
+  }
+}
 export const recoveryChecks = z.array(z.object({ input: textInputSchema, abandoned: z.boolean() }).strict()).max(limit);
 export type RecoveryChecks = z.infer<typeof recoveryChecks>;
 const messageID = z.string().startsWith("msg_").max(128);
@@ -278,7 +306,8 @@ export class OpenCodeSession {
   private ready?: { after: string; fingerprint: string };
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
     private readonly witness?: DesktopWitness, private readonly shareProgress = false,
-    private readonly allowCompact = false, private readonly models?: ModelAccess) {}
+    private readonly allowCompact = false, private readonly models?: ModelAccess,
+    private readonly renewal?: RenewalEvidence) {}
 
   private async history() {
     const { sessionID, projectID, version, directory } = this.target;
@@ -324,6 +353,7 @@ export class OpenCodeSession {
 
   async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
     if (this.boundary) throw Error("already attached");
+    if (this.renewal && !saved) throw new HistoryGap("history gap");
     const expected = this.witness ? (this.witness.prefixIds?.length ?? 0) + 2 : undefined;
     if (saved) {
       const base = boundarySchema.parse(saved);
@@ -363,6 +393,7 @@ export class OpenCodeSession {
       const item = fresh[i];
       if (item?.info.id !== entry.id || (entry.settled && digest(item) !== entry.settled)) throw new HistoryGap("history gap");
     }
+    if (this.renewal) verifyPreviousWindow(base, fresh, this.renewal);
     return fresh;
   }
 

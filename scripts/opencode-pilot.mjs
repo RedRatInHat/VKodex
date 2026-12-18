@@ -13,7 +13,7 @@ import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
 import { commission, directoryId } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
-import { pilotPin, pilotProtocol } from "../dist/src/opencode/pilot.js";
+import { pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
 const fs = new DefaultFilesystem();
@@ -25,7 +25,8 @@ const projectScope = z.object({
   projectID: z.string().regex(/^[a-f0-9]{40}$/u), sessionID: pilotPin.shape.target.shape.sessionID,
   prefixIds: pilotPin.shape.witness.shape.prefixIds.unwrap(),
 }).strict();
-const header = z.object({ existing: projectScope.optional(), source: z.string().uuid(), app: shape, host: shape,
+const renewedProject = projectScope.extend({ projectID: z.literal("global"), prefixIds: z.tuple([]) });
+const header = z.object({ existing: z.union([projectScope, renewedProject]).optional(), source: z.string().uuid(), app: shape, host: shape,
   protocol: z.literal(pilotProtocol), expires: z.number().int().positive(),
   relaySha256: z.string().regex(/^[0-9a-f]{64}$/), pluginSha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
 function check(ok) { if (!ok) throw Error("Invalid pilot environment"); }
@@ -88,8 +89,8 @@ async function prepareData(parent) {
 // A read-only snapshot of the journal for one operator-approved pairing.
 // A stopped or expired stage remains useful for inspection. Do not commission
 // a plugin, load its private pairing or touch the live process here.
-async function inspect(file, directory, peer) {
-  check(path.isAbsolute(file) && /^[1-9]\d{9}$/u.test(peer));
+async function priorApproval(directory, peer) {
+  check(/^[1-9]\d{9}$/u.test(peer));
   const root = await external(directory);
   check(/^opencode-pilot-[a-f0-9-]{36}$/u.test(path.basename(root)));
   const read = async name => Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8");
@@ -105,14 +106,62 @@ async function inspect(file, directory, peer) {
     target.directory === (stage.existing?.directory ?? path.join(root, "project")) &&
     target.projectID === (stage.existing?.projectID ?? "global"));
   if (stage.existing) check(target.sessionID === stage.existing.sessionID &&
-    JSON.stringify(witness.prefixIds) === JSON.stringify(stage.existing.prefixIds));
+    JSON.stringify(witness.prefixIds ?? []) === JSON.stringify(stage.existing.prefixIds));
+  return { pin, root, stage };
+}
+
+async function inspect(file, directory, peer) {
+  const { pin: { target, ownerText, witness } } = await priorApproval(directory, peer);
   const { inspectOpenCodeJournal } = await import("../dist/src/opencode/inspection.js");
   return inspectOpenCodeJournal(file, target, ownerText, witness.prefixIds);
 }
 
-async function prepare(parent, hostId, appId, existingProject, projectID, sessionID, prefix) {
+async function expired(directory, peer) {
+  const { pin, root, stage } = await priorApproval(directory, peer);
+  const { target, ownerText } = pin;
+  check(pin.expires <= Date.now() && target.projectID === "global" && !pin.witness.prefixIds &&
+    !ownerText.models && !ownerText.compact && await external(target.directory) === target.directory);
+  try { await lstat(path.join(root, "stopped")); throw Error("Revoked"); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  if (stage.existing) check(directoryId(target.directory) === stage.existing.directoryId);
+  return pin;
+}
+
+// Read only the original stage's public approval and an independent, local
+// list of known Desktop text hashes. No old connection key is read or reused.
+async function pairRenewal(directory, peer, previous, file, evidence) {
+  const old = await expired(previous, peer);
+  check(path.isAbsolute(file) && path.isAbsolute(evidence));
+  const legacy = renewalScope.shape.legacy.parse(JSON.parse(Buffer.from(await fs.readProtectedFile(evidence)).toString("utf8")));
+  const { inspectBinding, requireIdle } = await import("../dist/src/opencode/inspection.js");
+  const { default: Database } = await import("better-sqlite3");
+  const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
+  let renewal;
+  try {
+    renewal = db.transaction(() => {
+      const { summary, id, checkpoint } = inspectBinding(db, old.target, old.ownerText);
+      requireIdle(summary);
+      const priorTag = old.renewal ? pinHash(old) : null;
+      const active = db.prepare("SELECT json_extract(value,'$.tag') FROM bridge_values WHERE key=?").pluck().get("oc-window:" + id);
+      check((active ?? null) === priorTag && (!old.renewal || old.renewal.bindingId === id));
+      const unpinned = checkpoint.observed.filter(item => !item.settled);
+      check(unpinned.length === legacy.length && unpinned.every((item, i) => item.id === legacy[i].id));
+      return { bindingId: id, previous: priorTag, checkpoint: summary.checkpoint.digest,
+        observed: summary.checkpoint.observed, legacy };
+    })();
+  } finally { db.close(); }
+  return activate("pair-renewal", directory, peer, old.target.sessionID, old.witness.selection.agent,
+    old.witness.selection.model.providerID, old.witness.selection.model.modelID, { old, renewal });
+}
+
+async function prepare(parent, hostId, appId, previous, existingProject, projectID, sessionID, prefix) {
   const dir = await external(parent);
   let existing;
+  if (previous) {
+    const { target } = previous;
+    existing = renewedProject.parse({ directory: target.directory, projectID: target.projectID, sessionID: target.sessionID,
+      directoryId: directoryId(target.directory), prefixIds: [] });
+  }
   if (existingProject !== undefined) {
     const directory = await external(existingProject);
     const rel = path.relative(directory, dir);
@@ -125,9 +174,16 @@ async function prepare(parent, hostId, appId, existingProject, projectID, sessio
     return readWindowsProcessIdentityAsync(Number(id));
   }));
   check(host && app && host.pid !== app.pid);
-  const source = randomUUID();
+  const source = previous?.ownerText.source ?? randomUUID();
   const root = path.join(dir, safeName(source));
+  if (previous) {
+    const rel = path.relative(previous.target.directory, root);
+    check(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+    try { await lstat(root); throw Error("Already staged"); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
   await fs.ensureProtectedDirectory(root);
+  if (previous) await write(path.join(root, "renewal"), "pending");
   const project = existing?.directory ?? path.join(root, "project");
   if (!existing) await mkdir(project);
   const stage = { root, project, existing, pid: host.pid, ppid: app.pid, expires: Date.now() + 3_600_000,
@@ -175,14 +231,19 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
   const compact = command === "pair-owner-compact";
   const models = command === "pair-owner-model";
-  const normal = compact || models || command === "pair-owner";
-  if (normal) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
+  const resume = command === "pair-renewal" ? options[0] : undefined;
+  const normal = compact || models || command === "pair-owner" || !!resume;
+  if (normal && !resume) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
   const prefix = options[models ? 3 : normal ? 2 : 0];
   const existing = stage.existing;
+  check((existing?.projectID === "global") === !!resume);
+  if (resume) check(resume.old.ownerText.source === stage.source && resume.old.target.directory === existing.directory);
   if (existing) check(sessionID === existing.sessionID && prefix === undefined &&
     directoryId(existing.directory) === existing.directoryId);
   const prefixIds = existing?.prefixIds ?? prefix?.split(",");
-  const pin = pilotPin.parse({
+  const pin = pilotPin.parse(resume ? {
+    ...resume.old, renewal: resume.renewal, pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires,
+  } : {
     pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
       ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}),
@@ -203,13 +264,16 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
 try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare-project" && args.length === 7) ||
+    (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (["prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)
-    : ["prepare", "prepare-project"].includes(command) ? await prepare(...args) : await activate(command, ...args);
+    : command === "prepare-renewal" ? await prepare(...args.slice(0, 3), await expired(args[3], args[4]))
+    : command === "pair-renewal" ? await pairRenewal(...args)
+    : ["prepare", "prepare-project"].includes(command) ? await prepare(...args.slice(0, 3), undefined, ...args.slice(3)) : await activate(command, ...args);
   console.log(JSON.stringify(result));
 } catch {
   console.error("OpenCode pilot refused. Check build, directory, process identities, project load and one-time pairing.");
