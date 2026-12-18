@@ -90,6 +90,10 @@ async function loadPilot() {
   const directory = process.env.VKODEX_OPENCODE_PILOT_DIRECTORY?.trim();
   const list = process.env.VKODEX_OPENCODE_PILOT_DIRECTORIES?.trim();
   if ((!directory && !list) || process.env.VKODEX_PREDECESSOR_SNAPSHOT_SHA256) return;
+  if (!runtimeLease.supportsOpenCode) {
+    logger.warn("OpenCode disabled. Prepare a compatible runtime data directory before enabling the pilot.");
+    return { pilots: [], unavailable: 1, onChange(_wake: (source: string) => void) {}, close() {} };
+  }
   try {
     const { openPilotSet, pilotDirectories } = await import("./opencode/pipe.js");
     const result = await openPilotSet(pilotDirectories(directory, list));

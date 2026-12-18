@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { z } from "zod";
 import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-state.js";
+import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
 import { commission, directoryId } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
@@ -74,6 +75,14 @@ async function stageRelay(root) {
   await fs.writeExclusive(path.join(directory, helper), await bundle({ entryPoints: ["dist/src/desktop/" + helper] }));
   await fs.writeExclusive(relay, await bundle({ entryPoints: ["dist/src/opencode/relay.js"] }));
   return { relay, relaySha256: await relayDigest(relay) };
+}
+
+async function prepareData(parent) {
+  const root = path.join(await external(parent), "vkodex-provider-data-" + randomUUID());
+  await fs.ensureProtectedDirectory(root);
+  const dataDirectory = path.join(root, "data");
+  prepareProviderDataDirectory(dataDirectory);
+  return { dataDirectory, status: "empty" };
 }
 
 async function prepare(parent, hostId, appId, existingProject, projectID, sessionID, prefix) {
@@ -168,8 +177,8 @@ try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare-project" && args.length === 7) ||
     (["prepare", "trace"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
-    (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (command === "stop" && args.length === 1));
-  const result = command === "trace"
+    (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
+  const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : ["prepare", "prepare-project"].includes(command) ? await prepare(...args) : await activate(command, ...args);
   console.log(JSON.stringify(result));
