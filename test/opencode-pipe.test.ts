@@ -41,10 +41,10 @@ test("paired Windows pipe carries only a pinned session, wakes, closes, and reco
     };
     const observed = await probe([]);
     if (observed !== "pin-rejected") {
-      const temp = ["TEMP", "TMP"];
-      const profile = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH"];
-      const system = ["ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemDrive", "windir"];
-      for (const [name, vars] of Object.entries({ temp, profile, system, all: [...temp, ...profile, ...system] }))
+      const host = ["COMPUTERNAME", "USERDOMAIN", "USERNAME", "LOGONSERVER"];
+      const cpu = ["OS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "NUMBER_OF_PROCESSORS"];
+      const shell = ["ComSpec", "PATHEXT", "SystemDrive", "windir", "ProgramData", "ProgramFiles", "ProgramFiles(x86)"];
+      for (const [name, vars] of Object.entries({ host, cpu, shell, all: [...host, ...cpu, ...shell, "USERPROFILE", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] }))
         t.diagnostic(name + ": " + await probe(vars));
     }
     assert.equal(observed, "pin-rejected", "relay must reach its pin comparison");

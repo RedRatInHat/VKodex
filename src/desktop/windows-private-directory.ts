@@ -31,18 +31,21 @@ export interface WindowsPrivateDirectoryAfterAclDependencies {
   readonly workerTimeoutMs?: number;
 }
 
-/** Shared rule for both standalone reads and the write-path's in-process ACL installation. */
+/** Shared rule for both standalone reads and the write-path's in-process ACL installation.
+ * Read DACL entries as SIDs directly. An isolated relay has no application environment
+ * and must not need PowerShell provider discovery or an account name lookup. */
 export const privateDirectoryAclVerificationScript =
-  "$entry=Get-Item -LiteralPath $p -Force;" +
-  "if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){exit 10};" +
-  "if(-not $entry.PSIsContainer){exit 11};" +
-  "$acl=Get-Acl -LiteralPath $p; if(-not $acl.AreAccessRulesProtected){exit 12};" +
+  "$attrs=[IO.File]::GetAttributes($p);" +
+  "if($attrs -band [IO.FileAttributes]::ReparsePoint){exit 10};" +
+  "if(-not ($attrs -band [IO.FileAttributes]::Directory)){exit 11};" +
+  "$acl=[IO.Directory]::GetAccessControl($p,[Security.AccessControl.AccessControlSections]'Access,Owner');" +
+  "if(-not $acl.AreAccessRulesProtected){exit 12};" +
   "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;" +
   "if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me){exit 13};" +
   "$allowed=@($me,'S-1-5-18');$seen=@{};" +
-  "try{$rules=$acl.Access}catch{exit 14};" +
+  "try{$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])}catch{exit 14};" +
   "foreach($rule in $rules){" +
-  "try{$sid=$rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value}catch{exit 14};" +
+  "if($rule.IdentityReference -isnot [Security.Principal.SecurityIdentifier]){exit 14};$sid=$rule.IdentityReference.Value;" +
   "if($allowed -notcontains $sid -or $rule.AccessControlType -ne 'Allow' -or $rule.IsInherited -or " +
   "($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne " +
   "[Security.AccessControl.FileSystemRights]::FullControl){exit 15};$seen[$sid]=$true};" +
