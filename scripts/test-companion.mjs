@@ -320,23 +320,49 @@ async function testGoalResume() {
     const observer = routes.forTask(ref).states.subscribe(ref, state => updates.push(state), assert.fail);
     await observer.start();
     await observer.verifyOwner();
+    const resumeButton = async () => {
+      await panels.text(input("/goal"));
+      const button = store.pendingDeliveries().at(-1)?.view.buttons?.find(b => b.label === "Возобновить");
+      assert.ok(button, "resume button missing");
+      const action = store.scopedAction(button.action, peerId, false);
+      return () => panels.action({ ...input(""), action: button.action }, action);
+    };
+    const swapControls = process.argv.slice(5).includes("--swap-goal-controls");
     let marker;
     for (const status of ["paused", "blocked"]) {
       const baseline = await A.request("thread/goal/set", { threadId, objective, status, tokenBudget: 100000, origin: "user" });
       check("primary set " + status, baseline.goal.status === status);
-      const before = calls.length;
       if (status === "paused") {
         const stale = await readProof();
         await A.request("thread/goal/set", { threadId, status: "blocked", origin: "user" });
         await A.request("thread/goal/set", { threadId, status, origin: "user" });
         await expectRejected(stale, /изменилась/u);
-        await panels.text(input("/goal"));
-        const button = store.pendingDeliveries().at(-1)?.view.buttons?.find(b => b.label === "Возобновить");
-        assert.ok(button, "resume button missing");
-        const action = store.scopedAction(button.action, peerId, false);
-        await panels.action({ ...input(""), action: button.action }, action);
+        // A settings update can clear the native continuation's previous turn
+        // ID. The card must still expire even if both observed IDs are null.
+        for (const changeSettings of [false, true]) {
+          if (changeSettings) await A.request("thread/settings/update", { threadId, effort: "high" });
+          const click = await resumeButton();
+          const proof = await readProof();
+          const initialCalls = calls.length;
+          instant = true;
+          const manual = await A.request("turn/start", { threadId, input: txt("delta-alone") });
+          await until("intervening manual turn", () => seen(seenA, "turn/completed", manual.turn.id, "completed"));
+          instant = false;
+          if (changeSettings) await A.request("thread/settings/update", { threadId, effort: "medium" });
+          await assert.rejects(click(), /изменилась/u);
+          await expectRejected(proof, /изменилась/u);
+          const untouched = (await A.request("thread/goal/get", { threadId })).goal;
+          check("old card cannot restart after manual input" + (changeSettings ? " and settings changes" : ""),
+            untouched.status === "paused" && untouched.objective === objective &&
+            !store.getValue(key) && calls.length === initialCalls + 1);
+        }
+      }
+      const before = calls.length;
+      dropNextStart = status === "blocked" && process.argv.slice(5).includes("--drop-goal-reply");
+      if ((status === "paused") !== swapControls) {
+        const click = await resumeButton();
+        await click();
       } else {
-        dropNextStart = process.argv.slice(5).includes("--drop-goal-reply");
         assert.ok(await panels.text(input("/goal resume")));
       }
       marker = store.getValue(key);
@@ -391,7 +417,7 @@ async function testGoalResume() {
     instant = true;
     const manual = (await A.request("turn/start", { threadId, input: txt("delta-alone") })).turn.id;
     await until("primary manual input", () => seen(seenA, "turn/completed", manual, "completed"));
-    check("primary retains control after disconnect", calls.length === 4);
+    check("primary retains control after disconnect", calls.length === 6);
   } finally {
     await routes?.close();
     store.close();
