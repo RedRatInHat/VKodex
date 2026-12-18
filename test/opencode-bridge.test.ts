@@ -1083,6 +1083,60 @@ test("idle after a recorded VK input needs a matched outcome, not a tool step or
     [["msg_work", "progress"], ["msg_vk", "final"]]);
 });
 
+async function withOnlySecondReply(t: import("node:test").TestContext) {
+  const s = await scenario(t, false, true);
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  s.flags.record = false;
+  await s.send(8, "first VK input");
+  const original = s.inputs[0]!;
+  s.messages.push(admitted(original));
+  await flush();
+  assert.equal(traceOpenCode(s.file, peer, 8)?.state, "recorded");
+
+  s.flags.record = true;
+  await s.send(9, "second VK input");
+  await flush();
+  assert.equal(traceOpenCode(s.file, peer, 9)?.fragments[0]?.state, "delivered");
+  assert.deepEqual(traceOpenCode(s.file, peer, 8)?.fragments, []);
+  return { s, original, flush };
+}
+
+test("a renewal rechecks unmatched VK inputs even if the old bridge saved a healthy idle status", async t => {
+  const { s } = await withOnlySecondReply(t);
+  const b = s.state.store.openCode!.bindings()[0]!;
+  // Earlier builds only tracked the last input and persisted this status.
+  s.state.store.setValue("oc-state:" + b.id, { at: Date.now(), state: "idle" });
+  s.renew(1200);
+  await s.send(10, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const action = s.vk.at(-1)!.view.buttons![0]!.action;
+  await s.send(11, "", { peerId: 42, eventId: "callback:renew", action });
+  await s.state.worker.flush();
+  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.match(s.vk.at(-1)!.view.text, /Новый допуск не включён/);
+  assert.equal(s.inputs.length, 2);
+});
+
+test("a newer VK reply cannot hide an earlier unmatched OpenCode input across restart", async t => {
+  const { s, original, flush } = await withOnlySecondReply(t);
+  s.jump(31_000);
+  s.reboot();
+  await flush();
+  assert.equal(s.state.router.health().state, "degraded");
+  await s.send(10, "/status");
+  await s.state.worker.flush();
+  assert.match(s.vk.at(-1)!.view.text, /итог не сопоставлен/iu);
+
+  const result = answer("msg_late", "late first answer");
+  s.messages.push({ ...result, info: { ...result.info, parentID: original.messageID } });
+  await flush();
+  await flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.equal(s.inputs.length, 2);
+  assert.equal(s.vk.filter(m => m.view.text === "late first answer").length, 1);
+  assert.equal(s.vk.filter(m => m.view.text === "Ответ 2").length, 1);
+});
+
 test("busy OpenCode is not a missing result; an explicit interruption also settles the observation", async t => {
   const s = await scenario(t, false, true);
   s.flags.record = false;

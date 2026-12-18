@@ -204,17 +204,24 @@ class SessionRoute {
       this.button("Закрыть без повтора", "warn", op)];
   }
 
-  // Session activity is independent of the last recorded VK input. A tool
-  // step, a manual turn or idle alone cannot confirm its result.
+  // Report the oldest unmatched VK input. Tool steps, manual turns and
+  // idle status alone cannot confirm its result.
   private awaiting(b: OpenCodeBinding, snap: SessionSnapshot, at: number, prior?: Status): Status["awaiting"] {
     const recorded = this.journal.recordedIds(b.id);
-    const history = snap.checkpoint.observed;
-    const position = history.findLastIndex(entry => recorded.has(entry.id));
-    if (position < 0) return;
-    const id = history[position]!.id;
-    const follows = (m: { id: string; parentID?: string | undefined }) =>
-      m.parentID === id && history.findIndex(entry => entry.id === m.id) > position;
-    if (snap.finals.some(follows) || snap.outcomes.some(m => m.state !== "unresolved" && follows(m))) return;
+    if (!recorded.size) return;
+    // Walk the complete snapshot in order. A later reply settles only its
+    // explicit parent, even when several VK inputs arrived during one turn.
+    const parents = new Map<string, string>();
+    for (const m of snap.finals) if (m.parentID) parents.set(m.id, m.parentID);
+    for (const m of snap.outcomes) if (m.state !== "unresolved" && m.parentID) parents.set(m.id, m.parentID);
+    const pending = new Set<string>();
+    for (const entry of snap.checkpoint.observed) {
+      if (recorded.has(entry.id)) pending.add(entry.id);
+      const parent = parents.get(entry.id);
+      if (parent) pending.delete(parent);
+    }
+    const [id] = pending;
+    if (!id) return;
     if (snap.status !== "idle") return { id };
     const since = prior?.awaiting?.id === id ? prior.awaiting.idleSince : undefined;
     return { id, idleSince: since !== undefined && since <= at ? since : at };
@@ -396,8 +403,10 @@ class SessionRoute {
   private async confirmIdle(client: Link, boundary: SessionBoundary) {
     const changes = this.changes;
     const snapshot = await client.read([]);
+    // Old releases could persist idle after checking only the latest input.
+    const prior = this.pilot.renewal && this.binding();
     if (this.changes !== changes || snapshot.status !== "idle" || snapshot.unresolved ||
-        !isDeepStrictEqual(snapshot.checkpoint, boundary))
+        !isDeepStrictEqual(snapshot.checkpoint, boundary) || (prior && this.awaiting(prior, snapshot, this.now())))
       throw new HistoryGap("Changed checkpoint");
   }
 
@@ -485,7 +494,7 @@ class SessionRoute {
       try { await this.bind(code, action.until); }
       catch (error) {
         if (this.pilot.renewal && error instanceof HistoryGap)
-          return this.manager(key, "Сохранённая история или граница VK изменилась. Новый допуск не включён. Нужна сверка.");
+          return this.manager(key, "Не удалось подтвердить историю OpenCode, результаты запросов или границу VK. Новый допуск не включён. Нужна сверка.");
         if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
         if (error instanceof ChatBoundaryUnavailable)
           return this.manager(key, "Не удалось подтвердить номер последнего сообщения VK. Беседа не подключена. Проверь доступ бота и наличие сообщения в свободной беседе. Во время подключения ничего туда не отправляй.");
