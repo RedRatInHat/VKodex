@@ -204,7 +204,10 @@ class SessionRoute {
     const confirmed = verified ? at : previous?.confirmed;
     // Only a successful observation of the original checkpoint clears a gap.
     const current = verified ? issue : issue ?? previous?.issue;
-    const awaiting = snap && this.awaiting(b, snap, at, previous ?? undefined);
+    // A lost link is not a result. Preserve the unresolved parent, but never
+    // count disconnected time towards confirmation of an idle session.
+    const awaiting = snap ? this.awaiting(b, snap, at, previous ?? undefined) :
+      previous?.awaiting && { id: previous.awaiting.id };
     this.store.setValue(key, { at, state, ...(awaiting ? { awaiting } : {}), ...(current ? { issue: current } : {}),
       ...(confirmed !== undefined ? { confirmed } : {}) } satisfies Status);
   }
@@ -235,7 +238,7 @@ class SessionRoute {
     const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
     const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
     const unconfirmed = pending.some(d => d.firstView);
-    const waiting = !unknown && !last?.issue && fresh && link === this.attached && last.awaiting;
+    const waiting = !unknown && !last?.issue && fresh && !!link && link === this.attached && last.awaiting;
     // Count time only up to the latest successful read. A stale timer cannot
     // by itself promote an unobserved idle transition to a missing result.
     const missing = waiting && waiting.idleSince !== undefined && last.at - waiting.idleSince >= 30_000;
@@ -942,7 +945,33 @@ export class OpenCodeRouter {
   health(): HealthCheckResult {
     if (this.routes.length === 1) return this.routes[0]!.health();
     const checks = this.routes.map(route => ({ code: route.code, ...route.health() }));
-    return { name: "opencode", state: checks.every(item => item.state === "ok") ? "ok" : "degraded",
+    return { name: "opencode", state: checks.some(item => item.state === "failed") ? "failed" :
+      checks.every(item => item.state === "ok") ? "ok" : "degraded",
       detail: checks.map(item => item.code + " · " + item.detail).join("\n") };
   }
+}
+
+// The session list reflects this launch. A saved operation or delivery can
+// outlive that list, including on a compatible launch with OpenCode disabled.
+export function openCodeHealth(journal: OpenCodeJournal | undefined, router: OpenCodeRouter | undefined,
+  unavailable: number, now: number): HealthCheckResult | undefined {
+  const active = router?.health();
+  const details: string[] = [];
+  if (unavailable) details.push("Недоступно подключений OpenCode при запуске — " + unavailable + ".");
+  try {
+    const pending = journal?.inactiveWork();
+    if (pending) {
+      const oldest = pending.oldest;
+      const age = oldest !== null && Number.isSafeInteger(oldest) && oldest > 0 && oldest <= now
+        ? Math.floor((now - oldest) / 1000) + " с" : "неизвестно";
+      details.push("Вне каталога OpenCode остались операции без подтверждения. Запросов — " + pending.inputs +
+        ", итогов — " + pending.awaiting + ", сжатий — " + pending.compactions +
+        ", доставок — " + pending.deliveries + (pending.deliveries ? ", ожидание — " + age : "") + ". Запросы не повторять.");
+    }
+  } catch {
+    return { name: "opencode", state: "failed", detail: "Не удалось проверить сохранённые операции OpenCode. Запросы не повторять." };
+  }
+  if (!details.length) return active;
+  if (active) details.push(active.detail);
+  return { name: "opencode", state: active?.state === "failed" ? "failed" : "degraded", detail: details.join(" ") };
 }

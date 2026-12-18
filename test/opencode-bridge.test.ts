@@ -928,6 +928,9 @@ test("compact survives a lost reply and a restart, refuses concurrent inputs and
   assert.equal(calls, 1);
   const key = JSON.stringify([peer, "message:9"]);
   assert.equal(s.state.store.inputState(key), "uncertain");
+  const disabled = new BridgeStore(s.file);
+  try { assert.equal(disabled.openCode!.inactiveWork()?.compactions, 1); }
+  finally { disabled.close(); }
   s.reboot();
   await s.send(9, "/compact");
   await s.send(10, "must not run");
@@ -943,6 +946,9 @@ test("compact survives a lost reply and a restart, refuses concurrent inputs and
   s.messages.push(summary);
   await s.state.router.sync();
   assert.equal(s.state.store.inputState(key), "done");
+  const settled = new BridgeStore(s.file);
+  try { assert.equal(settled.openCode!.inactiveWork()?.compactions ?? 0, 0); }
+  finally { settled.close(); }
   s.reboot();
   await s.state.router.sync();
   await s.send(12, "resume");

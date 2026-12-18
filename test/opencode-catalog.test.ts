@@ -5,6 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
+import { BridgeRuntime } from "../src/bridge/runtime.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
@@ -20,7 +21,7 @@ function endpoint(name: string, peerId: number) {
   const selection = { agent: "build", model: { providerID: "qa", modelID: "tiny" } };
   const messages: unknown[] = [{ info: { id: "msg_control", sessionID, role: "user", ...selection }, parts: [] }];
   const inputs: string[] = [];
-  const flags = { paused: false, authorized: true, record: true, reads: 0, ownerText: false, compact: false };
+  const flags = { paused: false, authorized: true, record: true, parent: true, reads: 0, ownerText: false, compact: false };
   let release!: () => void, observed!: () => void;
   const pause = new Promise<void>(resolve => { release = resolve; });
   const entered = new Promise<void>(resolve => { observed = resolve; });
@@ -38,7 +39,8 @@ function endpoint(name: string, peerId: number) {
           const id = "msg_result" + inputs.length;
           messages.push({ info: { sessionID, id: body.messageID, role: "user", ...selection },
             parts: [{ ...body.parts[0], sessionID, messageID: body.messageID }] },
-          { info: { sessionID, id, role: "assistant", finish: "stop", time: { completed: 2 } },
+          { info: { sessionID, id, role: "assistant", finish: "stop", ...(flags.parent ? { parentID: body.messageID } : {}),
+              time: { completed: 2 } },
             parts: [{ id: "prt_reply" + inputs.length, sessionID, messageID: id, type: "text",
               text: "answer-" + name + inputs.length, time: { end: 1 } }] });
         }
@@ -118,6 +120,84 @@ function fixture(t: TestContext) {
     reboot(entries = [b, a], edit?: () => void) { state.store.close(); edit?.(); state = boot(entries); } };
 }
 
+async function startupHealth(f: ReturnType<typeof fixture>, pilots: OpenCodePilot[], options: { unavailable?: number; sync?: boolean } = {}) {
+  const store = new BridgeStore(f.file, { openCode: pilots.length > 0 });
+  try {
+    store.recover();
+    const fail = (): never => { throw Error("unexpected Codex call"); };
+    const runtime = new BridgeRuntime(access, { capabilities: {} } as CodexTasks, f.chat, store, {
+      states: { subscribe: fail, close() {} }, history: { enable: fail, disable: fail, poll: fail }, observe: fail,
+      ...(pilots.length ? { openCode: pilots } : {}), unavailableOpenCode: options.unavailable ?? 0,
+    });
+    if (options.sync) await runtime["openCode"]!.sync();
+    return runtime["runtimeHealth"]().openCode;
+  } finally { store.close(); }
+}
+
+test("health preserves a delivery outside the restarted catalog without reading the omitted chat", async t => {
+  const f = fixture(t);
+  await f.link();
+  await f.state.manager.handle({ peerId: f.a.peerId, senderId: 42, eventId: "message:70", text: "private" });
+  const deliveries = f.state.store.pendingDeliveries();
+  assert.equal(deliveries.length, 1);
+  const reads = f.a.flags.reads;
+  const status = await startupHealth(f, [f.b.connect()], { sync: true });
+  assert.equal(status?.state, "degraded");
+  assert.match(status.detail, /вне каталога.*доставок — 1.*ожидание — \d+ с/iu);
+  assert.doesNotMatch(status.detail, /Alpha|private|ses_|answer-|2000000041/u);
+  assert.equal(f.a.flags.reads, reads);
+  assert.deepEqual(f.state.store.pendingDeliveries(), deliveries);
+  f.reboot();
+  await f.state.router.sync();
+  await f.state.worker.flush();
+  assert.equal(f.sent.filter(m => m.view.text === "answer-Alpha1").length, 1);
+  assert.equal(await startupHealth(f, []), undefined);
+});
+
+test("disabled OpenCode reports a saved unknown input without dispatching or exposing it", async t => {
+  const f = fixture(t);
+  await f.link();
+  assert.equal(await startupHealth(f, []), undefined);
+  f.a.flags.record = false;
+  await f.send(f.a.peerId, "hidden-input");
+  const reads = f.a.flags.reads;
+  const status = await startupHealth(f, []);
+  assert.equal(status?.state, "degraded");
+  assert.match(status.detail, /вне каталога.*запросов — 1/iu);
+  assert.doesNotMatch(status.detail, /Alpha|hidden-input|ses_|2000000041/u);
+  assert.equal(f.a.flags.reads, reads);
+  assert.deepEqual(f.a.inputs, ["hidden-input"]);
+});
+
+test("a missing parent is still awaiting verification after a lost connection and a disabled restart", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.a.flags.parent = false;
+  await f.send(f.a.peerId, "hidden-input");
+  const before = await startupHealth(f, []);
+  assert.equal(before?.state, "degraded");
+  assert.match(before.detail, /итогов — 1/iu);
+  const missing = { ...f.a.connect(), connection: () => undefined };
+  await startupHealth(f, [missing], { sync: true });
+  const saved = await startupHealth(f, []);
+  assert.equal(saved?.state, "degraded");
+  assert.match(saved.detail, /итогов — 1/iu);
+  assert.deepEqual(f.a.inputs, ["hidden-input"]);
+});
+
+test("an unavailable pilot does not mask a failed destination check", async t => {
+  const f = fixture(t);
+  await f.link();
+  const db = new Database(f.file);
+  db.prepare("UPDATE opencode_sessions SET destination='corrupt' WHERE binding_id=(SELECT id FROM bridge_bindings WHERE peer_id=?)")
+    .run(f.a.peerId);
+  db.close();
+  const status = await startupHealth(f, [f.a.connect()], { unavailable: 1 });
+  assert.equal(status?.state, "failed");
+  assert.match(status.detail, /недоступно подключений.*назначение/iu);
+  assert.deepEqual(f.a.inputs, []);
+});
+
 test("two homonymous OpenCode projects use explicit destinations and separate input lanes", { timeout: 5000 }, async t => {
   const f = fixture(t);
   const chooser = await f.link();
@@ -170,7 +250,7 @@ test("a corrupt partial registration cannot suppress the other agent or admit a 
     sqlite.prepare("UPDATE opencode_sessions SET destination='corrupt' WHERE binding_id=(SELECT id FROM bridge_bindings WHERE peer_id=?)").run(f.a.peerId);
     sqlite.close();
   });
-  assert.equal(f.state.router.health().state, "degraded");
+  assert.equal(f.state.router.health().state, "failed");
   assert.deepEqual(f.state.store.gatewayPeers().map(b => b.peerId), [f.b.peerId]);
   await f.send(f.b.peerId, "hello");
   await f.send(f.b.peerId, "intruder", { senderId: 64 });

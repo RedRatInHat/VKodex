@@ -127,6 +127,28 @@ export class OpenCodeJournal {
     catch { return []; }
   }
 
+  // Routes can disappear between launches. Keep their outstanding work visible
+  // without deserializing prompts, polling a session or making it deliverable.
+  inactiveWork() {
+    const admitted = new Set(this.catalog ? this.gatewayBindings().map(b => b.id) : []);
+    const rows = this.db.prepare("SELECT id FROM bridge_bindings WHERE provider='opencode'").all() as { id: string }[];
+    const ids = rows.map(row => row.id).filter(id => !admitted.has(id));
+    if (!ids.length) return;
+    const work = this.db.prepare(`WITH inactive(id) AS (SELECT value FROM json_each(?))
+      SELECT
+        (SELECT count(*) FROM opencode_operations WHERE binding_id IN inactive
+          AND state IN ('prepared','dispatching','still_unknown')) AS inputs,
+        (SELECT count(*) FROM inactive i JOIN bridge_values v ON v.key='oc-compact:'||i.id
+          WHERE v.value <> 'null') AS compactions,
+        (SELECT count(*) FROM inactive i JOIN bridge_values v ON v.key='oc-state:'||i.id
+          WHERE json_extract(v.value,'$.awaiting.id') IS NOT NULL) AS awaiting,
+        count(*) AS deliveries, min(CASE WHEN json_type(q.value)='integer' THEN CAST(q.value AS INTEGER) ELSE 0 END) AS oldest
+      FROM bridge_delivery d LEFT JOIN bridge_values q ON q.key='oc-queued:'||d.key
+      WHERE d.kind='send' AND d.revision>d.delivered_revision AND d.binding_id IN inactive`)
+      .get(JSON.stringify(ids)) as { inputs: number; compactions: number; awaiting: number; deliveries: number; oldest: number | null };
+    if (work.inputs || work.compactions || work.awaiting || work.deliveries) return work;
+  }
+
   bindings(): OpenCodeBinding[] {
     if (this.recoveryFailed) throw Error("OpenCode recovery unavailable");
     const rows = this.db.prepare("SELECT s.destination, b.id, b.peer_id, b.source_id, b.thread_id FROM opencode_sessions s " +

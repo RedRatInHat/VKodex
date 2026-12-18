@@ -23,7 +23,7 @@ import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type
 import { comparablePath } from "../core/paths.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { MutableQueuedInputTurnError, QueueHistoryReadError } from "../desktop/input-reconciliation.js";
-import { OpenCodeRouter, type OpenCodePilot } from "../opencode/router.js";
+import { openCodeHealth, OpenCodeRouter, type OpenCodePilot } from "../opencode/router.js";
 
 /** Windows may add the extended-path prefix on native resume. Not a new file. */
 function sameRolloutPath(a: string, b: string): boolean {
@@ -465,10 +465,10 @@ export class BridgeRuntime {
     });
     const actionableFailure = (binding: (typeof bindings)[number]): boolean => binding.failure !== null
       && (binding.connected || binding.streamMode !== "detached" || ["running", "approval"].includes(binding.status));
+    const openCode = !this.startupAdmission && (this.store.openCode || this.unavailableOpenCode) &&
+      openCodeHealth(this.store.openCode, this.openCode, this.unavailableOpenCode, this.now());
     return { startedAt: this.startedAt, lastTickAt: this.lastTickAt, updateStartedAt: this.updateStartedAt, stopped: this.stopped, stagedFilePilot: this.stagedFilePilot,
-      ...(this.unavailableOpenCode ? { openCode: { name: "opencode", state: "degraded" as const,
-        detail: "Недоступно подключений OpenCode при запуске — " + this.unavailableOpenCode + ". " +
-          (this.openCode?.health().detail ?? "") } } : this.openCode ? { openCode: this.openCode.health() } : {}),
+      ...(openCode ? { openCode } : {}),
       ...(this.startupAdmission ? { startupAdmission: this.startupAdmission,
         predecessorExitObservation: predecessorExitObservationSummary(this.store, this.startupAdmission),
         predecessorMaintenanceRestoration: predecessorMaintenanceRestorationSummary(this.store, this.startupAdmission) } : {}),
