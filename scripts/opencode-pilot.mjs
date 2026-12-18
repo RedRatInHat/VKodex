@@ -1,5 +1,6 @@
 // Local test operator only. Run after npm run build. No production config,
-// VK API, global OpenCode config, named user projects or credential stores.
+// VK API, global OpenCode config or credential stores. For an existing
+// project only a separate configuration fragment is prepared outside it.
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
@@ -8,7 +9,7 @@ import { build } from "esbuild";
 import { z } from "zod";
 import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-state.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
-import { commission } from "../dist/src/opencode/pipe.js";
+import { commission, directoryId } from "../dist/src/opencode/pipe.js";
 import { pilotPin, pilotProtocol } from "../dist/src/opencode/pilot.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
@@ -16,7 +17,12 @@ const fs = new DefaultFilesystem();
 const relay = path.join(base, "dist", "src", "opencode", "relay.js");
 const sha = data => createHash("sha256").update(data).digest("hex");
 const shape = z.object({ pid: z.number().int().positive(), birthTicks: z.string().regex(/^\d+$/) }).strict();
-const header = z.object({ source: z.string().uuid(), app: shape, host: shape,
+const projectScope = z.object({
+  directory: z.string(), directoryId: z.string().regex(/^\d+:\d+$/u),
+  projectID: z.string().regex(/^[a-f0-9]{40}$/u), sessionID: pilotPin.shape.target.shape.sessionID,
+  prefixIds: pilotPin.shape.witness.shape.prefixIds.unwrap(),
+}).strict();
+const header = z.object({ existing: projectScope.optional(), source: z.string().uuid(), app: shape, host: shape,
   protocol: z.literal(pilotProtocol), expires: z.number().int().positive(),
   relaySha256: z.string().regex(/^[0-9a-f]{64}$/), pluginSha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
 function check(ok) { if (!ok) throw Error("Invalid pilot environment"); }
@@ -42,8 +48,16 @@ async function external(directory) {
   return root;
 }
 
-async function prepare(parent, hostId, appId) {
+async function prepare(parent, hostId, appId, existingProject, projectID, sessionID, prefix) {
   const dir = await external(parent);
+  let existing;
+  if (existingProject !== undefined) {
+    const directory = await external(existingProject);
+    const rel = path.relative(directory, dir);
+    check(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+    existing = projectScope.parse({ directory, directoryId: directoryId(directory), projectID, sessionID,
+      prefixIds: prefix.split(",") });
+  }
   const [host, app] = await Promise.all([hostId, appId].map(id => {
     check(/^[1-9]\d{0,8}$/.test(id));
     return readWindowsProcessIdentityAsync(Number(id));
@@ -52,9 +66,9 @@ async function prepare(parent, hostId, appId) {
   const source = randomUUID();
   const root = path.join(dir, safeName(source));
   await fs.ensureProtectedDirectory(root);
-  const project = path.join(root, "project");
-  await mkdir(project);
-  const stage = { root, project, pid: host.pid, ppid: app.pid, expires: Date.now() + 3_600_000,
+  const project = existing?.directory ?? path.join(root, "project");
+  if (!existing) await mkdir(project);
+  const stage = { root, project, existing, pid: host.pid, ppid: app.pid, expires: Date.now() + 3_600_000,
     pairing: path.join(root, "private"), executable: process.execPath, relay, relaySha256: sha(await readFile(relay)) };
   const result = await build({
     stdin: { resolveDir: base, contents: 'import { projectPlugin } from "./dist/src/opencode/project-plugin.js";' +
@@ -66,11 +80,12 @@ async function prepare(parent, hostId, appId) {
   const pluginSha256 = sha(data);
   const module = path.join(root, entryName(pluginSha256));
   await fs.writeExclusive(module, data);
-  await json(path.join(root, "stage.json"), header.parse({ source, host, app, expires: stage.expires,
+  await json(path.join(root, "stage.json"), header.parse({ existing, source, host, app, expires: stage.expires,
     protocol: pilotProtocol, relaySha256: stage.relaySha256, pluginSha256 }));
-  await json(path.join(project, "opencode.json"), { plugin: [pathToFileURL(module).href] });
+  const config = existing ? path.join(root, "plugin-fragment.json") : path.join(project, "opencode.json");
+  await json(config, { $schema: "https://opencode.ai/config.json", plugin: [pathToFileURL(module).href] });
   const { prompt, answer } = markers(source);
-  return { root, project, prompt, answer, expires: stage.expires, pluginSha256 };
+  return { root, project, ...(existing ? { config } : {}), prompt, answer, expires: stage.expires, pluginSha256 };
 }
 
 async function activate(command, directory, peer, sessionID, agent, providerID, modelID, ...options) {
@@ -79,12 +94,17 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   await fs.ensureProtectedDirectory(root);
   const file = name => path.join(root, name);
   const read = async name => Buffer.from(await fs.readProtectedFile(file(name))).toString("utf8");
-  const stage = header.parse(JSON.parse(await read("stage.json")));
-  check(path.basename(root) === safeName(stage.source));
+  const raw = JSON.parse(await read("stage.json"));
+  // An upgrade must not disable revocation of an older pairing. A stop
+  // marker never loads a plugin, opens a channel or grants a capability.
   if (command === "stop") {
+    const prior = z.object({ source: z.string().uuid(), protocol: z.string().regex(/^vkodex\.opencode\/[1-9]\d*$/u) }).parse(raw);
+    check(path.basename(root) === safeName(prior.source));
     await write(file("stopped"), "operator");
     return { requested: "stop", root };
   }
+  const stage = header.parse(raw);
+  check(path.basename(root) === safeName(stage.source));
   const running = async () => {
     try { await lstat(file("stopped")); return false; }
     catch (error) { return error.code === "ENOENT"; }
@@ -98,16 +118,20 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const normal = compact || command === "pair-owner";
   if (normal) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
   const prefix = options[normal ? 2 : 0];
+  const existing = stage.existing;
+  if (existing) check(sessionID === existing.sessionID && prefix === undefined &&
+    directoryId(existing.directory) === existing.directoryId);
+  const prefixIds = existing?.prefixIds ?? prefix?.split(",");
   const pin = pilotPin.parse({
     pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
       ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}) } } : {}),
-    target: { directory: file("project"), sessionID, projectID: "global", version: "1.18.21" },
-    witness: { prompt, answer, ...(prefix === undefined ? {} : { prefixIds: prefix.split(",") }),
+    target: { directory: existing?.directory ?? file("project"), sessionID, projectID: existing?.projectID ?? "global", version: "1.18.21" },
+    witness: { prompt, answer, ...(prefixIds ? { prefixIds } : {}),
       selection: { agent, model: { providerID, modelID } } },
   });
   const pairing = file("private");
-  await commission(pairing, { pin, staged: true, source: stage.source, peerId: Number(peer), host: stage.host, app: stage.app, replies: normal ? [] : replies });
+  await commission(pairing, { pin, staged: true, directoryId: existing?.directoryId, source: stage.source, peerId: Number(peer), host: stage.host, app: stage.app, replies: normal ? [] : replies });
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
   await write(file("ready-" + token), "ready");
@@ -117,11 +141,12 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
 
 try {
   const [command, ...args] = process.argv.slice(2);
-  check((["prepare", "trace"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
+  check((command === "prepare-project" && args.length === 7) ||
+    (["prepare", "trace"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (command === "stop" && args.length === 1));
   const result = command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
-    : command === "prepare" ? await prepare(...args) : await activate(command, ...args);
+    : ["prepare", "prepare-project"].includes(command) ? await prepare(...args) : await activate(command, ...args);
   console.log(JSON.stringify(result));
 } catch {
   console.error("OpenCode pilot refused. Check build, directory, process identities, project load and one-time pairing.");

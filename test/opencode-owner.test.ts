@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
@@ -39,11 +39,30 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
 });
 
-for (const compact of [false, true]) test("local approval through the real relay with compact=" + compact,
+for (const mode of ["owner-text", "compact", "existing-project"]) test("local approval through the real relay: " + mode,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
-    const stage = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
+    const compact = mode === "compact", existing = mode === "existing-project";
+    const projectID = existing ? "a".repeat(40) : "global";
+    const argsBase = [tmpdir(), String(process.pid), String(process.ppid)];
+    const repo = existing ? await mkdtemp(path.join(tmpdir(), "opencode-sample-")) : "";
+    if (existing) {
+      await writeFile(path.join(repo, "opencode.json"), "existing configuration", { flag: "wx" });
+      await assert.rejects(invoke("prepare-project", ...argsBase, repo, projectID, sessionID));
+      await assert.rejects(invoke("prepare-project", ...argsBase, repo, projectID, sessionID, "msg_old,msg_old"));
+      await assert.rejects(invoke("prepare-project", ...argsBase, repo, "global", sessionID, "msg_old"));
+      await assert.rejects(invoke("prepare-project", repo, ...argsBase.slice(1), repo, projectID, sessionID, "msg_old"));
+    }
+    const stage = existing ? await invoke("prepare-project", ...argsBase, repo, projectID, sessionID, "msg_old,msg_old_answer")
+      : await invoke("prepare", ...argsBase);
     const { root, project, prompt, answer } = stage;
-    const config = JSON.parse(await readFile(path.join(project, "opencode.json"), "utf8"));
+    if (existing) {
+      assert.equal(path.relative(repo, project), "");
+      assert.equal(path.dirname(stage.config), root);
+      assert.equal(await readFile(path.join(repo, "opencode.json"), "utf8"), "existing configuration");
+      assert.deepEqual(await readdir(repo), ["opencode.json"]);
+    }
+    const config = JSON.parse(await readFile(stage.config ?? path.join(project, "opencode.json"), "utf8"));
+    assert.equal(config.$schema, "https://opencode.ai/config.json");
     const { VKodexPilot } = await import(config.plugin[0]);
     const calls: string[] = [];
     let reads = 0;
@@ -54,8 +73,12 @@ for (const compact of [false, true]) test("local approval through the real relay
       { info: { id: "msg_1", sessionID, role: "assistant", parentID: "msg_0", finish: "stop", time: { completed: 2 } },
         parts: [{ id: "prt_1", messageID: "msg_1", sessionID, type: "text", text: answer, time: { end: 1 } }] },
     ];
-    const host: PluginHost = { directory: project, project: { id: "global" }, client: { session: {
-      get: async () => ({ data: { id: sessionID, projectID: "global", version: "1.18.21", directory: project } }),
+    if (existing) messages.unshift(
+      { info: { id: "msg_old", sessionID, role: "user", ...selection }, parts: [] },
+      { info: { id: "msg_old_answer", sessionID, role: "assistant", parentID: "msg_old", finish: "stop", time: { completed: 1 } },
+        parts: [{ id: "prt_hidden", messageID: "msg_old_answer", sessionID, type: "text", text: "not public", time: { end: 1 } }] });
+    const host: PluginHost = { directory: project, project: { id: projectID }, client: { session: {
+      get: async () => ({ data: { id: sessionID, projectID, version: "1.18.21", directory: project } }),
       status: async () => ({ data: calls.length ? { [sessionID]: { type: "busy" } } : {} }),
       messages: async () => { reads++; return { data: messages }; },
       summarize: async ({ path, body }) => {
@@ -83,11 +106,20 @@ for (const compact of [false, true]) test("local approval through the real relay
         return { response: { status: 204 } };
       },
     } } };
+    if (existing) {
+      assert.deepEqual(await VKodexPilot({ ...host, project: { id: "global" } }), {});
+      assert.deepEqual(await VKodexPilot({ ...host, directory: root }), {});
+      assert.equal(reads, 0);
+    }
     const plugin = await VKodexPilot(host);
     t.after(async () => { await plugin.dispose(); });
     const args = [compact ? "pair-owner-compact" : "pair-owner", root, String(peerId), sessionID, "build", "qa", "v1"];
     await assert.rejects(invoke(...args));
     await assert.rejects(invoke(...args, "0", "101"));
+    if (existing) {
+      await assert.rejects(invoke(...args, "42", "101", "msg_unapproved"));
+      await assert.rejects(invoke(...args.map(a => a === sessionID ? "ses_Another" : a), "42", "101"));
+    }
     const result = await invoke(...args, "42", "101");
     assert.equal(result.mode, compact ? "owner-text-compact" : "owner-text");
     const pipe = await openPilot(result.pairing);
@@ -158,8 +190,30 @@ for (const compact of [false, true]) test("local approval through the real relay
     assert.deepEqual(sent.filter(m => m.text.startsWith("Ответ ")).map(m => [m.peerId, m.text]),
       [[peerId, "Ответ 1"], [peerId, "Ответ 2"]]);
     assert.ok(!JSON.stringify(sent).includes("test-fixture"));
-    await assert.rejects(client.submit(prepareText("/stop", selection)));
+    if (existing) {
+      assert.equal(store.openCode!.boundary(store.openCode!.bindings()[0]!.id).ids.length, 4);
+      // A directory with the old name is not the one the operator approved.
+      const backup = repo + "-previous";
+      assert.equal(path.dirname(backup), path.resolve(tmpdir()));
+      await rename(repo, backup);
+      await mkdir(repo);
+      assert.equal(pipe.pilot.authorized!(), false);
+    } else await assert.rejects(client.submit(prepareText("/stop", selection)));
     assert.equal(calls.length, 2);
     await invoke("stop", root);
     assert.equal(pipe.pilot.authorized!(), false);
+  });
+
+test("an incompatible project plugin stays closed for pairing but the operator can still revoke it",
+  { skip: process.platform !== "win32", timeout: 30_000 }, async () => {
+    const { root } = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
+    const file = path.join(root, "stage.json");
+    const header = JSON.parse(await readFile(file, "utf8"));
+    header.protocol = "vkodex.opencode/6";
+    await writeFile(file, JSON.stringify(header));
+    await writeFile(path.join(root, "detected"), crypto.randomUUID(), { flag: "wx" });
+    await assert.rejects(invoke("pair-owner", root, String(peerId), sessionID, "build", "qa", "v1", "42", "101"));
+    assert.equal((await invoke("stop", root)).requested, "stop");
+    assert.equal(await readFile(path.join(root, "stopped"), "utf8"), "operator");
+    assert.ok(!(await readdir(root)).includes("private"));
   });

@@ -6,6 +6,7 @@ import { pilotPin, type PluginHost } from "./pilot.js";
 
 type Stage = Omit<DesktopLoader, "pin"> & {
   root: string; project: string; pid: number; ppid: number; expires: number;
+  existing?: { projectID: string; sessionID: string; prefixIds: string[] };
 };
 
 async function exists(target: string) {
@@ -13,13 +14,13 @@ async function exists(target: string) {
   catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; }
 }
 
-// This module is bundled for a newly created test directory. The project
-// loads before the operator knows the session ID. Until explicit local pairing
+// This module is bundled for one project. Previously existing sessions are
+// pinned before activation, including their history prefix. Until local pairing
 // the loader never calls the SDK, reads a session, or creates a child process.
 export function projectPlugin(stage: Stage) {
   return async (host: PluginHost) => {
     const current = () => process.platform === "win32" && process.pid === stage.pid && process.ppid === stage.ppid &&
-      Date.now() < stage.expires && host.project.id === "global" && path.isAbsolute(host.directory) &&
+      Date.now() < stage.expires && host.project.id === (stage.existing?.projectID ?? "global") && path.isAbsolute(host.directory) &&
       !path.relative(stage.project, host.directory);
     if (!current()) return {};
     const file = (name: string) => path.join(stage.root, name);
@@ -52,6 +53,8 @@ export function projectPlugin(stage: Stage) {
           const pin = pilotPin.parse(JSON.parse(await readFile(approval, "utf8")));
           if (pin.expires !== stage.expires || pin.pid !== stage.pid || pin.ppid !== stage.ppid ||
             pin.target.directory !== stage.project || pin.target.projectID !== host.project.id ||
+            (stage.existing && (pin.target.sessionID !== stage.existing.sessionID ||
+              JSON.stringify(pin.witness.prefixIds) !== JSON.stringify(stage.existing.prefixIds))) ||
             stopped || !current() || await exists(revoke)) return await dispose();
           active = await desktopPilot({ pin, pairing: stage.pairing, relay: stage.relay,
             relaySha256: stage.relaySha256, executable: stage.executable })(host);

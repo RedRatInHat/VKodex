@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat } from "node:fs/promises";
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { createServer, connect, type TLSSocket } from "node:tls";
 import { z } from "zod";
@@ -21,7 +21,9 @@ const positive = z.number().int().positive().safe();
 const identity = z.object({ pid: positive, birthTicks: z.string().regex(/^\d{1,24}$/) }).strict();
 const markers = z.array(z.string().min(1).max(2048)).max(32);
 const config = z.object({ pin: pilotPin, host: identity, app: identity, source: z.string().uuid(),
-  peerId: positive.refine(v => v > 2_000_000_000), replies: markers, staged: z.literal(true).optional() }).strict()
+  peerId: positive.refine(v => v > 2_000_000_000), replies: markers, staged: z.literal(true).optional(),
+  directoryId: z.string().regex(/^\d+:\d+$/u).optional() }).strict()
+  .refine(pair => !pair.directoryId || !!pair.staged && !!pair.pin.witness.prefixIds?.length)
   .refine(pair => pair.pin.ownerText ? pair.staged === true && pair.replies.length === 0 &&
     pair.pin.ownerText.source === pair.source && pair.pin.ownerText.peerId === pair.peerId : pair.replies.length > 0);
 type Pair = z.infer<typeof config>;
@@ -29,8 +31,19 @@ const sealed = z.object({ config, secret: z.string().regex(/^[a-f0-9]{64}$/) }).
 const file = "opencode-pilot.v1.dpapi";
 
 
+// Compare identities in the Node operator, relay and bridge. The Desktop
+// plugin separately verifies the project/session identity supplied by its SDK.
+export function directoryId(directory: string) {
+  checkPath(directory);
+  const stat = lstatSync(directory, { bigint: true });
+  if (!stat.isDirectory() || !stat.ino || path.relative(directory, realpathSync.native(directory)))
+    throw Error("Changed OpenCode project");
+  return String(stat.dev) + ":" + String(stat.ino);
+}
+
 async function validate(pair: Pair) {
   const { pin, app, host } = pair;
+  if (pair.directoryId && directoryId(pin.target.directory) !== pair.directoryId) throw Error("Project replaced");
   if (pin.pid !== host.pid || pin.ppid !== app.pid || app.pid === host.pid ||
     pin.expires <= Date.now() || pin.expires > Date.now() + 3600_000) throw Error("Expired pilot");
   const [a, b] = await Promise.all([readWindowsProcessIdentityAsync(host.pid), readWindowsProcessIdentityAsync(app.pid)]);
@@ -63,7 +76,8 @@ function permitted(directory: string, pair: Pair): boolean {
   if (Date.now() >= pair.pin.expires) return false;
   if (!pair.staged) return true;
   try {
-    return path.basename(directory) === "private" &&
+    return (!pair.directoryId || directoryId(pair.pin.target.directory) === pair.directoryId) &&
+      path.basename(directory) === "private" &&
       path.basename(path.dirname(directory)) === "opencode-pilot-" + pair.source &&
       lstatSync(path.join(directory, file)).isFile() &&
       !lstatSync(path.join(path.dirname(directory), "stopped"), { throwIfNoEntry: false });
