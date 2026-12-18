@@ -1747,6 +1747,20 @@ test("before-write guard reentrant close cannot dispatch onto the old child", as
   } finally { await connection.close(); }
 });
 
+test("malformed mutation result is uncertain even when the socket stays open", async () => {
+  const child = new AppServerChild();
+  child.respond = message => ({ id: message.id, result: message.method === "initialize" ? {} : null });
+  const connection = new AppServerConnection(() => child.asChild(), undefined, 100);
+  try {
+    const session = await connection.initializedSession();
+    await assert.rejects(connection.request("vkodex/v1/goal/resume", {}, {
+      expectedGeneration: session.generation, mutating: true,
+    }), AppServerUncertainError);
+    await assert.rejects(connection.request("thread/read"), AppServerUnavailableError);
+    assert.ok(connection.isSessionCurrent(session.generation));
+  } finally { await connection.close(); }
+});
+
 test("ambiguous live mutation response cannot become a definitive error receipt", async () => {
   const child = new AppServerChild();
   child.respond = message => message.method === "initialize" ? { id: message.id, result: {} }

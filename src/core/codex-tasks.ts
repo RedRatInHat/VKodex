@@ -149,7 +149,26 @@ export interface TaskDetails {
 
 export type TaskGoalStatus = "active" | "paused" | "blocked" | "usageLimited" | "budgetLimited" | "complete";
 
+/** Opaque revision and owner generation. Never persist the objective with a pending activation. */
+export interface GoalResumeProof {
+  readonly threadId: string;
+  readonly bindingId: string;
+  readonly sourceId: string;
+  readonly generation: string;
+  readonly goalId: string;
+  readonly revision: string;
+}
+
+export interface GoalResumeGuard {
+  readonly proof: GoalResumeProof;
+  readonly assertCurrent: () => void;
+}
+
+export type GoalResumeResult = { readonly state: "started"; readonly turnId: string }
+  | { readonly state: "declined" | "pending" | "unknown" };
+
 export interface TaskGoal {
+  readonly resumeProof?: GoalResumeProof;
   readonly threadId: string;
   readonly objective: string;
   readonly status: TaskGoalStatus;
@@ -329,10 +348,15 @@ export interface GoalContinuationReceipt {
 
 /** One owner's confirmed native goal activation and its resulting goal state.
  * A normal empty-input turn is never valid evidence for this contract. */
-export interface NativeGoalActivation {
+export type NativeGoalActivation = {
   readonly receipt: GoalContinuationReceipt;
   readonly goal: TaskGoal;
-}
+} | {
+  /** A registered turn can already have finished when its acknowledgment arrives. */
+  readonly receipt: { readonly mode: "started"; readonly turnId: string };
+  readonly goal: null;
+  readonly proof: GoalResumeProof;
+};
 
 /** Transport-neutral Codex task port consumed by the VK bridge core. */
 export interface CodexTasks {
@@ -397,6 +421,9 @@ export interface CodexTasks {
   accountUsage?(task?: TaskRef): Promise<readonly AccountUsage[]>;
   consumeUsageReset?(task: TaskRef, idempotencyKey: string): Promise<UsageResetOutcome>;
   getGoal?(task: TaskRef): Promise<TaskGoal | null>;
+  /** Explicit menu read only. Background health checks must never enable a journal. */
+  goalForPanel?(task: TaskRef, bindingId: string): Promise<TaskGoal | null>;
+  goalResumeResult?(task: TaskRef, operationId: string, proof: GoalResumeProof): Promise<GoalResumeResult>;
   /** Isolated read used by health checks; it must not share a task writer. */
   healthGoal?(task: TaskRef): Promise<TaskGoal | null>;
   setGoal?(task: TaskRef, update: TaskGoalUpdate): Promise<TaskGoal>;
@@ -406,7 +433,7 @@ export interface CodexTasks {
   /** Resume an existing goal on its UI owner without acquiring a competing writer.
    * A confirmed active status is not a receipt for a newly started goal turn. */
   resumeGoalOnNativeOwner?(task: TaskRef, expected: TaskGoal): Promise<TaskGoal | null>;
-  activateGoalWithReceipt?(task: TaskRef, operationId: string): Promise<NativeGoalActivation>;
+  activateGoalWithReceipt?(task: TaskRef, operationId: string, guard?: GoalResumeGuard): Promise<NativeGoalActivation>;
   /** Legacy ordinary empty-input turn; does not activate a native goal. */
   continueGoal?(task: TaskRef, operationId: string): Promise<GoalContinuationReceipt>;
   /** Bring the configured Codex client to the foreground after an explicit user action. */

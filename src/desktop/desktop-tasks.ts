@@ -1,5 +1,7 @@
 import { ActionRejectedError, DesktopRequestRejectedError, DesktopUnavailableError, TaskConnectionLostError, TaskNotOpenError, UncertainActionError, ProjectAssignmentUnconfirmedError, sameTask, type AccountUsageProvider, type CreateTaskRequest, type DesktopCompatibility, type DesktopGoals, type DesktopMetadata, type DesktopTaskCreator, type DesktopTaskLauncher, type DesktopTasks, type DesktopTaskTransfer, type EditLastUserTurnRequest, type EditLastUserTurnResult, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskGoalUpdate, type TaskRef, type TransferTaskRequest } from "./contracts.js";
 import { LocalDesktopCatalog } from "./catalog.js";
+import { NativeGoalReceiptUnavailableError, type GoalResumeGuard, type GoalResumeProof,
+  type GoalResumeResult, type NativeGoalActivation } from "./contracts.js";
 import { DesktopIpcClient, isObject, type IpcObject } from "./ipc-client.js";
 import { TaskSubscription } from "./subscription.js";
 import { taskDetails } from "./details.js";
@@ -148,6 +150,31 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   }
 
   healthGoal(task: TaskRef) { return this.getGoal(task); }
+
+  async goalForPanel(task: TaskRef, bindingId: string) {
+    const link = this.live?.companions?.forTask(task);
+    if (!link?.goals.enabled) return this.getGoal(task);
+    return link.goals.snapshot(task, bindingId);
+  }
+
+  async activateGoalWithReceipt(task: TaskRef, operationId: string, guard?: GoalResumeGuard): Promise<NativeGoalActivation> {
+    if (!guard) throw new NativeGoalReceiptUnavailableError();
+    const link = this.live?.companions?.forTask(task);
+    if (!link?.goals.enabled) throw new ActionRejectedError("Привязка цели изменилась. Обнови /goal.");
+    return link.goals.activate(task, operationId, {
+      proof: guard.proof,
+      assertCurrent: () => {
+        if (this.live?.companions?.forTask(task) !== link) throw new ActionRejectedError("Подключение задачи изменилось.");
+        guard.assertCurrent();
+      },
+    });
+  }
+
+  async goalResumeResult(task: TaskRef, operationId: string, proof: GoalResumeProof): Promise<GoalResumeResult> {
+    const link = this.live?.companions?.forTask(task);
+    if (!link) return { state: "unknown" };
+    return link.goals.read(task, operationId, proof);
+  }
 
   async resumeGoalOnNativeOwner(task: TaskRef, expected: import("./contracts.js").TaskGoal) {
     // A native adapter may support goal resume independently of Companion.

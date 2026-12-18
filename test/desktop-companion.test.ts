@@ -7,8 +7,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AppServerRpc } from "../src/codex/app-server-connection.js";
-import { AppServerRejectedError, AppServerUnavailableError } from "../src/codex/app-server-connection.js";
-import { ActionRejectedError, UncertainActionError, type TaskGoal } from "../src/core/codex-tasks.js";
+import { AppServerRejectedError, AppServerUnavailableError, AppServerUncertainError } from "../src/codex/app-server-connection.js";
+import { ActionRejectedError, UncertainActionError, taskKey, type TaskGoal } from "../src/core/codex-tasks.js";
 import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
 import { resolveOwnerServer } from "../src/desktop/owner-launcher.js";
 import { BridgeStore } from "../src/bridge/store.js";
@@ -105,6 +105,144 @@ const noNetwork = (): AppServerRpc => ({
   onServerRequest() {},
   async close() {},
 });
+
+test("the goal opt-in is absent on legacy specs and cannot be used on fixed threads", () => {
+  assert.ok(!("allowGoalResume" in JSON.parse(companionSpec(profile))));
+  assert.throws(() => validateProfile({ ...profile, allowGoalResume: true }));
+});
+
+for (const [entry, client] of [["button", profile], ["command", ide]] as const) {
+  for (const scenario of ["paused", "blocked", "lost", "stale", "budget", "busy", "changed", "wrong-turn", "pending",
+    "denied", "disabled", "concurrent", "preparing", "lost-refusal", "old-generation", "no-ack"] as const) {
+    test(`Companion scoped resume through ${entry}: ${scenario}`, async t => {
+      const dir = mkdtempSync(path.join(home, "vkodex-goal-"));
+      const file = path.join(dir, "vkodex.sqlite");
+      const store = new BridgeStore(file);
+      store.assertPrimaryHome(client === ide ? dir : home);
+      const access = { ownerId: 3, groupId: 4 };
+      store.assertOwner(3, 4);
+      const source = bindingSource(file, home);
+      const paired = { ...client, threads: [], bindingSource: source, allowGoalResume: true };
+      assert.equal(JSON.parse(companionSpec(paired)).allowGoalResume, true);
+      const peerId = 2_000_000_044;
+      const binding = store.ensureBinding({ ...task, sourceId: source.sourceId, title: "Fixture", workspace: home, updatedAt: 1 });
+      store.setChat(binding.id, peerId, 44);
+      const scope = { bindingId: binding.id, threadId, sourceId: source.sourceId };
+      const proof = { ...scope, generation: randomUUID(), goalId: randomUUID(), revision: "a".repeat(32) };
+      const turnId = randomUUID();
+      let goal: TaskGoal = { threadId, objective: "private objective", status: scenario === "blocked" ? "blocked" : "paused",
+        tokenBudget: 100, tokensUsed: scenario === "budget" ? 100 : 12, timeUsedSeconds: 4, createdAt: 1, updatedAt: 2 };
+      let reads = 0, checks = 0, writes = 0, fallbacks = 0, wire = 8;
+      const forbidden = () => { fallbacks++; return assert.fail("unexpected launcher, fallback or prompt"); };
+      let operation: unknown;
+      const routes = new CompanionRoutes([paired], [{ id: source.sourceId, home }], () => ({
+        ...noNetwork(),
+        currentInitializedSession: () => ({ generation: wire, initializeResult: {} }),
+        async request(method, params, options) {
+          if (method === "goal/snapshot") {
+            assert.deepEqual(params, scope);
+            reads++;
+            if (scenario === "denied") throw new AppServerRejectedError(-32600);
+            const reply = { ...proof, state: "ready", goal,
+              ...(scenario === "stale" && reads > 1 ? { revision: "b".repeat(32) } : {}),
+              ...(scenario === "changed" && reads > 1 ? { generation: randomUUID() } : {}) };
+            options?.onResponseEnvelope?.({ result: reply });
+            return reply;
+          }
+          if (method === "goal/result") {
+            checks++;
+            assert.equal(options?.mutating, undefined);
+            assert.deepEqual(params, { ...proof, operationId: operation });
+            if (scenario === "pending") return { ...params, state: "pending" };
+            if (scenario === "lost-refusal") return { ...params, state: "declined" };
+            if (scenario === "no-ack") return { ...params, state: "unknown" };
+            if (scenario === "wrong-turn") return { ...params, state: "started", turnId, goalId: randomUUID() };
+            return { ...params, state: "started", turnId };
+          }
+          if (method !== "goal/resume") return forbidden();
+          options!.assertBeforeWrite!();
+          assert.equal(options?.mutating, true);
+          assert.equal(options?.expectedGeneration, 8);
+          operation = params?.operationId;
+          assert.deepEqual(params, { ...proof, operationId: operation });
+          const marker = store.getValue<{ operationId: string; phase: string }>("goal-continuation:" + binding.id);
+          assert.equal(marker?.operationId, operation);
+          assert.equal(marker?.phase, "sending");
+          writes++;
+          if (scenario === "busy" || scenario === "disabled") return { ...params, state: scenario };
+          if (scenario === "pending") return { ...params, state: "pending" };
+          if (scenario === "wrong-turn") return { ...params, state: "started", turnId, operationId: randomUUID() };
+          if (["lost", "no-ack", "old-generation", "lost-refusal"].includes(scenario)) { wire++; throw new AppServerUncertainError(); }
+          goal = { ...goal, status: "active" };
+          return { ...params, state: "started", turnId };
+        },
+      }), file);
+      t.after(async () => { await routes.close(); store.close(); rmSync(dir, { recursive: true }); });
+      const base = new ConnectedDesktopTasks({ listTasks: async () => [], listProjects: async () => [] },
+        forbidden, undefined, undefined, { get: forbidden, set: forbidden, clear: forbidden }, { companions: routes });
+      const { tasks } = createDesktopRouting(base, { readOnly: true, subscribe: forbidden, close() {} }, [], store);
+      const panels = () => new TaskPanels(access, tasks, {
+        createConversation: forbidden, renameConversation: forbidden, inviteLink: forbidden, send: forbidden,
+        edit: forbidden, delete: forbidden, uploadDocument: forbidden,
+      }, store, new AccessGate(access, store));
+      const control = panels();
+      const input = { peerId, senderId: 3, eventId: randomUUID(), text: "/goal resume" };
+      const run = async () => {
+        if (entry === "command") return control.text(input);
+        assert.ok(await control.text({ ...input, text: "/goal" }));
+        const button = store.pendingDeliveries().at(-1)?.view.buttons?.find(b => b.label === "Возобновить");
+        if (scenario === "budget") { assert.ok(!button); return control.text(input); }
+        assert.ok(button);
+        const action = store.scopedAction(button.action, peerId, false);
+        assert.ok(action?.type === "panel" && action.command === "goalResume");
+        const click = { ...input, text: "", action: button.action };
+        await assert.rejects(control.action({ ...click, senderId: 99 }, action), ActionRejectedError);
+        return control.action(click, action);
+      };
+      const marker = () => store.getValue<{ phase: string; receipt?: unknown }>("goal-continuation:" + binding.id);
+      if (scenario === "preparing") {
+        store.setValue("goal-continuation:" + binding.id, { operationId: randomUUID(), phase: "activating", requestedAt: Date.now(),
+          proof, generation: store.streamGeneration(binding.id), taskKey: taskKey(binding), goalCreatedAt: 1 });
+        await panels().tick();
+        assert.equal(marker()?.phase, "rejected");
+        assert.equal(writes + checks, 0);
+        assert.equal(store.pendingDeliveries().filter(d => d.peerId === 3).length, 1);
+      } else if (["stale", "changed", "budget", "denied"].includes(scenario)) {
+        await assert.rejects(run(), ActionRejectedError);
+        assert.equal(writes, 0);
+      } else {
+        if (scenario === "concurrent") {
+          await Promise.allSettled([run(), control.text({ ...input, eventId: randomUUID() })]);
+        } else await run();
+        assert.equal(writes, 1);
+        assert.ok(!JSON.stringify(marker()).includes(goal.objective));
+        if (["lost", "pending", "wrong-turn", "lost-refusal", "no-ack", "old-generation"].includes(scenario)) {
+          assert.equal(marker()?.phase, "uncertain");
+          await assert.rejects(control.text({ ...input, eventId: randomUUID() }), ActionRejectedError);
+          if (scenario === "old-generation") {
+            store.stopStreaming(binding.id);
+            await panels().tick();
+            assert.equal(checks, 0);
+            store.setAttached(binding.id, true);
+          }
+          const fresh = panels();
+          await fresh.tick();
+          await panels().tick();
+          const resolved = ["lost", "lost-refusal", "old-generation"].includes(scenario);
+          assert.equal(checks, resolved ? 1 : 2);
+          assert.equal(writes, 1);
+          assert.equal(store.pendingDeliveries().filter(d => d.peerId === 3).length, resolved ? 1 : 0);
+        }
+        if (["paused", "blocked", "lost", "concurrent", "old-generation"].includes(scenario)) {
+          assert.equal(marker()?.phase, "accepted");
+          assert.deepEqual(marker()?.receipt, { mode: "started", turnId });
+        } else if (scenario === "disabled" || scenario === "busy" || scenario === "lost-refusal") assert.equal(marker()?.phase, "rejected");
+        else assert.equal(marker()?.phase, "uncertain");
+      }
+      assert.equal(fallbacks, 0);
+    });
+  }
+}
 
 for (const [entry, client] of [["button", profile], ["command", ide]] as const) {
   for (const outcome of ["paused", "blocked", "legacy-active", "unknown"] as const) {

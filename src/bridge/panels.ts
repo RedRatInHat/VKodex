@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { TaskSuggestions } from "./suggestions.js";
+import type { GoalResumeProof } from "../core/codex-tasks.js";
+import { goalUuid, isGoalResumeProof, sameGoalProof } from "../core/goal-resume.js";
 import path from "node:path";
 import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskKey, type AccountUsage, type CodexTasks, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
@@ -26,6 +28,7 @@ interface PanelState {
   /** Stable goal identity and editable fields, captured when this panel was shown. */
   goalBaselineKey?: string | null;
   goalResumeUpdatedAt?: number;
+  goalResumeProof?: GoalResumeProof;
   targetSourceId?: string;
   targetSourceLabel?: string;
   targetProjectId?: string | null;
@@ -62,6 +65,8 @@ interface GoalContinuationState {
   observedStatus?: TaskDetails["status"];
   /** Optional so pre-receipt durable markers from earlier releases remain readable. */
   receipt?: GoalContinuationReceipt;
+  proof?: GoalResumeProof;
+  requestedAt?: number;
 }
 
 function validGoalContinuationReceipt(value: unknown): value is GoalContinuationReceipt {
@@ -79,6 +84,8 @@ function validGoalContinuation(value: unknown): value is GoalContinuationState {
     && (record.goalCreatedAt === null || typeof record.goalCreatedAt === "number" && Number.isFinite(record.goalCreatedAt))
     && ["activating", "sending", "accepted", "statusOnlyActive", "rejected", "uncertain"].includes(String(record.phase))
     && (record.generation === undefined || Number.isSafeInteger(record.generation) && Number(record.generation) >= 0)
+    && (record.proof === undefined || isGoalResumeProof(record.proof) && goalUuid(record.operationId)
+      && Number.isSafeInteger(record.requestedAt) && Number(record.requestedAt) > 0 && record.generation !== undefined)
     && (record.observedStatus === undefined || typeof record.observedStatus === "string" && Object.hasOwn(statuses, record.observedStatus))
     && (record.receipt === undefined || validGoalContinuationReceipt(record.receipt));
 }
@@ -112,7 +119,8 @@ function goalIntentKey(goal: TaskGoal | null): string | null {
 // An older resume must not apply after a pause → resume → pause cycle.
 // A running goal's usage updates must still allow the user to pause it.
 function sameResumeRevision(expected: TaskGoal, current: TaskGoal | null): boolean {
-  return current !== null && current.updatedAt === expected.updatedAt && goalIntentKey(current) === goalIntentKey(expected);
+  return current !== null && current.updatedAt === expected.updatedAt && goalIntentKey(current) === goalIntentKey(expected)
+    && sameGoalProof(expected.resumeProof, current.resumeProof);
 }
 const elapsed = (seconds: number): string => {
   if (seconds < 60) return `${seconds} сек.`;
@@ -188,6 +196,8 @@ export class TaskPanels {
   private readonly renameSyncing = new Set<string>();
   private automaticRename: Promise<void> | null = null;
   private lastCatalogAt = 0;
+  private readonly resuming = new Set<string>();
+  private lastGoalReadback = 0;
   private catalogCount: number | null = null;
 
   constructor(private readonly access: OwnerAccess, private readonly desktop: CodexTasks, private readonly chat: BridgeChat, private readonly store: BridgeStore,
@@ -230,6 +240,10 @@ export class TaskPanels {
 
   async tick(): Promise<void> {
     this.transfers.tick();
+    if (this.desktop.goalResumeResult && Date.now() - this.lastGoalReadback >= 15_000) {
+      this.lastGoalReadback = Date.now();
+      await this.reconcileGoalResumes();
+    }
     if (Date.now() - this.lastCatalogAt > 30_000) {
       this.lastCatalogAt = Date.now();
       try {
@@ -434,9 +448,10 @@ export class TaskPanels {
         if (words.length !== 1 || !["pause", "resume", "clear"].includes(first ?? "")) {
           throw new ActionRejectedError("Формат: /goal pause, /goal resume, /goal clear или /goal set <бюджет> <текст>.");
         }
-        const baseline = await this.goal(binding);
+        const baseline = first === "resume" ? await this.goalForPanel(binding) : await this.goal(binding);
         state.view = "goal"; state.goalBaselineKey = goalIntentKey(baseline);
         if (baseline) state.goalResumeUpdatedAt = baseline.updatedAt;
+        if (baseline?.resumeProof) state.goalResumeProof = baseline.resumeProof;
         await run(first === "pause" ? "goalPause" : first === "resume" ? "goalResume" : "goalClear");
         return true;
       }
@@ -800,14 +815,22 @@ export class TaskPanels {
         break;
       }
       case "goalResume": {
+        if (input.senderId !== this.access.ownerId) throw new ActionRejectedError("Только владелец может возобновить цель.");
         if (state.view !== "goal" || !state.goalBaselineKey) throw new ActionRejectedError("Меню цели устарело. Открой /goal заново.");
-        const current = await this.goal(binding);
+        const current = await this.goalForPanel(binding);
         if (!current || !["paused", "blocked", "usageLimited", "budgetLimited"].includes(current.status)) throw new ActionRejectedError("Эту цель сейчас нельзя возобновить. Обнови /goal.");
-        if (current.updatedAt !== state.goalResumeUpdatedAt || goalIntentKey(current) !== state.goalBaselineKey)
+        if (current.updatedAt !== state.goalResumeUpdatedAt || goalIntentKey(current) !== state.goalBaselineKey
+          || !sameGoalProof(current.resumeProof, state.goalResumeProof))
           throw new ActionRejectedError("Цель изменилась после открытия меню. Обнови /goal.");
+        if (current.resumeProof && (current.status !== "paused" && current.status !== "blocked"
+          || current.tokenBudget !== null && current.tokensUsed >= current.tokenBudget))
+          throw new ActionRejectedError("Сначала проверь доступный бюджет и лимиты цели в Codex.");
         consume();
         const attempt = this.beginGoalContinuation(binding, current);
-        const note = await this.goalContinuationNote(binding, current, attempt);
+        this.resuming.add(attempt.operationId);
+        let note: string;
+        try { note = await this.goalContinuationNote(binding, current, attempt); }
+        finally { this.resuming.delete(attempt.operationId); }
         const next = this.newState(input.peerId, binding.id, "goal");
         await this.renderGoal(binding, next, note);
         break;
@@ -926,15 +949,29 @@ export class TaskPanels {
     return this.desktop.getGoal(binding);
   }
 
+  private goalForPanel(binding: Binding): Promise<TaskGoal | null> {
+    return this.desktop.goalForPanel?.(binding, binding.id) ?? this.goal(binding);
+  }
+
   private async renderGoal(binding: Binding, state: PanelState, note?: string): Promise<void> {
-    const goal = await this.goal(binding);
+    let goal: TaskGoal | null;
+    try { goal = await this.goalForPanel(binding); }
+    catch (error) {
+      if (!note) throw error;
+      // A disconnect after dispatch must not hide the outcome we have.
+      this.show(binding.peerId!, state, { text: note, buttons: [this.button(binding.peerId!, state, "Обновить", "goal")] });
+      return;
+    }
     state.goalBaselineKey = goalIntentKey(goal);
     if (goal) state.goalResumeUpdatedAt = goal.updatedAt;
+    if (goal?.resumeProof) state.goalResumeProof = goal.resumeProof;
     const buttons: Button[] = [];
     if (!goal || goal.status === "complete") buttons.push(this.button(binding.peerId!, state, goal ? "Новая цель" : "Задать цель", "goalObjective"));
     else {
       if (goal.status === "active") buttons.push(this.button(binding.peerId!, state, "Пауза", "goalPause"));
-      if (["paused", "blocked", "usageLimited", "budgetLimited"].includes(goal.status)) buttons.push(this.button(binding.peerId!, state, "Возобновить", "goalResume"));
+      if (goal.resumeProof ? ["paused", "blocked"].includes(goal.status) && (goal.tokenBudget === null || goal.tokensUsed < goal.tokenBudget)
+        : ["paused", "blocked", "usageLimited", "budgetLimited"].includes(goal.status))
+        buttons.push(this.button(binding.peerId!, state, "Возобновить", "goalResume"));
       buttons.push(this.button(binding.peerId!, state, "Изменить", "goalObjective"), this.button(binding.peerId!, state, "Снять цель", "goalClear"));
     }
     buttons.push(this.button(binding.peerId!, state, "Обновить", "goal"), this.button(binding.peerId!, state, "Меню задачи", "home"));
@@ -1085,8 +1122,9 @@ export class TaskPanels {
         throw new ActionRejectedError("Предыдущий запуск цели не подтверждён. Проверь его исход в Codex; повторный запуск остаётся заблокированным.");
       }
       const attempt: GoalContinuationState = { operationId: randomUUID(), taskKey: taskKey(binding),
+        ...(goal?.resumeProof ? { proof: goal.resumeProof, requestedAt: Date.now() } : {}),
         goalCreatedAt: goal?.status === "complete" ? null : goal?.createdAt ?? null,
-        generation: this.store.streamGeneration(binding.id), phase: "sending" };
+        generation: this.store.streamGeneration(binding.id), phase: goal?.resumeProof ? "activating" : "sending" };
       this.store.setValue(`goal-continuation:${binding.id}`, attempt);
       return attempt;
     });
@@ -1107,38 +1145,95 @@ export class TaskPanels {
     return raw === null ? null : validGoalContinuation(raw) ? raw : "malformed";
   }
 
+  /** Read after a lost response or bridge restart. Never use task activity as a receipt. */
+  private async reconcileGoalResumes(): Promise<void> {
+    const read = this.desktop.goalResumeResult;
+    if (!read) return;
+    const pending = this.store.bindings().filter(b => b.attached && b.peerId !== null);
+    const reconcile = async (binding: Binding) => {
+      const attempt = this.goalContinuationMarker(binding);
+      if (!attempt || attempt === "malformed" || !attempt.proof || this.resuming.has(attempt.operationId)
+        || !["activating", "sending", "uncertain"].includes(attempt.phase) || attempt.taskKey !== taskKey(binding)
+        || attempt.proof.bindingId !== binding.id || attempt.proof.threadId !== binding.threadId
+        || attempt.proof.sourceId !== (binding.sourceId ?? "")) return;
+      // An activating marker with proof cannot have reached the wire. Only
+      // the synchronous write fence below advances it to sending. Recheck
+      // the phase atomically in case the original process won that race.
+      const generation = this.store.streamGeneration(binding.id);
+      const result = attempt.phase === "activating" ? { state: "declined" as const }
+        : await read.call(this.desktop, binding, attempt.operationId, attempt.proof);
+      if (result.state !== "started" && result.state !== "declined") return;
+      const receipt = result.state === "started" ? { mode: "started" as const, turnId: result.turnId } : undefined;
+      if (receipt && !validGoalContinuationReceipt(receipt)) return;
+      this.store.atomic(() => {
+        const current = this.store.getBinding(binding.id);
+        const marker = this.goalContinuationMarker(binding);
+        if (!current?.attached || current.peerId !== binding.peerId || !sameTask(current, binding)
+          || this.store.streamGeneration(current.id) !== generation
+          || !marker || marker === "malformed" || marker.operationId !== attempt.operationId
+          || marker.phase !== attempt.phase || !sameGoalProof(attempt.proof, marker.proof)) return;
+        this.store.setValue(`goal-continuation:${binding.id}`, { ...marker,
+          ...(receipt ? { receipt } : {}), phase: receipt ? "accepted" : "rejected" } satisfies GoalContinuationState);
+        const status = receipt ? "Codex подтвердил запуск хода по цели."
+          : attempt.phase === "activating" ? "Запуск цели прерван до отправки. Новый ход не начат."
+          : "Codex отклонил запуск цели. Новый ход не начат.";
+        this.store.enqueue(`goal-result:${attempt.operationId}`, this.access.ownerId,
+          { text: `«${short(binding.title)}». ${status}` });
+      });
+    };
+    // Bound simultaneous reads even when several links were lost at once.
+    for (let index = 0; index < pending.length; index += 4) {
+      await Promise.allSettled(pending.slice(index, index + 4).map(reconcile));
+    }
+  }
+
   private async goalContinuationNote(binding: Binding, goal: TaskGoal,
     attempt: GoalContinuationState, createdPaused = false): Promise<string> {
     const noStart = createdPaused ? "Цель сохранена на паузе; следующий ход не запущен"
       : "Статус цели не изменён; следующий ход не запущен";
     const unknownStart = createdPaused ? "Цель сохранена на паузе, но исход запуска хода неизвестен"
       : "Статус цели не изменён, но исход запуска хода неизвестен";
-    if (!this.desktop.activateGoalWithReceipt) return this.requestGoalStatusActivation(binding, goal, attempt);
+    if (!attempt.proof && !this.desktop.activateGoalWithReceipt) return this.requestGoalStatusActivation(binding, goal, attempt);
     let receipt: GoalContinuationReceipt;
-    let updated: TaskGoal;
+    let updated: TaskGoal | null;
     try {
-      if (!sameResumeRevision(goal, await this.goal(binding)))
+      if (!this.desktop.activateGoalWithReceipt) throw new ActionRejectedError("Подключение не поддерживает запуск цели.");
+      const current = attempt.proof ? await this.goalForPanel(binding) : await this.goal(binding);
+      if (!sameResumeRevision(goal, current))
         throw new ActionRejectedError("Цель изменилась до нативного запуска. Обнови /goal.");
-      const activation = await this.desktop.activateGoalWithReceipt(binding, attempt.operationId);
+      const guard = attempt.proof ? { proof: attempt.proof, assertCurrent: () => this.store.atomic(() => {
+        const active = this.bound(binding.peerId!, binding.id);
+        const marker = this.goalContinuationMarker(active);
+        if (!sameTask(binding, active) || active.paused || this.store.transferBlocksInput(active.id)
+          || this.store.streamGeneration(active.id) !== attempt.generation ||
+          !marker || marker === "malformed" || marker.operationId !== attempt.operationId || marker.phase !== "activating" ||
+          !sameGoalProof(marker.proof, attempt.proof)) throw new ActionRejectedError("Привязка задачи или запрос изменились.");
+        this.store.setValue(`goal-continuation:${binding.id}`, { ...marker, phase: "sending" } satisfies GoalContinuationState);
+      }) } : undefined;
+      const activation = await this.desktop.activateGoalWithReceipt(binding, attempt.operationId, guard);
       receipt = activation.receipt;
       updated = activation.goal;
-      if (!validGoalContinuationReceipt(receipt) || updated?.threadId !== binding.threadId
+      if (attempt.proof) {
+        if (activation.goal !== null || !sameGoalProof(activation.proof, attempt.proof)
+          || !validGoalContinuationReceipt(receipt) || receipt.mode !== "started") throw new UncertainActionError();
+      } else if (!validGoalContinuationReceipt(receipt) || updated?.threadId !== binding.threadId
         || updated?.status !== "active" || updated.objective !== goal.objective
         || updated.createdAt !== goal.createdAt || updated.tokenBudget !== goal.tokenBudget) throw new UncertainActionError();
     } catch (error) {
-      if (error instanceof NativeGoalReceiptUnavailableError)
+      if (!attempt.proof && error instanceof NativeGoalReceiptUnavailableError)
         return this.requestGoalStatusActivation(binding, goal, attempt);
       if (error instanceof TaskNotOpenError || error instanceof ActionRejectedError) {
         this.markGoalContinuation(binding, attempt, "rejected", goal);
         return `${noStart}: ${error.message}`;
       }
       this.markGoalContinuation(binding, attempt, "uncertain", goal);
+      if (attempt.proof) return "Запуск цели не подтверждён. Сверяю исход с Codex. Повторять команду не нужно.";
       if (error instanceof DesktopUnavailableError || error instanceof UncertainActionError)
         return `${unknownStart}. Проверь задачу в Codex; не повторяй команду вслепую.`;
       throw error;
     }
     const accepted = { ...attempt, receipt };
-    this.markGoalContinuation(binding, accepted, "accepted", updated);
+    this.markGoalContinuation(binding, accepted, "accepted", updated ?? goal);
     return receipt.mode === "started"
       ? "Цель возобновлена. Новый ход запущен."
       : "Цель активна. В задаче уже выполняется ход; новый ход не запускался.";

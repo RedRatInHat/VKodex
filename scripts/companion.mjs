@@ -98,11 +98,17 @@ async function install({ commit, base, binary, version }, [source, ...extra]) {
 
 async function pair([home, client, ...threads]) {
   const { validateProfile } = await import("../dist/src/desktop/companion-profile.js");
-  const allowModelSelection = threads[0] === "--allow-model-selection";
-  if (allowModelSelection) threads.shift();
+  const options = new Set();
+  while (["--allow-model-selection", "--allow-goal-resume"].includes(threads[0])) {
+    const flag = threads.shift();
+    if (options.has(flag)) throw new Error("Duplicate pairing option");
+    options.add(flag);
+  }
+  const allowModelSelection = options.has("--allow-model-selection");
+  const allowGoalResume = options.has("--allow-goal-resume");
   const { prepareCompanionDirectory } = await import("../dist/src/desktop/diagnostic-private-directory.js");
   if (!home || !path.isAbsolute(home) || !threads.length)
-    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...] or --bound-chats <absolute-vkodex.sqlite>");
+    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...] or [--allow-goal-resume] --bound-chats <absolute-vkodex.sqlite>");
   let bindingSource;
   if (threads[0] === "--bound-chats") {
     if (threads.length !== 2 || !path.isAbsolute(threads[1])) throw new Error("Expected the absolute path of the bridge database");
@@ -123,6 +129,7 @@ async function pair([home, client, ...threads]) {
     threads,
     ...(bindingSource ? { bindingSource } : {}),
     ...(allowModelSelection ? { allowModelSelection } : {}),
+    ...(allowGoalResume ? { allowGoalResume } : {}),
     token: randomBytes(32).toString("base64url"),
   });
   if (!(await prepareCompanionDirectory(privateDir))) throw new Error("Cannot secure the pairing directory");

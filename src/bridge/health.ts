@@ -318,6 +318,23 @@ export class BridgeHealthMonitor {
       detail: uncertainPrompts.count
         ? `Запросов без подтверждения: ${uncertainPrompts.count}; старейший ожидает ${Math.round(uncertainAge / 1_000)} с. Мост сверяет clientUserMessageId с историей Codex; промпты автоматически не дублируются.`
         : "Новых запросов с неизвестным результатом отправки нет." });
+    // Health reads only bridge metadata. Never activate, open or switch a client to check a goal.
+    let pendingGoals = 0;
+    let oldestGoal = checkedAt;
+    for (const binding of this.store.bindings()) {
+      let marker;
+      try { marker = this.store.getValue<{ phase?: string; proof?: unknown; requestedAt?: number }>(`goal-continuation:${binding.id}`); }
+      catch { continue; }
+      if (!marker?.proof || marker.phase !== "activating" && marker.phase !== "sending" && marker.phase !== "uncertain") continue;
+      pendingGoals++;
+      if (typeof marker.requestedAt === "number" && Number.isSafeInteger(marker.requestedAt))
+        oldestGoal = Math.min(oldestGoal, marker.requestedAt);
+    }
+    if (pendingGoals) {
+      const age = Math.max(0, checkedAt - oldestGoal);
+      checks.push({ name: "codex_goal_resumes", state: age >= 600_000 ? "failed" : age >= 15_000 ? "degraded" : "ok",
+        detail: `Запусков целей без квитанции: ${pendingGoals}. Старейший ожидает ${Math.floor(age / 1_000)} с. Повторная отправка отключена.` });
+    }
     const inputBatches = this.store.inputBatchStats();
     const batchAge = inputBatches.oldestAt === null ? 0 : Math.max(0, checkedAt - inputBatches.oldestAt);
     checks.push({ name: "vk_inbound_batches", state: batchAge > 2 * 60_000 ? "failed" : batchAge > 30_000 ? "degraded" : "ok",

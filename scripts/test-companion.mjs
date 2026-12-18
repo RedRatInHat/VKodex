@@ -16,16 +16,21 @@ import { gunzipSync, zstdDecompressSync } from "node:zlib";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const [exe, historyMode = "paginated", client = "primary-local-test"] = process.argv.slice(2);
+const goalTest = process.argv.slice(5).includes("--goal-resume");
+const standalone = process.argv.slice(5).includes("--standalone");
 assert(isAbsolute(exe) && isAbsolute(repo));
 assert(["paginated", "legacy"].includes(historyMode));
 import { companionRpc, CompanionRoutes } from "../dist/src/desktop/companion.js";
 import { companionSpec } from "../dist/src/desktop/companion-profile.js";
 import { bindingSource } from "../dist/src/desktop/companion-bindings.js";
 import { BridgeStore } from "../dist/src/bridge/store.js";
+import { TaskPanels } from "../dist/src/bridge/panels.js";
+import { AccessGate } from "../dist/src/bridge/delivery.js";
 import { ConnectedDesktopTasks } from "../dist/src/desktop/desktop-tasks.js";
 import { DesktopTaskStateTransport } from "../dist/src/desktop/state-transport.js";
 import { createDesktopRouting } from "../dist/src/desktop/desktop-routing.js";
 import { observeAppServerTaskState } from "../dist/src/codex/app-server-task-state.js";
+import { AppServerUncertainError } from "../dist/src/codex/app-server-connection.js";
 const checks = [];
 function check(name, condition, details = undefined) {
   if (!condition) throw Error("FAILED: " + name + " " + JSON.stringify(details ?? ""));
@@ -80,6 +85,7 @@ Object.assign(env, {
   NO_PROXY: "127.0.0.1,localhost",
   HTTP_PROXY: "http://127.0.0.1:1",
   HTTPS_PROXY: "http://127.0.0.1:1",
+  ...(standalone ? { RUST_MIN_STACK: "8388608" } : {}),
 });
 const version = execFileSync(exe, ["--version"], { env, cwd: wd, windowsHide: true }).toString().trim();
 console.log("Testing", version, "history", historyMode, "Node", process.version);
@@ -153,6 +159,7 @@ writeFileSync(
     'wire_api = "responses"',
     "request_max_retries = 0",
     "stream_max_retries = 0",
+    ...(goalTest ? ["[features]", "goals = true"] : []),
     "[analytics]",
     "enabled = false",
     "[feedback]",
@@ -200,7 +207,7 @@ function watch(rpc, which, events) {
 }
 // Client A models just the public RPC contract, without any Desktop UI.
 async function openPrimary(spec) {
-  child = spawn(exe, ["app-server"], {
+  child = spawn(exe, standalone ? [] : ["app-server"], {
     env: { ...env, ...(spec ? { VKODEX_COMPANION_SPEC: JSON.stringify(spec) } : {}) },
     cwd: wd,
     windowsHide: true,
@@ -251,7 +258,147 @@ async function openPrimary(spec) {
   };
 }
 const txt = (text) => [{ type: "text", text, text_elements: [] }];
-try {
+async function testGoalResume() {
+  const file = join(root, "vkodex.sqlite");
+  let store = new BridgeStore(file);
+  let dropNextStart = false;
+  let lostTurn;
+  const access = { ownerId: 111, groupId: 222 };
+  store.assertPrimaryHome(home);
+  store.assertOwner(access.ownerId, access.groupId);
+  const profile = { protocol: 1, client, home, port, token, threads: [], allowGoalResume: true,
+    bindingSource: bindingSource(file, home) };
+  const peerId = 2_000_000_002;
+  const forbidden = () => assert.fail("unexpected fallback, prompt or VK transport");
+  const openBridge = (profile) => {
+    routes = new CompanionRoutes([profile], [{ id: "", home }], (scope, threadId) => {
+      const rpc = companionRpc(scope, threadId);
+      return { ...rpc, async request(method, params, options) {
+        const response = await rpc.request(method, params, options);
+        if (dropNextStart && method === "goal/resume" && response.state === "started") {
+          dropNextStart = false;
+          lostTurn = response.turnId;
+          throw new AppServerUncertainError();
+        }
+        return response;
+      } };
+    }, file);
+    const base = new ConnectedDesktopTasks({ listTasks: async () => [], listProjects: async () => [] },
+      forbidden, undefined, undefined, { get: forbidden, set: forbidden, clear: forbidden }, { companions: routes });
+    const { tasks } = createDesktopRouting(base, { readOnly: true, subscribe: forbidden, close() {} }, [], store);
+    const panels = new TaskPanels(access, tasks, {}, store, new AccessGate(access, store));
+    return { tasks, panels };
+  };
+  try {
+    A = await openPrimary(JSON.parse(companionSpec(profile)));
+    const fresh = await A.request("thread/start", { model: "mock-model", modelProvider: "mock_provider", historyMode, cwd: wd });
+    const threadId = fresh.thread.id;
+    const ref = { hostId: "local", threadId, title: "Fixture", workspace: wd, updatedAt: 1 };
+    const row = store.ensureBinding(ref);
+    store.setChat(row.id, peerId, 2);
+    const key = "goal-continuation:" + row.id;
+    const input = text => ({ peerId, senderId: access.ownerId, eventId: randomUUID(), text });
+    const objective = "Complete the isolated test";
+    const { panels, tasks } = openBridge(profile);
+    const readProof = async () => {
+      const snapshot = await tasks.goalForPanel(ref, row.id);
+      assert.ok(snapshot?.resumeProof);
+      return snapshot.resumeProof;
+    };
+    const expectRejected = async (proof, reason) => {
+      const operationId = randomUUID();
+      const before = calls.length;
+      await assert.rejects(tasks.activateGoalWithReceipt(ref, operationId, { proof, assertCurrent() {} }), reason);
+      const result = await tasks.goalResumeResult(ref, operationId, proof);
+      check("refusal has its own durable outcome without a model request", result.state === "declined" && before === calls.length);
+    };
+    instant = true;
+    const seed = (await A.request("turn/start", { threadId, input: txt("history-seed") })).turn.id;
+    await until("saved thread", () => seen(seenA, "turn/completed", seed, "completed"));
+    instant = false;
+    const updates = [];
+    const observer = routes.forTask(ref).states.subscribe(ref, state => updates.push(state), assert.fail);
+    await observer.start();
+    await observer.verifyOwner();
+    let marker;
+    for (const status of ["paused", "blocked"]) {
+      const baseline = await A.request("thread/goal/set", { threadId, objective, status, tokenBudget: 100000, origin: "user" });
+      check("primary set " + status, baseline.goal.status === status);
+      const before = calls.length;
+      if (status === "paused") {
+        const stale = await readProof();
+        await A.request("thread/goal/set", { threadId, status: "blocked", origin: "user" });
+        await A.request("thread/goal/set", { threadId, status, origin: "user" });
+        await expectRejected(stale, /изменилась/u);
+        await panels.text(input("/goal"));
+        const button = store.pendingDeliveries().at(-1)?.view.buttons?.find(b => b.label === "Возобновить");
+        assert.ok(button, "resume button missing");
+        const action = store.scopedAction(button.action, peerId, false);
+        await panels.action({ ...input(""), action: button.action }, action);
+      } else {
+        dropNextStart = process.argv.slice(5).includes("--drop-goal-reply");
+        assert.ok(await panels.text(input("/goal resume")));
+      }
+      marker = store.getValue(key);
+      if (lostTurn) {
+        check("dropped acknowledgment remains uncertain", marker?.phase === "uncertain" && !marker.receipt);
+      } else {
+        check(status + " native receipt", marker?.phase === "accepted" && marker.receipt?.mode === "started",
+          { phase: marker?.phase, mode: marker?.receipt?.mode });
+      }
+      const turnId = lostTurn ?? marker.receipt.turnId;
+      await until("exact primary turn and model request", () => seen(seenA, "turn/started", turnId) && calls.length > before);
+      await until("exact turn on bridge stream", () => updates.some(s => s.turns.some(turn => turn.id === turnId)));
+      if (!lostTurn) {
+        const receipt = await tasks.goalResumeResult(ref, marker.operationId, marker.proof);
+        assert.deepEqual(receipt, { state: "started", turnId });
+      }
+      const active = (await A.request("thread/goal/get", { threadId })).goal;
+      check(status + " preserves goal and starts once", active.status === "active" && active.objective === objective
+        && active.tokenBudget === baseline.goal.tokenBudget && active.createdAt === baseline.goal.createdAt
+        && active.tokensUsed >= baseline.goal.tokensUsed && calls.length === before + 1);
+      // Pause while the mock holds the model response so automatic continuation cannot race the next test.
+      await A.request("thread/goal/set", { threadId, status: "paused", origin: "user" });
+      await expectRejected(await readProof(), /уже выполняется/u);
+      calls.at(-1).reply();
+      await until("goal turn completed", () => seen(seenA, "turn/completed", turnId, "completed"));
+      assert.equal(calls.length, before + 1);
+    }
+    observer.close();
+    await routes.close();
+    await A.close();
+    await exited;
+    store.close();
+    store = new BridgeStore(file);
+    store.assertPrimaryHome(home);
+    store.assertOwner(access.ownerId, access.groupId);
+    const disabled = { ...profile, allowGoalResume: false };
+    A = await openPrimary(JSON.parse(companionSpec(disabled)));
+    await A.request("thread/resume", { threadId });
+    const reopened = openBridge(disabled);
+    if (lostTurn) {
+      await reopened.panels.tick();
+      const saved = store.getValue(key);
+      check("restart reconciles exactly one lost goal receipt in the owner outbox",
+        saved?.phase === "accepted" && saved.operationId === marker.operationId &&
+        saved.receipt.turnId === lostTurn && store.pendingDeliveries().filter(d => d.peerId === access.ownerId).length === 1);
+      marker = saved;
+    }
+    const result = await reopened.tasks.goalResumeResult(ref, marker.operationId, marker.proof);
+    check("read original result after both sides restarted with activation disabled",
+      result.state === "started" && result.turnId === marker.receipt.turnId);
+    await routes.close();
+    instant = true;
+    const manual = (await A.request("turn/start", { threadId, input: txt("delta-alone") })).turn.id;
+    await until("primary manual input", () => seen(seenA, "turn/completed", manual, "completed"));
+    check("primary retains control after disconnect", calls.length === 4);
+  } finally {
+    await routes?.close();
+    store.close();
+  }
+}
+
+async function testCompanion() {
   A = await openPrimary();
   check("first client initialized", !!A);
 
@@ -556,6 +703,11 @@ try {
   await A.close();
   await Promise.all([exited, disconnected]);
   check("stdio exit shuts down companion", child.exitCode === 0);
+}
+
+try {
+  if (goalTest) await testGoalResume();
+  else await testCompanion();
   console.log("ALL PASSED", checks.length);
 } catch (e) {
   console.log(

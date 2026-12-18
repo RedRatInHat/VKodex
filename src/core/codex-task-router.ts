@@ -5,6 +5,7 @@ import { ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedErro
   type EditLastUserTurnResult, type QueuedSubmissionOutcome, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskCreationUpdate,
   type TaskDetails, type TaskGoal, type TaskGoalUpdate, type TaskRef, type TaskRenameResult,
   type TransferCheckpoint, type TransferTaskRequest, type UsageResetOutcome, type GoalContinuationReceipt,
+  type GoalResumeGuard, type GoalResumeProof, type GoalResumeResult,
   type NativeGoalActivation, type ExecutionDrainResult, type ExecutionDrainDiagnostic, taskKey } from "./codex-tasks.js";
 
 export interface CodexTaskOwner {
@@ -413,8 +414,27 @@ export class RoutedCodexTasks implements CodexTasks {
     // miss permits the caller to prepare the profile runtime.
     return this.base.resumeGoalOnNativeOwner?.(task, expected) ?? null;
   }
-  async activateGoalWithReceipt(task: TaskRef, operationId: string): Promise<NativeGoalActivation> {
+  async goalForPanel(task: TaskRef, bindingId: string): Promise<TaskGoal | null> {
+    if (this.owner(task) || !this.base.goalForPanel) return this.getGoal(task);
+    return this.base.goalForPanel(task, bindingId);
+  }
+  async goalResumeResult(task: TaskRef, operationId: string, proof: GoalResumeProof): Promise<GoalResumeResult> {
+    if (this.owner(task) || !this.base.goalResumeResult) return { state: "unknown" };
+    return this.base.goalResumeResult(task, operationId, proof);
+  }
+  async activateGoalWithReceipt(task: TaskRef, operationId: string, guard?: GoalResumeGuard): Promise<NativeGoalActivation> {
     const owner = this.owner(task);
+    if (guard) {
+      if (owner || !this.base.activateGoalWithReceipt)
+        throw new ActionRejectedError("Подключение задачи изменилось. Обнови /goal.");
+      return this.base.activateGoalWithReceipt(task, operationId, {
+        proof: guard.proof,
+        assertCurrent: () => {
+          if (this.owner(task)) throw new ActionRejectedError("У задачи сменился исполнитель. Обнови /goal.");
+          guard.assertCurrent();
+        },
+      });
+    }
     // A native UI owner can exist without a configured profile executor. Let
     // the status-only path discover it; prepareGoalRuntime still rejects a
     // transient metadata fallback if no live owner exists.

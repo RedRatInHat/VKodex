@@ -4,6 +4,7 @@ import { statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { hasProvider, OpenCodeJournal } from "../opencode/journal.js";
+import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
@@ -816,6 +817,9 @@ export class BridgeStore {
       if (current?.id === record.id) return;
       const binding = this.getBinding(record.bindingId);
       if (!binding || taskKey(binding) !== taskKey(record.source)) throw new Error("Transfer source binding changed");
+      const resume = this.getValue<{ proof?: unknown; phase?: string }>(`goal-continuation:${record.bindingId}`);
+      if (resume?.proof && resume.phase !== "rejected" && resume.phase !== "accepted")
+        throw new ActionRejectedError("Дождись подтверждения запуска цели. Перенос задачи пока не начат.");
       // Invalidate input already preparing attachments before this transfer began.
       const generation = this.streamGeneration(record.bindingId);
       this.carryTransferFileJobs(record.bindingId, generation, generation + 1);

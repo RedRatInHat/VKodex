@@ -2944,6 +2944,22 @@ test("repeated recoverable errors use bounded backoff and never cycle the foregr
   assert.equal(s.desktop.transfers.length, 1); assert.equal(s.desktop.archives.length, 0);
 });
 
+test("pending native goal prevents transfer from invalidating its receipt generation", t => {
+  const s = setup(t);
+  const record = transferFixture(s);
+  const key = `goal-continuation:${record.bindingId}`;
+  const generation = s.store.streamGeneration(record.bindingId);
+  for (const phase of ["activating", "sending", "uncertain"]) {
+    s.store.setValue(key, { phase, proof: {}, generation });
+    assert.throws(() => s.store.beginTransfer(record), /подтверждения запуска цели/u);
+    assert.equal(s.store.streamGeneration(record.bindingId), generation);
+    assert.equal(s.store.transfer(record.bindingId), null);
+  }
+  s.store.setValue(key, { phase: "rejected", proof: {}, generation });
+  s.store.beginTransfer(record);
+  assert.equal(s.store.streamGeneration(record.bindingId), generation + 1);
+});
+
 test("late transfer callbacks cannot overwrite a newer revision or a later operation", async t => {
   const s = setup(t); const record = transferFixture(s);
   s.store.beginTransfer(record);

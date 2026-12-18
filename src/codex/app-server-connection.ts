@@ -513,7 +513,8 @@ export class AppServerConnection implements AppServerRpc {
     }
     if (!isObject(value.result)) {
       pending.trace("invalid-response", pending.mutating ? "unknown" : "failure");
-      pending.reject(new AppServerUnavailableError("Codex App Server вернул некорректный ответ.")); return;
+      pending.reject(pending.mutating ? new AppServerUncertainError() :
+        new AppServerUnavailableError("Codex App Server вернул некорректный ответ.")); return;
     }
     deliver({ result: value.result });
     pending.trace("response", "success");
