@@ -34,14 +34,24 @@ export function projectLabel(pilot: OpenCodePilot) {
   return [...name].slice(0, 50).join("");
 }
 
-export function catalogView(entries: ReadonlyArray<{ pilot: OpenCodePilot; code: string }>): View {
+// A VK button should still identify the same session after a restart in
+// a different catalog order. Never use the parent path to disambiguate.
+function shortName(name: string, limit: number) {
+  if (name.length <= limit) return name;
+  return name.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+}
+
+export function catalogView(entries: ReadonlyArray<{ pilot: OpenCodePilot; code: string; status: string }>): View {
   if (!entries.length) return { text: "Нет доступных подключений OpenCode." };
   const lines = ["OpenCode · выбери проект и сессию"];
-  const buttons = entries.map(({ pilot, code }, index) => {
+  const suffixes = entries.map(({ pilot }) => pilot.target.sessionID.slice(4).slice(-8));
+  const buttons = entries.map(({ pilot, code, status }, index) => {
     const project = projectLabel(pilot);
-    const number = index + 1;
-    lines.push("", number + ". " + project + " · " + pilot.target.sessionID, "/opencode " + code);
-    return { label: number + ". " + [...project].slice(0, 17).join(""), action: "oc:pick:" + code };
+    const suffix = suffixes[index]!;
+    const ref = suffixes.indexOf(suffix) === suffixes.lastIndexOf(suffix) ? suffix : "#" + code;
+    const label = shortName(project, 40 - ref.length - 3) + " · " + ref;
+    lines.push("", shortName(project, 50) + " · " + pilot.target.sessionID + " — " + status, "/opencode " + code);
+    return { label, action: "oc:pick:" + code };
   });
   return { text: lines.join("\n"), buttons };
 }

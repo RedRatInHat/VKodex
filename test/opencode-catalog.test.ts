@@ -11,6 +11,7 @@ import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
+import { catalogView } from "../src/opencode/catalog.js";
 import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
 import { OpenCodeSession, type TextInput } from "../src/opencode/session.js";
 
@@ -21,7 +22,7 @@ function endpoint(name: string, peerId: number) {
   const selection = { agent: "build", model: { providerID: "qa", modelID: "tiny" } };
   const messages: unknown[] = [{ info: { id: "msg_control", sessionID, role: "user", ...selection }, parts: [] }];
   const inputs: string[] = [];
-  const flags = { paused: false, authorized: true, record: true, parent: true, reads: 0, ownerText: false, compact: false };
+  const flags = { paused: false, offline: false, revokeOnStatus: false, authorized: true, record: true, parent: true, reads: 0, ownerText: false, compact: false };
   let release!: () => void, observed!: () => void;
   const pause = new Promise<void>(resolve => { release = resolve; });
   const entered = new Promise<void>(resolve => { observed = resolve; });
@@ -49,7 +50,10 @@ function endpoint(name: string, peerId: number) {
     }, target);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       submit: (input: TextInput) => session.submit(input, () => true), close() {} };
-    return { source, peerId, target, authorized: () => flags.authorized, connection: () => link,
+    return { source, peerId, target, authorized: () => flags.authorized, connection: () => {
+      if (flags.revokeOnStatus) flags.authorized = false;
+      return flags.offline ? undefined : link;
+    },
       ...(flags.ownerText ? { ownerText: { source, peerId, ...access, ...(flags.compact ? { compact: true as const } : {}) } } : {}) };
   }
   return { source, target, peerId, connect, flags, inputs, release, entered };
@@ -119,6 +123,84 @@ function fixture(t: TestContext) {
   return { a, b, sent, file, chat, link, menu, send, loseReceipt() { loseOwnerReceipt = true; }, get state() { return state; },
     reboot(entries = [b, a], edit?: () => void) { state.store.close(); edit?.(); state = boot(entries); } };
 }
+
+test("catalog cards distinguish matching folders and offline sessions without reading history or offering a dead binding", async t => {
+  const f = fixture(t);
+  let requests = 0;
+  f.chat.pilotMembers = async () => { requests++; return [42, -101]; };
+  const before = await f.menu();
+  const a = before.buttons![0]!;
+  assert.match(a.label, /Alpha/u);
+  assert.match(before.buttons![1]!.label, /Bravo/u);
+  const connect = (await f.menu("", a.action)).buttons![0]!;
+  f.a.flags.offline = true;
+  const list = await f.menu();
+  assert.match(list.text, /ses_Alpha[^\n]*нет связи/u);
+  assert.match(list.text, /ses_Bravo[^\n]*подключить/u);
+  const detail = await f.menu("", a.action);
+  assert.match(detail.text, /нет связи/iu);
+  assert.equal(detail.buttons, undefined);
+  const rejected = await f.menu("", connect.action);
+  assert.match(rejected.text, /нет связи/iu);
+  assert.equal(requests, 0);
+  assert.equal(f.a.flags.reads + f.b.flags.reads, 0);
+  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  f.a.flags.offline = false;
+  f.reboot([f.b, f.a]);
+  assert.equal((await f.menu()).buttons![1]!.label, a.label);
+});
+
+test("a pilot revoked during catalog rendering cannot be shown under the remaining grant", async t => {
+  const f = fixture(t);
+  f.a.flags.revokeOnStatus = true;
+  await f.send(42, "/opencode");
+  assert.equal(f.a.flags.authorized, false);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0]!.view.text, /список подключений изменился/iu);
+  assert.equal(f.sent[0]!.view.buttons, undefined);
+  assert.doesNotMatch(JSON.stringify(f.sent[0]!.view), /Alpha/u);
+  const fresh = await f.menu();
+  assert.equal(fresh.buttons?.length, 1);
+  assert.match(fresh.text, /ses_Bravo/u);
+  assert.doesNotMatch(fresh.text, /ses_Alpha/u);
+  assert.equal(f.a.flags.reads + f.b.flags.reads, 0);
+});
+
+test("catalog labels remain unique for colliding session suffixes within VK size limits", () => {
+  const items = Array.from({ length: 10 }, (_, n) => {
+    const pilot = endpoint("Z".repeat(95) + n + "SAMEENDING", 2000000021 + n).connect();
+    const target = { ...pilot.target, directory: join(process.cwd(), "private-folder", "🥺".repeat(48) + n) };
+    return { pilot: { ...pilot, target }, code: String(n).padStart(16, "0"), status: "идёт сжатие контекста · /status" };
+  });
+  const view = catalogView(items);
+  const labels = view.buttons!.map(b => b.label);
+  assert.equal(new Set(labels).size, 10);
+  assert.ok(labels.every(label => label.length <= 40 && !/[\\/]|[\uD800-\uDFFF]/u.test(label)));
+  assert.doesNotMatch(view.text, /private-folder/u);
+  assert.ok(view.text.length < 3700);
+  assert.deepEqual(catalogView([...items].reverse()).buttons!.map(b => b.label).reverse(), labels);
+});
+
+test("catalog status distinguishes Codex occupancy and pending OpenCode work from a healthy idle peer", async t => {
+  const f = fixture(t);
+  await f.link();
+  assert.match((await f.menu()).text, /ses_Bravo[^\n]*свободен[^\n]*\/status/u);
+  f.a.flags.record = false;
+  await f.send(f.a.peerId, "uncertain");
+  const reads = f.a.flags.reads + f.b.flags.reads;
+  const list = await f.menu();
+  assert.match(list.text, /ses_Alpha[^\n]*сверк/u);
+  assert.equal(f.a.flags.reads + f.b.flags.reads, reads);
+  const g = fixture(t);
+  const store = g.state.store;
+  const row = store.ensureBinding({ hostId: "local", threadId: "one", sourceId: "desktop",
+    title: "private task", workspace: process.cwd(), updatedAt: 1 });
+  store.setChat(row.id, g.a.peerId, 41);
+  const taken = await g.menu();
+  assert.match(taken.text, /ses_Alpha[^\n]*Codex/u);
+  assert.doesNotMatch(taken.text, /private task/u);
+  assert.equal(g.a.flags.reads + g.b.flags.reads, 0);
+});
 
 test("a peer reserved by Codex never offers a new OpenCode binding, including a stale button", async t => {
   const f = fixture(t);
