@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fork, type ForkOptions } from "node:child_process";
 import { once } from "node:events";
-import { OpenCodeSession, prepareText, type SessionClient, type SessionTarget } from "../src/opencode/session.js";
+import { checkpointDigest, OpenCodeSession, prepareText, snapshotSchema, type SessionClient, type SessionTarget } from "../src/opencode/session.js";
 import { connectPilot, pilotProtocol, type PilotFrame } from "../src/opencode/pilot.js";
 import { PilotClient } from "../src/opencode/pilot-client.js";
 import { bindPilotChild } from "../src/opencode/pilot-ipc.js";
@@ -56,6 +56,112 @@ test("OpenCode V1: transport acceptance and a partial header do not acknowledge 
   assert.equal((await f.session.read()).admission, "confirmed");
   await assert.rejects(f.session.submit(input, () => true));
   assert.equal(f.sent(), 1);
+});
+
+function silentStep(id = "msg_work") {
+  const part = (type: string) => ({ type, id: "prt_" + id + type, sessionID: target.sessionID, messageID: id });
+  const tool = { ...part("tool"), tool: "read", callID: "private-call",
+    state: { status: "completed", input: { value: "private-input" }, output: "private-output", time: { start: 10, end: 20 } } };
+  return { info: assistant(id, "tool-calls").info, parts: [part("step-start"),
+    { ...part("reasoning"), text: "private-note", time: { start: 2, end: 9 } },
+    tool, { ...part("step-finish"), reason: "tool-calls" }] as const };
+}
+
+test("silent tool step is sealed only with its public final and survives a fresh grant without replay", async () => {
+  const f = fixture();
+  const s = new OpenCodeSession(f.client, target, undefined, true);
+  await s.attach();
+  await s.submit(input, () => true);
+  const step = silentStep();
+  f.messages.push(user(), step);
+  const early = await s.read();
+  assert.equal(early.admission, "confirmed");
+  assert.equal(early.checkpoint.observed[1]?.settled, undefined);
+  assert.deepEqual(early.progress, []);
+  assert.deepEqual(early.finals, []);
+  f.messages.push(assistant("msg_done"));
+  const snap = snapshotSchema.parse(await s.read());
+  const saved = snap.checkpoint;
+  assert.deepEqual(snap.progress, []);
+  assert.deepEqual(snap.finals.map(m => m.text), ["ok"]);
+  assert.deepEqual(snap.outcomes, []);
+  assert.doesNotMatch(JSON.stringify(snap), /private-/);
+  assert.equal(saved.observed.length, 3);
+  assert.ok(saved.observed.every(row => row.settled));
+  const renewed = new OpenCodeSession(f.client, target, undefined, true, false, undefined,
+    { checkpoint: checkpointDigest(saved), observed: 3, legacy: [] });
+  await renewed.attach(saved);
+  assert.deepEqual((await renewed.read()).checkpoint, saved);
+  const legacy = structuredClone(saved);
+  delete legacy.observed[1]!.settled;
+  const old = new OpenCodeSession(f.client, target, undefined, true);
+  await old.attach(legacy);
+  assert.deepEqual((await old.read()).checkpoint, legacy);
+  const oldGrant = new OpenCodeSession(f.client, target, undefined, true, false, undefined,
+    { checkpoint: checkpointDigest(legacy), observed: 3, legacy: [] });
+  await assert.rejects(oldGrant.attach(legacy), /history gap/);
+  const tool = step.parts[2];
+  for (const replacement of [
+    { ...step, info: { ...step.info, parentID: "msg_base" } },
+    assistant(step.info.id, "stop", "late replacement"),
+    { ...step, parts: step.parts.map(p => p === tool ? { ...tool, callID: "changed" } : p) },
+    { ...step, parts: step.parts.map(p => p === tool ? { ...tool, state: { ...tool.state, input: { value: "changed" } } } : p) },
+    { ...step, parts: step.parts.map(p => p === tool ? { ...tool, state: { ...tool.state, output: "changed" } } : p) },
+    { ...step, parts: step.parts.map(p => p === tool ? { ...tool, state: { ...tool.state, status: "running" } } : p) },
+  ]) {
+    f.messages[2] = replacement;
+    await assert.rejects(renewed.read(), /history gap/);
+    await assert.rejects(new OpenCodeSession(f.client, target, undefined, true).attach(saved), /history gap/);
+  }
+  assert.equal(f.sent(), 1);
+});
+
+test("silent tool step cannot seal an incomplete, changing, hidden, unrelated or late record", async () => {
+  const step = silentStep();
+  const [start, note, tool, end] = step.parts;
+  const done = assistant("msg_done");
+  for (const parts of [
+    [start, note, end], [start, tool], [tool, end], [start, tool, { ...end, reason: "unknown" }],
+    [start, { ...tool, state: { ...tool.state, status: "running" } }, end],
+    [start, { ...tool, state: { ...tool.state, status: "error" } }, end],
+    [start, { ...tool, state: { ...tool.state, input: undefined } }, end],
+    [start, tool, { ...tool, id: "prt_duplicate_call" }, end],
+    [start, { ...tool, state: { ...tool.state, time: { start: 4 } } }, end],
+    [start, { ...note, type: "text", synthetic: true }, tool, end],
+    [start, { ...note, type: "text", time: {} }, tool, end],
+    [start, { ...note, type: "other" }, tool, end],
+  ]) {
+    const f = fixture();
+    const s = new OpenCodeSession(f.client, target, undefined, true);
+    await s.attach();
+    f.messages.push(user(), { ...step, parts }, done);
+    const snap = await s.read();
+    assert.equal(snap.checkpoint.observed[1]?.settled, undefined);
+    assert.deepEqual(snap.progress, []);
+  }
+  for (const mode of ["off", "foreign", "late", "changed-call", "changed-input", "changed-output", "baseline"]) {
+    const f = fixture();
+    const s = new OpenCodeSession(f.client, target, undefined, mode !== "off");
+    if (mode === "baseline") f.messages.push(user());
+    await s.attach();
+    if (mode !== "baseline") f.messages.push(user());
+    if (mode === "late") f.messages.push(done);
+    const index = f.messages.length;
+    f.messages.push(step);
+    if (mode === "foreign") f.messages.push({ ...done, info: { ...done.info, parentID: "msg_base" } });
+    else if (mode !== "late") f.messages.push(done);
+    if (mode.startsWith("changed-")) {
+      let reads = 0;
+      const changed = mode === "changed-call" ? { ...tool, callID: "other" } :
+        mode === "changed-input" ? { ...tool, state: { ...tool.state, input: { value: "changed" } } } :
+        { ...tool, state: { ...tool.state, output: "changed" } };
+      f.client.messages = async () => ({ data: f.messages.map((m, i) => i === index && ++reads === 1
+        ? { ...step, parts: [start, note, changed, end] } : m) });
+    }
+    const snap = await s.read();
+    assert.equal(snap.checkpoint.observed.find(row => row.id === step.info.id)?.settled, undefined, mode);
+    assert.deepEqual(snap.progress, []);
+  }
 });
 
 test("OpenCode V1: a renewed grant compares legacy Desktop evidence on every read, without retroactive settlement", async () => {

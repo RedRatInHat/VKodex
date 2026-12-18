@@ -147,6 +147,33 @@ function publicStep({ info, parts }: Message, parents: ReadonlyMap<string, Messa
   if (text && !protectedText(text)) return { id: info.id, parentID: info.parentID, text };
 }
 
+// Keep V1 tool evidence out of the ordinary message projection. In particular
+// a new plugin must reproduce the baseline and public hashes of older grants.
+const finishedTool = z.object({
+  callID: z.string().min(1), tool: z.string().min(1),
+  state: z.object({ status: z.literal("completed"),
+    input: z.record(z.string(), z.unknown()).transform(digest), output: z.string().transform(digest),
+    time: z.object({ start: z.number().nonnegative(), end: z.number().positive() }).refine(t => t.start <= t.end) }),
+});
+function silentToolHash({ info, parts }: Message, raw: unknown) {
+  if (info.role !== "assistant" || info.error || info.summary || info.agent === "compaction" ||
+      !info.parentID || info.finish !== "tool-calls" || !(info.time?.completed && info.time.completed > 0) ||
+      parts[0]?.type !== "step-start" || parts.at(-1)?.type !== "step-finish" ||
+      parts.some(p => p.synthetic || p.ignored || (p.type !== "reasoning" && p.text !== undefined))) return;
+  const source = z.object({ parts: z.array(z.unknown()) }).parse(raw).parts;
+  if (!z.object({ reason: z.literal("tool-calls") }).safeParse(source.at(-1)).success) return;
+  const calls = new Map<string, z.infer<typeof finishedTool>>();
+  for (let i = 1; i < parts.length - 1; i++) {
+    const p = parts[i]!;
+    if (p.type === "reasoning" && p.time?.end) continue;
+    if (p.type !== "tool") return;
+    const tool = finishedTool.safeParse(source[i]);
+    if (!tool.success || calls.has(tool.data.callID)) return;
+    calls.set(tool.data.callID, tool.data);
+  }
+  if (calls.size) return digest(["silent-tool-v1", info, parts, ...calls.values()]);
+}
+
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const boundarySchema = z.object({
   ids: z.array(z.string().startsWith("msg_")).min(1).max(limit),
@@ -223,6 +250,7 @@ export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 // The server returns each page oldest first, starting with the newest page.
 async function readPages(client: SessionClient, query: Query, schema: typeof message) {
   const messages: Message[] = [];
+  const silent = new Map<string, string>();
   let before: string | undefined;
   let newer: { id: string; time: number } | undefined;
   let bytes = 0;
@@ -246,7 +274,12 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
         newer = { id, time };
       }
     }
-    messages.unshift(...z.array(schema).parse(raw));
+    const page = z.array(schema).parse(raw);
+    for (const [i, m] of page.entries()) {
+      const hash = silentToolHash(m, raw[i]);
+      if (hash) silent.set(m.info.id, hash);
+    }
+    messages.unshift(...page);
     if (next === null) {
       // A lost cursor on a full page must not turn a truncated tail into a baseline.
       if (raw.length === pageSize) {
@@ -255,7 +288,7 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
         if (check.response?.headers?.has("x-next-cursor") || !Array.isArray(end) || end.length !== raw.length ||
           end.some((row, i) => row?.info?.id !== raw[i]?.info?.id)) throw new HistoryGap("history gap");
       }
-      return { messages, bytes };
+      return { messages, bytes, silent };
     }
     if (messages.length >= limit) throw new HistoryGap("history capacity");
     if (!/^[A-Za-z0-9_-]{1,512}$/u.test(next)) throw new HistoryGap("history cursor");
@@ -316,7 +349,7 @@ export class OpenCodeSession {
     const actual = scope.parse(data(await this.client.get(query)));
     if (actual.id !== sessionID || actual.projectID !== projectID || actual.version !== version ||
       !sameDirectory(actual.directory, directory)) throw Error("scope mismatch");
-    const { messages, bytes } = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
+    const { messages, bytes, silent } = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
     const ids = new Set<string>();
     for (const m of messages) {
       if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
@@ -348,7 +381,7 @@ export class OpenCodeSession {
             !permittedModel(this.models.grant, selection.model)
           : digest(selection) !== digest(context.parse(this.witness.selection)))) throw new HistoryGap("witness mismatch");
     }
-    return { messages, bytes, selection, status };
+    return { messages, bytes, silent, selection, status };
   }
 
   async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
@@ -358,11 +391,11 @@ export class OpenCodeSession {
     if (saved) {
       const base = boundarySchema.parse(saved);
       if (expected !== undefined && base.ids.length !== expected) throw new HistoryGap("witness boundary mismatch");
-      const { messages } = await this.history();
-      this.validate(messages, base);
+      const history = await this.history();
+      this.validate(history, base);
       if (uncertain) {
         const input = textInputSchema.parse(uncertain);
-        if (messages.slice(0, base.ids.length).some(m => m.info.id === input.messageID ||
+        if (history.messages.slice(0, base.ids.length).some(m => m.info.id === input.messageID ||
           m.parts.some(p => p.id === input.parts[0].id))) throw new HistoryGap("pre-existing input conflict");
         this.pending = input;
         this.attempted.add(input.messageID);
@@ -385,13 +418,14 @@ export class OpenCodeSession {
     return digest([sessionID, path.normalize(directory), projectID, version, messages]);
   }
 
-  private validate(messages: Message[], base = this.boundary) {
+  private validate({ messages, silent }: Awaited<ReturnType<typeof readPages>>, base = this.boundary) {
     if (!base || !base.ids.length || this.fingerprint(messages.slice(0, base.ids.length)) !== base.fingerprint ||
       base.ids.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("history gap");
     const fresh = messages.slice(base.ids.length);
     for (const [i, entry] of base.observed.entries()) {
       const item = fresh[i];
-      if (item?.info.id !== entry.id || (entry.settled && digest(item) !== entry.settled)) throw new HistoryGap("history gap");
+      if (item?.info.id !== entry.id || (entry.settled && (silent.get(entry.id) ?? digest(item)) !== entry.settled))
+        throw new HistoryGap("history gap");
     }
     if (this.renewal) verifyPreviousWindow(base, fresh, this.renewal);
     return fresh;
@@ -402,9 +436,9 @@ export class OpenCodeSession {
     if (!this.boundary) throw Error("missing boundary");
     const choices = includeModels && this.models ? await availableModels(this.models) : [];
     const a = await this.history();
-    const first = this.validate(a.messages);
+    const first = this.validate(a);
     const b = await this.history();
-    const fresh = this.validate(b.messages);
+    const fresh = this.validate(b);
     if (first.some((m, i) => fresh[i]?.info.id !== m.info.id)) throw new HistoryGap("history gap");
     const observed = fresh.map((m, i) => this.boundary?.observed[i] ?? { id: m.info.id });
     const settled = new Map(observed.map(entry => [entry.id, entry]));
@@ -415,6 +449,9 @@ export class OpenCodeSession {
     // fingerprinting its parent. Today's text cannot close that old gap.
     const previouslyAnswered = new Set(fresh.flatMap(m =>
       m.info.parentID && settled.get(m.info.id)?.settled ? [m.info.parentID] : []));
+    const finalized = new Set(fresh.flatMap(m =>
+      m.info.parentID && settled.get(m.info.id)?.settled && finalText(m) ? [m.info.parentID] : []));
+    const silentSteps = new Map<string, { id: string; settled: string }[]>();
     const changing = new Set<string>();
     const outcomes: SessionSnapshot["outcomes"] = [];
     const compact: SessionSnapshot["compact"] = this.allowCompact && this.client.summarize ? { completed: [] } : undefined;
@@ -448,11 +485,23 @@ export class OpenCodeSession {
       if (item && stable && info.parentID && changing.has(info.parentID)) throw new HistoryGap("history gap");
       if (parent && (step || (item && stable)) && !previouslyAnswered.has(parent.info.id) && !settled.get(parent.info.id)?.settled)
         settled.set(parent.info.id, { id: parent.info.id, settled: digest(parent) });
+      // A silent step can only be closed by its own subsequent, newly
+      // witnessed final. Never reconstruct a missing proof after that final.
+      const hash = b.silent.get(info.id);
+      if (parent && hash && a.silent.get(info.id) === hash && !finalized.has(parent.info.id)) {
+        const steps = silentSteps.get(parent.info.id) ?? [];
+        steps.push({ id: info.id, settled: hash });
+        silentSteps.set(parent.info.id, steps);
+      }
       if (step) {
         progress.push(step);
         settled.set(step.id, { id: step.id, settled: digest(m) });
       } else if (item && stable) {
         const selected = parent?.info;
+        if (selected && !finalized.has(selected.id) && settled.get(selected.id)?.settled) {
+          for (const row of silentSteps.get(selected.id) ?? []) settled.set(row.id, row);
+          finalized.add(selected.id);
+        }
         const verified = this.models && selected?.model && permittedModel(this.models.grant, selected.model) &&
           selected.variant === undefined && info.variant === undefined && selected.model.providerID === info.providerID &&
           selected.model.modelID === info.modelID;
@@ -518,7 +567,7 @@ export class OpenCodeSession {
     delete this.ready;
     try {
       const current = await this.history();
-      this.validate(current.messages);
+      this.validate(current);
       if (!hasTurnSpace(current) || current.status !== "idle" ||
           this.fingerprint(current.messages) !== ready.fingerprint || !authorized()) return false;
       const { providerID, modelID } = current.selection.model;
@@ -544,7 +593,7 @@ export class OpenCodeSession {
           !permittedModel(this.models.grant, input.model) ||
           !(await availableModels(this.models)).includes(input.model.modelID))) return false;
       const current = await this.history();
-      this.validate(current.messages);
+      this.validate(current);
       if (after !== undefined && (current.status !== "idle" || current.selection.agent !== input.agent ||
           this.fingerprint(current.messages) !== ready?.fingerprint)) return false;
       // Capacity is checked against the last raw SDK read before dispatch.

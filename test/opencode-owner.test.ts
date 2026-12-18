@@ -160,8 +160,23 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       const b = new BridgeStore(file, { openCode: true });
       try {
         b.openCode!.scopeToCatalog(() => true);
-        const boundary = await new OpenCodeSession(host.client.session, target).attach();
+        const original = new OpenCodeSession(host.client.session, target, undefined, true);
+        const boundary = await original.attach();
         const old = b.openCode!.bind({ source, target, peerId, ownerText: true, owner: 42, group: 101, floor: 1, boundary });
+        // Use a real saved checkpoint, then let the freshly staged plugin
+        // verify it independently across the relay and pair-renewal.
+        const part = (type: string) => ({ type, id: "prt_prev_" + type, sessionID, messageID: "msg_work" });
+        const parentID = "msg_prev";
+        messages.push(
+          { info: { id: parentID, sessionID, role: "user", ...selection },
+            parts: [{ id: "prt_prev", sessionID, messageID: parentID, type: "text", text: "not public" }] },
+          { info: { id: "msg_work", sessionID, role: "assistant", parentID, finish: "tool-calls", time: { completed: 5 } },
+            parts: [part("step-start"), { ...part("tool"), tool: "read", callID: "call_prev",
+              state: { status: "completed", time: { start: 3, end: 4 }, input: {}, output: "not public" } },
+              { ...part("step-finish"), reason: "tool-calls" }] },
+          { info: { id: "msg_done", sessionID, role: "assistant", parentID, finish: "stop", time: { completed: 7 } },
+            parts: [{ id: "prt_done", sessionID, messageID: "msg_done", type: "text", text: "not public", time: { end: 6 } }] });
+        b.openCode!.advance(old.id, (await original.read()).checkpoint);
         b.setValue("oc-state:" + old.id, { state: "idle" });
         reads = 0;
       } finally { b.close(); }

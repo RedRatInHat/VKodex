@@ -62,6 +62,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     },
   };
   let renewal: OpenCodePilot["renewal"];
+  let grant: ConstructorParameters<typeof OpenCodeSession>[6];
   let position: number | "hidden" = 7;
   let onMembers: (() => void) | undefined;
   const chat = {
@@ -92,7 +93,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   const boot = () => {
     const store = new BridgeStore(file, { openCode: true });
     store.recover();
-    const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact);
+    const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact, undefined, grant);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       compact: (after: string) => session.compact(after, () => true),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
@@ -124,7 +125,8 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     onMembers(check: () => void) { onMembers = check; },
     renew(floor: number | "hidden", previous: string | null = null) {
       const b = state.store.openCode!.bindings()[0]!;
-      const checkpoint = inspectOpenCodeJournal(file, target, { ...access, source, peerId: peer }).checkpoint.digest;
+      const { digest: checkpoint, observed } = inspectOpenCodeJournal(file, target, { ...access, source, peerId: peer }).checkpoint;
+      grant = { checkpoint, observed, legacy: [] };
       renewal = { bindingId: b.id, checkpoint, previous, tag: randomUUID().replaceAll("-", "").repeat(2) };
       position = floor;
       if (typeof floor === "number") vkFloor = floor;
@@ -172,6 +174,46 @@ test("renewing an expired OpenCode pilot fences old inputs, late replies and cal
   assert.deepEqual(s.inputs.map(m => m.parts[0].text), ["first", "fresh"]);
   assert.deepEqual(s.vk.slice(last).filter(m => m.peerId === peer && /Ответ|old answer/.test(m.view.text))
     .map(m => m.view.text), ["Ответ 2"]);
+});
+
+test("silent tool steps survive restart and owner renewal without publishing private data or replaying the final", async t => {
+  const s = await scenario(t, false, true);
+  const start = admitted(prepareText("desktop input", selection));
+  const parentID = start.info.id;
+  const work = (id: string) => {
+    const part = (type: string) => ({ id: "prt_" + type + "_" + id, messageID: id, sessionID, type });
+    return { info: { ...answer(id, "").info, parentID, finish: "tool-calls" },
+      parts: [part("step-start"), { ...part("tool"), tool: "read", callID: "private-" + id,
+        state: { status: "completed", time: { start: 1, end: 3 }, input: { data: "private-input" }, output: "private-output" } },
+        { ...part("step-finish"), reason: "tool-calls" }] };
+  };
+  const b = s.state.store.openCode!.bindings()[0]!;
+  const inspect = () => inspectOpenCodeJournal(s.file, target, { ...access, source: b.source, peerId: peer });
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  s.messages.push(start, work("msg_one"), work("msg_two"));
+  await flush();
+  assert.equal(inspect().checkpoint.unsettled, 3);
+  s.reboot();
+  const done = answer("msg_done", "only public answer");
+  s.messages.push({ ...done, info: { ...done.info, parentID } });
+  await flush();
+  const saved = inspect().checkpoint;
+  assert.equal(saved.unsettled, 0);
+  s.renew(1200);
+  await s.send(20, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const action = s.vk.at(-1)!.view.buttons![0]!.action;
+  await s.send(21, "", { peerId: 42, eventId: "callback:resume", action });
+  await s.state.worker.flush();
+  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), [b]);
+  s.reboot();
+  await flush();
+  assert.deepEqual(inspect().checkpoint, saved);
+  await s.send(1201, "next");
+  await flush();
+  assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["next"]);
+  assert.deepEqual(s.vk.filter(m => /public answer|private-|desktop input|Ответ 1/.test(m.view.text))
+    .map(m => m.view.text), ["only public answer", "Ответ 1"]);
 });
 
 test("a renewed OpenCode pilot with a hidden VK counter requires its own receipt and unchanged Desktop history", async t => {
