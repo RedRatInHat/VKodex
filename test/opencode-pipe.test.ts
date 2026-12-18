@@ -7,6 +7,7 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { fork } from "node:child_process";
 import { bindPilotChild } from "../src/opencode/pilot-ipc.js";
+import { DefaultFilesystem } from "../src/desktop/managed-worker-private-state.js";
 import { commission, openPilot } from "../src/opencode/pipe.js";
 import { pinHash } from "../src/opencode/pilot.js";
 import { prepareText, type TextInput } from "../src/opencode/session.js";
@@ -106,6 +107,31 @@ test("catalog startup detects colliding pins before listening and preserves two 
     const a = await provision(1, 2000000041), b = await provision(2, 2000000042), conflict = await provision(3, 2000000042);
     const missing = join(tmpdir(), "oc-absent-" + randomUUID());
     await assert.rejects(openPilotSet([b.directory, conflict.directory]));
+    // A started check may finish long after the shared startup window.
+    // A later, independent project should be ready without waiting for it.
+    const deadline = new AbortController();
+    const ensure = DefaultFilesystem.prototype.ensureProtectedDirectory;
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    const protectedRead = t.mock.method(DefaultFilesystem.prototype, "readProtectedFile");
+    const stalled = t.mock.method(DefaultFilesystem.prototype, "ensureProtectedDirectory",
+      async function (this: DefaultFilesystem, directory: string) {
+        if (directory === a.directory) return slow;
+        if (directory === conflict.directory) { deadline.abort(); throw Error("Deadline"); }
+        return ensure.call(this, directory);
+      });
+    try {
+      const startup = openPilotSet([a.directory, b.directory, conflict.directory], deadline.signal);
+      const early = await Promise.race([startup, delay(8000, undefined, { ref: false })]);
+      assert.ok(early, "stalled approval held the whole gateway");
+      try {
+        assert.equal(early.unavailable, 2);
+        assert.deepEqual(early.pilots.map(p => p.source), [b.source]);
+        release();
+        await delay(50);
+        assert.equal(protectedRead.mock.callCount(), 1);
+      } finally { early.close(); }
+    } finally { release(); stalled.mock.restore(); protectedRead.mock.restore(); }
     const listeners = await openPilotSet([a.directory, missing, b.directory]);
     t.after(() => listeners.close());
     assert.equal(listeners.unavailable, 1);

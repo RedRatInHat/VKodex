@@ -84,17 +84,24 @@ function permitted(directory: string, pair: Pair): boolean {
   } catch { return false; }
 }
 
-async function readPair(directory: string) {
+async function readPair(directory: string, signal?: AbortSignal) {
   checkPath(directory);
   const fs = new DefaultFilesystem();
   if (!(await lstat(directory)).isDirectory()) throw Error("Invalid pilot location");
+  signal?.throwIfAborted();
   await fs.ensureProtectedDirectory(directory);
+  signal?.throwIfAborted();
   const target = path.join(directory, file);
   if ((await lstat(target)).nlink !== 1) throw Error("Invalid pilot pin");
-  const raw = await new WindowsDpapiProtector().unprotect(await fs.readProtectedFile(target));
+  signal?.throwIfAborted();
+  const blob = await fs.readProtectedFile(target);
+  signal?.throwIfAborted();
+  const raw = await new WindowsDpapiProtector().unprotect(blob);
   try {
+    signal?.throwIfAborted();
     const pair = sealed.parse(JSON.parse(Buffer.from(raw).toString("utf8")));
     await validate(pair.config);
+    signal?.throwIfAborted();
     if (!permitted(directory, pair.config)) throw Error("Revoked pilot");
     return { settings: pair.config, key: Buffer.from(pair.secret, "hex"),
       pipe: "\\\\.\\pipe\\vkodex-opencode-" + pair.config.source };
@@ -138,15 +145,33 @@ export function pilotDirectories(single?: string, list?: string): string[] {
 
 type LoadedPair = Awaited<ReturnType<typeof readPair>>;
 
-export async function openPilotSet(directories: readonly string[]) {
+export async function openPilotSet(directories: readonly string[], deadline = AbortSignal.timeout(10_000)) {
   if (!directories.length || directories.length > VK_MAX_INLINE_BUTTONS ||
       new Set(directories.map(d => path.resolve(d).toLowerCase())).size !== directories.length)
     throw Error("Duplicate or invalid OpenCode pilot paths");
-  const prepared: { directory: string; pair: LoadedPair }[] = [];
-  for (const directory of directories) {
-    try { prepared.push({ directory, pair: await readPair(directory) }); }
-    catch { /* Missing/revoked slots do not widen the scope of any other slot. */ }
+  // The gateway also serves Codex. Give all optional Windows checks one
+  // startup window, with at most two outstanding checks. Only this function
+  // opens listeners, after validating the complete set of ready slots.
+  const slots: { directory: string; pair: LoadedPair }[] = [];
+  const queue = directories.entries();
+  const load = async () => {
+    for (const [index, directory] of queue) {
+      if (deadline.aborted) return;
+      try {
+        const pair = await readPair(directory, deadline);
+        if (deadline.aborted) { pair.key.fill(0); return; }
+        slots[index] = { directory, pair };
+      } catch { /* Missing/revoked slots do not grant access. */ }
+    }
+  };
+  if (!deadline.aborted) {
+    let stop!: () => void;
+    const expired = new Promise<void>(resolve => { stop = resolve; });
+    deadline.addEventListener("abort", stop, { once: true });
+    try { await Promise.race([Promise.all([load(), load()]), expired]); }
+    finally { deadline.removeEventListener("abort", stop); }
   }
+  const prepared = slots.filter(Boolean);
   try {
     if (prepared.length) checkCatalog(prepared.map(({ pair: { settings } }) => ({
       peerId: settings.peerId, source: settings.source, target: settings.pin.target,
