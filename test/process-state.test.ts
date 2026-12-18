@@ -49,8 +49,14 @@ test("runtime lease uses its own database without changing main database or acti
 test("forced runtime process termination releases its OS-held lease", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "vkodex-runtime-lease-child-"));
   const moduleUrl = pathToFileURL(path.resolve("src/desktop/runtime-lease.ts")).href;
-  const childCode = `import { acquireRuntimeLease } from ${JSON.stringify(moduleUrl)}; acquireRuntimeLease(${JSON.stringify(dataDir)}); console.log("lease-ready"); setInterval(() => {}, 1000);`;
-  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", childCode], {
+  const childCode = `
+    import { acquireRuntimeLease } from ${JSON.stringify(moduleUrl)};
+    acquireRuntimeLease(${JSON.stringify(dataDir)});
+    // The runtime can release its last JS reference before the OS process exits.
+    for (let i = 0; i < 4; i++) { await new Promise(setImmediate); globalThis.gc(); }
+    console.log("lease-ready");
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ["--expose-gc", "--import", "tsx", "--input-type=module", "-e", childCode], {
     cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(() => { if (child.exitCode === null) child.kill(); });

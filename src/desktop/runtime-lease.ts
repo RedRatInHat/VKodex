@@ -67,6 +67,10 @@ export function acquireVkGatewayLease(groupId: number): () => void {
   return takeLock(filename, "group");
 }
 
+// SQLite finalizes unreachable connections. Losing the JS release callback
+// is not an authorization to admit a second process before this one exits.
+const activeLocks = new Set<Database.Database>();
+
 function takeLock(filename: string, scope: "data" | "group") {
   const db = new Database(filename, { timeout: 0 });
   try { db.exec("BEGIN IMMEDIATE"); }
@@ -78,8 +82,10 @@ function takeLock(filename: string, scope: "data" | "group") {
     throw error;
   }
 
+  activeLocks.add(db);
   return () => {
-    if (!db.open) return;
+    if (!activeLocks.has(db)) return;
     db.close(); // Closing rolls back and releases the file lock.
+    activeLocks.delete(db);
   };
 }
