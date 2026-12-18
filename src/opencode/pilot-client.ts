@@ -71,8 +71,8 @@ export class PilotClient {
     return boundarySchema.parse(reply.boundary);
   }
 
-  async read(checks?: RecoveryChecks): Promise<SessionSnapshot> {
-    const { snapshot } = await this.call({ kind: "read", checks }, "snapshot");
+  async read(checks?: RecoveryChecks, models = false): Promise<SessionSnapshot> {
+    const { snapshot } = await this.call({ kind: "read", checks, ...(models ? { models: true } : {}) }, "snapshot");
     if (snapshot.confirmed.some(id => !checks?.some(c => c.input.messageID === id))) {
       this.close();
       throw Error("Unexpected receipt");
@@ -84,7 +84,8 @@ export class PilotClient {
     return (await this.call({ kind: "compact", after }, "compact-result")).attempted;
   }
 
-  async submit(input: TextInput): Promise<void> {
-    await this.call({ kind: "submit", input }, "attempted");
+  async submit(input: TextInput, after?: string): Promise<void | false> {
+    const result = await this.call({ kind: "submit", input, after }, "submit-result");
+    if (!result.attempted) return false;
   }
 }

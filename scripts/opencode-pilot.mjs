@@ -149,9 +149,10 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
     sha(await readFile(file(entryName(stage.pluginSha256)))) === stage.pluginSha256);
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
   const compact = command === "pair-owner-compact";
-  const normal = compact || command === "pair-owner";
+  const models = command === "pair-owner-model";
+  const normal = compact || models || command === "pair-owner";
   if (normal) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
-  const prefix = options[normal ? 2 : 0];
+  const prefix = options[models ? 3 : normal ? 2 : 0];
   const existing = stage.existing;
   if (existing) check(sessionID === existing.sessionID && prefix === undefined &&
     directoryId(existing.directory) === existing.directoryId);
@@ -159,7 +160,8 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const pin = pilotPin.parse({
     pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
-      ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}) } } : {}),
+      ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}),
+      ...(models ? { models: { providerID, ids: options[2].split(",") } } : {}) } } : {}),
     target: { directory: existing?.directory ?? file("project"), sessionID, projectID: existing?.projectID ?? "global", version: "1.18.21" },
     witness: { prompt, answer, ...(prefixIds ? { prefixIds } : {}),
       selection: { agent, model: { providerID, modelID } } },
@@ -169,7 +171,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
   await write(file("ready-" + token), "ready");
-  return normal ? { pairing, mode: compact ? "owner-text-compact" : "owner-text", expires: stage.expires } :
+  return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : "owner-text", expires: stage.expires } :
     { pairing, inputs, replies, manual, expires: stage.expires };
 }
 
@@ -177,6 +179,7 @@ try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare-project" && args.length === 7) ||
     (["prepare", "trace"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
+    (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))

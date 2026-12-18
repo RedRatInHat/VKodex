@@ -161,7 +161,7 @@ test("OpenCode pilot: exact pairing, serialized operations and bounded wakeups f
   for (let i = 0; i < 1000; i++) wake("ses_A");
   assert.equal(f.frames.filter(frame => frame.kind === "changed").length, 1);
   await request({ kind: "submit", input });
-  assert.equal(f.frames.at(-1)?.kind, "attempted");
+  assert.equal(f.frames.at(-1)?.kind, "submit-result");
   assert.equal(f.sent(), 1);
   f.messages.push(user(), assistant("msg_1"));
   await request({ kind: "read" });
@@ -256,11 +256,11 @@ test("OpenCode pilot: a timeout or a late response from the old connection canno
   const hello = { kind: "connected", protocol: pilotProtocol, epoch: crypto.randomUUID(), pid: process.ppid };
   const lost = new PilotClient(hello, () => { sends++; }, () => {}, 15);
   await assert.rejects(lost.submit(input), /disconnected/);
-  lost.receive({ epoch: hello.epoch, seq: 1, kind: "attempted" });
+  lost.receive({ epoch: hello.epoch, seq: 1, kind: "submit-result", attempted: true });
   await assert.rejects(lost.submit(input), /unavailable/);
   const next = new PilotClient({ ...hello, epoch: crypto.randomUUID() }, () => { sends++; }, () => {});
   const read = next.read();
-  next.receive({ epoch: "old", seq: 1, kind: "attempted" });
+  next.receive({ epoch: "old", seq: 1, kind: "submit-result", attempted: true });
   await assert.rejects(read, /disconnected/);
   assert.equal(sends, 2);
 });

@@ -39,9 +39,9 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
 });
 
-for (const mode of ["owner-text", "compact", "existing-project"]) test("local approval through the real relay: " + mode,
+for (const mode of ["owner-text", "compact", "existing-project", "model"]) test("local approval through the real relay: " + mode,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
-    const compact = mode === "compact", existing = mode === "existing-project";
+    const compact = mode === "compact", existing = mode === "existing-project", model = mode === "model";
     const projectID = existing ? "a".repeat(40) : "global";
     const argsBase = [tmpdir(), String(process.pid), String(process.ppid)];
     const repo = existing ? await mkdtemp(path.join(tmpdir(), "opencode-sample-")) : "";
@@ -77,7 +77,11 @@ for (const mode of ["owner-text", "compact", "existing-project"]) test("local ap
       { info: { id: "msg_old", sessionID, role: "user", ...selection }, parts: [] },
       { info: { id: "msg_old_answer", sessionID, role: "assistant", parentID: "msg_old", finish: "stop", time: { completed: 1 } },
         parts: [{ id: "prt_hidden", messageID: "msg_old_answer", sessionID, type: "text", text: "not public", time: { end: 1 } }] });
-    const host: PluginHost = { directory: project, project: { id: projectID }, client: { session: {
+    const picked: string[] = [];
+    const host: PluginHost = { directory: project, project: { id: projectID }, client: {
+      provider: { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa",
+        models: { v1: { id: "v1" }, v2: { id: "v2" }, hidden: { id: "hidden" } } }] } }) },
+      session: {
       get: async () => ({ data: { id: sessionID, projectID, version: "1.18.21", directory: project } }),
       status: async () => ({ data: calls.length ? { [sessionID]: { type: "busy" } } : {} }),
       messages: async () => { reads++; return { data: messages }; },
@@ -92,16 +96,17 @@ for (const mode of ["owner-text", "compact", "existing-project"]) test("local ap
       },
       promptAsync: async ({ body }) => {
         calls.push(body.parts[0].text);
+        picked.push(body.model.modelID);
         const id = "msg_final" + calls.length;
         const step = "msg_update" + calls.length;
         const part = (type: string) => ({ id: "prt_" + type + calls.length, sessionID, messageID: step, type });
-        messages.push({ info: { sessionID, id: body.messageID, role: "user", ...selection },
+        messages.push({ info: { sessionID, id: body.messageID, role: "user", ...selection, model: body.model },
           parts: [{ ...body.parts[0], sessionID, messageID: body.messageID }] },
         { info: { sessionID, id: step, role: "assistant", parentID: body.messageID, finish: "tool-calls", time: { completed: 1 } },
           parts: [part("step-start"), { ...part("reasoning"), text: "not public" },
             { ...part("text"), text: "Проверяю " + calls.length, time: { end: 1 } },
             { ...part("tool"), state: { output: "not public" } }, part("step-finish")] },
-        { info: { sessionID, id, role: "assistant", parentID: body.messageID, finish: "stop", time: { completed: 2 } },
+        { info: { sessionID, id, role: "assistant", ...body.model, parentID: body.messageID, finish: "stop", time: { completed: 2 } },
           parts: [{ id: "prt_reply" + calls.length, messageID: id, sessionID, type: "text", time: { end: 1 }, text: "Ответ " + calls.length }] });
         return { response: { status: 204 } };
       },
@@ -113,15 +118,16 @@ for (const mode of ["owner-text", "compact", "existing-project"]) test("local ap
     }
     const plugin = await VKodexPilot(host);
     t.after(async () => { await plugin.dispose(); });
-    const args = [compact ? "pair-owner-compact" : "pair-owner", root, String(peerId), sessionID, "build", "qa", "v1"];
+    const args = [model ? "pair-owner-model" : compact ? "pair-owner-compact" : "pair-owner", root, String(peerId), sessionID, "build", "qa", "v1"];
     await assert.rejects(invoke(...args));
     await assert.rejects(invoke(...args, "0", "101"));
     if (existing) {
       await assert.rejects(invoke(...args, "42", "101", "msg_unapproved"));
       await assert.rejects(invoke(...args.map(a => a === sessionID ? "ses_Another" : a), "42", "101"));
     }
-    const result = await invoke(...args, "42", "101");
-    assert.equal(result.mode, compact ? "owner-text-compact" : "owner-text");
+    if (model) await assert.rejects(invoke(...args, "42", "101", "v2"));
+    const result = await invoke(...args, "42", "101", ...(model ? ["v1,v2"] : []));
+    assert.equal(result.mode, model ? "owner-text-model" : compact ? "owner-text-compact" : "owner-text");
     const pipe = await openPilot(result.pairing);
     t.after(() => pipe.close());
     for (let i = 0; i < 200 && !pipe.pilot.connection(); i++) await delay(100);
@@ -172,6 +178,14 @@ for (const mode of ["owner-text", "compact", "existing-project"]) test("local ap
     await send("/compact");
     assert.deepEqual(commands, compact ? [{ path: { id: sessionID }, body: selection.model }] : []);
     assert.equal(sent.some(m => m.text.includes("подтверждено завершение сжатия")), compact);
+    if (model) {
+      assert.match(card.text, /\/model/);
+      await send("/model");
+      assert.match(sent.at(-1)!.text, /qa\/v2/);
+      assert.doesNotMatch(sent.at(-1)!.text, /hidden/);
+      await send("/model qa/v2");
+      assert.match(sent.at(-1)!.text, /следующ/iu);
+    }
     const original = "Сначала проверь первую строку.\nЗатем вторую.";
     id = 60;
     await send(original, { eventId: "message:60" });
@@ -184,6 +198,8 @@ for (const mode of ["owner-text", "compact", "existing-project"]) test("local ap
     alone = false;
     await send("Нельзя");
     assert.deepEqual(calls, [original, "Уточнение в тот же ход"]);
+    assert.deepEqual(picked, model ? ["v2", "v2"] : ["v1", "v1"]);
+    assert.equal(sent.filter(m => /Подтверждена модель qa\/v2/u.test(m.text)).length, model ? 1 : 0);
     assert.deepEqual(sent.filter(m => m.text.includes("Проверяю")).map(m => m.text),
       ["OpenCode · ход работы\n\nПроверяю 1", "OpenCode · ход работы\n\nПроверяю 2"]);
     assert.ok(!sent.some(m => m.text.includes("not public")));

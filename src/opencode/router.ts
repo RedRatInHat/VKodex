@@ -20,6 +20,8 @@ export interface OpenCodePilot {
   readonly permitsOutput?: (text: string) => boolean;
 }
 type CompactButton = { bindingId: string; generation: number; epoch: string; after: string; until: number };
+type ModelChoice = { after: string; epoch: string; until: number; id: string };
+type ModelCard = Omit<ModelChoice, "id"> & { ids: string[]; actions: string[] };
 type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number };
@@ -103,7 +105,8 @@ class SessionRoute {
     this.journal = store.openCode;
     this.code = entryCode(pilot, access);
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId,
-      ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : [])]);
+      ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : []),
+      ...(pilot.ownerText?.models ? ["models", pilot.ownerText.models] : [])]);
   }
 
   allowed() {
@@ -117,7 +120,8 @@ class SessionRoute {
   matches(b: Destination) {
     return b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
       b.source === this.pilot.source && !!b.ownerText === !!this.pilot.ownerText &&
-      !!b.compact === !!this.pilot.ownerText?.compact && isDeepStrictEqual(b.target, this.pilot.target);
+      !!b.compact === !!this.pilot.ownerText?.compact && isDeepStrictEqual(b.models, this.pilot.ownerText?.models) &&
+      isDeepStrictEqual(b.target, this.pilot.target);
   }
 
   owns(action: Action) { return action.destination === this.destination; }
@@ -260,7 +264,8 @@ class SessionRoute {
       this.store.atomic(() => {
         const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
           target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
-          ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}) });
+          ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}),
+          ...(this.pilot.ownerText?.models ? { models: this.pilot.ownerText.models } : {}) });
         this.status(b, "idle");
         this.queue(b, "start", { text: "OpenCode подключён. Пересылаются новые ответы этой сессии. Состояние — /status." });
       });
@@ -301,10 +306,12 @@ class SessionRoute {
       const card = ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
-          (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "")
+          (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "") +
+          (this.pilot.ownerText.models ? " Выбор модели через /model у провайдера " +
+            this.pilot.ownerText.models.providerID + " — " + this.pilot.ownerText.models.ids.join(", ") + "." : "")
         : "Разрешены только контрольные сообщения пилота.";
       if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? Старые сообщения останутся в приложении.",
-        [this.button(this.pilot.ownerText?.compact ? "Текст и сжатие" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
+        [this.button(this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
       const op = this.blocking(b);
       const compact = this.journal.compaction(b.id);
       const options = compact && this.now() >= compact.at + 150_000
@@ -347,7 +354,7 @@ class SessionRoute {
       throw Error("Stale pilot link");
   }
 
-  private async observe(b: OpenCodeBinding) {
+  private async observe(b: OpenCodeBinding, models = false) {
     await this.members();
     const client = this.pilot.connection();
     if (!client) throw Error("Offline");
@@ -362,7 +369,7 @@ class SessionRoute {
       this.attached = client;
     }
     const ops = this.journal.pending(b.id);
-    const snap = await client.read(ops.map(op => ({ input: op.input, abandoned: op.state === "abandoned_unresolved" })));
+    const snap = await client.read(ops.map(op => ({ input: op.input, abandoned: op.state === "abandoned_unresolved" })), models);
     this.requireLive(b, client);
     this.store.atomic(() => {
       this.journal.advance(b.id, snap.checkpoint);
@@ -430,6 +437,15 @@ class SessionRoute {
       if (previous && previous !== "unresolved") throw new HistoryGap("Changed final");
       if (item) {
         if (item.parentID) finished.add(item.parentID);
+        const proofKey = "oc-model-proof:" + b.id + ":" + parent;
+        const chosen = b.models && parent && this.store.getValue<string>(proofKey);
+        if (chosen && b.models && b.models.ids.includes(chosen)) {
+          const verified = item.verifiedModel === chosen && this.journal.recordedIds(b.id).has(parent!);
+          this.queue(b, id + ":model", { text: verified
+            ? "Подтверждена модель " + b.models.providerID + "/" + chosen + "."
+            : "Выбранная модель не подтверждена. Проверь ответ в OpenCode." }, parent);
+          this.store.setValue(proofKey, null);
+        }
         const text = item.parentID && posted.has(body(item)) ?
           "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
         const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(text);
@@ -496,6 +512,49 @@ class SessionRoute {
       { text: "Проверяю завершение сжатия в OpenCode. До подтверждения ввод приостановлен. Повторять команду не нужно." });
   }
 
+  // One short-lived choice for the next VK prompt. Never change Desktop
+  // defaults. Refreshing the card invalidates its old single-use buttons.
+  private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, action?: string) {
+    const grant = b.models!;
+    const cardKey = "oc-model-card:" + b.id;
+    const reply = (text: string, buttons?: Button[]) =>
+      this.commandReply(b, input, key, r, { text, ...(buttons ? { buttons } : {}) });
+    const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
+    const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в OpenCode.");
+    const button = action && action !== "oc:models:" + b.id ? action : undefined;
+    const card = button && this.store.getValue<ModelCard>(cardKey);
+    if (button && (!card || !card.actions.includes(button) || card.until <= this.now())) return stale();
+    if (r.blocked || this.blocking(b) || this.now() >= r.at + 120_000) return unavailable();
+    const requested = card ? card.ids[card.actions.indexOf(button!)] :
+      action ? undefined : input.text.trim().split(/\s+/u).slice(1).join(" ") || undefined;
+    const id = card ? requested : grant.ids.find(value => grant.providerID + "/" + value === requested);
+    if (requested && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
+    const { client, snap } = await this.observe(b, true);
+    const list = snap.models;
+    if (!list || this.awaiting(b, snap, this.now()) || !list.ids.every(value => grant.ids.includes(value)) ||
+        (id && !list.ids.includes(id))) return unavailable();
+    await this.members();
+    this.requireLive(b, client);
+    if (this.now() >= r.at + 120_000 || !this.store.currentInput(input) || this.blocking(b) ||
+        (card && (card.epoch !== client.epoch || card.after !== list.after || card.until <= this.now()))) return stale();
+    const stamp = { after: list.after, epoch: client.epoch, until: this.now() + 120_000 };
+    this.store.atomic(() => {
+      if (id) {
+        this.store.setValue(cardKey, null);
+        this.store.setValue("oc-model-choice:" + b.id, { ...stamp, id } satisfies ModelChoice);
+        return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
+          ". Отправь его в течение двух минут. Сверю модель по ответу OpenCode.");
+      }
+      const actions = list.ids.map(() => "oc:model:" + randomUUID());
+      this.store.setValue(cardKey, { ...stamp, ids: list.ids, actions } satisfies ModelCard);
+      const commands = list.ids.map(value => "/model " + grant.providerID + "/" + value);
+      reply("OpenCode · стандартный режим\nМодель последнего запроса — " +
+        grant.providerID + "/" + snap.selection.model.modelID +
+        "\nВыбери модель для следующего сообщения из VK.\n" + commands.join("\n"),
+        actions.map((action, i) => ({ action, label: (i + 1) + ". " + list.ids[i]!.slice(0, 32) })));
+    });
+  }
+
   private commandReply(b: OpenCodeBinding, input: BridgeInput, key: string, r: Receipt, view: View) {
     this.store.atomic(() => {
       if (!input.action && input.editOfMessageId === undefined) this.store.setValue("oc-command:" + r.operationId, key);
@@ -521,6 +580,7 @@ class SessionRoute {
     if (isTaskMenuRequest(input) || input.action === refresh || (!input.action && input.text.trim() === "/button " + refresh)) {
       const current = await this.observe(b).catch(error => this.lost(b, error));
       const buttons: Button[] = [{ label: "Обновить", action: refresh }];
+      if (b.models) buttons.push({ label: "Модель", action: "oc:models:" + b.id });
       const after = current && this.readyForCompact(b, current.client, current.snap);
       if (current && after) {
         const action = "oc:compact:" + randomUUID();
@@ -529,10 +589,12 @@ class SessionRoute {
         buttons.push({ label: "Сжать контекст", action });
       }
       return refuse(this.report(b) + "\nДоступны /menu, /status" +
-        (b.ownerText ? " и обычный текст" : " и контрольные сообщения") + (after ? ". Сжатие — /compact." : "."), buttons);
+        (b.models ? ", /model" : "") + (b.ownerText ? " и обычный текст" : " и контрольные сообщения") + (after ? ". Сжатие — /compact." : "."), buttons);
     }
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
-    const button = input.action ?? /^\/button\s+(oc:compact:[0-9a-f-]{36})$/u.exec(input.text.trim())?.[1];
+    const button = input.action ?? /^\/button\s+(oc:(?:compact|model|models):[0-9a-f-]{36})$/u.exec(input.text.trim())?.[1];
+    if (b.models && ((!input.action && command === "/model") || button === "oc:models:" + b.id ||
+        (button && /^oc:model:[0-9a-f-]{36}$/u.test(button)))) return this.chooseModel(input, key, r, b, button);
     if (b.compact && ((!input.action && input.text.trim() === "/compact") || (button && /^oc:compact:[0-9a-f-]{36}$/u.test(button))))
       return this.compact(input, key, r, b, button);
     if (b.compact && !input.action && command === "/compact") return refuse("Пришли /compact отдельно, без параметров.");
@@ -542,27 +604,47 @@ class SessionRoute {
     if (this.journal.compaction(b.id)) return refuse("Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь.");
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
     if (this.now() >= r.at + 120_000) return refuse("Срок отправки истёк. Запрос не отправлен.");
-    const { client, snap } = await this.observe(b);
+    const choiceKey = "oc-model-choice:" + b.id;
+    const choice = b.models && this.store.getValue<ModelChoice>(choiceKey);
+    const { client, snap } = await this.observe(b, !!choice);
+    const changed = "Выбор модели устарел. Запрос не отправлен. Сначала выбери модель через /model.";
+    if (choice && (choice.epoch !== client.epoch || choice.until <= this.now() ||
+        !snap.models || snap.models.after !== choice.after || !snap.models.ids.includes(choice.id) ||
+        !b.models!.ids.includes(choice.id))) return refuse(changed);
     if (snap.status === "compacting") return refuse("OpenCode сжимает контекст. Запрос не отправлен и не поставлен в очередь.");
     if (snap.count + 2 > sessionHistoryLimit)
       return refuse("Достигнут предел проверяемой истории OpenCode. Запрос не отправлен. Продолжи в приложении.");
     if (snap.status === "retry" || snap.selection.model.variant || snap.unresolved)
       return refuse("Состояние сессии OpenCode требует проверки. Запрос не отправлен.");
-    const prepared = this.journal.operation(r.operationId) ?? this.journal.prepare(key, r, prepareText(input.text, snap.selection));
-    if (prepared.state !== "prepared" || prepared.input.agent !== snap.selection.agent ||
-      !isDeepStrictEqual(prepared.input.model, snap.selection.model)) return refuse("Параметры OpenCode изменились. Запрос не отправлен.");
+    const selection = choice && b.models ?
+      { agent: snap.selection.agent, model: { providerID: b.models.providerID, modelID: choice.id } } : snap.selection;
+    const prepared = this.journal.operation(r.operationId) ?? this.journal.prepare(key, r, prepareText(input.text, selection));
+    if (prepared.state !== "prepared" || prepared.input.agent !== selection.agent ||
+      !isDeepStrictEqual(prepared.input.model, selection.model)) return refuse("Параметры OpenCode изменились. Запрос не отправлен.");
     await this.members();
     const op = this.store.atomic(() => {
       this.requireLive(b, client);
       if (this.now() >= prepared.expires || !this.store.currentInput(input) || this.blocking(b) || this.journal.compaction(b.id) ||
         prepared.bindingId !== b.id || prepared.generation !== b.revision || prepared.input.parts[0].text !== input.text ||
         this.store.inputState(key) !== "preparing") throw Error("Stale dispatch");
+      if (choice) {
+        if (this.now() >= choice.until || !isDeepStrictEqual(choice, this.store.getValue(choiceKey))) return;
+        this.store.setValue(choiceKey, null);
+        this.store.setValue("oc-model-proof:" + b.id + ":" + prepared.input.messageID, choice.id);
+      }
       this.store.markInputSending([key]);
       return this.journal.move(prepared, "dispatching", { epoch: client.epoch, until: this.now() + 20_000 });
     });
+    if (!op) return refuse(changed);
     try {
-      await client.submit(op.input);
+      const attempted = await client.submit(op.input, choice?.after);
       this.requireLive(b, client);
+      if (attempted === false && choice) return this.store.atomic(() => {
+        this.journal.move(op, "cancelled");
+        this.store.setValue("oc-model-proof:" + b.id + ":" + op.input.messageID, null);
+        this.store.setValue(choiceKey, { ...choice, until: 0 });
+        refuse(changed);
+      });
       await this.observe(b);
     } catch (error) { this.lost(b, error); }
     this.store.atomic(() => {

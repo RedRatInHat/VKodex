@@ -4,10 +4,11 @@ import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
+import { modelGrant, type ModelGrant } from "./models.js";
 import { HistoryGap, boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
 export type Destination = {
-  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true;
+  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true; models?: ModelGrant;
 };
 export type OpenCodeBinding = Destination & { id: string; revision: number };
 type InputRoute = {
@@ -83,10 +84,12 @@ export class OpenCodeJournal {
         "AND (source_id=? OR thread_id=? OR peer_id=?) LIMIT 1").get(source, target.sessionID, peerId);
       if (this.recoveryFailed || conflict || !this.admitted(value) || (value.ownerText && !this.catalog) ||
         (value.compact && value.ownerText !== true) ||
+        (value.models && (!value.ownerText || value.compact || !modelGrant.safeParse(value.models).success)) ||
         (!this.catalog && this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()))
         throw Error("OpenCode pilot already bound or unavailable");
       const binding: OpenCodeBinding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor,
-        ...(value.ownerText ? { ownerText: true } : {}), ...(value.compact ? { compact: true } : {}) };
+        ...(value.ownerText ? { ownerText: true } : {}), ...(value.compact ? { compact: true } : {}),
+        ...(value.models ? { models: value.models } : {}) };
       // attached belongs to Codex. Preserve a hard off switch even for older
       // read-only helpers that don't know about the provider column.
       this.db.prepare("INSERT INTO bridge_bindings(id,provider,host_id,thread_id,source_id,title,peer_id,chat_id,chat_state,attached) " +
@@ -136,6 +139,7 @@ export class OpenCodeJournal {
         const b = JSON.parse(row.destination) as OpenCodeBinding;
         if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id ||
           (b.compact !== undefined && (b.compact !== true || !b.ownerText)) ||
+          (b.models !== undefined && (!b.ownerText || b.compact || !modelGrant.safeParse(b.models).success)) ||
           b.revision !== 1 || (b.ownerText !== undefined && b.ownerText !== true) || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
         valid.push(b);
       } catch { this.quarantined.add(row.id); }
@@ -372,7 +376,7 @@ export function traceOpenCode(file: string, peer: number, cmid: number) {
         .all(prefix.length + 1, JSON.stringify(op.input), op.binding, peer, prefix.length, prefix) as {
           id: number; suffix: string; attempted: number; done: number; recipient: unknown; cmid: number | null }[];
       const fragments = rows.map(row => {
-        const match = /^(msg_[a-z0-9_]{1,124}):(?:(progress|final):([0-9]{1,2})|(aborted|failed|no_text|withheld))$/iu.exec(row.suffix);
+        const match = /^(msg_[a-z0-9_]{1,124}):(?:(progress|final):([0-9]{1,2})|(aborted|failed|no_text|withheld|model))$/iu.exec(row.suffix);
         if (!match) throw Error("Invalid OpenCode fragment");
         const delivered = row.done && row.recipient === peer && row.cmid !== null && Number.isSafeInteger(row.cmid) && row.cmid > cmid;
         return { message: match[1]!, kind: match[2] ?? match[4]!, part: Number(match[3] ?? 0), randomId: row.id,

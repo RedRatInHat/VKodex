@@ -1,0 +1,201 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { availableModels, modelGrant } from "../src/opencode/models.js";
+import { OpenCodeSession, type TextInput } from "../src/opencode/session.js";
+import { BridgeStore } from "../src/bridge/store.js";
+import { TaskManager } from "../src/bridge/manager.js";
+import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
+import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
+import type { CodexTasks } from "../src/core/codex-tasks.js";
+import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
+import { traceOpenCode } from "../src/opencode/journal.js";
+
+const access = { ownerId: 42, groupId: 137 };
+const providerID = "qa", sessionID = "ses_Selection", peerId = 2_000_000_090;
+const grant = { providerID, ids: ["v1", "org/v2"] };
+const initial = { agent: "build", model: { providerID, modelID: "v1" } };
+
+async function scenario(t: TestContext) {
+  const file = join(mkdtempSync(join(tmpdir(), "oc-choice-")), "bridge.sqlite");
+  const source = randomUUID();
+  const target = { directory: process.cwd(), version: "1.18.21", projectID: "global", sessionID };
+  const calls: TextInput[] = [];
+  const events: unknown[] = [];
+  const flags = { busy: false, connected: true, otherModel: false, list: 0, disappear: false, manual: false,
+    concurrent: false, approved: true };
+  const pair = (id: string, text: string, reply: string, modelID: string, partID = "prt_" + id) => {
+    events.push({ info: { role: "user", sessionID, id, agent: initial.agent, model: { providerID, modelID } },
+      parts: [{ id: partID, messageID: id, sessionID, type: "text", text }] },
+    { info: { role: "assistant", sessionID, id: id + "a", parentID: id, finish: "stop", time: { completed: 2 },
+      providerID, modelID: flags.otherModel ? "wrong" : modelID },
+      parts: [{ id: "prt_" + id + "a", messageID: id + "a", sessionID, type: "text", text: reply, time: { end: 1 } }] });
+  };
+  pair("msg_start", "seed", "ok", "v1");
+  const desktop = () => pair("msg_pc" + events.length, "manual", "on PC", "v1");
+  const provider = { list: async () => {
+    flags.list++;
+    if (flags.manual) { flags.manual = false; desktop(); }
+    const models = Object.fromEntries(["v1", "org/v2", "other"].map(id =>
+      [id, { id, status: "active", options: { secret: "not public" } }]));
+    return { data: { all: [{ id: providerID, models }], connected: flags.connected ? [providerID] : [] } };
+  } };
+  const published: { peer: number; view: View }[] = [];
+  let id = 10, clock = Date.now();
+  const chat = {
+    pilotMembers: async () => [42, -137], pilotFloor: async () => 8,
+    sendChecked: async (peer: number, view: View, _id: number, before: () => Promise<void>) => {
+      await before();
+      published.push({ peer, view });
+      return { peerId: peer, conversationMessageId: 200 + published.length };
+    }, findSent: async () => null,
+  } as unknown as BridgeChat;
+  function boot() {
+    const store = new BridgeStore(file, { openCode: true });
+    store.recover();
+    const permission = flags.approved ? { grant, provider } : undefined;
+    const session = new OpenCodeSession({
+      get: async () => ({ data: { ...target, id: sessionID } }),
+      messages: async () => ({ data: events }),
+      status: async () => ({ data: flags.busy ? { [sessionID]: { type: "busy" } } : {} }),
+      promptAsync: async ({ body }) => {
+        calls.push(body);
+        pair(body.messageID, body.parts[0].text, "reply " + calls.length, body.model.modelID, body.parts[0].id);
+        return { response: { status: 204 } };
+      },
+    }, target, { prompt: "seed", answer: "ok", selection: initial }, true, false, permission);
+    const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
+      submit: (input: TextInput, after?: string) => {
+        if (flags.disappear) flags.connected = false;
+        if (flags.concurrent) flags.manual = true;
+        return session.submit(input, () => true, after);
+      }, close() {} };
+    const pilot: OpenCodePilot = { peerId, source, target, connection: () => link,
+      ownerText: { ...access, source, peerId, ...(permission ? { models: grant } : {}) } };
+    const router = new OpenCodeRouter(access, store, chat, pilot, () => clock);
+    const gate = new AccessGate(access, store);
+    const manager = new TaskManager(access, {} as CodexTasks, chat, store, gate, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, router);
+    const worker = new DeliveryWorker(chat, store, gate, 0, () => clock, 100, router);
+    return { manager, store, router, worker };
+  }
+  let state = boot();
+  t.after(() => state.store.close());
+  const send = async (text: string, changes: Partial<BridgeInput> = {}) => {
+    await state.manager.handle({ peerId, senderId: access.ownerId, eventId: "message:" + ++id, text, ...changes });
+    await state.worker.flush();
+    return published.at(-1)!.view;
+  };
+  const menu = await send("/opencode", { peerId: 42 });
+  await send("", { peerId: 42, eventId: "callback:activate", action: menu.buttons![0]!.action });
+  return { send, flags, calls, published, desktop, file, get state() { return state; },
+    restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
+}
+
+test("OpenCode model choice is scoped, is not itself a prompt and is confirmed by the actual reply", async t => {
+  const f = await scenario(t);
+  assert.equal(f.flags.list, 0);
+  const menu = await f.send("/model");
+  assert.match(menu.text, /qa\/org\/v2/);
+  assert.equal(menu.buttons?.length, 2);
+  assert.doesNotMatch(JSON.stringify(menu), /other|not public/);
+  const token = menu.buttons![1]!.action;
+  const chosen = await f.send("", { eventId: "callback:pick", action: token });
+  assert.match(chosen.text, /следующ/iu);
+  assert.equal(f.calls.length, 0);
+  assert.doesNotMatch(chosen.text, /подтверждена/iu);
+  const stale = await f.send("", { eventId: "callback:again", action: token });
+  assert.match(stale.text, /устарел/iu);
+  await f.send("real input", { eventId: "message:41" });
+  assert.deepEqual(f.calls.map(c => [c.model, c.agent, c.parts[0].text]),
+    [[{ providerID, modelID: "org/v2" }, "build", "real input"]]);
+  const confirmations = () => f.published.filter(m => m.peer === peerId && /подтверждена.*qa\/org\/v2/iu.test(m.view.text));
+  assert.equal(confirmations().length, 1);
+  assert.ok(f.published.some(m => m.view.text === "reply 1"));
+  f.restart();
+  await f.state.router.sync();
+  await f.state.worker.flush();
+  await f.send("real input", { eventId: "message:41" });
+  assert.equal(confirmations().length, 1);
+  assert.deepEqual(traceOpenCode(f.file, peerId, 41)!.fragments.map(d => d.state), ["delivered", "delivered"]);
+  await f.send("/model qa/v1");
+  await f.send("original model");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2", "v1"]);
+});
+
+test("OpenCode model rejects unsupported choices and never claims a substituted assistant was requested", async t => {
+  const f = await scenario(t);
+  await f.send("/model qa/org/v2", { senderId: 88 });
+  assert.equal(f.flags.list, 0);
+  for (const invalid of ["/model alt/v1", "/model qa/other", "/model qa/org/v2 high", "/model qa/org/v2 extra"])
+    assert.match((await f.send(invalid)).text, /недоступ|не выбран/iu);
+  f.flags.connected = false;
+  assert.match((await f.send("/model")).text, /недоступ/iu);
+  f.flags.connected = true;
+  f.flags.busy = true;
+  assert.match((await f.send("/model qa/org/v2")).text, /недоступ|свободн/iu);
+  f.flags.busy = false;
+  await f.send("/model qa/org/v2");
+  f.flags.otherModel = true;
+  await f.send("prompt");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2"]);
+  const output = f.published.map(m => m.view.text).join("\n");
+  assert.match(output, /модель не подтверждена/iu);
+  assert.doesNotMatch(output, /wrong|not public/u);
+});
+
+test("model choice cannot follow an intervening Desktop turn, expired grant, connection or catalog change", async t => {
+  for (const change of ["manual", "expiry", "restart", "unavailable", "at-submit", "at-history", "revoke"]) {
+    const f = await scenario(t);
+    await f.send("/model qa/org/v2");
+    if (change === "manual") f.desktop();
+    if (change === "expiry") f.jump();
+    if (change === "restart") f.restart();
+    if (change === "unavailable") f.flags.connected = false;
+    if (change === "at-submit") f.flags.disappear = true;
+    if (change === "at-history") f.flags.concurrent = true;
+    if (change === "revoke") { f.flags.approved = false; f.restart(); }
+    await f.send("must not run");
+    assert.deepEqual(f.calls, [], change);
+    assert.ok(f.published.some(item => /не отправлен/u.test(item.view.text)), change);
+    const b = f.state.store.openCode!.byPeer(peerId)!;
+    assert.equal(f.state.store.openCode!.pending(b.id).length, 0, change);
+  }
+});
+
+test("catalog projects only the approved, connected text models of the pinned provider", async () => {
+  for (const invalid of [["v1", "v1"], ["v1", "/model"], ["v1", "a b"], ["v1", "sk-mockmockmock"], []])
+    assert.throws(() => modelGrant.parse({ providerID, ids: invalid }));
+  const options = async (models: unknown, count = 1) => availableModels({ grant, provider: { list: async () => ({
+    data: { connected: ["qa", "elsewhere"], all: Array.from({ length: count }, () => ({ id: providerID, models })) },
+  }) } });
+  assert.deepEqual(await options({ v1: { id: "v1" } }, 2), []);
+  for (const item of [{ id: "wrong" }, { status: "deprecated" }, { experimental: true }, { providerID: "elsewhere" },
+    { modalities: { input: ["image"], output: ["text"] } }])
+    assert.deepEqual(await options({ v1: { id: "v1", ...item }, "org/v2": { id: "org/v2" } }), ["org/v2"]);
+  assert.deepEqual(await availableModels({ grant, provider: { list: async () => { throw Error("unavailable"); } } }), []);
+});
+
+test("OpenCode model menu button uses the same command path and partial choices do not silently fall back", async t => {
+  const f = await scenario(t);
+  const menu = await f.send("/menu");
+  const show = menu.buttons?.find(b => b.label === "Модель");
+  assert.ok(show);
+  const picker = await f.send("", { action: show.action, eventId: "callback:catalog" });
+  assert.match(picker.text, /\/model qa\/org\/v2/);
+  const action = picker.buttons![1]!.action;
+  await f.send("/model qa/v1");
+  assert.match((await f.send("", { action, eventId: "callback:previous" })).text, /устарел/iu);
+  f.flags.disappear = true;
+  await f.send("catalog disappeared");
+  f.flags.disappear = false;
+  f.flags.connected = true;
+  await f.send("no hidden retry");
+  assert.equal(f.calls.length, 0);
+  await f.send("/model qa/v1");
+  await f.send("explicit");
+  assert.deepEqual(f.calls.map(c => c.parts[0].text), ["explicit"]);
+});
