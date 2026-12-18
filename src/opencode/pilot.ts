@@ -41,7 +41,7 @@ export function pinHash(pin: PilotPin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/5";
+export const pilotProtocol = "vkodex.opencode/6";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };

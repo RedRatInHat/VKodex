@@ -148,7 +148,7 @@ export const snapshotSchema = z.object({
   admission: z.enum(["none", "confirmed", "unknown"]),
   finals: z.array(z.object({ id: messageID, parentID: messageID.optional(), text: z.string().min(1) }).strict()).max(limit),
   progress: z.array(z.object({ id: messageID, parentID: messageID, text: z.string().min(1) }).strict()).max(limit),
-  outcomes: z.array(z.object({ id: messageID, state: z.enum(["aborted", "failed", "no_text", "unresolved"]) }).strict()).max(limit),
+  outcomes: z.array(z.object({ id: messageID, parentID: messageID.optional(), state: z.enum(["aborted", "failed", "no_text", "unresolved"]) }).strict()).max(limit),
   unresolved: z.number().int().nonnegative(),
   count: z.number().int().positive().max(limit),
 }).strict().refine(s => {
@@ -342,6 +342,7 @@ export class OpenCodeSession {
       }
       if (info.summary) continue;
       const item = finalText(m);
+      const identity = { id: info.id, ...(info.parentID ? { parentID: info.parentID } : {}) };
       const stable = first[i] !== undefined && digest(first[i]) === digest(m);
       const step = stable && this.shareProgress ? publicStep(m, parents) : undefined;
       if (step) {
@@ -351,12 +352,12 @@ export class OpenCodeSession {
         finals.push(item);
         settled.set(item.id, { id: item.id, settled: digest(m) });
       } else if (stable && info.error) {
-        outcomes.push({ id: info.id, state: info.error });
+        outcomes.push({ ...identity, state: info.error });
       } else if (stable && b.status === "idle" && info.time?.completed && info.finish === "stop" &&
         !parts.some(p => p.type === "tool" || (p.type === "text" && !p.ignored && !p.synthetic))) {
-        outcomes.push({ id: info.id, state: "no_text" });
+        outcomes.push({ ...identity, state: "no_text" });
       } else if ((info.time?.completed || b.status === "idle") && info.finish !== "tool-calls") {
-        outcomes.push({ id: info.id, state: "unresolved" });
+        outcomes.push({ ...identity, state: "unresolved" });
         unresolved++;
       }
     }

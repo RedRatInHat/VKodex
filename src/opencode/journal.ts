@@ -186,6 +186,12 @@ export class OpenCodeJournal {
     return row ? JSON.parse(row.data) as Operation : null;
   }
 
+  recordedIds(id: string): Set<string> {
+    const rows = this.db.prepare("SELECT message_id FROM opencode_operations WHERE binding_id=? AND state='recorded'")
+      .all(id) as { message_id: string }[];
+    return new Set(rows.map(row => row.message_id));
+  }
+
   pending(id: string): Operation[] {
     const rows = this.db.prepare("SELECT data FROM opencode_operations WHERE binding_id=? AND state IN ('dispatching','still_unknown','abandoned_unresolved')")
       .all(id) as { data: string }[];

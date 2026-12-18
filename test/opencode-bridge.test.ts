@@ -46,7 +46,8 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     promptAsync: async ({ body }) => {
       inputs.push(body);
       if (flags.record) {
-        messages.push(admitted(body), answer("msg_final_" + inputs.length, "Ответ " + inputs.length));
+        const result = answer("msg_final_" + inputs.length, "Ответ " + inputs.length);
+        messages.push(admitted(body), { ...result, info: { ...result.info, parentID: body.messageID } });
       }
       return { response: { status: 204 } };
     },
@@ -669,4 +670,60 @@ test("unapproved, protected and incomplete step text cannot leak or arrive after
     await s.state.worker.flush();
     assert.deepEqual(s.vk.filter(m => m.peerId === peer).slice(1).map(m => m.view.text), ["разрешённый итог"]);
   }
+});
+
+test("idle after a recorded VK input needs a matched outcome, not a tool step or another Desktop answer", async t => {
+  const s = await scenario(t, false, true);
+  s.flags.record = false;
+  await s.send(8, "single VK input");
+  const input = s.inputs[0]!;
+  const other = admitted(prepareText("local", selection));
+  const desktop = answer("msg_desktop", "desktop answer");
+  s.messages.push(admitted(input), publicStep("msg_work", input.messageID, "сверяю"),
+    other, { ...desktop, info: { ...desktop.info, parentID: other.info.id } });
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  await flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.match(s.state.router.health().detail, /из VK записано/);
+  s.jump(31_000);
+  s.reboot();
+  await flush();
+  assert.equal(s.state.router.health().state, "degraded");
+  await s.send(9, "/status");
+  await s.state.worker.flush();
+  assert.match(s.vk.at(-1)!.view.text, /итог не сопоставлен.*не повторялся/iu);
+  const result = answer("msg_vk", "actual answer");
+  s.messages.push({ ...result, info: { ...result.info, parentID: input.messageID } });
+  await flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.doesNotMatch(s.state.router.health().detail, /не сопоставлен/);
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.vk.filter(v => v.view.text === "actual answer").length, 1);
+});
+
+test("busy OpenCode is not a missing result; an explicit interruption also settles the observation", async t => {
+  const s = await scenario(t, false, true);
+  s.flags.record = false;
+  await s.send(8, "record once");
+  const body = s.inputs[0]!;
+  s.messages.push(admitted(body));
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  await flush();
+  s.jump(65_000);
+  await flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.match(s.state.router.health().detail, /работает.*из VK записано/iu);
+  s.state.sdk.status = async () => ({ data: {} });
+  await flush();
+  assert.equal(s.state.router.health().state, "ok");
+  s.jump(31_000);
+  await flush();
+  assert.equal(s.state.router.health().state, "degraded");
+  const result = answer("msg_stopped", "never publish this");
+  s.messages.push({ ...result, info: { ...result.info, parentID: body.messageID, error: { name: "MessageAbortedError" } } });
+  await flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.equal(s.inputs.length, 1);
+  assert.match(s.vk.at(-1)!.view.text, /прерван/);
 });

@@ -306,8 +306,10 @@ test("OpenCode V1: distinguish error, abort, unfinished text and a real completi
   f.messages.push({ ...partial, parts: [{ ...partial.parts[0], time: {} }] });
   const snapshot = await f.session.read();
   assert.deepEqual(snapshot.outcomes, [
-    { id: "msg_fail", state: "failed" }, { id: "msg_stop", state: "aborted" },
-    { id: "msg_empty", state: "no_text" }, { id: "msg_partial", state: "unresolved" },
+    { id: "msg_fail", parentID: input.messageID, state: "failed" },
+    { id: "msg_stop", parentID: input.messageID, state: "aborted" },
+    { id: "msg_empty", parentID: input.messageID, state: "no_text" },
+    { id: "msg_partial", parentID: input.messageID, state: "unresolved" },
   ]);
   assert.deepEqual(snapshot.finals, []);
   assert.doesNotMatch(JSON.stringify(snapshot), /private/);

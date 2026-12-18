@@ -23,7 +23,13 @@ type Decision = "bind" | "check" | "wait" | "warn" | "release";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number };
 class MembershipUnavailable extends Error {}
-type Status = { at: number; confirmed?: number; issue?: "history" | "ambiguous"; state: SessionSnapshot["status"] | "offline" | "permissions" | "checking" };
+type Status = {
+  at: number;
+  confirmed?: number;
+  issue?: "history" | "ambiguous";
+  state: SessionSnapshot["status"] | "offline" | "permissions" | "checking";
+  awaiting?: { id: string; idleSince?: number };
+};
 
 const outcomeText = {
   unresolved: "Результат OpenCode требует сверки.",
@@ -150,7 +156,23 @@ class SessionRoute {
       this.button("Закрыть без повтора", "warn", op)];
   }
 
-  private status(b: OpenCodeBinding, state: Status["state"], issue?: Status["issue"]) {
+  // Session activity is independent of the last recorded VK input. A tool
+  // step, a manual turn or idle alone cannot confirm its result.
+  private awaiting(b: OpenCodeBinding, snap: SessionSnapshot, at: number, prior?: Status): Status["awaiting"] {
+    const recorded = this.journal.recordedIds(b.id);
+    const history = snap.checkpoint.observed;
+    const position = history.findLastIndex(entry => recorded.has(entry.id));
+    if (position < 0) return;
+    const id = history[position]!.id;
+    const follows = (m: { id: string; parentID?: string | undefined }) =>
+      m.parentID === id && history.findIndex(entry => entry.id === m.id) > position;
+    if (snap.finals.some(follows) || snap.outcomes.some(m => m.state !== "unresolved" && follows(m))) return;
+    if (snap.status !== "idle") return { id };
+    const since = prior?.awaiting?.id === id ? prior.awaiting.idleSince : undefined;
+    return { id, idleSince: since !== undefined && since <= at ? since : at };
+  }
+
+  private status(b: OpenCodeBinding, state: Status["state"], issue?: Status["issue"], snap?: SessionSnapshot) {
     const key = "oc-state:" + b.id;
     const at = this.now();
     const previous = this.store.getValue<Status>(key);
@@ -158,7 +180,8 @@ class SessionRoute {
     const confirmed = verified ? at : previous?.confirmed;
     // Only a successful observation of the original checkpoint clears a gap.
     const current = verified ? issue : issue ?? previous?.issue;
-    this.store.setValue(key, { at, state, ...(current ? { issue: current } : {}),
+    const awaiting = snap && this.awaiting(b, snap, at, previous ?? undefined);
+    this.store.setValue(key, { at, state, ...(awaiting ? { awaiting } : {}), ...(current ? { issue: current } : {}),
       ...(confirmed !== undefined ? { confirmed } : {}) } satisfies Status);
   }
 
@@ -187,11 +210,18 @@ class SessionRoute {
     const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
     const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
     const unconfirmed = pending.some(d => d.firstView);
-    const ok = (state === "idle" || state === "busy") && !last?.issue && !unknown && !unconfirmed &&
+    const waiting = !unknown && !last?.issue && fresh && link === this.attached && last.awaiting;
+    // Count time only up to the latest successful read. A stale timer cannot
+    // by itself promote an unobserved idle transition to a missing result.
+    const missing = waiting && waiting.idleSince !== undefined && last.at - waiting.idleSince >= 30_000;
+    const ok = (state === "idle" || state === "busy") && !missing && !last?.issue && !unknown && !unconfirmed &&
       (!pending.length || (age !== undefined && age < 30_000));
     const issue = last?.issue === "history" ? "Историю нужно сверить. Ввод приостановлен. " :
       last?.issue === "ambiguous" ? "Результат требует сверки. Ввод приостановлен. " : "";
-    const detail = "OpenCode — " + text[state] + ". " + issue + (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
+    const recording = waiting ? "Сообщение из VK записано в OpenCode. " +
+      (missing ? "Итог не сопоставлен. Сверка продолжается, запрос не повторялся. " : "") : "";
+    const detail = "OpenCode — " + text[state] + ". " + issue + recording +
+      (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
       (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
       (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "") +
       (last?.confirmed !== undefined ? " Последнее подтверждение — " + new Date(last.confirmed).toLocaleString("ru-RU") + "." : "");
@@ -318,7 +348,7 @@ class SessionRoute {
         if (op.state === "abandoned_unresolved") this.manager(op.id + ":late", "OpenCode подтвердил запись ранее закрытого запроса №" + op.id.slice(0, 8) + ".");
       }
       this.publish(b, snap);
-      this.status(b, snap.status, snap.unresolved ? "ambiguous" : undefined);
+      this.status(b, snap.status, snap.unresolved ? "ambiguous" : undefined, snap);
     });
     return { client, snap };
   }
