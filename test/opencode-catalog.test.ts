@@ -56,7 +56,8 @@ function endpoint(name: string, peerId: number) {
     },
       ...(flags.ownerText ? { ownerText: { source, peerId, ...access, ...(flags.compact ? { compact: true as const } : {}) } } : {}) };
   }
-  return { source, target, peerId, connect, flags, inputs, release, entered };
+  const manual = () => messages.push({ info: { id: "msg_manual", sessionID, role: "user", ...selection }, parts: [] });
+  return { source, target, peerId, connect, flags, inputs, release, entered, manual };
 }
 
 function fixture(t: TestContext) {
@@ -243,6 +244,94 @@ test("a missing or changed VK message boundary cancels pairing without publishin
     assert.equal(f.a.inputs.length, 0);
     assert.equal(f.a.flags.reads > 0, changed);
     assert.ok(f.sent.every(m => m.peerId === 42));
+  }
+});
+
+test("hidden VK counters require one owner-approved marker and a positive receipt before admitting new inputs", async t => {
+  const f = fixture(t);
+  f.reboot([f.a]);
+  const { store, manager, worker, router } = f.state;
+  f.chat.pilotFloor = async () => "hidden";
+  let checked = 0;
+  f.chat.verifyPilotMarker = async (handle, text, id) => {
+    checked++;
+    assert.equal(store.openCode!.bindings().length, 0);
+    assert.equal(handle.peerId, f.a.peerId);
+    assert.equal(f.sent.at(-1)!.view.text, text);
+    assert.equal(store.pendingDeliveries().find(d => d.peerId === f.a.peerId)?.id, id);
+    return true;
+  };
+  const action = (await f.menu()).buttons![0]!.action;
+  const press = { eventId: "callback:one", senderId: 42, peerId: 42, text: "", action };
+  await manager.handle(press);
+  await manager.handle(press);
+  assert.equal(store.openCode!.bindings().length, 0);
+  assert.equal(f.sent.filter(m => m.peerId === f.a.peerId).length, 0);
+  await worker.flush();
+  await router.sync();
+  await worker.flush();
+  const floor = f.sent.findIndex(m => m.peerId === f.a.peerId) + 1001;
+  assert.equal(checked, 1);
+  assert.equal(store.openCode!.byPeer(f.a.peerId)?.floor, floor);
+  assert.equal(store.getValue("vk-inbound-cursor:" + f.a.peerId), floor);
+  assert.equal(f.sent.filter(m => m.view.text.startsWith("OpenCode подключён")).length, 1);
+  assert.equal(store.pendingDeliveries().length, 0);
+  f.reboot([f.a]);
+  for (const pos of [floor - 1, floor, floor + 3, floor + 3])
+    await f.send(f.a.peerId, "sample " + pos, { eventId: "message:" + pos });
+  assert.deepEqual(f.a.inputs, ["sample " + (floor + 3)]);
+});
+
+test("a lost, disputed or stale pre-pair VK marker never binds, retries, or probes history", async t => {
+  for (const mode of ["lost", "mismatch", "membership", "offline", "restart", "moved", "revoked", "sent-restart", "manual"]) {
+    const f = fixture(t);
+    f.reboot([f.a]);
+    const { manager, worker, store } = f.state;
+    f.chat.pilotFloor = async () => "hidden";
+    let memberChanged = false, history = 0;
+    f.chat.pilotMembers = async () => memberChanged ? [42, -101, 43] : [42, -101];
+    f.chat.findSent = async () => { history++; return null; };
+    f.chat.verifyPilotMarker = async () => mode !== "mismatch";
+    const original = f.chat.sendChecked!;
+    f.chat.sendChecked = async (...args) => {
+      const receipt = await original(...args);
+      if (args[0] === f.a.peerId) {
+        if (mode === "lost") throw Error("VK timeout");
+        if (mode === "membership") memberChanged = true;
+        if (mode === "offline") f.a.flags.offline = true;
+      }
+      return receipt;
+    };
+    const action = (await f.menu()).buttons![0]!.action;
+    await manager.handle({ eventId: "callback:one", peerId: 42, senderId: 42, text: "", action });
+    assert.equal(store.pendingDeliveries().filter(d => d.peerId === f.a.peerId).length, 1);
+    if (mode === "revoked") {
+      f.a.flags.authorized = false;
+      f.state.router.tick();
+      f.a.flags.authorized = true;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(store.pendingDeliveries().some(d => d.peerId === f.a.peerId), false);
+    }
+    if (mode === "moved") {
+      const codex = store.ensureBinding({ hostId: "local", threadId: "one", sourceId: "desktop", title: "task",
+        workspace: process.cwd(), updatedAt: 1 });
+      store.setChat(codex.id, f.a.peerId, 41);
+    }
+    if (mode !== "restart") await worker.flush();
+    if (mode === "manual") f.a.manual();
+    if (mode.endsWith("restart")) f.reboot([f.a]);
+    await f.state.router.sync();
+    await f.state.worker.flush();
+    f.reboot([f.a]);
+    await f.state.router.sync();
+    await f.state.worker.flush();
+    assert.equal(f.state.store.openCode!.bindings().length, 0, mode);
+    assert.equal(f.sent.filter(m => m.peerId === f.a.peerId).length, ["restart", "moved", "revoked"].includes(mode) ? 0 : 1, mode);
+    assert.equal(f.state.store.pendingDeliveries().filter(d => d.peerId === f.a.peerId).length, 0, mode);
+    if (mode.endsWith("restart"))
+      assert.equal(f.sent.some(m => m.peerId === 42 && /дождись сообщения о подключении/iu.test(m.view.text)), false);
+    assert.equal(history, 0, mode);
+    assert.equal(f.a.inputs.length, 0, mode);
   }
 });
 

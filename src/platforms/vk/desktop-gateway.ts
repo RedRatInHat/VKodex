@@ -373,15 +373,30 @@ export class DesktopVkGateway implements BridgeChat {
     return result.items.map(member => member.member_id);
   }
 
-  async pilotFloor(peer: number): Promise<number> {
+  async pilotFloor(peer: number): Promise<number | "hidden"> {
     // Pairing needs only the conversation-local cursor. Reading the body
     // of the previous message requires unrelated history permissions.
     const result = await this.vk.api.messages.getConversationsById({ peer_ids: [peer], group_id: this.config.access.groupId });
     const chat = result.items[0];
     if (result.count !== 1 || result.items.length !== 1 || !chat || chat.peer.id !== peer || chat.peer.type !== "chat" ||
-        chat.chat_settings?.state !== "in" || !Number.isSafeInteger(chat.last_conversation_message_id) ||
-        chat.last_conversation_message_id < 1) throw Error("Missing VK baseline");
+        chat.chat_settings?.state !== "in" || !Number.isSafeInteger(chat.last_conversation_message_id)) throw Error("Missing VK baseline");
+    // A community can see two zeros even in a nonempty chat. This is not a
+    // cursor. Only an explicit bind may establish one using a new receipt.
+    if (chat.last_conversation_message_id === 0 && chat.last_message_id === 0 && chat.can_write?.allowed === true) return "hidden";
+    if (chat.last_conversation_message_id < 1) throw Error("Missing VK baseline");
     return chat.last_conversation_message_id;
+  }
+
+  async verifyPilotMarker(handle: MessageHandle, text: string, randomId: number): Promise<boolean> {
+    const { peerId, conversationMessageId } = handle;
+    if (!Number.isSafeInteger(conversationMessageId) || conversationMessageId < 1) return false;
+    const group = this.config.access.groupId;
+    const result = await this.vk.api.messages.getByConversationMessageId({ peer_id: peerId, group_id: group,
+      conversation_message_ids: [conversationMessageId] });
+    const m = result.items[0];
+    return result.count === 1 && result.items.length === 1 && !!m && !m.deleted &&
+      m.peer_id === peerId && m.from_id === -group && m.conversation_message_id === conversationMessageId &&
+      m.random_id === randomId && m.text === text;
   }
 
   async findSent(peer: number, view: View, randomId: number): Promise<MessageHandle | null> {

@@ -5,7 +5,7 @@ import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, Owne
 import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
-import { HistoryGap, prepareText, sessionHistoryLimit, type SessionSnapshot, type SessionTarget } from "./session.js";
+import { HistoryGap, prepareText, sessionHistoryLimit, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
 import { protectedText } from "./text.js";
@@ -37,6 +37,7 @@ type Action = { kind: Decision; until: number; owner: number; destination: strin
 class MembershipUnavailable extends Error {}
 class ChatBoundaryUnavailable extends Error {}
 const offlinePilot = "Нет связи с плагином OpenCode. Подключение не выполнено. После восстановления связи открой /opencode.";
+const checkingMarker = "Сверка служебной отметки VK занимает до 90 секунд. Состояние подключения — /opencode.";
 const reservedByCodex = "Эта беседа уже привязана к Codex. Для OpenCode нужна свободная беседа. Прежняя связь сохранена.";
 type Status = {
   at: number;
@@ -105,6 +106,7 @@ class SessionRoute {
   private readonly destination: string;
   private tail = Promise.resolve();
   private attached?: Link;
+  private pairing?: { key: string; text: string; client: Link; boundary: SessionBoundary; until: number; failed?: true };
   private stopped = false;
   private nextCheck = 0;
   private checking = false;
@@ -123,10 +125,13 @@ class SessionRoute {
 
   allowed() {
     const scope = this.pilot.ownerText;
-    if (scope && (scope.peerId !== this.pilot.peerId || scope.source !== this.pilot.source ||
-        scope.ownerId !== this.access.ownerId || scope.groupId !== this.access.groupId)) return false;
-    try { return !this.stopped && this.pilot.authorized?.() !== false; }
-    catch { return false; }
+    const matches = !scope || (scope.peerId === this.pilot.peerId && scope.source === this.pilot.source &&
+      scope.ownerId === this.access.ownerId && scope.groupId === this.access.groupId);
+    try {
+      if (matches && !this.stopped && this.pilot.authorized?.() !== false) return true;
+    } catch { /* Unavailable permission is a denial. */ }
+    if (this.pairing) this.markerFailed(this.pairing.key);
+    return false;
   }
 
   matches(b: Destination) {
@@ -239,7 +244,7 @@ class SessionRoute {
 
   private readyToBind() {
     const link = this.pilot.connection();
-    return !!link && !this.observedEpochs.has(link.epoch);
+    return !this.pairing && !!link && !this.observedEpochs.has(link.epoch);
   }
 
   // The chooser must be cheap even if a plugin isn't answering. Use only
@@ -248,6 +253,7 @@ class SessionRoute {
     try {
       if (this.store.byPeer(this.pilot.peerId)) return "беседа занята Codex";
       const b = this.binding();
+      if (this.pairing) return "проверяется отметка VK";
       if (!b) return this.readyToBind() ? "плагин на связи · подключить" : "нет связи с плагином";
       if (this.blocking(b) || this.journal.compaction(b.id)) return "требуется сверка · открыть карточку";
       const { state, text, last } = this.currentStatus(b);
@@ -290,11 +296,13 @@ class SessionRoute {
 
   private async chatBoundary() {
     const floor = await this.chat.pilotFloor!(this.pilot.peerId).catch(() => 0);
+    if (floor === "hidden" && this.chat.verifyPilotMarker) return floor;
+    if (typeof floor !== "number") throw new ChatBoundaryUnavailable();
     if (!Number.isSafeInteger(floor) || floor < 1) throw new ChatBoundaryUnavailable();
     return floor;
   }
 
-  private async bind() {
+  private async bind(action: string, until: number) {
     if (this.binding() || this.store.byPeer(this.pilot.peerId)) throw Error("Bound peer");
     await this.members();
     const floor = await this.chatBoundary();
@@ -305,17 +313,73 @@ class SessionRoute {
       const boundary = await client.attach();
       await this.members();
       if (floor !== await this.chatBoundary()) throw new ChatBoundaryUnavailable();
-      if (client !== this.pilot.connection() || !this.allowed()) throw Error("Changed pilot");
-      this.store.atomic(() => {
-        const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
-          target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
-          ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}),
-          ...(this.pilot.ownerText?.models ? { models: this.pilot.ownerText.models } : {}) });
-        this.status(b, "idle");
-        this.queue(b, "start", { text: "OpenCode подключён. Пересылаются новые ответы этой сессии. Состояние — /status." });
-      });
-      this.attached = client;
+      if (client !== this.pilot.connection() || !this.allowed() || this.now() >= until ||
+          this.binding() || this.store.byPeer(this.pilot.peerId)) throw Error("Changed pilot");
+      if (floor === "hidden") {
+        // No subscription or address is granted by a zero counter. The
+        // ordinary worker sends one neutral, non-replayable service marker.
+        const key = "oc:pair:" + this.code + ":" + randomUUID();
+        const text = "Проверка подключения OpenCode · " + randomUUID().slice(0, 12) + "\nДо подтверждения запросы не принимаются. Через 90 секунд проверь /opencode в личном менеджере.";
+        this.store.atomic(() => {
+          this.store.setValue(action, null);
+          this.store.enqueue(key, this.pilot.peerId, { text, silent: true });
+        });
+        this.pairing = { key, text, client, boundary, until: Math.min(until, this.now() + 90_000) };
+        return;
+      }
+      this.activate(client, boundary, floor);
     } catch (e) { client.close(); throw e; }
+  }
+
+  private activate(client: Link, boundary: SessionBoundary, floor: number) {
+    this.store.atomic(() => {
+      const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
+        target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
+        ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}),
+        ...(this.pilot.ownerText?.models ? { models: this.pilot.ownerText.models } : {}) });
+      this.status(b, "idle");
+      this.queue(b, "start", { text: "OpenCode подключён. Пересылаются новые ответы этой сессии. Состояние — /status." });
+    });
+    this.attached = client;
+  }
+
+  private markerCurrent(key: string) {
+    const p = this.pairing;
+    if (!p || p.key !== key || p.failed) return false;
+    if (this.now() < p.until && p.client === this.pilot.connection() &&
+        this.allowed() && !this.store.byPeer(this.pilot.peerId) && !this.binding()) return true;
+    this.markerFailed(key);
+    return false;
+  }
+
+  markerFailed(key: string) {
+    if (this.pairing?.key === key) {
+      this.pairing.failed = true;
+      this.invalidate();
+    }
+  }
+
+  private async settleMarker() {
+    const p = this.pairing!;
+    try {
+      if (!this.markerCurrent(p.key)) throw new ChatBoundaryUnavailable();
+      const receipt = this.store.deliveryHandle(p.key);
+      if (!receipt) return;
+      if (receipt.peerId !== this.pilot.peerId) throw new ChatBoundaryUnavailable();
+      await this.members();
+      const snapshot = await p.client.read([]);
+      await this.members();
+      if (!this.markerCurrent(p.key) || snapshot.status !== "idle" ||
+          !isDeepStrictEqual(snapshot.checkpoint, p.boundary)) throw new ChatBoundaryUnavailable();
+      this.activate(p.client, p.boundary, receipt.conversationMessageId);
+    } catch {
+      const pending = this.store.pendingDeliveries().find(d => d.key === p.key);
+      if (pending) this.store.completed(pending);
+      p.client.close();
+    }
+    delete this.pairing;
+    this.manager(p.key, this.attached === p.client ? "Пилот OpenCode подключён." :
+      "Подключение отменено. Не удалось подтвердить отметку VK или состояние сессии. Автоматического повтора не будет. Проверь /opencode.");
   }
 
   private decision(input: BridgeInput, b?: OpenCodeBinding) {
@@ -350,6 +414,7 @@ class SessionRoute {
       const target = this.pilot.target;
       const project = projectLabel(this.pilot);
       const card = this.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
+      if (this.pairing) return this.manager(key, card + checkingMarker);
       if (!b && !this.readyToBind()) return this.manager(key, card + offlinePilot);
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
@@ -357,7 +422,7 @@ class SessionRoute {
           (this.pilot.ownerText.models ? " Выбор модели через /model у провайдера " +
             this.pilot.ownerText.models.providerID + " — " + this.pilot.ownerText.models.ids.join(", ") + "." : "")
         : "Разрешены только контрольные сообщения пилота.";
-      if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? Старые сообщения останутся в приложении.",
+      if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? При необходимости бот пришлёт служебную отметку. Старые сообщения останутся в приложении.",
         [this.button(this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
       const op = this.blocking(b);
       const compact = this.journal.compaction(b.id);
@@ -370,8 +435,9 @@ class SessionRoute {
     const { action, op, compact } = this.decision(input, b);
     if (b && compact) return this.reviewCompact(input, key, b, compact, action.kind);
     if (action.kind === "bind") {
+      if (this.pairing) return this.manager(key, checkingMarker);
       if (!this.readyToBind()) return this.manager(key, offlinePilot);
-      try { await this.bind(); }
+      try { await this.bind(code, action.until); }
       catch (error) {
         if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
         if (error instanceof ChatBoundaryUnavailable)
@@ -380,7 +446,10 @@ class SessionRoute {
           return this.manager(key, "Состав беседы не подтверждён. Для подключения нужны только владелец и бот.");
         throw error;
       }
-      return this.manager(key, "Пилот OpenCode подключён.");
+      // The marker's outcome gets a single private reply when it settles.
+      // An interim instruction to wait must not survive an aborted attempt.
+      if (!this.pairing) this.manager(key, "Пилот OpenCode подключён.");
+      return;
     }
     if (!b || !op) throw Error("Missing operation");
     if (action.kind === "check") {
@@ -600,6 +669,7 @@ class SessionRoute {
     // A VK callback has no message position of its own. Bound it by the
     // visible card and the current end of the same owner's conversation.
     const position = id && input.action ? await this.chat.pilotFloor!(b.peerId) : messagePosition(input);
+    if (position === "hidden") return reply("VK не показывает позицию нажатия. Для выбора отправь /model " + grant.providerID + "/" + id);
     if (id && (!Number.isSafeInteger(position) || position <= Math.max(order.chosen, order.submitted))) return stale();
     if (card) {
       if (!card.delivery || card.epoch !== client.epoch) return stale();
@@ -797,6 +867,7 @@ class SessionRoute {
 
   sync() {
     return this.serial(async () => {
+      if (this.pairing) return this.settleMarker();
       const b = this.binding();
       if (!b || !this.allowed()) return;
       try { await this.observe(b); }
@@ -811,7 +882,10 @@ class SessionRoute {
 
   pollIfDue(): boolean {
     const now = this.now();
-    if (this.checking || (now < this.nextCheck && this.nextCheck - now <= 10_000) || !this.allowed()) return false;
+    // An observed revocation permanently invalidates this attempt. Allow
+    // local cleanup even if the grant has not returned on the next tick.
+    if (!this.allowed() && !this.pairing) return false;
+    if (this.checking || (now < this.nextCheck && this.nextCheck - now <= 10_000)) return false;
     this.checking = true;
     // A change during this read marks another observation due. A missing
     // change notification is still covered by the periodic history check.
@@ -823,6 +897,7 @@ class SessionRoute {
   async stop() {
     this.stopped = true;
     this.attached?.close();
+    this.pairing?.client.close();
     await this.tail;
   }
 
@@ -830,6 +905,7 @@ class SessionRoute {
     try {
       const b = this.binding();
       if (!this.allowed()) return { name: "opencode", state: "degraded", detail: "Допуск OpenCode завершён. Отправка остановлена." };
+      if (this.pairing) return { name: "opencode", state: "degraded", detail: checkingMarker };
       if (!b) return { name: "opencode", state: "degraded",
         detail: this.store.byPeer(this.pilot.peerId) ? reservedByCodex : "Ожидается подключение в /opencode." };
       return this.summary(b);
@@ -837,6 +913,9 @@ class SessionRoute {
   }
 
   ownsDelivery(d: Delivery, cmid?: number) {
+    if (d.bindingId === null) return !d.firstView && d.peerId === this.pilot.peerId && this.markerCurrent(d.key) &&
+      isDeepStrictEqual(d.view, { text: this.pairing!.text, silent: true }) &&
+      (cmid === undefined || (Number.isSafeInteger(cmid) && cmid > 0));
     const b = this.binding();
     return !!b && b.id === d.bindingId && b.peerId === d.peerId &&
       d.key.startsWith(["oc", b.id, b.revision, ""].join(":")) &&
@@ -986,6 +1065,7 @@ export class OpenCodeRouter {
 
   accepts(d: Delivery): boolean {
     if (this.stopped || d.kind !== "send" || d.revision !== 1) return false;
+    if (d.key.startsWith("oc:pair:")) return d.bindingId === null && !!this.peers.get(d.peerId)?.ownsDelivery(d);
     if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.allowed() ?? false;
     if (d.peerId !== this.access.ownerId || d.bindingId !== null) return false;
     if (d.key.startsWith("oc-private:inactive:" + this.access.groupId + ":"))
@@ -1004,16 +1084,29 @@ export class OpenCodeRouter {
       await route?.members();
       if (!active()) throw Error("Stale delivery");
     };
+    const send = () => this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
+      await check();
+      if (!this.store.openCode!.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
+    });
+    if (route && d.bindingId === null) {
+      try {
+        const receipt = await send();
+        await check();
+        if (receipt.peerId !== d.peerId || !route.ownsDelivery(d, receipt.conversationMessageId) ||
+            !await this.chat.verifyPilotMarker!(receipt, d.view.text, d.id) || !active()) throw new ChatBoundaryUnavailable();
+        route.invalidate();
+        return receipt;
+      } catch (error) {
+        route.markerFailed(d.key);
+        throw error;
+      }
+    }
     if (d.firstView) await check();
     const receipt = d.firstView ? await this.chat.findSent!(d.peerId, d.firstView, d.id).catch((error: unknown) => {
       if (error instanceof ChatHistoryDeniedError && this.store.isPending(d))
         this.store.setValue(this.readbackKey(d), randomUUID().replaceAll("-", "").slice(0, 16));
       throw error;
-    }) :
-      await this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
-        await check();
-        if (!this.store.openCode!.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
-      });
+    }) : await send();
     if (!receipt || (route && !route.ownsDelivery(d, receipt.conversationMessageId))) throw Error("Unconfirmed VK delivery");
     return receipt;
   }

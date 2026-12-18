@@ -26,7 +26,7 @@ async function scenario(t: TestContext) {
   const calls: TextInput[] = [];
   const events: unknown[] = [];
   const flags = { busy: false, connected: true, otherModel: false, list: 0, disappear: false, manual: false,
-    concurrent: false, approved: true, floor: undefined as number | undefined };
+    concurrent: false, approved: true, floor: undefined as number | "hidden" | undefined };
   const pair = (id: string, text: string, reply: string, modelID: string, partID = "prt_" + id) => {
     events.push({ info: { role: "user", sessionID, id, agent: initial.agent, model: { providerID, modelID } },
       parts: [{ id: partID, messageID: id, sessionID, type: "text", text }] },
@@ -126,6 +126,19 @@ test("OpenCode model choice is scoped, is not itself a prompt and is confirmed b
   await f.send("/model qa/v1");
   await f.send("original model");
   assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2", "v1"]);
+});
+
+test("a hidden VK end position cannot order a model callback but an explicit command has its own position", async t => {
+  const f = await scenario(t);
+  const menu = await f.send("/model");
+  f.flags.floor = "hidden";
+  const answer = await f.send("", { eventId: "callback:choice", action: menu.buttons![1]!.action });
+  assert.match(answer.text, /отправь \/model qa\/org\/v2/u);
+  assert.equal(f.calls.length, 0);
+  await f.send("unchanged");
+  await f.send("/model qa/org/v2");
+  await f.send("next");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["v1", "org/v2"]);
 });
 
 test("OpenCode model rejects unsupported choices and never claims a substituted assistant was requested", async t => {

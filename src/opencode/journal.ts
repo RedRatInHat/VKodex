@@ -331,6 +331,10 @@ export class OpenCodeJournal {
   }
 
   recover() {
+    // The control marker belongs only to the original live attempt. Retire
+    // it on restart even with OpenCode disabled, preserving any first_view.
+    this.db.prepare("UPDATE bridge_delivery SET delivered_revision=revision WHERE binding_id IS NULL " +
+      "AND kind='send' AND key GLOB 'oc:pair:*' AND delivered_revision<revision").run();
     if (!this.enabled) return;
     let bindings: OpenCodeBinding[];
     try { bindings = this.bindings(); }

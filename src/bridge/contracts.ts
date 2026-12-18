@@ -72,7 +72,8 @@ export interface BridgeChat {
   sendChecked?(peerId: number, view: View, randomId: number, authorize: () => Promise<void>): Promise<MessageHandle>;
   findSent?(peerId: number, view: View, randomId: number): Promise<MessageHandle | null>;
   pilotMembers?(peerId: number): Promise<readonly number[]>;
-  pilotFloor?(peerId: number): Promise<number>;
+  pilotFloor?(peerId: number): Promise<number | "hidden">;
+  verifyPilotMarker?(handle: MessageHandle, text: string, randomId: number): Promise<boolean>;
   edit(handle: MessageHandle, view: View): Promise<void>;
   delete(handle: MessageHandle): Promise<void>;
   uploadDocument(peerId: number, name: string, contents: string): Promise<string>;

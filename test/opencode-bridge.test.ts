@@ -480,6 +480,36 @@ test("VK pairing uses only an exact conversation cursor, never the contents or g
   assert.deepEqual([...new Set(methods)], ["messages.getConversationsById"]);
 });
 
+test("a writable peer with hidden counters can prove only the fresh service marker by its VK receipt", async t => {
+  const vk = new VK({ token: "test-only" });
+  const gateway = new DesktopVkGateway(loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" }), vk, 0);
+  const row = { peer: { id: peer, type: "chat" }, chat_settings: { state: "in" }, can_write: { allowed: true },
+    last_message_id: 0, last_conversation_message_id: 0 };
+  const receipt = { peer_id: peer, conversation_message_id: 3, from_id: -101, random_id: 213, text: "service ack 24" };
+  let metadata = row;
+  let result: unknown[] = [receipt];
+  t.mock.method(vk.api, "callWithRequest", async ({ method, params }: { method: string; params: Record<string, unknown> }) => {
+    if (method === "messages.getConversationsById") return { count: 1, items: [metadata] } as never;
+    assert.equal(method, "messages.getByConversationMessageId");
+    assert.equal(params.peer_id, peer);
+    assert.equal(params.group_id, 101);
+    assert.deepEqual(params.conversation_message_ids, [3]);
+    return { count: result.length, items: result } as never;
+  });
+  assert.equal(await gateway.pilotFloor(peer), "hidden");
+  for (metadata of [{ ...row, can_write: { allowed: false } }, { ...row, last_message_id: 509 },
+    { ...row, chat_settings: { state: "left" } }, { ...row, peer: { ...row.peer, id: peer + 1 } }])
+    await assert.rejects(gateway.pilotFloor(peer));
+  const verify = () => gateway.verifyPilotMarker({ peerId: peer, conversationMessageId: 3 }, receipt.text, 213);
+  assert.equal(await verify(), true);
+  for (const diff of [{ deleted: 1 }, { text: "older ack" }, { peer_id: peer + 1 }, { from_id: 42 },
+    { random_id: 212 }, { conversation_message_id: 1 }]) {
+    result = [{ ...receipt, ...diff }];
+    assert.equal(await verify(), false);
+  }
+  for (result of [[], [receipt, receipt]]) assert.equal(await verify(), false);
+});
+
 test("a private manager warning with a lost VK acknowledgment cannot be retried blindly", async t => {
   const s = await scenario(t);
   s.flags.record = false;
