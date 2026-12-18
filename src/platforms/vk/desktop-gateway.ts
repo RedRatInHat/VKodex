@@ -11,7 +11,8 @@ import { isObject } from "../../desktop/ipc-client.js";
 import type { RemoteAttachment } from "../../domain/models.js";
 import { safeFileName } from "../../lib/files.js";
 import { checkVkReadiness } from "./readiness.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { fileCount } from "../../opencode/attachments.js";
 import { readProtectedVkToken } from "./document-token.js";
 
 export function vkKeyboard(view: View): string {
@@ -55,6 +56,14 @@ export function hasVkAttachments(message: unknown): boolean {
     if (node.replyMessage) pending.push(node.replyMessage);
   }
   return false;
+}
+
+// vk-io silently omits attachment types it does not recognize. Check the
+// original count before allowing either a text prompt or an inline batch.
+function completeVkParts(context: unknown, count: number) {
+  if (!isObject(context) || !isObject(context.payload) || !isObject(context.payload.message)) return false;
+  const raw = context.payload.message.attachments;
+  return raw === undefined ? count === 0 : Array.isArray(raw) && count === raw.length;
 }
 
 export async function collectVkFiles(message: unknown): Promise<RemoteAttachment[]> {
@@ -224,6 +233,18 @@ export class DesktopVkGateway implements BridgeChat {
     return response.groups[0]?.name ?? "";
   }
 
+  private readonly pilotBatches = new Map<string, { input: BridgeInput; load(): Promise<RemoteAttachment[]> }>();
+
+  async pilotFiles(input: BridgeInput) {
+    const id = input.pilotFileBatch;
+    const batch = id && this.pilotBatches.get(id);
+    if (!id || !batch || batch.input.peerId !== input.peerId || batch.input.senderId !== input.senderId ||
+      batch.input.eventId !== input.eventId || batch.input.vkSentAtMs !== input.vkSentAtMs || batch.input.text !== input.text)
+      throw Error("VK batch no longer available");
+    this.pilotBatches.delete(id);
+    return batch.load();
+  }
+
   async start(onInput: (input: BridgeInput) => Promise<void>, actions?: Pick<BridgeStore, "scopedAction" | "openCode">): Promise<void> {
     // Membership service messages are irrelevant: a linked task chat accepts
     // prompts from every sender except the community itself.
@@ -247,11 +268,25 @@ export class DesktopVkGateway implements BridgeChat {
       const timing = !edited && actions?.openCode?.ownsPeer(context.peerId)
         ? { vkSentAtMs: Number.isSafeInteger(context.createdAt) ? context.createdAt * 1_000 : 0 }
         : undefined;
-      // Never fetch VK file metadata or truncate forwarded context for the
-      // text-only pilot, even while the paired application is disconnected.
-      if (timing && (context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
-        await onInput({ ...timing, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId,
-          text: context.text ?? "", hasAttachments: true });
+      // Only a live, direct owner event may carry a batch. Defer VK metadata
+      // and downloads until the route has verified its grant and membership.
+      const missing = timing && !completeVkParts(context, context.attachments.length);
+      if (timing && (missing || context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
+        const input: BridgeInput = { ...timing, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId,
+          text: context.text ?? "", hasAttachments: true };
+        const count = context.attachments.length;
+        if (missing || input.senderId !== this.config.access.ownerId || context.forwards.length || context.replyMessage ||
+            !count || count > fileCount || !context.attachments.every(a => ["photo", "doc", "document"].includes(a.type)) ||
+            !input.text.trim() || input.text.trimStart().startsWith("/") || !actions?.openCode?.byPeer(context.peerId)?.files)
+          return onInput(input);
+        const key = randomUUID();
+        this.pilotBatches.set(key, { input, load: async () => {
+          const files = await collectVkFiles(context);
+          if (files.length !== count) throw Error("Incomplete VK batch");
+          return files;
+        } });
+        try { await onInput({ ...input, pilotFileBatch: key }); }
+        finally { this.pilotBatches.delete(key); }
         return;
       }
       const senderName = await this.senderName(context.senderId);

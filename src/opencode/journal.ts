@@ -6,10 +6,10 @@ import type { BridgeInput, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { inspectBinding, requireIdle } from "./inspection.js";
-import { HistoryGap, boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
+import { HistoryGap, boundarySchema, inputProof, type InputProof, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
 export type Destination = {
-  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true; models?: ModelGrant;
+  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true; models?: ModelGrant; files?: true;
 };
 export type OpenCodeBinding = Destination & { id: string; revision: number };
 export type Renewal = { bindingId: string; checkpoint: string; previous: string | null; tag: string;
@@ -24,7 +24,7 @@ type InputRoute = {
 export type Operation = {
   id: string; key: string; bindingId: string; generation: number; revision: number;
   state: "prepared" | "dispatching" | "still_unknown" | "recorded" | "abandoned_unresolved" | "cancelled";
-  input: TextInput; expires: number; epoch?: string; until?: number; abandonedAt?: number;
+  input: InputProof; expires: number; epoch?: string; until?: number; abandonedAt?: number;
 };
 const compactAttempt = z.object({
   id: z.string().uuid(), key: z.string().min(1), bindingId: z.string().uuid(), generation: z.literal(1),
@@ -90,11 +90,13 @@ export class OpenCodeJournal {
         "AND (source_id=? OR thread_id=? OR peer_id=?) LIMIT 1").get(source, target.sessionID, peerId);
       if (this.recoveryFailed || conflict || !this.admitted(value) || (value.ownerText && !this.catalog) ||
         (value.compact && value.ownerText !== true) ||
+        (value.files !== undefined && (value.files !== true || value.ownerText !== true || value.models || value.compact)) ||
         (value.models && (!value.ownerText || value.compact || !modelGrant.safeParse(value.models).success)) ||
         (!this.catalog && this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()))
         throw Error("OpenCode pilot already bound or unavailable");
       const binding: OpenCodeBinding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor,
         ...(value.ownerText ? { ownerText: true } : {}), ...(value.compact ? { compact: true } : {}),
+        ...(value.files ? { files: true } : {}),
         ...(value.models ? { models: value.models } : {}) };
       // attached belongs to Codex. Preserve a hard off switch even for older
       // read-only helpers that don't know about the provider column.
@@ -167,6 +169,7 @@ export class OpenCodeJournal {
         const b = JSON.parse(row.destination) as OpenCodeBinding;
         if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id ||
           (b.compact !== undefined && (b.compact !== true || !b.ownerText)) ||
+          (b.files !== undefined && (b.files !== true || !b.ownerText || b.models || b.compact)) ||
           (b.models !== undefined && (!b.ownerText || b.compact || !modelGrant.safeParse(b.models).success)) ||
           b.revision !== 1 || (b.ownerText !== undefined && b.ownerText !== true) || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
         valid.push(b);
@@ -252,7 +255,7 @@ export class OpenCodeJournal {
         (previous?.tag ?? null) !== grant.previous || grant.previous === grant.tag) throw Error("Stale OpenCode grant");
     const { summary, id, checkpoint, last } = inspectBinding(this.db, b.target,
       { ownerId: b.owner, groupId: b.group, peerId: b.peerId, source: b.source,
-        compact: b.compact, models: b.models }, grant.prefixIds);
+        compact: b.compact, models: b.models, files: b.files }, grant.prefixIds);
     requireIdle(summary);
     if (id !== b.id || summary.checkpoint.digest !== grant.checkpoint ||
         (floor !== undefined && (floor < last || floor <= (previous?.floor ?? b.floor) ||
@@ -364,8 +367,10 @@ export class OpenCodeJournal {
   }
 
   prepare(key: string, r: Receipt, input: TextInput): Operation {
+    const binding = this.byPeer(r.peerId);
+    if (!binding || binding.id !== r.bindingId || (input.parts.length > 1 && !binding.files)) throw Error("Invalid input grant");
     const op: Operation = { id: r.operationId, key, bindingId: r.bindingId!, generation: r.revision, revision: 1,
-      state: "prepared", input, expires: this.dispatchDeadline(r) };
+      state: "prepared", input: inputProof(input, binding.target.sessionID), expires: this.dispatchDeadline(r) };
     this.db.prepare("INSERT INTO opencode_operations(id,inbox_id,binding_id,message_id,part_id,revision,state,data) VALUES(?,?,?,?,?,?,?,?)")
       .run(op.id, key, op.bindingId, input.messageID, input.parts[0].id, op.revision, op.state, JSON.stringify(op));
     return op;

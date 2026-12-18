@@ -35,7 +35,8 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
   const id = z.string().uuid().parse(row.id);
   const binding = JSON.parse(row.destination) as OpenCodeBinding;
   const expected = { id, revision: 1, peerId, source, target, owner: ownerId, group: groupId, floor: binding.floor,
-    ownerText: true, ...(grant.compact ? { compact: true } : {}), ...(grant.models ? { models: grant.models } : {}) };
+    ownerText: true, ...(grant.compact ? { compact: true } : {}), ...(grant.models ? { models: grant.models } : {}),
+    ...(grant.files ? { files: true } : {}) };
   if (!Number.isSafeInteger(binding.floor) || binding.floor < 1 || !isDeepStrictEqual(binding, expected))
     throw Error("Pilot address or scope changed");
   const checkpoint = boundarySchema.parse(JSON.parse(row.boundary));

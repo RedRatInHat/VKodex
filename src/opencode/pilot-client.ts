@@ -1,6 +1,6 @@
 import { pilotFrame, pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
 import type { SubmitResult } from "./interaction.js";
-import { HistoryGap, boundarySchema, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
+import { HistoryGap, boundarySchema, type InputProof, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
 
 type Command<T> = T extends PilotRequest ? Omit<T, "protocol" | "epoch" | "seq" | "until"> : never;
 type Reply = Exclude<PilotFrame, { kind: "changed" }>;
@@ -67,7 +67,7 @@ export class PilotClient {
     return reply as Extract<Reply, { kind: T }>;
   }
 
-  async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
+  async attach(saved?: SessionBoundary, uncertain?: InputProof): Promise<SessionBoundary> {
     const reply = await this.call({ kind: "attach", saved, uncertain }, "attached");
     return boundarySchema.parse(reply.boundary);
   }

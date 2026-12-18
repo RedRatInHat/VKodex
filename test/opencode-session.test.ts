@@ -5,7 +5,9 @@ import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fork, type ForkOptions } from "node:child_process";
 import { once } from "node:events";
-import { checkpointDigest, OpenCodeSession, prepareText, snapshotSchema, type SessionClient, type SessionTarget } from "../src/opencode/session.js";
+import { checkpointDigest, HistoryGap, OpenCodeSession, prepareText, snapshotSchema, type SessionClient, type SessionTarget } from "../src/opencode/session.js";
+import { inputProof, inputProofSchema, textInputSchema, withFiles } from "../src/opencode/session.js";
+import { encodeFile, fileBytes } from "../src/opencode/attachments.js";
 import { connectPilot, pilotProtocol, type PilotFrame } from "../src/opencode/pilot.js";
 import { PilotClient } from "../src/opencode/pilot-client.js";
 import { bindPilotChild } from "../src/opencode/pilot-ipc.js";
@@ -56,6 +58,91 @@ test("OpenCode V1: transport acceptance and a partial header do not acknowledge 
   assert.equal((await f.session.read()).admission, "confirmed");
   await assert.rejects(f.session.submit(input, () => true));
   assert.equal(f.sent(), 1);
+});
+
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kMIcAAAAASUVORK5CYII=";
+const inline = { id: prepareText("file", { model, agent }).parts[0].id, type: "file" as const,
+  filename: "vk-1.png", mime: "image/png" as const, url: "data:image/png;base64," + png };
+const payload = { ...input, parts: [input.parts[0], inline] as [typeof input.parts[0], typeof inline] };
+function fileFixture(inputTypes = ["text", "image"], enabled = true) {
+  const f = fixture();
+  const catalog = { list: async () => ({ data: { connected: ["test"], all: [{ id: "test", models: { small:
+    { id: "small", attachment: enabled, modalities: { input: inputTypes, output: ["text"] } } } }] } }) };
+  let calls = 0;
+  f.client.promptAsync = async ({ body }) => {
+    calls++;
+    assert.deepEqual(body, payload);
+    return { response: { status: 204 } };
+  };
+  const session = new OpenCodeSession(f.client, target, undefined, true, false, undefined, undefined, catalog);
+  return { ...f, session, sent: () => calls };
+}
+
+test("file admission waits for the whole prompt even if a final arrives before its image", async () => {
+  const f = fileFixture();
+  await f.session.attach();
+  await f.session.submit(payload, () => true);
+  assert.equal(f.sent(), 1);
+  f.messages.push(user(), assistant("msg_done"));
+  const early = snapshotSchema.parse(await f.session.read());
+  assert.equal(early.admission, "unknown");
+  assert.deepEqual(early.finals, []);
+  assert.ok(early.checkpoint.observed.every(m => !m.settled));
+  const file = { ...inline, sessionID: target.sessionID, messageID: input.messageID };
+  f.messages[1] = { ...user(), parts: [...user().parts, file] };
+  const snap = await f.session.read();
+  assert.equal(snap.admission, "confirmed");
+  assert.equal(snap.finals[0]?.text, "ok");
+  assert.ok(!JSON.stringify(snap).includes(png));
+  f.messages[1] = { ...user(), parts: [...user().parts, { ...file, url: file.url + "a" }] };
+  await assert.rejects(f.session.read(), HistoryGap);
+});
+
+test("file admission refuses unapproved or unsupported modalities without a prompt", async () => {
+  for (const f of [fixture(), fileFixture(["text", "pdf"]), fileFixture(["text", "image"], false)]) {
+    await f.session.attach();
+    assert.equal(await f.session.submit(payload, () => true), false);
+    assert.equal(f.sent(), 0);
+  }
+});
+
+test("file admission accepts only canonical, bounded inline data with neutral names and unique part IDs", () => {
+  const pdf = (size: number) => encodeFile(Buffer.from("%PDF-1.4\n" + "a".repeat(size - 15) + "\n%%EOF"), 1, false);
+  const good = withFiles(input, [pdf(fileBytes)]);
+  assert.equal(good.parts[1]?.mime, "application/pdf");
+  const proof = inputProof(good, target.sessionID);
+  assert.ok(!textInputSchema.safeParse(proof).success);
+  assert.ok(!inputProofSchema.safeParse(good).success);
+  assert.throws(() => withFiles(input, [pdf(fileBytes + 1)]));
+  assert.throws(() => withFiles(input, [pdf(fileBytes), { ...pdf(60), filename: "vk-2.pdf" }]));
+  assert.throws(() => withFiles(input, Array.from({ length: 11 }, (_, i) => ({ ...pdf(60), filename: "vk-" + (i + 1) + ".pdf" }))));
+  for (const edit of [{ url: "file:///qa" }, { url: "https://example.invalid" }, { id: input.parts[0].id },
+    { filename: "../vk-1.png" }, { url: inline.url + "\n" }, { source: { type: "file" } },
+    { url: "data:image/png;base64," + Buffer.from("text").toString("base64") }])
+    assert.ok(!textInputSchema.safeParse({ ...input, parts: [input.parts[0], { ...inline, ...edit }] }).success);
+  const jpeg = Buffer.from("ffd8ffe000104a46494600010100ffd9", "hex");
+  const webp = Buffer.from("524946460c000000574542505650382004000000", "hex");
+  assert.deepEqual(withFiles(input, [encodeFile(jpeg, 1, true), encodeFile(webp, 2, false)]).parts.slice(1)
+    .map(p => p.type === "file" && p.mime), ["image/jpeg", "image/webp"]);
+});
+
+test("file admission checks capacity on the last history and refuses forged receipts after restart", async () => {
+  const f = fileFixture(["text", "pdf"]);
+  const checkpoint = await f.session.attach();
+  const big = encodeFile(Buffer.from("%PDF-1.4\n" + "a".repeat(900_000) + "\n%%EOF"), 1, false);
+  const rich = withFiles(input, [big]);
+  f.messages.push(user("msg_long", "a".repeat(900_000), "prt_long"));
+  assert.equal(await f.session.submit(rich, () => true), false);
+  assert.equal(f.sent(), 0);
+  f.messages.pop();
+  const proof = inputProof(payload, target.sessionID);
+  const forged = { ...inline, filename: "another.png", fileDigest: proof.parts[1]!.fileDigest,
+    sessionID: target.sessionID, messageID: input.messageID };
+  f.messages.push({ ...user(), parts: [...user().parts, forged] }, assistant("msg_reply"));
+  const reloaded = new OpenCodeSession(f.client, target, undefined, true);
+  await reloaded.attach(checkpoint);
+  await assert.rejects(reloaded.read([{ input: proof, abandoned: true }]), HistoryGap);
+  assert.equal(f.sent(), 0);
 });
 
 function silentStep(id = "msg_work") {
@@ -525,6 +612,7 @@ test("OpenCode pilot: a cached pre-checkpoint plugin and an old client cannot ex
   const prior = "vkodex.opencode/8";
   assert.throws(() => new PilotClient({ ...old, protocol: prior }, () => {}, () => {}));
   assert.throws(() => new PilotClient({ ...old, protocol: "vkodex.opencode/9" }, () => {}, () => {}));
+  assert.throws(() => new PilotClient({ ...old, protocol: "vkodex.opencode/10" }, () => {}, () => {}));
   const cached = pilot();
   cached.client.get = f.client.get;
   const next = connectPilot(cached.host, cached.pin, cached.link);

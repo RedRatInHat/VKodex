@@ -3,7 +3,8 @@ import path from "node:path";
 import { z } from "zod";
 import { protectedText } from "./text.js";
 import { DesktopRequests, desktopWait, liveTool, type LiveTool, type SubmitResult } from "./interaction.js";
-import { availableModels, modelIds, permittedModel, type ModelAccess } from "./models.js";
+import { availableModels, modelIds, permittedModel, type ModelAccess, type ModelProvider } from "./models.js";
+import { fileCount, inlineFile, partID, validInlineFiles, type encodeFile } from "./attachments.js";
 
 // Narrow view of the V1 client supplied to a project plugin. No credentials,
 // server discovery, owner acquisition, session creation, or unrestricted RPC.
@@ -25,12 +26,17 @@ export interface SessionClient {
 
 const model = z.object({ providerID: z.string().min(1), modelID: z.string().min(1), variant: z.string().optional() });
 const context = z.object({ agent: z.string().min(1), model });
-export const textInputSchema = z.object({
+const textPart = z.object({ type: z.literal("text"), text: z.string().min(1).max(8192), id: partID }).strict();
+const distinct = (parts: { id: string }[]) => parts.length <= fileCount + 1 && new Set(parts.map(p => p.id)).size === parts.length;
+const plain = z.object({
   messageID: z.string().regex(/^msg_[a-f0-9]{12}[a-zA-Z0-9]{14}$/),
   agent: context.shape.agent, model: model.omit({ variant: true }).strict(),
-  parts: z.tuple([z.object({ type: z.literal("text"), text: z.string().min(1).max(8192),
-    id: z.string().regex(/^prt_[a-f0-9]{12}[a-zA-Z0-9]{14}$/) }).strict()]),
+  parts: z.tuple([textPart]),
 }).strict();
+export const textInputSchema = plain.extend({ parts: z.tuple([textPart], inlineFile).refine(distinct).refine(validInlineFiles) });
+const fileProof = z.object({ type: z.literal("file"), id: partID, fileDigest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+export const inputProofSchema = plain.extend({ parts: z.tuple([textPart], fileProof).refine(distinct) });
+export type InputProof = z.infer<typeof inputProofSchema>;
 export type TextInput = z.infer<typeof textInputSchema>;
 export type Selection = z.infer<typeof context>;
 export type DesktopWitness = {
@@ -60,7 +66,8 @@ const compactMessage = message.extend({
   parts: z.array(message.shape.parts.element.extend({ auto: z.boolean().optional() })),
 });
 const modelMessage = compactMessage.extend({ info: compactMessage.shape.info.extend({ variant: z.string().optional() }) });
-type Message = z.infer<typeof modelMessage>;
+type Parsed = z.infer<typeof modelMessage>;
+type Message = Omit<Parsed, "parts"> & { parts: (Parsed["parts"][number] & { fileDigest?: string })[] };
 export class HistoryGap extends Error {
   override readonly name = "HistoryGap";
 }
@@ -138,27 +145,46 @@ function identifier(prefix: "msg_" | "prt_"): string {
   return prefix + time + suffix;
 }
 
-export function prepareText(text: string, selection: Selection): TextInput {
-  return textInputSchema.parse({ messageID: identifier("msg_"), agent: selection.agent, model: selection.model,
+export function prepareText(text: string, selection: Selection) {
+  return plain.parse({ messageID: identifier("msg_"), agent: selection.agent, model: selection.model,
     parts: [{ type: "text", id: identifier("prt_"), text }] });
 }
 
-function matches(input: TextInput, selection: Selection): boolean {
+export function withFiles(input: z.infer<typeof plain>, files: ReturnType<typeof encodeFile>[]): TextInput {
+  return textInputSchema.parse({ ...input, parts: [input.parts[0], ...files.map(f => ({ ...f, id: identifier("prt_") }))] });
+}
+
+// Hash the same normalized SDK part on both sides of dispatch. Persist only
+// the proof, which is insufficient to replay a file upload after a restart.
+export function inputProof(input: TextInput, sessionID: string): InputProof {
+  const [text, ...files] = input.parts;
+  return inputProofSchema.parse({ ...input, parts: [text, ...files.map(f => ({
+    type: f.type, id: f.id, fileDigest: digest(filePart.parse({ ...f, sessionID, messageID: input.messageID })),
+  }))] });
+}
+
+function matches(input: TextInput | InputProof, selection: Selection): boolean {
   return input.agent === selection.agent && !selection.model.variant &&
     input.model.modelID === selection.model.modelID && input.model.providerID === selection.model.providerID;
 }
 
-function admission(messages: Message[], input: TextInput): "confirmed" | "unknown" {
-  const part = input.parts[0];
+function conflicts(messages: Message[], input: TextInput | InputProof) {
+  const ids = new Set(input.parts.map(p => p.id));
+  return messages.some(m => m.info.id === input.messageID || m.parts.some(p => ids.has(p.id)));
+}
+
+function admission(messages: Message[], input: InputProof): "confirmed" | "unknown" {
   const entry = messages.find(m => m.info.id === input.messageID);
-  if (messages.some(m => m !== entry && m.parts.some(p => p.id === part.id))) throw new HistoryGap("part conflict");
+  if (conflicts(messages.filter(m => m !== entry), input)) throw new HistoryGap("part conflict");
   if (!entry) return "unknown";
   if (entry.info.role !== "user" || !matches(input, context.parse(entry.info))) throw new HistoryGap("input conflict");
-  if (!entry.parts.length) return "unknown";
-  const [p] = entry.parts;
-  if (entry.parts.length !== 1 || !p || p.type !== "text" || p.ignored || p.synthetic || p.id !== part.id ||
-    p.text !== part.text) throw new HistoryGap("content conflict");
-  return "confirmed";
+  for (const [i, part] of entry.parts.entries()) {
+    const expected = input.parts[i];
+    if (!expected || part.ignored || part.synthetic || part.type !== expected.type || part.id !== expected.id ||
+        (expected.type === "text" ? part.text !== expected.text : part.fileDigest !== expected.fileDigest))
+      throw new HistoryGap("content conflict");
+  }
+  return entry.parts.length === input.parts.length ? "confirmed" : "unknown";
 }
 
 function finalText(m: Message) {
@@ -248,7 +274,7 @@ function verifyPreviousWindow(base: SessionBoundary, fresh: Message[], evidence:
       throw new HistoryGap("history gap");
   }
 }
-export const recoveryChecks = z.array(z.object({ input: textInputSchema, abandoned: z.boolean() }).strict()).max(limit);
+export const recoveryChecks = z.array(z.object({ input: inputProofSchema, abandoned: z.boolean() }).strict()).max(limit);
 export type RecoveryChecks = z.infer<typeof recoveryChecks>;
 const messageID = z.string().startsWith("msg_").max(128);
 export const snapshotSchema = z.object({
@@ -386,14 +412,14 @@ function manualSummary(marker: Message | undefined, summary: Message, selection:
 export class OpenCodeSession {
   private readonly requests = new DesktopRequests();
   private boundary?: SessionBoundary;
-  private pending?: TextInput;
+  private pending?: InputProof;
   private readonly attempted = new Set<string>();
   private inFlight = false;
   private ready?: { after: string; fingerprint: string };
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
     private readonly witness?: DesktopWitness, private readonly shareProgress = false,
     private readonly allowCompact = false, private readonly models?: ModelAccess,
-    private readonly renewal?: RenewalEvidence) {}
+    private readonly renewal?: RenewalEvidence, private readonly fileProvider?: ModelProvider) {}
 
   notice(raw: unknown) {
     return this.shareProgress && this.requests.event(raw, this.target.sessionID);
@@ -454,7 +480,7 @@ export class OpenCodeSession {
     return { messages, bytes, silent, selection, status };
   }
 
-  async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
+  async attach(saved?: SessionBoundary, uncertain?: InputProof): Promise<SessionBoundary> {
     if (this.boundary) throw Error("already attached");
     if (this.renewal && !saved) throw new HistoryGap("history gap");
     const expected = this.witness ? (this.witness.prefixIds?.length ?? 0) + 2 : undefined;
@@ -464,9 +490,8 @@ export class OpenCodeSession {
       const history = await this.history();
       this.validate(history, base);
       if (uncertain) {
-        const input = textInputSchema.parse(uncertain);
-        if (history.messages.slice(0, base.ids.length).some(m => m.info.id === input.messageID ||
-          m.parts.some(p => p.id === input.parts[0].id))) throw new HistoryGap("pre-existing input conflict");
+        const input = inputProofSchema.parse(uncertain);
+        if (conflicts(history.messages.slice(0, base.ids.length), input)) throw new HistoryGap("pre-existing input conflict");
         this.pending = input;
         this.attempted.add(input.messageID);
       }
@@ -512,6 +537,16 @@ export class OpenCodeSession {
     if (first.some((m, i) => fresh[i]?.info.id !== m.info.id)) throw new HistoryGap("history gap");
     const observed = fresh.map((m, i) => this.boundary?.observed[i] ?? { id: m.info.id });
     const settled = new Map(observed.map(entry => [entry.id, entry]));
+    // A reply can become visible before the last file part. Do not relay
+    // or seal either side until both reads have the complete request.
+    const recovered = recoveryChecks.parse(checks);
+    const partial = new Set<string>();
+    for (const candidate of [this.pending, ...recovered.map(row => row.input)]) {
+      if (!candidate || candidate.parts.length === 1) continue;
+      const initial = admission(first, candidate);
+      const latest = admission(fresh, candidate);
+      if (initial !== "confirmed" || latest !== "confirmed") partial.add(candidate.messageID);
+    }
     const finals: SessionSnapshot["finals"] = [];
     const progress: SessionSnapshot["progress"] = [];
     const parents = new Map<string, Message>();
@@ -528,6 +563,9 @@ export class OpenCodeSession {
     let unresolved = 0;
     for (const [i, m] of fresh.entries()) {
       const { info, parts } = m;
+      // Admission is still pending. Neither side is a model outcome yet,
+      // so neither contributes to the snapshot's unresolved outcome count.
+      if (partial.has(info.id) || (info.parentID && partial.has(info.parentID))) continue;
       if (info.role === "user") {
         if (this.shareProgress) {
           if (!first[i] || digest(first[i]) !== digest(m)) changing.add(info.id);
@@ -591,8 +629,8 @@ export class OpenCodeSession {
     // Reconcile even after losing the entire client, without forwarding
     // manual Desktop input to the bridge. A released ID can still appear later.
     const confirmed: string[] = [];
-    for (const { input, abandoned } of recoveryChecks.parse(checks)) {
-      if (this.boundary.ids.includes(input.messageID)) throw new HistoryGap("pre-existing input conflict");
+    for (const { input, abandoned } of recovered) {
+      if (conflicts(b.messages.slice(0, this.boundary.ids.length), input)) throw new HistoryGap("pre-existing input conflict");
       if (admission(first, input) === "confirmed" && admission(fresh, input) === "confirmed") {
         confirmed.push(input.messageID);
         settled.set(input.messageID, { id: input.messageID, settled: digest(fresh.find(m => m.info.id === input.messageID)) });
@@ -663,6 +701,13 @@ export class OpenCodeSession {
       if (after !== undefined && (!this.models || !ready || ready.after !== after ||
           !permittedModel(this.models.grant, input.model) ||
           !(await availableModels(this.models)).includes(input.model.modelID))) return false;
+      const [, ...files] = input.parts;
+      if (files.length) {
+        const grant = { providerID: input.model.providerID, ids: [input.model.modelID] };
+        const required = files.map(f => f.mime === "application/pdf" ? "pdf" as const : "image" as const);
+        if (!this.fileProvider || after !== undefined || !this.shareProgress ||
+          !(await availableModels({ grant, provider: this.fileProvider }, required)).includes(input.model.modelID)) return false;
+      }
       const current = await this.history();
       this.validate(current);
       if (current.status === "question" || current.status === "permission") return current.status;
@@ -671,11 +716,11 @@ export class OpenCodeSession {
       // Capacity is checked against the last raw SDK read before dispatch.
       if (!hasTurnSpace(current, input)) return false;
       if ((after === undefined && !matches(input, current.selection)) || current.status === "retry" || current.status === "compacting" ||
-        current.messages.some(m => m.info.id === input.messageID || m.parts.some(p => p.id === input.parts[0].id)))
+        conflicts(current.messages, input))
         throw Error("stale selection or duplicate");
       if (!authorized()) throw Error("expired authority");
       this.attempted.add(input.messageID);
-      this.pending = input;
+      this.pending = inputProof(input, this.target.sessionID);
       try {
         await this.client.promptAsync({ path: { id: this.target.sessionID }, body: input, signal: AbortSignal.timeout(5000) });
       } catch { /* A timeout can follow successful admission. Only the next exact read can confirm. */ }

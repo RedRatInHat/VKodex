@@ -23,13 +23,13 @@ const catalog = z.object({
 });
 const entry = z.object({
   id: z.string(), providerID: z.string().optional(), status: z.literal("active").optional(),
-  experimental: z.literal(false).optional(),
+  experimental: z.literal(false).optional(), attachment: z.unknown().optional(),
   modalities: z.object({ input: z.array(z.string()), output: z.array(z.string()) }).optional(),
 });
 
 // Only the project's own V1 client knows which providers are connected.
 // No provider settings, headers, options or unapproved IDs cross the IPC.
-export async function availableModels({ grant, provider }: ModelAccess): Promise<string[]> {
+export async function availableModels({ grant, provider }: ModelAccess, required: ("image" | "pdf")[] = []): Promise<string[]> {
   try {
     const signal = AbortSignal.timeout(5000);
     const result = await provider.list({ signal });
@@ -42,6 +42,8 @@ export async function availableModels({ grant, provider }: ModelAccess): Promise
       if (!Object.hasOwn(models, key)) return false;
       const value = entry.safeParse(models[key]).data;
       return value && value.id === key && (!value.providerID || value.providerID === grant.providerID) &&
+        (!required.length || (value.attachment === true && value.modalities &&
+          required.every(mode => value.modalities!.input.includes(mode)))) &&
         (!value.modalities || (value.modalities.input.includes("text") && value.modalities.output.includes("text")));
     });
   } catch { return []; }

@@ -72,6 +72,7 @@ export interface BridgeChat {
   sendChecked?(peerId: number, view: View, randomId: number, authorize: () => Promise<void>): Promise<MessageHandle>;
   findSent?(peerId: number, view: View, randomId: number): Promise<MessageHandle | null>;
   pilotMembers?(peerId: number): Promise<readonly number[]>;
+  pilotFiles?(input: BridgeInput): Promise<readonly RemoteAttachment[]>;
   pilotFloor?(peerId: number): Promise<number | "hidden">;
   verifyPilotMarker?(handle: MessageHandle, text: string, randomId: number): Promise<boolean>;
   edit(handle: MessageHandle, view: View): Promise<void>;
@@ -93,6 +94,8 @@ export interface BridgeInput {
   readonly mergedEventIds?: readonly string[];
   /** Original VK message time in milliseconds for OpenCode. Zero means the transport supplied no valid date. */
   readonly vkSentAtMs?: number;
+  /** One-use lookup for a live VK event. Never put a signed URL in an OpenCode inbox record. */
+  readonly pilotFileBatch?: string;
   readonly eventId: string;
   readonly peerId: number;
   readonly senderId: number;

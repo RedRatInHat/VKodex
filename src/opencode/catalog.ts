@@ -21,11 +21,15 @@ export function checkCatalog(pilots: readonly Pick<OpenCodePilot, "source" | "ta
   }
 }
 
+export function ownerFeatures({ ownerText }: Pick<OpenCodePilot, "ownerText">) {
+  return [...(ownerText ? ["owner-text"] : []), ...(ownerText?.compact ? ["compact"] : []),
+    ...(ownerText?.models ? ["models", ownerText.models] : []), ...(ownerText?.files ? ["files"] : [])];
+}
+
 export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText">, access: OwnerAccess) {
   const { directory, projectID, sessionID, version } = pilot.target;
   const identity = [access.ownerId, access.groupId, pilot.peerId, pilot.source, directory, projectID, sessionID, version,
-    ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : []),
-    ...(pilot.ownerText?.models ? ["models", pilot.ownerText.models] : [])];
+    ...ownerFeatures(pilot)];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16);
 }
 

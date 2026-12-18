@@ -98,7 +98,7 @@ async function priorApproval(directory, peer) {
   const read = async name => Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8");
   // Read historical receipts only. Old plugins lack the wait guard or
   // attachment proof, so activate() still requires the current protocol.
-  const stage = header.extend({ protocol: z.enum([pilotProtocol, "vkodex.opencode/8", "vkodex.opencode/9"]) })
+  const stage = header.extend({ protocol: z.enum([pilotProtocol, "vkodex.opencode/8", "vkodex.opencode/9", "vkodex.opencode/10"]) })
     .parse(JSON.parse(await read("stage.json")));
   check(path.basename(root) === safeName(stage.source));
   const token = z.string().uuid().parse(await read("detected"));
@@ -238,7 +238,8 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const resume = command === "pair-renewal" ? options[0] : undefined;
   const compact = resume ? !!resume.old.ownerText.compact : command === "pair-owner-compact";
   const models = resume ? !!resume.old.ownerText.models : command === "pair-owner-model";
-  const normal = compact || models || command === "pair-owner" || !!resume;
+  const files = resume ? !!resume.old.ownerText.files : command === "pair-owner-files";
+  const normal = compact || models || files || command === "pair-owner" || !!resume;
   if (normal && !resume) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
   const prefix = options[models ? 3 : normal ? 2 : 0];
   const existing = stage.existing;
@@ -251,7 +252,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
     check(existing && old.ownerText.source === stage.source && old.target.directory === existing.directory &&
       old.target.projectID === existing.projectID &&
       JSON.stringify(old.witness.prefixIds ?? []) === JSON.stringify(existing.prefixIds) &&
-      (legacy ? !compact && !models : stage.renewalOf === pinHash(old)));
+      (legacy ? !compact && !models && !files : stage.renewalOf === pinHash(old)));
   }
   if (existing) check(sessionID === existing.sessionID && prefix === undefined &&
     directoryId(existing.directory) === existing.directoryId);
@@ -262,6 +263,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
     pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
       ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}),
+      ...(files ? { files: true } : {}),
       ...(models ? { models: { providerID, ids: options[2].split(",") } } : {}) } } : {}),
     target: { directory: existing?.directory ?? file("project"), sessionID, projectID: existing?.projectID ?? "global", version: "1.18.21" },
     witness: { prompt, answer, ...(prefixIds ? { prefixIds } : {}),
@@ -272,7 +274,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
   await write(file("ready-" + token), "ready");
-  return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : "owner-text", expires: stage.expires } :
+  return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : "owner-text", expires: stage.expires } :
     { pairing, inputs, replies, manual, expires: stage.expires };
 }
 
@@ -282,7 +284,7 @@ try {
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (["prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
-    (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
+    (["pair-owner", "pair-owner-compact", "pair-owner-files"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)

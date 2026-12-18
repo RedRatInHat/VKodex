@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { catalogView, checkCatalog, entryCode, projectLabel } from "./catalog.js";
+import { catalogView, checkCatalog, entryCode, ownerFeatures, projectLabel } from "./catalog.js";
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt, Renewal } from "./journal.js";
-import { HistoryGap, prepareText, sessionHistoryLimit, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
+import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
+import { encodeFile, fileBytes, fileCount } from "./attachments.js";
+import { downloadVkFile } from "../bridge/files.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
 import { protectedText } from "./text.js";
@@ -129,8 +131,7 @@ class SessionRoute {
     this.journal = store.openCode;
     this.code = entryCode(pilot, access);
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId,
-      ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : []),
-      ...(pilot.ownerText?.models ? ["models", pilot.ownerText.models] : []),
+      ...ownerFeatures(pilot),
       ...(pilot.renewal ? ["window", pilot.renewal.tag] : [])]);
   }
 
@@ -148,6 +149,7 @@ class SessionRoute {
   matches(b: Destination) {
     return b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
       b.source === this.pilot.source && !!b.ownerText === !!this.pilot.ownerText &&
+      !!b.files === !!this.pilot.ownerText?.files &&
       !!b.compact === !!this.pilot.ownerText?.compact && isDeepStrictEqual(b.models, this.pilot.ownerText?.models) &&
       isDeepStrictEqual(b.target, this.pilot.target);
   }
@@ -390,6 +392,7 @@ class SessionRoute {
       const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
         target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
         ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}),
+        ...(this.pilot.ownerText?.files ? { files: true } : {}),
         ...(this.pilot.ownerText?.models ? { models: this.pilot.ownerText.models } : {}) });
       this.status(b, "idle");
       this.queue(b, "start", { text: "OpenCode подключён. Пересылаются новые ответы этой сессии. Состояние — /status." });
@@ -486,6 +489,7 @@ class SessionRoute {
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
           (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "") +
+          (this.pilot.ownerText.files ? " Прямые вложения с текстом (PNG, JPEG, WebP, PDF, до 10 файлов и 1 МБ суммарно) попадут в историю OpenCode и к провайдеру модели." : "") +
           (this.pilot.ownerText.models ? " Выбор модели через /model у провайдера " +
             this.pilot.ownerText.models.providerID + " — " + this.pilot.ownerText.models.ids.join(", ") + "." : "")
         : "Разрешены только контрольные сообщения пилота.";
@@ -493,7 +497,8 @@ class SessionRoute {
         "\nВозобновить доступ к прежней сессии? Сообщения за паузу не отправятся. До подтверждения не пиши в беседу. Возможна проверочная отметка VK.",
         [this.button("Возобновить пилот", "bind")]);
       if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? При необходимости бот пришлёт служебную отметку. Старые сообщения останутся в приложении.",
-        [this.button(this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
+        [this.button(this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" :
+          this.pilot.ownerText?.files ? "Текст и файлы" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
       const op = this.blocking(b);
       const compact = this.journal.compaction(b.id);
       const options = compact && this.now() >= compact.at + 150_000
@@ -791,6 +796,31 @@ class SessionRoute {
     });
   }
 
+  private async filesFor(input: BridgeInput, b: OpenCodeBinding, client: Link, deadline: number) {
+    const check = () => {
+      this.requireLive(b, client);
+      if (!this.store.currentInput(input) || this.now() >= deadline) throw Error("Expired file batch");
+    };
+    check();
+    const remote = await this.chat.pilotFiles!(input);
+    if (!remote.length || remote.length > fileCount) throw Error("Invalid file count");
+    let remaining = fileBytes;
+    const files = [];
+    for (const file of remote) {
+      const size = file.sizeBytes;
+      if (!remaining || (size !== undefined && (!Number.isSafeInteger(size) || size < 1 || size > remaining)))
+        throw Error("Invalid file size");
+      await this.members();
+      check();
+      const bytes = await downloadVkFile(file.url, remaining, Math.min(30_000, deadline - this.now()));
+      check();
+      if (size !== undefined && bytes.length !== size) throw Error("Incomplete file");
+      remaining -= bytes.length;
+      files.push(encodeFile(bytes, files.length + 1, file.kind === "image"));
+    }
+    return files;
+  }
+
   private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {
     const refuse = (text: string, buttons?: Button[]) => {
       const pending = this.journal.operation(r.operationId);
@@ -804,9 +834,12 @@ class SessionRoute {
     }
     if (input.replyToMessageId !== undefined || (!input.action && /^\/(?:answer|approve|reject)(?:\s|$)/iu.test(input.text.trim())))
       return refuse("На вопросы и запросы разрешений отвечай в OpenCode Desktop. Сообщение не отправлено.");
-    if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined ||
-      input.mergedEventIds)
-      return refuse("Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
+    const attached = input.hasAttachments && input.pilotFileBatch && b.files && this.chat.pilotFiles &&
+      input.vkSentAtMs && !input.action && input.text.trim() && !input.text.trimStart().startsWith("/");
+    if (((input.hasAttachments || input.pilotFileBatch) && !attached) || input.attachments?.length ||
+        input.attachmentError || input.editOfMessageId !== undefined || input.mergedEventIds)
+      return refuse(b.files ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." :
+        "Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
     const refresh = "oc:status:" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
     const models = "oc:models:" + (tag?.slice(0, 36) ?? b.id);
@@ -827,7 +860,8 @@ class SessionRoute {
         buttons.push({ label: "Сжать контекст", action });
       }
       return refuse(this.report(b) + "\nДоступны /menu, /status" +
-        (b.models ? ", /model" : "") + (b.ownerText ? " и обычный текст" : " и контрольные сообщения") + (after ? ". Сжатие — /compact." : "."), buttons);
+        (b.models ? ", /model" : "") + (b.files ? " и текст с вложениями (PNG, JPEG, WebP, PDF, всего до 1 МБ)" :
+          b.ownerText ? " и обычный текст" : " и контрольные сообщения") + (after ? ". Сжатие — /compact." : "."), buttons);
     }
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
     const button = input.action ?? /^\/button\s+(oc:(?:compact|model|models):[0-9a-f-]{36})$/u.exec(input.text.trim())?.[1];
@@ -862,8 +896,22 @@ class SessionRoute {
       return refuse("Состояние сессии OpenCode требует проверки. Запрос не отправлен.");
     const selection = choice && b.models ?
       { agent: snap.selection.agent, model: { providerID: b.models.providerID, modelID: choice.id } } : snap.selection;
-    const prepared = this.journal.operation(r.operationId) ?? this.journal.prepare(key, r, prepareText(input.text, selection));
-    if (prepared.state !== "prepared" || prepared.input.agent !== selection.agent ||
+    const prior = this.journal.operation(r.operationId);
+    if (prior && prior.state !== "prepared")
+      return refuse("Операция уже зарегистрирована. Повторной отправки нет. Проверь /status.");
+    if (prior && (attached || prior.input.parts.length > 1))
+      return refuse("Исходные вложения недоступны. Запрос не отправлен. Пришли текст и файлы вместе ещё раз.");
+    const plain = prepareText(input.text, selection);
+    let payload = prior ? textInputSchema.parse(prior.input) : plain;
+    if (attached) {
+      try {
+        payload = withFiles(plain, await this.filesFor(input, b, client, this.journal.dispatchDeadline(r)));
+      } catch {
+        return refuse("Не удалось загрузить или проверить все вложения. Весь запрос остался в VK. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно.");
+      }
+    }
+    const prepared = prior ?? this.journal.prepare(key, r, payload);
+    if (prepared.input.agent !== selection.agent ||
       !isDeepStrictEqual(prepared.input.model, selection.model)) return refuse("Параметры OpenCode изменились. Запрос не отправлен.");
     await this.members();
     const op = this.store.atomic(() => {
@@ -884,7 +932,7 @@ class SessionRoute {
     });
     if (!op) return refuse(this.now() >= prepared.expires ? expired : changed);
     try {
-      const attempted = await client.submit(op.input, choice?.after);
+      const attempted = await client.submit(payload, choice?.after);
       this.requireLive(b, client);
       if (attempted !== undefined) return this.store.atomic(() => {
         this.journal.move(op, "cancelled");
@@ -893,7 +941,8 @@ class SessionRoute {
           this.store.setValue(choiceKey, { ...choice, until: 0 });
         }
         if (attempted === false)
-          refuse(choice ? "Выбор модели устарел или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." : capacity);
+          refuse(attached ? "Запрос с файлами не отправлен. Проверь поддержку вложений у текущей модели и свободное место в истории OpenCode." :
+            choice ? "Выбор модели устарел или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." : capacity);
         else refuse(waitingNotice(attempted));
         this.store.finishInput(key);
       });

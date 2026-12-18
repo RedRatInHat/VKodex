@@ -17,7 +17,7 @@ import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
 import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
-import { OpenCodeSession, prepareText, type SessionClient, type TextInput } from "../src/opencode/session.js";
+import { OpenCodeSession, prepareText, textInputSchema, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
 const peer = 2_000_000_005;
@@ -34,10 +34,10 @@ function answer(id: string, text: string) {
 function admitted(body: TextInput) {
   const id = body.messageID;
   return { info: { id, sessionID, role: "user", ...selection },
-    parts: [{ ...body.parts[0], sessionID, messageID: id }] };
+    parts: body.parts.map(p => ({ ...p, sessionID, messageID: id })) };
 }
 
-async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false) {
+async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
@@ -65,7 +65,9 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   let grant: ConstructorParameters<typeof OpenCodeSession>[6];
   let position: number | "hidden" = 7;
   let onMembers: (() => void) | undefined;
+  let loader: BridgeChat["pilotFiles"];
   const chat = {
+    pilotFiles: (input: BridgeInput) => loader!(input),
     pilotMembers: async () => {
       ++flags.memberChecks;
       onMembers?.();
@@ -93,13 +95,17 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   const boot = () => {
     const store = new BridgeStore(file, { openCode: true });
     store.recover();
-    const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact, undefined, grant);
+    const provider = { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa", models: {
+      small: { id: "small", attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
+    } }] } }) };
+    const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact, undefined, grant, files ? provider : undefined);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       compact: (after: string) => session.compact(after, () => true),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
     const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer, ...(renewal ? { renewal } : {}),
-      ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}) } } : {}),
+      ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}),
+        ...(files ? { files: true as const } : {}) } } : {}),
       connection: () => flags.offline ? undefined : link, authorized: () => flags.authorized }, () => clock);
     const gate = new AccessGate(access, store);
     const desktop = dashboard ? { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks :
@@ -123,10 +129,11 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   assert.equal(state.store.bindings().length, 0);
   return { get state() { return state; }, file, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     onMembers(check: () => void) { onMembers = check; },
+    loadUsing(fn: NonNullable<BridgeChat["pilotFiles"]>) { loader = fn; },
     renew(floor: number | "hidden", previous: string | null = null) {
       const b = state.store.openCode!.bindings()[0]!;
       const { digest: checkpoint, observed } = inspectOpenCodeJournal(file, target,
-        { ...access, source, peerId: peer, compact: b.compact }).checkpoint;
+        { ...access, source, peerId: peer, compact: b.compact, files: b.files }).checkpoint;
       grant = { checkpoint, observed, legacy: [] };
       renewal = { bindingId: b.id, checkpoint, previous, tag: randomUUID().replaceAll("-", "").repeat(2) };
       position = floor;
@@ -642,7 +649,7 @@ test("crash before dispatch reuses prepared IDs, crash after dispatch only recon
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0]!.view.buttons?.length, 3);
   await s.send(10, "blocked");
-  s.messages.push(admitted(ambiguous.input));
+  s.messages.push(admitted(textInputSchema.parse(ambiguous.input)));
   await s.state.router.sync();
   assert.equal(s.state.store.openCode!.operation(ambiguous.id)?.state, "recorded");
   assert.equal(s.inputs.length, 1);
@@ -722,6 +729,127 @@ test("the VK deadline can expire during the final membership check without creat
   assert.equal(s.state.store.inputState(key), "done");
   assert.equal(s.vk.at(-1)?.peerId, peer);
   assert.match(s.vk.at(-1)!.view.text, /Срок отправки истёк/);
+});
+
+const vkPdf = "%PDF-1.4\n% synthetic\n%%EOF";
+const vkPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+kMIcAAAAASUVORK5CYII=";
+const fileUrl = "https://example.userapi.com/qa?access=private-test-link";
+const batch = (event: number) => ({ hasAttachments: true, pilotFileBatch: "batch-" + event, vkSentAtMs: Date.now() });
+
+test("VK file batch is consumed once, survives a late OpenCode receipt and leaves no URL or bytes in SQLite", async t => {
+  const s = await scenario(t, false, true, false, true);
+  s.flags.record = false;
+  const vk = new VK({ token: "test-only" });
+  t.mock.method(vk.updates, "startPolling", async () => {});
+  t.mock.method(vk.updates, "stop", async () => {});
+  const metadata = t.mock.method(vk.api, "callWithRequest", async () => { throw Error("unexpected lookup"); });
+  const fetch = t.mock.method(globalThis, "fetch", async (url: URL) =>
+    new Response(String(url) === fileUrl ? Buffer.from(vkPng, "base64") : vkPdf));
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
+  t.after(() => gateway.stop());
+  s.loadUsing(e => gateway.pilotFiles(e));
+  const received: BridgeInput[] = [];
+  await gateway.start(async e => { received.push(e); await s.state.manager.handle(e); }, s.state.store);
+  const doc = { type: "doc", doc: { id: 1, owner_id: 42, title: "private-name.pdf", url: fileUrl + "2",
+    size: Buffer.byteLength(vkPdf), ext: "pdf", type: 1, date: 123 } };
+  const photo = { type: "photo", photo: { id: 2, owner_id: 42, date: 123, album_id: -3,
+    sizes: [{ type: "x", width: 1, height: 1, url: fileUrl }] } };
+  const event = async (id: number, text: string, extra = {}) => {
+    await vk.updates.handleWebhookUpdate({ type: "message_new", group_id: 101, event_id: "lp-" + id, v: "5.199",
+      object: { message: { peer_id: peer, from_id: 42, conversation_message_id: id, id: 0,
+        date: Math.floor(Date.now() / 1000), text, out: 0, attachments: [photo, doc], ...extra }, client_info: {} } });
+    await s.state.manager.idle();
+  };
+  await event(8, "/queue read");
+  await event(9, "read", { from_id: 77 });
+  await event(10, "read", { fwd_messages: [{ date: 123, from_id: 42, text: "ctx", attachments: [] }] });
+  await event(11, "");
+  await event(12, "read", { attachments: [doc, doc] });
+  // vk-io silently drops unrecognized attachment types. They must
+  // invalidate the entire event, even when one supported photo remains.
+  const future = { type: "newvkformat", newvkformat: { id: 22 } };
+  await event(13, "unknown format", { attachments: [future] });
+  await event(14, "mixed", { attachments: [photo, future] });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(s.inputs.length, 0);
+  await event(15, "read");
+  await event(15, "read");
+  assert.equal(metadata.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(s.inputs.length, 1);
+  const original = received.find(e => e.eventId === "message:15")!;
+  await assert.rejects(gateway.pilotFiles(original));
+  const payload = s.inputs[0]!;
+  assert.deepEqual(payload.parts.map(p => p.type === "text" ? p.text : [p.filename, p.url]), [
+    "read", ["vk-1.png", "data:image/png;base64," + vkPng],
+    ["vk-2.pdf", "data:application/pdf;base64," + Buffer.from(vkPdf).toString("base64")],
+  ]);
+  const id = s.state.store.openCode!.receipt(JSON.stringify([peer, "message:15"]))!.operationId;
+  assert.equal(s.state.store.openCode!.operation(id)?.state, "still_unknown");
+  const db = new Database(s.file, { readonly: true });
+  try {
+    const rows = JSON.stringify([db.prepare("SELECT payload FROM bridge_inbox").all(),
+      db.prepare("SELECT data FROM opencode_operations").all(), received, s.vk]);
+    assert.match(rows, /fileDigest/);
+    assert.doesNotMatch(rows, /private-test-link|private-name|data:image|data:application|iVBORw0|JVBERi/);
+  } finally { db.close(); }
+  s.reboot();
+  const parent = admitted(payload);
+  const final = answer("msg_late", "accepted both files");
+  s.messages.push({ ...parent, parts: parent.parts.slice(0, 2) }, { ...final, info: { ...final.info, parentID: payload.messageID } });
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.store.openCode!.operation(id)?.state, "still_unknown");
+  assert.equal(s.vk.some(m => m.view.text.includes("accepted both files")), false);
+  s.messages[2] = parent;
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.store.openCode!.operation(id)?.state, "recorded");
+  assert.equal(s.vk.filter(m => m.view.text.includes("accepted both files")).length, 1);
+  assert.equal(s.inputs.length, 1);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("VK file batch rejects partial downloads, revoked membership and missing grants before submitting text", async t => {
+  const s = await scenario(t, false, true, false, true);
+  const data = { key: "1", kind: "file" as const, fileName: "test.pdf", url: fileUrl };
+  let files = [data];
+  let loads = 0;
+  s.loadUsing(async () => { ++loads; return files; });
+  const fetch = t.mock.method(globalThis, "fetch", async (url: URL) => {
+    if (String(url).endsWith("revoke")) s.flags.allowed = false;
+    return new Response(String(url).endsWith("empty") ? "" : vkPdf);
+  });
+  await s.send(8, "read", { hasAttachments: true });
+  await s.send(9, "/status", batch(9));
+  await s.send(10, "read", { ...batch(10), replyToMessageId: 1 });
+  await s.send(11, "read", { ...batch(11), vkSentAtMs: 0 });
+  await s.send(12, "read", { ...batch(12), mergedEventIds: ["extra"] });
+  const old = await scenario(t, false, true);
+  old.loadUsing(async () => { ++loads; return [data]; });
+  await old.send(8, "read", batch(8));
+  assert.equal(old.inputs.length, 0);
+  assert.equal(loads, 0);
+  files = [data, { ...data, url: "https://example.invalid/a" }];
+  await s.send(13, "read", batch(13));
+  files = [data, { ...data, url: fileUrl + "empty" }];
+  await s.send(14, "read", batch(14));
+  files = [Object.assign({}, data, { sizeBytes: 1_000_001 })];
+  await s.send(15, "read", batch(15));
+  files = [Object.assign({}, data, { sizeBytes: 1 })];
+  await s.send(16, "read", batch(16));
+  files = [{ ...data, url: fileUrl + "revoke" }];
+  await s.send(17, "read", batch(17));
+  assert.equal(fetch.mock.callCount(), 5);
+  assert.equal(s.inputs.length, 0);
+  s.flags.allowed = true;
+  files = [data];
+  await s.send(18, "read", batch(18));
+  await s.send(19, "read", batch(19));
+  assert.equal(s.inputs.length, 2);
+  assert.notEqual(s.inputs[0]?.messageID, s.inputs[1]?.messageID);
+  assert.notEqual(s.inputs[0]?.parts[1]?.id, s.inputs[1]?.parts[1]?.id);
 });
 
 test("real VK event parser and history recovery share a single operation and ignore an untrusted sender", async t => {

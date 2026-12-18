@@ -5,13 +5,14 @@ import { desktopWait } from "./interaction.js";
 import { modelGrant, permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
 import { z } from "zod";
 import {
-  HistoryGap, OpenCodeSession, boundarySchema, recoveryChecks, renewalEvidence, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
+  HistoryGap, OpenCodeSession, boundarySchema, inputProofSchema, recoveryChecks, renewalEvidence, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
   type SessionClient, type SessionTarget,
 } from "./session.js";
 
 // Only the pinned project and inherited IPC child are visible to this module.
 export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient; provider?: ModelProvider } };
-export type OwnerText = { source: string; peerId: number; ownerId: number; groupId: number; compact?: true | undefined; models?: ModelGrant | undefined };
+export type OwnerText = { source: string; peerId: number; ownerId: number; groupId: number; compact?: true | undefined;
+  models?: ModelGrant | undefined; files?: true | undefined };
 export const renewalScope = renewalEvidence.extend({
   bindingId: z.string().uuid(), previous: z.string().regex(/^[0-9a-f]{64}$/u).nullable(),
 });
@@ -27,7 +28,8 @@ const markers = z.array(marker).max(32);
 export const existingProjectID = z.string().regex(/^[a-f0-9]{40}$/u);
 const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v => v > 2_000_000_000),
   ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive, compact: z.literal(true).optional(),
-  models: modelGrant.optional() }).strict().refine(a => !a.models || !a.compact);
+  models: modelGrant.optional(), files: z.literal(true).optional() }).strict()
+  .refine(a => [a.models, a.compact, a.files].filter(Boolean).length <= 1);
 export const pilotPin = z.object({
   pid: positive, ppid: positive, expires: positive, texts: markers, ownerText: audience.optional(),
   renewal: renewalScope.optional(),
@@ -53,13 +55,13 @@ export function pinHash(pin: PilotPin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/10";
+export const pilotProtocol = "vkodex.opencode/11";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
 const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("attach"), saved: boundarySchema.optional(),
-    uncertain: textInputSchema.optional() }).strict(),
+    uncertain: inputProofSchema.optional() }).strict(),
   z.object({ ...header, kind: z.literal("read"), checks: recoveryChecks.optional(), models: z.literal(true).optional() }).strict(),
   z.object({ ...header, kind: z.literal("compact"), after: z.string().startsWith("msg_").max(128) }).strict(),
   z.object({ ...header, kind: z.literal("submit"), input: textInputSchema,
@@ -123,9 +125,9 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
   const grant = pin.ownerText?.models;
   const models = grant && host.client.provider && { grant, provider: host.client.provider };
-  if (grant && !models) throw Error("Model catalog unavailable");
+  if ((grant || pin.ownerText?.files) && !host.client.provider) throw Error("Model catalog unavailable");
   const session = new OpenCodeSession(host.client.session, target, pin.witness, !!pin.ownerText,
-    pin.ownerText?.compact === true, models, pin.renewal);
+    pin.ownerText?.compact === true, models, pin.renewal, pin.ownerText?.files ? host.client.provider : undefined);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
   const expiry = setTimeout(dispose, pin.expires - Date.now());
@@ -168,7 +170,8 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       reportGap = attached || (op.kind === "attach" && !!op.saved);
       const id = { epoch, seq };
       if (op.kind === "attach") {
-        if (attached || (op.uncertain && !permitsInput(pin, op.uncertain.parts[0].text))) return dispose();
+        if (attached || (op.uncertain && (!permitsInput(pin, op.uncertain.parts[0].text) ||
+          (op.uncertain.parts.length > 1 && !pin.ownerText?.files)))) return dispose();
         dirty = false;
         const boundary = await session.attach(op.saved, op.uncertain);
         if (!authorized() || (dirty && !op.saved)) return dispose();
@@ -180,7 +183,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       if (!attached) return dispose();
       if (op.kind === "read") {
         dirty = false;
-        if (op.models && !models) return dispose();
+        if ((op.models && !models) || (!pin.ownerText?.files && op.checks?.some(c => c.input.parts.length > 1))) return dispose();
         const snapshot = await session.read(op.checks, op.models);
         if (!authorized()) return dispose();
         link.post({ ...id, kind: "snapshot", snapshot });
@@ -193,7 +196,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         link.post({ ...id, kind: "compact-result", attempted });
         return;
       }
-      if (!permitsInput(pin, op.input.parts[0].text)) return dispose();
+      if (!permitsInput(pin, op.input.parts[0].text) || (op.input.parts.length > 1 && !pin.ownerText?.files)) return dispose();
       if (op.after && !models) return dispose();
       const result = await session.submit(op.input, authorized, op.after);
       if (!authorized()) return dispose();

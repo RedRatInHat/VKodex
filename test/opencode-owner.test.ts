@@ -36,6 +36,9 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
     assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, ...replacement } }));
   const pin = pilotPin.parse(approved);
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, compact: true } })));
+  assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, files: true } })));
+  for (const extra of [{ compact: true }, { models: { providerID: "qa", ids: ["v1"] } }])
+    assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, files: true, ...extra } }));
   assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, compact: "yes" } }));
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
 });
@@ -67,12 +70,14 @@ test("a project renewal checks the exact prefix, capabilities and pending work a
   assert.throws(() => journal.renew(b, grant, 11));
 });
 
-for (const mode of ["owner-text", "compact", "existing-project", "model", "renewal", "renewal-project-model", "renewal-compact"])
+for (const mode of ["owner-text", "compact", "existing-project", "model", "files", "renewal", "renewal-project-model", "renewal-compact", "renewal-files"])
   test("local approval through the real relay: " + mode,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
     const renewal = mode.startsWith("renewal"), compact = mode.endsWith("compact");
     const existing = mode.includes("project"), model = mode.endsWith("model");
-    const scope = model ? { models: { providerID: "qa", ids: ["v1", "v2"] } } : compact ? { compact: true as const } : {};
+    const files = mode.endsWith("files");
+    const scope = model ? { models: { providerID: "qa", ids: ["v1", "v2"] } } :
+      compact ? { compact: true as const } : files ? { files: true as const } : {};
     const prefixIds = existing ? ["msg_old", "msg_old_answer"] : undefined;
     const projectID = existing ? "a".repeat(40) : "global";
     const argsBase = [realpathSync.native(tmpdir()), String(process.pid), String(process.ppid)];
@@ -104,6 +109,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       old.expires = meta.expires = Date.now() - 5000;
       if (mode === "renewal") meta.protocol = "vkodex.opencode/8";
       if (mode === "renewal-project-model") meta.protocol = "vkodex.opencode/9";
+      if (mode === "renewal-compact") meta.protocol = "vkodex.opencode/10";
       await writeFile(doc, JSON.stringify(meta));
       await writeFile(approval, JSON.stringify(old));
       stage = await prepare();
@@ -114,7 +120,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       const prepared = JSON.parse(await readFile(next, "utf8"));
       assert.equal(prepared.protocol, pilotProtocol);
       assert.notEqual(prepared.protocol, "vkodex.opencode/8");
-      assert.notEqual(prepared.protocol, "vkodex.opencode/9");
+      assert.equal(prepared.protocol, pilotProtocol);
       assert.deepEqual(prepared.existing.prefixIds, prefixIds ?? []);
       assert.equal(prepared.renewalOf, pinHash(pilotPin.parse(old)));
       if (mode === "renewal") {
@@ -148,9 +154,11 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       { info: { id: "msg_old_answer", sessionID, role: "assistant", parentID: "msg_old", finish: "stop", time: { completed: 1 } },
         parts: [{ id: "prt_hidden", messageID: "msg_old_answer", sessionID, type: "text", text: "not public", time: { end: 1 } }] });
     const picked: string[] = [];
+    const received: string[] = [];
     const host: PluginHost = { directory: project, project: { id: projectID }, client: {
       provider: { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa",
-        models: { v1: { id: "v1" }, v2: { id: "v2" }, hidden: { id: "hidden" } } }] } }) },
+        models: { v1: { id: "v1", attachment: true, modalities: { input: ["text", "pdf"], output: ["text"] } },
+          v2: { id: "v2" }, hidden: { id: "hidden" } } }] } }) },
       session: {
       get: async () => ({ data: { id: sessionID, projectID, version: "1.18.21", directory: project } }),
       status: async () => ({ data: calls.length ? { [sessionID]: { type: "busy" } } : {} }),
@@ -166,12 +174,13 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       },
       promptAsync: async ({ body }) => {
         calls.push(body.parts[0].text);
+        if (body.parts[1]) received.push(body.parts[1].url);
         picked.push(body.model.modelID);
         const id = "msg_final" + calls.length;
         const step = "msg_update" + calls.length;
         const part = (type: string) => ({ id: "prt_" + type + calls.length, sessionID, messageID: step, type });
         messages.push({ info: { sessionID, id: body.messageID, role: "user", ...selection, model: body.model },
-          parts: [{ ...body.parts[0], sessionID, messageID: body.messageID }] },
+          parts: body.parts.map(p => ({ ...p, sessionID, messageID: body.messageID })) },
         { info: { sessionID, id: step, role: "assistant", parentID: body.messageID, finish: "tool-calls", time: { completed: 1 } },
           parts: [part("step-start"), { ...part("reasoning"), text: "not public" },
             { ...part("text"), text: "Проверяю " + calls.length, time: { end: 1 } },
@@ -188,7 +197,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     }
     const plugin = await VKodexPilot(host);
     t.after(async () => { await plugin.dispose(); });
-    const args = [model ? "pair-owner-model" : compact ? "pair-owner-compact" : "pair-owner", root, String(peerId), sessionID, "build", "qa", "v1"];
+    const args = [model ? "pair-owner-model" : compact ? "pair-owner-compact" : files ? "pair-owner-files" : "pair-owner",
+      root, String(peerId), sessionID, "build", "qa", "v1"];
     await assert.rejects(invoke(...args));
     await assert.rejects(invoke(...args, "0", "101"));
     if (existing) {
@@ -245,7 +255,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     }
     const result = renewal ? await invoke("pair-renewal", root, String(peerId), first.root, file, path.join(first.root, "proof.json"))
       : await invoke(...args, "42", "101", ...(model ? ["v1,v2"] : []));
-    assert.equal(result.mode, model ? "owner-text-model" : compact ? "owner-text-compact" : "owner-text");
+    assert.equal(result.mode, model ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : "owner-text");
     const pipe = await openPilot(result.pairing);
     t.after(() => pipe.close());
     for (let i = 0; i < 200 && !pipe.pilot.connection(); i++) await delay(100);
@@ -254,7 +264,10 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     const sent: { peerId: number; text: string; action?: string | undefined; models?: string | undefined }[] = [];
     let alone = true;
     let id = 6;
+    const pdf = "%PDF-1.4\n" + "x".repeat(900_000) + "\n%%EOF";
+    const fetch = t.mock.method(globalThis, "fetch", async () => new Response(pdf));
     const chat = {
+      pilotFiles: async () => [{ key: "0", url: "https://example.userapi.com/file", kind: "file", fileName: "test.pdf" }],
       pilotMembers: async () => alone ? [42, -101] : [42, -101, 75],
       pilotFloor: async () => 3,
       sendChecked: async (peerId: number, view: View, _id: number, verify: () => Promise<void>) => {
@@ -290,11 +303,13 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     assert.match(card.text, /ходе работы/iu);
     assert.ok(card.action);
     assert.equal(card.text.includes("/compact"), compact);
+    assert.equal(card.text.includes("PDF"), files);
     assert.equal(reads, 0);
     assert.equal(store.gatewayPeers().length, 0);
     await send("", { peerId: 42, eventId: "callback:owner", action: card.action });
     assert.equal(store.gatewayPeers().length, 1);
     assert.equal(store.openCode!.bindings()[0]!.ownerText, true);
+    assert.equal(!!store.openCode!.bindings()[0]!.files, files);
     if (renewal) {
       const [binding] = store.openCode!.bindings();
       assert.ok(binding);
@@ -331,8 +346,10 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     }
     const original = "Сначала проверь первую строку.\nЗатем вторую.";
     id = 60;
-    await send(original, { eventId: "message:60" });
-    await send(original, { eventId: "message:60" });
+    const firstInput = { eventId: "message:60", ...(files ? { hasAttachments: true,
+      pilotFileBatch: "synthetic", vkSentAtMs: Date.now() } : {}) };
+    await send(original, firstInput);
+    await send(original, firstInput);
     await send("Уточнение в тот же ход");
     await send("Чужой запрос", { senderId: 777 });
     await send(" /cmd unsafe");
@@ -341,6 +358,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
     alone = false;
     await send("Нельзя");
     assert.deepEqual(calls, [original, "Уточнение в тот же ход"]);
+    assert.equal(fetch.mock.callCount(), files ? 1 : 0);
+    assert.deepEqual(received, files ? ["data:application/pdf;base64," + Buffer.from(pdf).toString("base64")] : []);
     assert.deepEqual(picked, model ? ["v2", "v2"] : ["v1", "v1"]);
     assert.equal(sent.filter(m => /Подтверждена модель qa\/v2/u.test(m.text)).length, model ? 1 : 0);
     assert.deepEqual(sent.filter(m => m.text.includes("Проверяю")).map(m => m.text),
