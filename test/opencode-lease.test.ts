@@ -83,3 +83,51 @@ test("the operator only stages new empty data roots with the compatible lock lay
     const lease = leases.acquireRuntimeLease(dataDirectory);
     try { assert.equal(lease.supportsOpenCode, true); } finally { lease.close(); }
   });
+
+// Both real entrypoints run against clean, synthetic profiles. Stop at store
+// initialization so the test never creates a gateway or opens a VK connection.
+test("the same VK group cannot start a second gateway through a different data root", async t => {
+  const scope = await mkdtemp(path.join(tmpdir(), "oc-scope-"));
+  const first = path.join(scope, "first");
+  const second = path.join(scope, "second");
+  leases.prepareProviderDataDirectory(second);
+  function start(dataDir: string, group: number, desktop: boolean, hold = false) {
+    const url = (name: string) => JSON.stringify(pathToFileURL(path.resolve("src/" + name + ".ts")).href);
+    const init = desktop ?
+      `import { BridgeStore } from ${url("bridge/store")};
+       BridgeStore.prototype.assertPrimaryHome = () => process.exit(42);` :
+      `import { SqliteSessionStore } from ${url("storage/sqlite-session-store")};
+       SqliteSessionStore.prototype.initialize = async () => {
+         if (!${hold}) process.exit(42);
+         process.on("message", () => process.exit(0));
+         process.send("ready");
+         return new Promise(() => {});
+       };`;
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+      init + "await import(" + url(desktop ? "desktop-main" : "index") + ");"], {
+      windowsHide: true, timeout: 45_000, stdio: ["ignore", "pipe", "pipe", "ipc"],
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+        TEMP: scope, TMP: scope, TMPDIR: scope, LOCALAPPDATA: scope, XDG_DATA_HOME: scope,
+        VK_GROUP_ID: String(group), VK_GROUP_TOKEN: "fixture-" + path.basename(dataDir),
+        VK_OWNER_ID: "123", VK_OWNER_IDS: "123", VK_ALLOWED_USER_IDS: "123",
+        WORKSPACE_ROOTS: scope, CODEX_HOME: scope, BOT_DATA_DIR: dataDir },
+    });
+    let output = "";
+    child.stdout!.on("data", bytes => { output += bytes; });
+    child.stderr!.on("data", bytes => { output += bytes; });
+    const exit = once(child, "close").then(([code]) => ({ code, output }));
+    t.after(() => { if (child.exitCode === null && !child.killed) child.kill(); });
+    return { child, exit };
+  }
+  const holder = start(first, 456, false, true);
+  const ready = await Promise.race([once(holder.child, "message").then(([message]) => message), holder.exit]);
+  assert.equal(ready, "ready");
+  const denied = await start(second, 456, true).exit;
+  assert.equal(denied.code, 1, denied.output);
+  assert.match(denied.output, /already holds this VK group/);
+  assert.ok(!(await readdir(second)).includes("vkodex.sqlite"));
+  assert.equal((await start(second, 457, true).exit).code, 42);
+  assert.equal(holder.child.kill(), true);
+  await holder.exit;
+  assert.equal((await start(second, 456, true).exit).code, 42);
+});

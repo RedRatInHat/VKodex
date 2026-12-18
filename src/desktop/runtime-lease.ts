@@ -1,10 +1,12 @@
 import Database from "better-sqlite3";
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { localDataRoot } from "../core/paths.js";
 
 export class RuntimeAlreadyRunningError extends Error {
-  constructor() {
-    super("Another VKodex runtime already holds this data directory.");
+  constructor(scope: "data" | "group" = "data") {
+    super(scope === "group" ? "Another VKodex gateway already holds this VK group."
+      : "Another VKodex runtime already holds this data directory.");
     this.name = "RuntimeAlreadyRunningError";
   }
 }
@@ -47,19 +49,37 @@ export function acquireRuntimeLease(dataDirectory: string): RuntimeLease {
   if (!path.isAbsolute(dataDirectory)) throw new TypeError("Runtime data directory must be absolute");
   mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
   const { filename, supportsOpenCode } = leaseLocation(dataDirectory);
+  return { supportsOpenCode, close: takeLock(filename, "data") };
+}
+
+// Both entrypoints must agree on the VK community even when their data
+// roots, tokens, or OpenCode settings differ. Do not use a bot token as a key.
+export function acquireVkGatewayLease(groupId: number): () => void {
+  const local = localDataRoot();
+  if (!Number.isSafeInteger(groupId) || groupId <= 0 || !path.isAbsolute(local))
+    throw new TypeError("Invalid VK gateway lease scope");
+  const directory = path.join(local, "VKodex", "gateway-leases");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const filename = path.join(directory, groupId + ".sqlite");
+  const file = lstatSync(filename, { throwIfNoEntry: false });
+  if (!lstatSync(directory).isDirectory() || (file && (!file.isFile() || file.nlink !== 1)))
+    throw new TypeError("Invalid VK gateway lease path");
+  return takeLock(filename, "group");
+}
+
+function takeLock(filename: string, scope: "data" | "group") {
   const db = new Database(filename, { timeout: 0 });
   try { db.exec("BEGIN IMMEDIATE"); }
   catch (error) {
     db.close();
     if (error instanceof Error && "code" in error && ["SQLITE_BUSY", "SQLITE_LOCKED"].includes(String(error.code))) {
-      throw new RuntimeAlreadyRunningError();
+      throw new RuntimeAlreadyRunningError(scope);
     }
     throw error;
   }
-  let closed = false;
-  return { supportsOpenCode, close() {
-    if (closed) return;
+
+  return () => {
+    if (!db.open) return;
     db.close(); // Closing rolls back and releases the file lock.
-    closed = true;
-  } };
+  };
 }

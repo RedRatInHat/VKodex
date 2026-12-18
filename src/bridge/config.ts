@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { realpathSync, statSync } from "node:fs";
-import { comparablePath } from "../core/paths.js";
+import { comparablePath, localDataRoot } from "../core/paths.js";
 import type { OwnerAccess } from "./contracts.js";
 import type { ProjectCatalogMode } from "../desktop/catalog.js";
 
@@ -177,7 +177,7 @@ export function loadDesktopBridgeConfig(env: NodeJS.ProcessEnv = process.env): D
   const codexHomes = codexSources.map(source => source.home);
   const automaticRoot = env.VKODEX_PROJECTLESS_ROOT?.trim();
   if (automaticRoot && /[\x00-\x1f]/u.test(automaticRoot)) throw new Error("VKODEX_PROJECTLESS_ROOT must be a valid directory path");
-  const localData = env.LOCALAPPDATA?.trim() || env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), ".local", "share");
+  const localData = localDataRoot(env);
   const documentTokenPath = path.resolve(env.VK_DOCUMENT_TOKEN_PATH?.trim() || path.join(localData, "VKodex", "secrets", "vk-document-token.xml"));
   return {
     token,

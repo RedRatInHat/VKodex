@@ -1,4 +1,9 @@
+import os from "node:os";
 import path from "node:path";
+
+export function localDataRoot(env: NodeJS.ProcessEnv = process.env): string {
+  return env.LOCALAPPDATA?.trim() || env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), ".local", "share");
+}
 
 export function comparablePath(value: string): string {
   const plain = value.replace(/^\\\\\?\\UNC\\/iu, "\\\\").replace(/^\\\\\?\\/u, "");

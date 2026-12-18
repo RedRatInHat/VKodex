@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import pino from "pino";
 import { loadConfig } from "./config.js";
+import { acquireVkGatewayLease } from "./desktop/runtime-lease.js";
 import { CodexAgent } from "./agents/codex/codex-agent.js";
 import { BotController } from "./core/bot-controller.js";
 import { VkGateway } from "./platforms/vk/vk-gateway.js";
@@ -8,6 +9,8 @@ import { SqliteSessionStore } from "./storage/sqlite-session-store.js";
 
 const config = loadConfig();
 const logger = pino({ level: config.logLevel });
+const releaseGateway = acquireVkGatewayLease(config.vk.groupId);
+process.once("exit", releaseGateway);
 await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
 
 const store = new SqliteSessionStore(config.dataDir);

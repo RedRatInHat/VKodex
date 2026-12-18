@@ -1,7 +1,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import os from "node:os";
+import { localDataRoot } from "./core/paths.js";
 import { inspect } from "node:util";
 import { loadDesktopBridgeConfig, type DesktopBridgeConfig } from "./bridge/config.js";
 import { BridgeRuntime } from "./bridge/runtime.js";
@@ -34,7 +34,7 @@ import { createDesktopRouting } from "./desktop/desktop-routing.js";
 import { sameTask } from "./core/codex-tasks.js";
 import type { AppServerStreamDiagnostic } from "./codex/app-server-task-state.js";
 import { loadPredecessorMaintenance } from "./desktop/predecessor-maintenance.js";
-import { acquireRuntimeLease, RuntimeAlreadyRunningError } from "./desktop/runtime-lease.js";
+import { acquireRuntimeLease, acquireVkGatewayLease, RuntimeAlreadyRunningError } from "./desktop/runtime-lease.js";
 
 const formatFatalDetail = (value: unknown): string => {
   const detail = value instanceof Error ? (value.stack ?? value.message) : inspect(value, { depth: 4, breakLength: 120 });
@@ -52,15 +52,18 @@ catch (error) {
 // Admit exactly one runtime before opening bridge state, replaying ingress,
 // constructing owners or starting transports. Losers must not alter lifecycle.
 let runtimeLease: ReturnType<typeof acquireRuntimeLease>;
-try { runtimeLease = acquireRuntimeLease(config.dataDir); }
-catch (error) {
-  if (error instanceof RuntimeAlreadyRunningError) logger.error("VKodex runtime already owns this data directory");
+let releaseGateway: () => void;
+try {
+  releaseGateway = acquireVkGatewayLease(config.access.groupId);
+  runtimeLease = acquireRuntimeLease(config.dataDir);
+} catch (error) {
+  if (error instanceof RuntimeAlreadyRunningError) logger.error(error.message);
   else logger.fatal({ error: formatFatalDetail(error) }, "VKodex runtime lease could not be acquired");
   process.exit(1);
 }
 // This separate channel never serializes request bodies or exceptions. Only a
 // new dedicated leaf can receive a private ACL; existing Codex/data ACLs are untouched.
-const diagnosticDataRoot = process.env.LOCALAPPDATA?.trim() || process.env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), ".local", "share");
+const diagnosticDataRoot = localDataRoot();
 const diagnosticDirectory = path.isAbsolute(diagnosticDataRoot) && path.normalize(diagnosticDataRoot) === diagnosticDataRoot
   ? await prepareRunDiagnosticDirectory(path.join(diagnosticDataRoot, "VKodex", "diagnostic-runs")) : null;
 let disabledDiagnosticDrops = 0;
@@ -211,6 +214,7 @@ process.once("exit", code => {
   // overwrite a successor's running state. Early bootstrap failure/crash is
   // also safe: OS process teardown releases the lock without a stale PID lease.
   runtimeLease.close();
+  releaseGateway();
 });
 process.once("SIGINT", () => { exitReason = "SIGINT"; void shutdown(); });
 process.once("SIGTERM", () => { exitReason = "SIGTERM"; void shutdown(); });
