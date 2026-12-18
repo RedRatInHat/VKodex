@@ -58,7 +58,9 @@ async function readBytes(root: string, relative: string): Promise<Buffer> {
 async function makePrivatePlanFixture(options: { mutateBindingAfterFirst?: boolean; probeLauncherWrite?: boolean; stderrCompletionProbe?: boolean } = {}) {
   const root = await fs.mkdtemp(path.join(temporaryParent, "vkodex-versioned-launcher-fixture-"));
   fixtureRoots.push(root);
-  const isolatedRoot = path.join(root, "private fixture with spaces – versioned launch");
+  // Keep the quoting and Unicode case without exhausting the native launcher's
+  // path limit inside the nested Codex package on longer CI temp roots.
+  const isolatedRoot = path.join(root, "fixture – spaces");
   const bootstrapRoot = path.join(isolatedRoot, "trusted bootstrap");
   const artifactRoot = path.join(isolatedRoot, "versioned artifact");
   const configurationRoot = path.join(isolatedRoot, "original checkout");
