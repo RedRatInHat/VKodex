@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
 import { ordinaryInput } from "./text.js";
+import { desktopWait } from "./interaction.js";
 import { modelGrant, permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
 import { z } from "zod";
 import {
@@ -52,7 +53,7 @@ export function pinHash(pin: PilotPin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/9";
+export const pilotProtocol = "vkodex.opencode/10";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
@@ -70,7 +71,8 @@ export const pilotFrame = z.discriminatedUnion("kind", [
   z.object({ epoch: identity.epoch, kind: z.literal("changed") }).strict(),
   z.object({ ...reply, kind: z.literal("attached"), boundary: boundarySchema }).strict(),
   z.object({ ...reply, kind: z.literal("compact-result"), attempted: z.boolean() }).strict(),
-  z.object({ ...reply, kind: z.literal("submit-result"), attempted: z.boolean() }).strict(),
+  z.object({ ...reply, kind: z.literal("submit-result"), attempted: z.boolean(), waiting: desktopWait.optional() })
+    .strict().refine(r => !r.attempted || !r.waiting),
   z.object({ ...reply, kind: z.literal("history-gap") }).strict(),
   z.object({ ...reply, kind: z.literal("snapshot"), snapshot: snapshotSchema }).strict(),
 ]);
@@ -95,6 +97,8 @@ function concerns(raw: unknown, sessionID: string): boolean {
   if (type.startsWith("session.")) {
     return props.sessionID === sessionID || z.object({ id: z.literal(sessionID) }).safeParse(props.info).success;
   }
+  if (type === "question.asked" || type === "question.replied" || type === "question.rejected")
+    return props.sessionID === sessionID;
   if (!type.startsWith("message.")) return false;
   return props.sessionID === sessionID || eventScope.safeParse(props.info).data?.sessionID === sessionID ||
     eventScope.safeParse(props.part).data?.sessionID === sessionID;
@@ -139,7 +143,9 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
     return !closed && !failed && live.get(key) === dispose && link.available() && Date.now() < pin.expires;
   }
   function event(raw: unknown) {
-    if (closed || dirty || !concerns(raw, key)) return;
+    if (closed) return;
+    const notice = session.notice(raw);
+    if (dirty || (!notice && !concerns(raw, key))) return;
     dirty = true;
     if (attached && valid()) {
       try { link.post({ epoch, kind: "changed" }); }
@@ -191,7 +197,8 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       if (op.after && !models) return dispose();
       const result = await session.submit(op.input, authorized, op.after);
       if (!authorized()) return dispose();
-      link.post({ ...id, kind: "submit-result", attempted: result !== false });
+      link.post({ ...id, kind: "submit-result", attempted: result === undefined,
+        ...(typeof result === "string" ? { waiting: result } : {}) });
     } catch (error) {
       if (!reportGap || !(error instanceof HistoryGap) || !valid()) return dispose();
       // Fail closed but let the peer read the scoped error before it disconnects.

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { protectedText } from "./text.js";
+import { DesktopRequests, desktopWait, liveTool, type LiveTool, type SubmitResult } from "./interaction.js";
 import { availableModels, modelIds, permittedModel, type ModelAccess } from "./models.js";
 
 // Narrow view of the V1 client supplied to a project plugin. No credentials,
@@ -257,7 +258,7 @@ export const snapshotSchema = z.object({
     completed: z.array(z.object({ marker: messageID, summary: messageID }).strict()).max(limit / 2),
   }).strict().optional(),
   confirmed: z.array(messageID).max(limit),
-  status: z.enum(["busy", "idle", "retry", "compacting"]),
+  status: z.union([z.enum(["busy", "idle", "retry", "compacting"]), desktopWait]),
   selection: context.strict(),
   admission: z.enum(["none", "confirmed", "unknown"]),
   finals: z.array(z.object({ id: messageID, parentID: messageID.optional(), text: z.string().min(1),
@@ -289,6 +290,7 @@ export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 async function readPages(client: SessionClient, query: Query, schema: typeof message) {
   const messages: Message[] = [];
   const silent = new Map<string, string>();
+  const running: LiveTool[] = [];
   let before: string | undefined;
   let newer: { id: string; time: number } | undefined;
   let bytes = 0;
@@ -317,6 +319,15 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
       if (!m.parts.some(p => p.type === "file" || p.type === "tool")) continue;
       const source = rawParts.parse(raw[i]).parts;
       bindFiles(m, source);
+      const { info } = m;
+      if (info.role === "assistant" && info.parentID && !info.error && !info.summary && info.agent !== "compaction" &&
+          !info.time?.completed && !info.finish) {
+        for (const [index, part] of m.parts.entries()) {
+          if (part.type !== "tool" || part.ignored || part.synthetic) continue;
+          const tool = liveTool(source[index], info.id, info.parentID);
+          if (tool) running.push(tool);
+        }
+      }
       const hash = silentToolHash(m, source);
       if (hash) silent.set(m.info.id, hash);
     }
@@ -329,7 +340,7 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
         if (check.response?.headers?.has("x-next-cursor") || !Array.isArray(end) || end.length !== raw.length ||
           end.some((row, i) => row?.info?.id !== raw[i]?.info?.id)) throw new HistoryGap("history gap");
       }
-      return { messages, bytes, silent };
+      return { messages, bytes, silent, running };
     }
     if (messages.length >= limit) throw new HistoryGap("history capacity");
     if (!/^[A-Za-z0-9_-]{1,512}$/u.test(next)) throw new HistoryGap("history cursor");
@@ -373,6 +384,7 @@ function manualSummary(marker: Message | undefined, summary: Message, selection:
 // One existing V1 session. The caller serializes requests and owns
 // persistence. A snapshot may repeat finals; their IDs are stable outbox keys.
 export class OpenCodeSession {
+  private readonly requests = new DesktopRequests();
   private boundary?: SessionBoundary;
   private pending?: TextInput;
   private readonly attempted = new Set<string>();
@@ -383,6 +395,10 @@ export class OpenCodeSession {
     private readonly allowCompact = false, private readonly models?: ModelAccess,
     private readonly renewal?: RenewalEvidence) {}
 
+  notice(raw: unknown) {
+    return this.shareProgress && this.requests.event(raw, this.target.sessionID);
+  }
+
   private async history() {
     const { sessionID, projectID, version, directory } = this.target;
     const signal = AbortSignal.timeout(5000);
@@ -390,7 +406,7 @@ export class OpenCodeSession {
     const actual = scope.parse(data(await this.client.get(query)));
     if (actual.id !== sessionID || actual.projectID !== projectID || actual.version !== version ||
       !sameDirectory(actual.directory, directory)) throw Error("scope mismatch");
-    const { messages, bytes, silent } = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
+    const { messages, bytes, silent, running } = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
     const ids = new Set<string>();
     for (const m of messages) {
       if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
@@ -401,9 +417,22 @@ export class OpenCodeSession {
       }
     }
     const states = z.record(z.string(), z.unknown()).parse(data(await this.client.status({ signal })));
-    const status = compacting(messages) || actual.time?.compacting ? "compacting" as const :
+    const state = compacting(messages) || actual.time?.compacting ? "compacting" as const :
       states[sessionID] === undefined ? "idle" as const :
       z.object({ type: z.enum(["busy", "idle", "retry"]) }).parse(states[sessionID]).type;
+    let status: SessionSnapshot["status"] = state;
+    if (this.shareProgress && this.boundary && state === "busy" && running.length) {
+      const fresh = messages.slice(this.boundary.ids.length);
+      const open = new Map<string, number>();
+      const order = new Map<string, number>();
+      for (const [i, { info }] of fresh.entries()) {
+        order.set(info.id, i);
+        if (info.role === "user") open.set(info.id, i);
+        else if (info.parentID && (info.error || (info.finish === "stop" && info.time?.completed))) open.delete(info.parentID);
+      }
+      status = this.requests.waiting(running.filter(t =>
+        (open.get(t.parentID) ?? Infinity) < (order.get(t.messageID) ?? -1))) ?? state;
+    }
     const latest = messages.findLast(m => m.info.role === "user");
     if (!latest) throw new HistoryGap("history gap");
     const selection = context.parse(latest.info);
@@ -459,7 +488,7 @@ export class OpenCodeSession {
     return digest([sessionID, path.normalize(directory), projectID, version, messages]);
   }
 
-  private validate({ messages, silent }: Awaited<ReturnType<typeof readPages>>, base = this.boundary) {
+  private validate({ messages, silent }: { messages: Message[]; silent: ReadonlyMap<string, string> }, base = this.boundary) {
     if (!base || !base.ids.length || this.fingerprint(messages.slice(0, base.ids.length)) !== base.fingerprint ||
       base.ids.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("history gap");
     const fresh = messages.slice(base.ids.length);
@@ -622,7 +651,7 @@ export class OpenCodeSession {
     } finally { this.inFlight = false; }
   }
 
-  async submit(candidate: TextInput, authorized: () => boolean, after?: string): Promise<void | false> {
+  async submit(candidate: TextInput, authorized: () => boolean, after?: string): Promise<SubmitResult> {
     const ready = this.ready;
     delete this.ready;
     const input = textInputSchema.parse(candidate);
@@ -636,6 +665,7 @@ export class OpenCodeSession {
           !(await availableModels(this.models)).includes(input.model.modelID))) return false;
       const current = await this.history();
       this.validate(current);
+      if (current.status === "question" || current.status === "permission") return current.status;
       if (after !== undefined && (current.status !== "idle" || current.selection.agent !== input.agent ||
           this.fingerprint(current.messages) !== ready?.fingerprint)) return false;
       // Capacity is checked against the last raw SDK read before dispatch.

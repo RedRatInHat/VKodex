@@ -107,7 +107,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     const manager = new TaskManager(access, desktop, gateway, store, gate, undefined, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, router);
     const worker = new DeliveryWorker(gateway, store, gate, 0, () => clock, 100, router);
-    return { store, router, worker, manager, desktop, sdk };
+    return { store, router, worker, manager, desktop, sdk, session };
   };
   let state = boot();
   t.after(() => state.store.close());
@@ -396,6 +396,61 @@ test("204 is uncertain across restart, another request is refused, a late exact 
   await s.send(10, "blocked");
   await s.send(11, "second");
   assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["first", "second"]);
+});
+
+test("Desktop waits show only the action in VK and never steer a question, even on the last preflight read", async t => {
+  for (const race of [false, true]) {
+    const s = await scenario(t, false, true);
+    const manual = admitted(prepareText("private-manual", selection));
+    const id = "msg_wait";
+    const active = { info: { id, sessionID, role: "assistant", parentID: manual.info.id },
+      parts: [{ type: "tool", sessionID, messageID: id, id: "prt_wait", tool: "question", callID: "private-call",
+        state: { status: "running", input: { questions: [{ header: "private-title", question: "private-prompt", options: [] }] },
+          time: { start: 10 } } }] };
+    s.messages.push(manual);
+    let reads = 0;
+    s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+    s.state.sdk.messages = async () => {
+      if (++reads === (race ? 3 : 1)) s.messages.push(active);
+      return { data: s.messages };
+    };
+    await s.send(9, "private-answer");
+    await s.state.worker.flush();
+    assert.equal(s.inputs.length, 0);
+    assert.match(s.vk.at(-1)!.view.text, /вопрос.*Desktop.*не отправлен/isu);
+    await s.send(10, "/status");
+    await s.state.worker.flush();
+    const view = s.vk.at(-1)!.view;
+    assert.match(view.text, /вопрос.*Desktop/isu);
+    assert.equal(s.state.router.health().state, "ok");
+    assert.doesNotMatch(view.text, /обычный текст/iu);
+    assert.deepEqual(view.buttons?.map(b => b.label), ["Обновить"]);
+    s.state.session.notice({ event: { type: "permission.updated", properties: {
+      id: "private-approval", sessionID, messageID: id, callID: "private-call", title: "private-title",
+    } } });
+    await s.send(11, "/menu");
+    await s.state.worker.flush();
+    const permission = s.vk.at(-1)!.view;
+    assert.match(permission.text, /разрешение.*Desktop/isu);
+    assert.doesNotMatch(permission.text, /вопрос|обычный текст/iu);
+    assert.deepEqual(permission.buttons?.map(b => b.label), ["Обновить"]);
+    assert.equal(s.state.router.health().state, "ok");
+    await Promise.all([s.send(12, "yes", { action: "oc:answer:1" }), s.send(13, "yes", { action: "oc:answer:2" })]);
+    await s.send(14, "yes", { replyToMessageId: 10 });
+    await s.send(15, "/approve");
+    await s.send(16, "yes");
+    await s.state.worker.flush();
+    assert.equal(s.inputs.length, 0);
+    assert.doesNotMatch(JSON.stringify(s.vk), /private-/);
+    assert.match(s.vk.at(-1)!.view.text, /разрешение.*Desktop.*не отправлен/isu);
+    s.reboot();
+    await s.send(17, "/status");
+    await s.state.worker.flush();
+    assert.match(s.vk.at(-1)!.view.text, /вопрос.*Desktop/isu);
+    active.parts[0]!.state.status = "completed";
+    await s.send(18, "next");
+    assert.deepEqual(s.inputs.map(m => m.parts[0].text), ["next"]);
+  }
 });
 
 test("changed members, attachments and unsupported commands cannot leak into either provider", async t => {

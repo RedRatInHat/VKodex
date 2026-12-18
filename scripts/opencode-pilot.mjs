@@ -96,9 +96,9 @@ async function priorApproval(directory, peer) {
   const root = await external(directory);
   check(/^opencode-pilot-[a-f0-9-]{36}$/u.test(path.basename(root)));
   const read = async name => Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8");
-  // Protocol 8 can identify a historical receipt. Its live plugin did not
-  // bind attachments to the checkpoint, so activate() still requires 9.
-  const stage = header.extend({ protocol: z.enum([pilotProtocol, "vkodex.opencode/8"]) })
+  // Read historical receipts only. Old plugins lack the wait guard or
+  // attachment proof, so activate() still requires the current protocol.
+  const stage = header.extend({ protocol: z.enum([pilotProtocol, "vkodex.opencode/8", "vkodex.opencode/9"]) })
     .parse(JSON.parse(await read("stage.json")));
   check(path.basename(root) === safeName(stage.source));
   const token = z.string().uuid().parse(await read("detected"));

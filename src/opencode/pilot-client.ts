@@ -1,4 +1,5 @@
 import { pilotFrame, pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
+import type { SubmitResult } from "./interaction.js";
 import { HistoryGap, boundarySchema, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
 
 type Command<T> = T extends PilotRequest ? Omit<T, "protocol" | "epoch" | "seq" | "until"> : never;
@@ -84,8 +85,8 @@ export class PilotClient {
     return (await this.call({ kind: "compact", after }, "compact-result")).attempted;
   }
 
-  async submit(input: TextInput, after?: string): Promise<void | false> {
+  async submit(input: TextInput, after?: string): Promise<SubmitResult> {
     const result = await this.call({ kind: "submit", input, after }, "submit-result");
-    if (!result.attempted) return false;
+    if (!result.attempted) return result.waiting ?? false;
   }
 }

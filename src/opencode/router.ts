@@ -41,6 +41,13 @@ const offlinePilot = "Нет связи с плагином OpenCode. Подкл
 const checkingMarker = "Сверка служебной отметки VK занимает до 90 секунд. Состояние подключения — /opencode.";
 const awaitingRenewal = "Срок прежнего доступа завершён. Подтверди новый допуск в личном менеджере через /opencode.";
 const reservedByCodex = "Эта беседа уже привязана к Codex. Для OpenCode нужна свободная беседа. Прежняя связь сохранена.";
+const desktopAction = {
+  question: "агент задал вопрос. Ответь в OpenCode Desktop",
+  permission: "инструмент запросил разрешение. Проверь запрос в OpenCode Desktop",
+};
+function waitingNotice(kind: keyof typeof desktopAction) {
+  return "OpenCode — " + desktopAction[kind] + ". Запрос из VK не отправлен и не поставлен в очередь.";
+}
 type Status = {
   at: number;
   confirmed?: number;
@@ -231,7 +238,8 @@ class SessionRoute {
     const key = "oc-state:" + b.id;
     const at = this.now();
     const previous = this.store.getValue<Status>(key);
-    const verified = state === "idle" || state === "busy" || state === "retry" || state === "compacting";
+    const verified = state === "idle" || state === "busy" || state === "retry" || state === "compacting" ||
+      state === "question" || state === "permission";
     const confirmed = verified ? at : previous?.confirmed;
     // Only a successful observation of the original checkpoint clears a gap.
     const current = verified ? issue : issue ?? previous?.issue;
@@ -259,7 +267,7 @@ class SessionRoute {
     const fresh = last && now >= last.at && now - last.at < 30_000;
     const state = fresh && last.state === "permissions" ? "permissions" : !link ? "offline" :
       fresh && link === this.attached ? last.state : "checking";
-    const text = { idle: "агент свободен", busy: "агент работает", retry: "агент ждёт повторного подключения",
+    const text = { ...desktopAction, idle: "агент свободен", busy: "агент работает", retry: "агент ждёт повторного подключения",
       compacting: "идёт сжатие контекста, ввод приостановлен",
       offline: "связь с приложением потеряна", permissions: "состав беседы не подтверждён", checking: "проверяется связь" };
     return { state, text, last, fresh, link, now };
@@ -299,7 +307,8 @@ class SessionRoute {
     // Count time only up to the latest successful read. A stale timer cannot
     // by itself promote an unobserved idle transition to a missing result.
     const missing = waiting && waiting.idleSince !== undefined && last.at - waiting.idleSince >= 30_000;
-    const ok = (state === "idle" || state === "busy") && !missing && !last?.issue && !compact && !unknown && !unconfirmed &&
+    const ok = (state === "idle" || state === "busy" || state === "question" || state === "permission") &&
+      !missing && !last?.issue && !compact && !unknown && !unconfirmed &&
       (!pending.length || (age !== undefined && age < 30_000));
     const issue = last?.issue === "history" ? "Историю нужно сверить. Ввод приостановлен. " :
       last?.issue === "ambiguous" ? "Результат требует сверки. Ввод приостановлен. " : "";
@@ -793,8 +802,10 @@ class SessionRoute {
       const id = messagePosition(input);
       if (!Number.isSafeInteger(id) || id <= (this.journal.window(b)?.floor ?? b.floor)) return;
     }
+    if (input.replyToMessageId !== undefined || (!input.action && /^\/(?:answer|approve|reject)(?:\s|$)/iu.test(input.text.trim())))
+      return refuse("На вопросы и запросы разрешений отвечай в OpenCode Desktop. Сообщение не отправлено.");
     if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined ||
-      input.mergedEventIds || input.replyToMessageId !== undefined)
+      input.mergedEventIds)
       return refuse("Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
     const refresh = "oc:status:" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
@@ -805,6 +816,8 @@ class SessionRoute {
     if (isTaskMenuRequest(input) || input.action === refresh || (!input.action && input.text.trim() === "/button " + refresh)) {
       const current = await this.observe(b).catch(error => this.lost(b, error));
       const buttons: Button[] = [{ label: "Обновить", action: refresh }];
+      if (current && (current.snap.status === "question" || current.snap.status === "permission"))
+        return refuse(this.report(b) + "\nПосле ответа обнови состояние.", buttons);
       if (b.models) buttons.push({ label: "Модель", action: models });
       const after = current && this.readyForCompact(b, current.client, current.snap);
       if (current && after) {
@@ -837,6 +850,7 @@ class SessionRoute {
     const choiceKey = "oc-model-choice:" + b.id;
     const choice = b.models && this.store.getValue<ModelChoice>(choiceKey);
     const { client, snap } = await this.observe(b, !!choice);
+    if (snap.status === "question" || snap.status === "permission") return refuse(waitingNotice(snap.status));
     const changed = "Выбор модели устарел. Запрос не отправлен. Сначала выбери модель через /model.";
     if (choice && (choice.epoch !== client.epoch || choice.until <= this.now() ||
         !snap.models || snap.models.after !== choice.after || !snap.models.ids.includes(choice.id) ||
@@ -872,13 +886,15 @@ class SessionRoute {
     try {
       const attempted = await client.submit(op.input, choice?.after);
       this.requireLive(b, client);
-      if (attempted === false) return this.store.atomic(() => {
+      if (attempted !== undefined) return this.store.atomic(() => {
         this.journal.move(op, "cancelled");
         if (choice) {
           this.store.setValue("oc-model-proof:" + b.id + ":" + op.input.messageID, null);
           this.store.setValue(choiceKey, { ...choice, until: 0 });
         }
-        refuse(choice ? "Выбор модели устарел или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." : capacity);
+        if (attempted === false)
+          refuse(choice ? "Выбор модели устарел или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." : capacity);
+        else refuse(waitingNotice(attempted));
         this.store.finishInput(key);
       });
       await this.observe(b);

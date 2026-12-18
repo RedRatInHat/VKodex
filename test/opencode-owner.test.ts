@@ -102,7 +102,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       const prepare = () => invoke("prepare-renewal", parent, ...argsBase.slice(1), first.root, String(peerId));
       await assert.rejects(prepare());
       old.expires = meta.expires = Date.now() - 5000;
-      if (mode !== "renewal-compact") meta.protocol = "vkodex.opencode/8";
+      if (mode === "renewal") meta.protocol = "vkodex.opencode/8";
+      if (mode === "renewal-project-model") meta.protocol = "vkodex.opencode/9";
       await writeFile(doc, JSON.stringify(meta));
       await writeFile(approval, JSON.stringify(old));
       stage = await prepare();
@@ -113,6 +114,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       const prepared = JSON.parse(await readFile(next, "utf8"));
       assert.equal(prepared.protocol, pilotProtocol);
       assert.notEqual(prepared.protocol, "vkodex.opencode/8");
+      assert.notEqual(prepared.protocol, "vkodex.opencode/9");
       assert.deepEqual(prepared.existing.prefixIds, prefixIds ?? []);
       assert.equal(prepared.renewalOf, pinHash(pilotPin.parse(old)));
       if (mode === "renewal") {

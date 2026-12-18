@@ -524,6 +524,7 @@ test("OpenCode pilot: a cached pre-checkpoint plugin and an old client cannot ex
   assert.throws(() => new PilotClient({ ...old, protocol: 999 }, () => {}, () => {}));
   const prior = "vkodex.opencode/8";
   assert.throws(() => new PilotClient({ ...old, protocol: prior }, () => {}, () => {}));
+  assert.throws(() => new PilotClient({ ...old, protocol: "vkodex.opencode/9" }, () => {}, () => {}));
   const cached = pilot();
   cached.client.get = f.client.get;
   const next = connectPilot(cached.host, cached.pin, cached.link);
@@ -722,6 +723,57 @@ test("an existing chat cannot be accepted with a stale shorter checkpoint or an 
     await assert.rejects(new OpenCodeSession(f.client, target, witness).attach());
   }
   assert.equal(f.sent(), 0);
+});
+
+test("Desktop waits require a live matching tool and cannot turn a VK response into a prompt", async t => {
+  const f = pilot();
+  const server = connectPilot(f.host, { ...f.pin, texts: [], ownerText: {
+    source: crypto.randomUUID(), peerId: 2_000_000_001, ownerId: 42, groupId: 101,
+  } }, f.link);
+  t.after(server.dispose);
+  const client = new PilotClient({ protocol: pilotProtocol, epoch: server.epoch, kind: "connected", pid: process.ppid },
+    req => { void server.receive(req).then(() => {
+      for (const frame of f.frames.splice(0)) {
+        assert.doesNotMatch(JSON.stringify(frame), /private-|never-export/);
+        client.receive(frame);
+      }
+      if (!f.link.available()) client.close();
+    }); }, () => {}, 2000);
+  await client.attach();
+  const sessionID = target.sessionID, messageID = "msg_active", callID = "private-call";
+  const running = { type: "tool", sessionID, messageID, id: "prt_active", tool: "read", callID,
+    state: { status: "running", input: {}, time: { start: 10 } } };
+  const question = { ...running, tool: "question", state: { ...running.state, input: { questions: [
+    { question: "never-export", header: "private-header", options: [{ label: "private-label", description: "" }] },
+  ] } } };
+  const active = { info: { id: messageID, sessionID, role: "assistant", parentID: "msg_manual" }, parts: [running] };
+  f.messages.push(user("msg_manual", "manual", "prt_manual"), active);
+  f.client.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  const request = { sessionID, id: "private-id", messageID, callID, title: "private-title" };
+  const emit = (type: string, properties: object) => server.event({ event: { type, properties } });
+  emit("permission.updated", { ...request, sessionID: "ses_else" });
+  emit("permission.updated", { ...request, id: "private-other", callID: "wrong" });
+  emit("permission.updated", { ...request, id: "private-foreign", messageID: "msg_foreign" });
+  active.parts = [{ ...running, tool: "question" }];
+  assert.equal((await client.read()).status, "busy");
+  active.parts = [question];
+  assert.equal((await client.read()).status, "question");
+  assert.equal(await client.submit(input), "question");
+  // Dirty notifications may coalesce. Distinct requests may not.
+  emit("permission.updated", request);
+  emit("permission.asked", { sessionID, id: "private-second", tool: { messageID, callID } });
+  emit("permission.replied", { sessionID, permissionID: request.id });
+  emit("permission.replied", { sessionID: "ses_else", requestID: "private-second" });
+  assert.equal((await client.read()).status, "permission");
+  assert.equal(await client.submit(input), "permission");
+  emit("permission.replied", { sessionID, requestID: "private-second" });
+  emit("permission.updated", request);
+  assert.equal((await client.read()).status, "question");
+  assert.equal(f.sent(), 0);
+  active.parts = [{ ...question, state: { ...question.state, status: "completed" } }];
+  assert.equal((await client.read()).status, "busy");
+  await client.submit(input);
+  assert.equal(f.sent(), 1);
 });
 
 test("a missing checkpoint crosses the scoped IPC without returning private content or allowing a new submit", async t => {
