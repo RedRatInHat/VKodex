@@ -238,8 +238,17 @@ async function runPowerShell(encoded: string, input: Uint8Array, requireComplete
   });
 }
 
-const protectScript = "$ErrorActionPreference='Stop';try{Add-Type -AssemblyName System.Security}catch{exit 43};try{$raw=[Console]::In.ReadToEnd().Trim()}catch{exit 44};if($raw.Length -ne $expected){exit 42};try{$data=[Convert]::FromBase64String($raw)}catch{exit 45};try{$out=[Security.Cryptography.ProtectedData]::Protect($data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)}catch{exit 46};try{[Console]::Out.Write([Convert]::ToBase64String($out))}catch{exit 47}";
-const unprotectScript = "$ErrorActionPreference='Stop';try{Add-Type -AssemblyName System.Security}catch{exit 43};try{$raw=[Console]::In.ReadToEnd().Trim()}catch{exit 44};if($raw.Length -ne $expected){exit 42};try{$data=[Convert]::FromBase64String($raw)}catch{exit 45};try{$out=[Security.Cryptography.ProtectedData]::Unprotect($data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)}catch{exit 46};try{[Console]::Out.Write([Convert]::ToBase64String($out))}catch{exit 47}";
+// Windows PowerShell 5.1 hosts .NET Framework. Resolve the system assembly directly
+// so the relay's minimal environment does not need Add-Type module discovery.
+const dpapiInput = "$ErrorActionPreference='Stop';" +
+  "try{[void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')}catch{exit 43};" +
+  "try{$raw=[Console]::In.ReadToEnd().Trim()}catch{exit 44};if($raw.Length -ne $expected){exit 42};" +
+  "try{$data=[Convert]::FromBase64String($raw)}catch{exit 45};";
+const dpapiOutput = "try{[Console]::Out.Write([Convert]::ToBase64String($out))}catch{exit 47}";
+const protectScript = dpapiInput +
+  "try{$out=[Security.Cryptography.ProtectedData]::Protect($data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)}catch{exit 46};" + dpapiOutput;
+const unprotectScript = dpapiInput +
+  "try{$out=[Security.Cryptography.ProtectedData]::Unprotect($data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)}catch{exit 46};" + dpapiOutput;
 const aclScript = [
   "$ErrorActionPreference='Stop'",
   "$p=[Console]::In.ReadToEnd().Trim()",

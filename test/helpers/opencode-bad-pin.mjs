@@ -24,7 +24,8 @@ for (const [type, method, name] of [[DefaultFilesystem, "ensureProtectedDirector
 }
 let result = "unexpected-success";
 try {
-  await relay(process.argv[2], "incorrect");
+  if (String(process.ppid) !== process.argv[3]) result = "unexpected-parent";
+  else await relay(process.argv[2], "incorrect");
 } catch (error) {
   result = error instanceof Error ? expected.get(error.message) ?? "unclassified" : "unknown";
   const phase = error instanceof Error ? error.cause?.phase : undefined;

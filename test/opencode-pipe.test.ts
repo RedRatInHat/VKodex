@@ -28,25 +28,14 @@ test("paired Windows pipe carries only a pinned session, wakes, closes, and reco
     const config = { source: randomUUID(), peerId: 2_000_000_003, pin, host, app, replies: ["done"] };
     await commission(directory, config);
     await assert.rejects(commission(directory, config));
-    const probe = async (names: string[]) => {
-      const env: NodeJS.ProcessEnv = { SystemRoot: process.env.SystemRoot };
-      for (const name of names) if (process.env[name]) env[name] = process.env[name];
-      const child = fork(resolve("test/helpers/opencode-bad-pin.mjs"), [directory], {
-        execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, env,
-      } as import("node:child_process").ForkOptions);
-      let result = "exited";
-      child.once("message", value => { if (typeof value === "string") result = value; });
-      const [code] = await once(child, "exit");
-      return result === "exited" ? "helper-exit-" + String(code) : result;
-    };
-    const observed = await probe([]);
-    if (observed !== "pin-rejected") {
-      const host = ["COMPUTERNAME", "USERDOMAIN", "USERNAME", "LOGONSERVER"];
-      const cpu = ["OS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "NUMBER_OF_PROCESSORS"];
-      const shell = ["ComSpec", "PATHEXT", "SystemDrive", "windir", "ProgramData", "ProgramFiles", "ProgramFiles(x86)"];
-      for (const [name, vars] of Object.entries({ host, cpu, shell, all: [...host, ...cpu, ...shell, "USERPROFILE", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] }))
-        t.diagnostic(name + ": " + await probe(vars));
-    }
+    const probe = fork(resolve("test/helpers/opencode-bad-pin.mjs"), [directory, String(process.pid)], {
+      execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+      env: { SystemRoot: process.env.SystemRoot },
+    } as import("node:child_process").ForkOptions);
+    let observed = "no-receipt";
+    probe.once("message", value => { if (typeof value === "string") observed = value; });
+    const [code] = await once(probe, "exit");
+    assert.equal(code, 0, "diagnostic relay did not shut down normally");
     assert.equal(observed, "pin-rejected", "relay must reach its pin comparison");
     const pipe = await openPilot(directory);
     t.after(() => pipe.close());
