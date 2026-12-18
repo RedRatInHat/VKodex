@@ -23,6 +23,15 @@ try {
     throw 'Audit helper self identity is incomplete.'
   }
 } finally { $heldSelf.Dispose() }
+function Test-FixtureReference([string]$Exe, [string]$Line) {
+  if ($Exe.IndexOf($FixtureRoot,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+      $Line.IndexOf($FixtureRoot,[StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+  foreach ($fixedPath in $fixedPaths) {
+    if ($Exe.Equals($fixedPath,[StringComparison]::OrdinalIgnoreCase) -or
+        $Line.IndexOf($fixedPath,[StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+  }
+  return $false
+}
 $remaining = New-Object 'System.Collections.Generic.List[object]'
 $uncertainties = New-Object 'System.Collections.Generic.List[object]'
 $gone = New-Object 'System.Collections.Generic.List[object]'
@@ -34,6 +43,7 @@ try {
   $fixedPaths = @($LauncherPath,$StableRuntimePath,$SupervisorPath,$WatchdogPath)
   if ($WrapperPath) { $fixedPaths += $WrapperPath }
   $knownNames = @([IO.Path]::GetFileName($LauncherPath),[IO.Path]::GetFileName($StableRuntimePath),[IO.Path]::GetFileName($PowerShellPath))
+  $waitedForMetadata = $false
   foreach ($candidate in $processes) {
     $candidatePid = [int]$candidate.ProcessId
     if ($candidatePid -eq $PID) {
@@ -45,12 +55,7 @@ try {
     }
     $exe = [string]$candidate.ExecutablePath
     $line = [string]$candidate.CommandLine
-    $matched = ($exe -and $exe.IndexOf($FixtureRoot,[StringComparison]::OrdinalIgnoreCase) -ge 0) -or
-      ($line -and $line.IndexOf($FixtureRoot,[StringComparison]::OrdinalIgnoreCase) -ge 0)
-    foreach ($fixedPath in $fixedPaths) {
-      if (($exe -and $exe.Equals($fixedPath,[StringComparison]::OrdinalIgnoreCase)) -or
-          ($line -and $line.IndexOf($fixedPath,[StringComparison]::OrdinalIgnoreCase) -ge 0)) { $matched = $true }
-    }
+    $matched = Test-FixtureReference $exe $line
     $relevantMissing = ([string]$candidate.Name -iin $knownNames) -and
       ([string]::IsNullOrWhiteSpace($exe) -or [string]::IsNullOrWhiteSpace($line))
     if (-not $matched -and -not $relevantMissing) { continue }
@@ -59,20 +64,26 @@ try {
       continue
     }
     $birth = Birth $candidate
-    # One fresh exact-generation read establishes absence only, never authority
-    # to stop anything. Unrelated protected system processes are not our fixture.
+    # CIM can enumerate another starting or exiting PowerShell before its
+    # command line is readable. Allow one grace period per inventory, then
+    # require a fresh exact-generation lookup. Never stop a process here.
+    if ($relevantMissing -and -not $waitedForMetadata) {
+      Start-Sleep -Milliseconds 250
+      $waitedForMetadata = $true
+    }
     $fresh = Get-CimInstance Win32_Process -Filter "ProcessId=$candidatePid" -OperationTimeoutSec 3 -ErrorAction Stop
-    if ($fresh -and -not $fresh.CreationDate) {
-      $uncertainties.Add(@{pid=$candidatePid;reason='fresh-relevant-birth-missing'})
+    if ($fresh -and ($fresh.ProcessId -ne $candidatePid -or -not $fresh.CreationDate)) {
+      $uncertainties.Add(@{pid=$candidatePid;reason='fresh-relevant-identity-incomplete'})
       continue
     }
     if (-not $fresh -or (Birth $fresh) -ne $birth) {
       $gone.Add(@{pid=$candidatePid;birthUtc=$birth;state='original-generation-absent'})
       continue
     }
-    if ($relevantMissing -or -not $fresh.ExecutablePath -or -not $fresh.CommandLine) {
+    if (-not $fresh.Name -or $fresh.Name -ine $candidate.Name -or
+        [string]::IsNullOrWhiteSpace($fresh.ExecutablePath) -or [string]::IsNullOrWhiteSpace($fresh.CommandLine)) {
       $uncertainties.Add(@{pid=$candidatePid;birthUtc=$birth;name=[string]$candidate.Name;reason='live-relevant-metadata-incomplete'})
-    } else {
+    } elseif ($matched -or (Test-FixtureReference $fresh.ExecutablePath $fresh.CommandLine)) {
       $remaining.Add(@{pid=$candidatePid;birthUtc=$birth;name=[string]$candidate.Name;executable=[string]$fresh.ExecutablePath;reason='fixture-path-still-in-use'})
     }
   }

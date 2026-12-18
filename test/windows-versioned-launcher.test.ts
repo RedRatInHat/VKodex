@@ -202,6 +202,52 @@ async function naturalClose(child: ChildProcess, timeoutMs: number) {
   return { ...result, stdout, stderr, overflow };
 }
 
+test("fixture audit rechecks incomplete metadata without clearing an observed path, unknown identity or lookup error",
+  { skip: process.platform !== "win32", timeout: 20_000 }, async () => {
+    const script = String.raw`
+      $ErrorActionPreference='Stop'
+      $me = Get-Process -Id $PID
+      $selfRow = @{ProcessId=$PID; CreationDate=$me.StartTime; ExecutablePath=$me.Path}
+      $other = $PID + 10
+      $when = $me.StartTime.AddSeconds(-1)
+      $auditParams = @{ Mode='AuditFixture'; FixtureRoot='C:\fixture'; LauncherPath='C:\fixture\launcher.exe'
+        StableRuntimePath='C:\fixture\app.exe'; PowerShellPath=$me.Path; SupervisorPath='C:\other\supervisor.ps1'
+        WatchdogPath='C:\fixture\watch.ps1' }
+      function Get-CimInstance {
+        [CmdletBinding()]param([string]$ClassName, [string]$Filter, [int]$OperationTimeoutSec)
+        if ($Filter -eq "ProcessId=$PID") { return $selfRow }
+        $row = @{ ProcessId=$other; Name='powershell.exe'; CreationDate=$when; ExecutablePath=$me.Path; CommandLine='' }
+        if (!$Filter) {
+          if ($scenario -eq 'matched') { $row.ExecutablePath='C:\fixture\app.exe' }
+          return $selfRow,$row
+        }
+        if ($Filter -ne "ProcessId=$other" -or $scenario -eq 'error') { throw 'lookup failed' }
+        $row.CommandLine='run unrelated'
+        if ($scenario -eq 'related') { $row.CommandLine='run C:\other\supervisor.ps1' }
+        if ($scenario -eq 'incomplete') { $row.CommandLine=' ' }
+        if ($scenario -eq 'missing-birth') { $row.CreationDate=$null }
+        if ($scenario -eq 'different-name') { $row.Name='different.exe' }
+        if ($scenario -eq 'wrong-pid') { $row.ProcessId++; $row.CreationDate=$when.AddSeconds(1) }
+        if ($scenario -eq 'gone') { return }
+        return $row
+      }
+      foreach ($scenario in 'unrelated','matched','related','incomplete','missing-birth','different-name','wrong-pid','gone','error') {
+        $r = & $env:VKODEX_TEST_AUDIT_SOURCE @auditParams | ConvertFrom-Json
+        Write-Output "$scenario $($r.querySucceeded) $($r.safe) $($r.remaining.Count) $($r.uncertainties.Count)"
+      }
+    `;
+    const helper = spawn(path.join(process.env.WINDIR ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, shell: false,
+        env: { ...process.env, VKODEX_TEST_AUDIT_SOURCE: fileURLToPath(new URL("./windows-versioned-launcher-process-monitor.ps1", import.meta.url)) } });
+    const result = await naturalClose(helper, 12_000);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(result.stdout.trim().split(/\r?\n/u), [
+      "unrelated True True 0 0", "matched True False 1 0", "related True False 1 0", "incomplete True False 0 1",
+      "missing-birth True False 0 1", "different-name True False 0 1", "wrong-pid True False 0 1", "gone True True 0 0", "error False False 0 1",
+    ]);
+  });
+
 async function auditFixture(scope: AuditScope): Promise<FixtureAudit | null> {
   const powershellPath = path.join(process.env.WINDIR ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
