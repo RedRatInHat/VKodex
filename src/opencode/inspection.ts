@@ -1,0 +1,82 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import Database from "better-sqlite3";
+import { z } from "zod";
+import { checkCatalog, entryCode } from "./catalog.js";
+import type { OpenCodeBinding } from "./journal.js";
+import type { OwnerText } from "./pilot.js";
+import { boundarySchema, sessionHistoryLimit, type SessionTarget } from "./session.js";
+
+// Diagnostic only. A journal cannot establish that the old client stopped,
+// the actual Desktop history matches, or today's VK audience is still safe.
+// Do not open BridgeStore here: even startup recovery changes the evidence.
+export function inspectOpenCodeJournal(file: string, target: SessionTarget, grant: OwnerText, prefix: readonly string[] = []) {
+  const { peerId, source, ownerId, groupId } = grant;
+  checkCatalog([{ peerId, source, target }]);
+  if (!path.isAbsolute(file) || !Number.isSafeInteger(ownerId) || ownerId <= 0 || ownerId >= 2_000_000_000 ||
+      !Number.isSafeInteger(groupId) || groupId <= 0) throw Error("Invalid pilot inspection");
+  const code = entryCode({ peerId, source, target, ownerText: grant }, grant);
+  const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
+  try {
+    return db.transaction(() => {
+      const rows = db.prepare(`SELECT b.id,b.source_id,b.thread_id,s.destination,s.boundary
+        FROM bridge_bindings b LEFT JOIN opencode_sessions s ON b.id=s.binding_id
+        WHERE b.provider='opencode' AND b.peer_id=? AND b.host_id='@opencode' AND b.attached=0`)
+        .all(peerId) as { id: string; source_id: string; thread_id: string; destination: string; boundary: string }[];
+      const row = rows[0];
+      if (rows.length !== 1 || !row || row.source_id !== source || row.thread_id !== target.sessionID)
+        throw Error("Wrong OpenCode route");
+      const id = z.string().uuid().parse(row.id);
+      const binding = JSON.parse(row.destination) as OpenCodeBinding;
+      const expected = { id, revision: 1, peerId, source, target, owner: ownerId, group: groupId, floor: binding.floor,
+        ownerText: true, ...(grant.compact ? { compact: true } : {}), ...(grant.models ? { models: grant.models } : {}) };
+      if (!Number.isSafeInteger(binding.floor) || binding.floor < 1 || !isDeepStrictEqual(binding, expected))
+        throw Error("Pilot address or scope changed");
+      const checkpoint = boundarySchema.parse(JSON.parse(row.boundary));
+      const ids = [...checkpoint.ids, ...checkpoint.observed.map(m => m.id)];
+      if (checkpoint.ids.length !== prefix.length + 2 || prefix.some((value, i) => value !== checkpoint.ids[i]) ||
+          ids.length > sessionHistoryLimit || new Set(ids).size !== ids.length) throw Error("Inconsistent pilot checkpoint");
+      const count = (sql: string, ...params: (string | number)[]) => db.prepare(sql).pluck().get(...params) as number;
+      const operations = db.prepare(`SELECT count(*) FILTER (WHERE o.state='recorded') recorded,
+        count(*) FILTER (WHERE o.state NOT IN ('recorded','cancelled')) unresolved,
+        count(*) FILTER (WHERE o.state='abandoned_unresolved') abandoned,
+        count(*) FILTER (WHERE json_extract(r.receipt,'$.bindingId') IS NOT o.binding_id OR
+          json_extract(r.receipt,'$.operationId') IS NOT o.id OR json_extract(r.receipt,'$.revision') IS NOT 1 OR
+          json_extract(r.receipt,'$.peerId') IS NOT ? OR json_extract(r.receipt,'$.provider') IS NOT 'opencode' OR
+          json_extract(r.receipt,'$.senderId') IS NOT ? OR json_extract(r.receipt,'$.address') IS NOT ? OR
+          (o.state='recorded' AND o.message_id NOT IN (SELECT json_extract(value,'$.id') FROM json_each(?)
+            WHERE json_extract(value,'$.settled') IS NOT NULL))) inconsistent
+        FROM opencode_operations o LEFT JOIN bridge_input_routes r ON r.inbox_id=o.inbox_id
+        WHERE o.binding_id=?`).get(peerId, ownerId, row.destination, JSON.stringify(checkpoint.observed), id) as {
+          recorded: number; unresolved: number; abandoned: number; inconsistent: number };
+      // Keys are JSON [peerId,eventId]. Use the indexed prefix range; GLOB
+      // with a leading '[' would scan the entire inbox of unrelated peers.
+      const inbox = count("SELECT count(*) FROM bridge_inbox WHERE id >= ? AND id < ? AND state <> 'done'",
+        "[" + peerId + ",", "[" + peerId + "-");
+      // Include prior attempts retired at startup without a delivery handle.
+      // A first_view alone never proves that VK accepted or rejected a send.
+      const deliveries = db.prepare(`SELECT
+        count(*) FILTER (WHERE revision<>delivered_revision AND first_view IS NULL) pending,
+        count(*) FILTER (WHERE first_view IS NOT NULL AND (revision<>delivered_revision OR handle IS NULL
+          OR peer_id<>CASE WHEN key GLOB 'oc-private:*' THEN ? ELSE ? END
+          OR json_extract(handle,'$.peerId') IS NOT peer_id
+          OR json_type(handle,'$.conversationMessageId') IS NOT 'integer'
+          OR json_extract(handle,'$.conversationMessageId')<=CASE WHEN key GLOB ? THEN ? ELSE 0 END)) uncertain
+        FROM bridge_delivery WHERE kind='send' AND (key GLOB ? OR key GLOB ? OR key GLOB ? OR key GLOB ?)`)
+        .get(ownerId, peerId, "oc:" + id + ":*", binding.floor,
+          "oc:" + id + ":*", "oc:pair:" + code + ":*", "oc-private:" + code + ":*", "oc-private:list:*" + code + "*") as {
+          pending: number; uncertain: number };
+      const status = db.prepare(`SELECT json_extract(value,'$.state') state, json_extract(value,'$.issue') issue,
+        json_extract(value,'$.awaiting.id') IS NOT NULL awaiting FROM bridge_values WHERE key=?`).get("oc-state:" + id) as
+        { state: string; issue: string | null; awaiting: number } | undefined;
+      return {
+        checkpoint: { digest: createHash("sha256").update(JSON.stringify(checkpoint)).digest("hex"),
+          observed: checkpoint.observed.length, unsettled: checkpoint.observed.filter(item => !item.settled).length },
+        operations, inbox, deliveries, awaiting: status?.awaiting ?? null,
+        compacting: count("SELECT count(*) FROM bridge_values WHERE key=? AND value<>'null'", "oc-compact:" + id),
+        lastObservedIdle: status?.state === "idle" && status.issue === null,
+      };
+    })();
+  } finally { db.close(); }
+}

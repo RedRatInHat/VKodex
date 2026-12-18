@@ -4,12 +4,14 @@ import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
+import Database from "better-sqlite3";
 import { APIError, VK } from "vk-io";
 import { DesktopVkGateway } from "../src/platforms/vk/desktop-gateway.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { BridgeRuntime } from "../src/bridge/runtime.js";
 import { traceOpenCode } from "../src/opencode/journal.js";
+import { inspectOpenCodeJournal } from "../src/opencode/inspection.js";
 import { ChatHistoryDeniedError, type BridgeChat, type BridgeInput, type View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
@@ -116,6 +118,77 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   return { get state() { return state; }, file, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     reboot() { state.store.close(); state = boot(); } };
 }
+
+test("read-only pilot inspection checks the original route, history and receipt without exposing a prompt", async t => {
+  const s = await scenario(t, false, true);
+  const b = s.state.store.openCode!.bindings()[0]!;
+  const expected = { ...access, source: b.source, peerId: peer };
+  const inspect = () => inspectOpenCodeJournal(s.file, target, expected);
+  await s.send(10, "OWNER_TEXT_MUST_STAY_LOCAL");
+  await s.state.router.sync();
+  const before = inspect();
+  assert.equal(before.operations.recorded, 1);
+  assert.ok(before.deliveries.pending > 0);
+  assert.equal(before.deliveries.uncertain, 0);
+  s.flags.loseVK = true;
+  await s.state.worker.flush();
+  assert.ok(inspect().deliveries.uncertain > 0);
+  s.flags.loseVK = false;
+  s.jump();
+  await s.state.worker.flush();
+  const confirmed = inspect();
+  assert.deepEqual(confirmed, inspect());
+  assert.equal(confirmed.checkpoint.digest, before.checkpoint.digest);
+  assert.equal(confirmed.checkpoint.observed, 2);
+  assert.equal(confirmed.deliveries.pending + confirmed.deliveries.uncertain, 0);
+  assert.equal(confirmed.awaiting, 0);
+  assert.equal(confirmed.operations.unresolved + confirmed.inbox + confirmed.compacting, 0);
+  assert.equal(confirmed.operations.inconsistent, 0);
+  assert.doesNotMatch(JSON.stringify(confirmed), /OWNER_TEXT_MUST_STAY_LOCAL|msg_|ses_|Ответ/u);
+  assert.equal(s.inputs.length, 1);
+  for (const mismatch of [{ peerId: peer+1 }, { ownerId: 43 }, { groupId: 102 }, { source: randomUUID() }, { compact: true as const }])
+    assert.throws(() => inspectOpenCodeJournal(s.file, target, { ...expected, ...mismatch }));
+  assert.throws(() => inspectOpenCodeJournal(s.file, { ...target, sessionID: "ses_other" }, expected));
+  assert.throws(() => inspectOpenCodeJournal(s.file, target, expected, ["msg_before"]));
+  // A restored journal may claim a send finished with an older VK receipt.
+  // Corrupt only the synthetic fixture after the positive assertions.
+  const fixture = new Database(s.file, { fileMustExist: true });
+  try {
+    assert.equal(fixture.prepare("UPDATE bridge_delivery SET handle=json_set(handle,'$.conversationMessageId',?) " +
+      "WHERE binding_id=? AND key GLOB '*:final:0'").run(b.floor, b.id).changes, 1);
+    assert.equal(inspect().deliveries.uncertain, 1);
+  } finally { fixture.close(); }
+});
+
+test("read-only pilot inspection preserves unresolved inputs even when no delivery remains", async t => {
+  const s = await scenario(t, false, true);
+  const b = s.state.store.openCode!.bindings()[0]!;
+  const inspect = () => inspectOpenCodeJournal(s.file, target, { ...access, source: b.source, peerId: peer });
+  s.flags.record = false;
+  await s.send(10, "test");
+  s.flags.loseVK = true;
+  s.flags.dropReceipt = true;
+  await s.state.worker.flush();
+  assert.equal(inspect().deliveries.uncertain, 1);
+  s.flags.loseVK = false;
+  s.flags.dropReceipt = false;
+  s.jump();
+  await s.state.worker.flush();
+  assert.equal(inspect().deliveries.uncertain, 0);
+  assert.equal(inspect().operations.unresolved, 1);
+  assert.equal(inspect().inbox, 1);
+  s.reboot();
+  assert.equal(inspect().operations.unresolved, 1);
+  const warning = s.vk.flatMap(m => m.view.buttons ?? []).find(button => button.label.startsWith("Закрыть"))!;
+  await s.send(11, "", { peerId: 42, eventId: "callback:warn", action: warning.action });
+  await s.state.worker.flush();
+  const confirm = s.vk.at(-1)!.view.buttons![0]!;
+  s.jump();
+  await s.send(12, "", { peerId: 42, eventId: "callback:confirm", action: confirm.action });
+  assert.equal(inspect().operations.abandoned, 1);
+  assert.equal(inspect().operations.unresolved, 1);
+  assert.equal(s.inputs.length, 1);
+});
 
 test("near the V1 byte limit a refused VK input stays cancelled and a shorter encoding can still run", async t => {
   const s = await scenario(t, false, true);

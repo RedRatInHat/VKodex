@@ -85,6 +85,31 @@ async function prepareData(parent) {
   return { dataDirectory, status: "empty" };
 }
 
+// A read-only snapshot of the journal for one operator-approved pairing.
+// A stopped or expired stage remains useful for inspection. Do not commission
+// a plugin, load its private pairing or touch the live process here.
+async function inspect(file, directory, peer) {
+  check(path.isAbsolute(file) && /^[1-9]\d{9}$/u.test(peer));
+  const root = await external(directory);
+  check(/^opencode-pilot-[a-f0-9-]{36}$/u.test(path.basename(root)));
+  const read = async name => Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8");
+  const stage = header.parse(JSON.parse(await read("stage.json")));
+  check(path.basename(root) === safeName(stage.source));
+  const token = z.string().uuid().parse(await read("detected"));
+  const pin = pilotPin.parse(JSON.parse(await read("approval-" + token + ".json")));
+  const { ownerText, target, witness } = pin;
+  const { prompt, answer } = markers(stage.source);
+  check(ownerText?.source === stage.source && ownerText.peerId === Number(peer) &&
+    pin.pid === stage.host.pid && pin.ppid === stage.app.pid && pin.expires === stage.expires &&
+    witness.prompt === prompt && witness.answer === answer &&
+    target.directory === (stage.existing?.directory ?? path.join(root, "project")) &&
+    target.projectID === (stage.existing?.projectID ?? "global"));
+  if (stage.existing) check(target.sessionID === stage.existing.sessionID &&
+    JSON.stringify(witness.prefixIds) === JSON.stringify(stage.existing.prefixIds));
+  const { inspectOpenCodeJournal } = await import("../dist/src/opencode/inspection.js");
+  return inspectOpenCodeJournal(file, target, ownerText, witness.prefixIds);
+}
+
 async function prepare(parent, hostId, appId, existingProject, projectID, sessionID, prefix) {
   const dir = await external(parent);
   let existing;
@@ -178,11 +203,12 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
 try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare-project" && args.length === 7) ||
-    (["prepare", "trace"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
+    (["prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
+    : command === "inspect" ? await inspect(...args)
     : ["prepare", "prepare-project"].includes(command) ? await prepare(...args) : await activate(command, ...args);
   console.log(JSON.stringify(result));
 } catch {

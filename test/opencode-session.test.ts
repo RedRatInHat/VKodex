@@ -57,6 +57,41 @@ test("OpenCode V1: transport acceptance and a partial header do not acknowledge 
   assert.equal(f.sent(), 1);
 });
 
+test("OpenCode V1: an answered manual prompt cannot change under its original ID on reconnect", async () => {
+  const f = fixture();
+  const desktop = new OpenCodeSession(f.client, target, undefined, true);
+  await desktop.attach();
+  f.messages.push(user(input.messageID, "partial"));
+  assert.equal((await desktop.read()).checkpoint.observed[0]?.settled, undefined);
+  f.messages[1] = user();
+  f.messages.push(assistant("msg_local_answer"));
+  const saved = (await desktop.read()).checkpoint;
+  await new OpenCodeSession(f.client, target, undefined, true).attach(saved);
+  f.messages[1] = user(input.messageID, "changed after the reply");
+  await assert.rejects(new OpenCodeSession(f.client, target, undefined, true).attach(saved), /history gap/);
+  // A release that only fingerprinted the reply cannot vouch for the text
+  // that happened to be present under its parent ID on a subsequent launch.
+  const old = structuredClone(saved);
+  delete old.observed[0]!.settled;
+  const restored = new OpenCodeSession(f.client, target, undefined, true);
+  await restored.attach(old);
+  assert.equal((await restored.read()).checkpoint.observed[0]?.settled, undefined);
+  assert.equal(f.sent(), 0);
+});
+
+test("OpenCode V1: a stable answer does not authenticate a changing manual parent", async () => {
+  const f = fixture();
+  const session = new OpenCodeSession(f.client, target, undefined, true);
+  await session.attach();
+  const reply = assistant("msg_local");
+  let reads = 0;
+  f.client.messages = async () => ({ data: [...f.messages, user(input.messageID, ++reads === 1 ? "old" : "new"), reply] });
+  await assert.rejects(session.read(), /history gap/);
+  const next = await session.read();
+  assert.equal(next.finals.length, 1);
+  assert.ok(next.checkpoint.observed[0]?.settled);
+});
+
 test("OpenCode V1: no retry after ambiguous call, exact history required on recovery", async () => {
   const f = fixture();
   let attempts = 0;

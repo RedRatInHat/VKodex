@@ -21,7 +21,7 @@ export function checkCatalog(pilots: readonly Pick<OpenCodePilot, "source" | "ta
   }
 }
 
-export function entryCode(pilot: OpenCodePilot, access: OwnerAccess) {
+export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText">, access: OwnerAccess) {
   const { directory, projectID, sessionID, version } = pilot.target;
   const identity = [access.ownerId, access.groupId, pilot.peerId, pilot.source, directory, projectID, sessionID, version,
     ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : []),

@@ -138,7 +138,7 @@ function visibleText(parts: Message["parts"]) {
 
 // Only the visible preamble of a completed tool step, never a tool's data
 // or any private part. Qualify the parent from this post-binding history.
-function publicStep({ info, parts }: Message, parents: Set<string>) {
+function publicStep({ info, parts }: Message, parents: ReadonlyMap<string, Message>) {
   const tool = parts.findIndex(p => p.type === "tool");
   if (info.role !== "assistant" || info.error || info.summary || !info.time?.completed ||
     info.finish !== "tool-calls" || !info.parentID || !parents.has(info.parentID) || tool < 1 ||
@@ -379,15 +379,22 @@ export class OpenCodeSession {
     const settled = new Map(observed.map(entry => [entry.id, entry]));
     const finals: SessionSnapshot["finals"] = [];
     const progress: SessionSnapshot["progress"] = [];
-    const parents = new Set<string>();
+    const parents = new Map<string, Message>();
+    // A previous release may have authenticated a reply without ever
+    // fingerprinting its parent. Today's text cannot close that old gap.
+    const previouslyAnswered = new Set(fresh.flatMap(m =>
+      m.info.parentID && settled.get(m.info.id)?.settled ? [m.info.parentID] : []));
+    const changing = new Set<string>();
     const outcomes: SessionSnapshot["outcomes"] = [];
     const compact: SessionSnapshot["compact"] = this.allowCompact && this.client.summarize ? { completed: [] } : undefined;
     let unresolved = 0;
     for (const [i, m] of fresh.entries()) {
       const { info, parts } = m;
       if (info.role === "user") {
-        if (this.shareProgress && parts.some(p => p.type === "text" && !p.ignored && !p.synthetic && p.text?.trim()) &&
-          first[i] && digest(first[i]) === digest(m)) parents.add(info.id);
+        if (this.shareProgress) {
+          if (!first[i] || digest(first[i]) !== digest(m)) changing.add(info.id);
+          else if (parts.some(p => p.type === "text" && !p.ignored && !p.synthetic && p.text?.trim())) parents.set(info.id, m);
+        }
         continue;
       }
       if (info.summary || info.agent === "compaction") {
@@ -404,15 +411,20 @@ export class OpenCodeSession {
       const identity = { id: info.id, ...(info.parentID ? { parentID: info.parentID } : {}) };
       const stable = first[i] !== undefined && digest(first[i]) === digest(m);
       const step = stable && this.shareProgress ? publicStep(m, parents) : undefined;
+      // Desktop-originated prompts do not have a VK admission receipt. Once
+      // a public reply is stable, protect its observed parent on reconnect too.
+      const parent = info.parentID ? parents.get(info.parentID) : undefined;
+      if (item && stable && info.parentID && changing.has(info.parentID)) throw new HistoryGap("history gap");
+      if (parent && (step || (item && stable)) && !previouslyAnswered.has(parent.info.id) && !settled.get(parent.info.id)?.settled)
+        settled.set(parent.info.id, { id: parent.info.id, settled: digest(parent) });
       if (step) {
         progress.push(step);
         settled.set(step.id, { id: step.id, settled: digest(m) });
       } else if (item && stable) {
-        const parent = this.models && info.parentID && parents.has(info.parentID) ?
-          fresh.find(entry => entry.info.id === info.parentID)?.info : undefined;
-        const verified = this.models && parent?.model && permittedModel(this.models.grant, parent.model) &&
-          parent.variant === undefined && info.variant === undefined && parent.model.providerID === info.providerID &&
-          parent.model.modelID === info.modelID;
+        const selected = parent?.info;
+        const verified = this.models && selected?.model && permittedModel(this.models.grant, selected.model) &&
+          selected.variant === undefined && info.variant === undefined && selected.model.providerID === info.providerID &&
+          selected.model.modelID === info.modelID;
         finals.push(verified ? { ...item, verifiedModel: info.modelID } : item);
         settled.set(item.id, { id: item.id, settled: digest(m) });
       } else if (stable && info.error) {
