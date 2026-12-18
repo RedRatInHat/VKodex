@@ -10,7 +10,13 @@ function processIdentityQuery(pid: number): { executable: string; script: string
   if (process.platform !== 'win32' || !process.env.SystemRoot || !path.win32.isAbsolute(process.env.SystemRoot))
     throw new Error('Windows process identity unavailable');
   const directory = path.win32.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0');
-  const script = `$ErrorActionPreference='Stop'; try { (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) } catch { if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'ABSENT' } else { exit 2 } }`;
+  // Avoid command discovery in the isolated relay. Only the PID lookup may
+  // report absence. Failure reading StartTime is an unknown identity.
+  const script = "$ErrorActionPreference='Stop';" +
+    `try{$p=[Diagnostics.Process]::GetProcessById(${pid})}` +
+    "catch [ArgumentException]{[Console]::Out.Write('ABSENT');exit 0}catch{exit 2};" +
+    "try{[Console]::Out.Write($p.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture))}" +
+    "catch{exit 2}finally{$p.Dispose()}";
   return { executable: path.win32.join(directory, 'powershell.exe'), script,
     modulePath: path.win32.join(directory, 'Modules') };
 }
