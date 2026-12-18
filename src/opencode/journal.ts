@@ -195,8 +195,13 @@ export class OpenCodeJournal {
       address: JSON.stringify([row.host_id, row.source_id, row.thread_id, this.store.bindingRepeaterRoute(row.id)]) };
   }
 
-  capture(id: string, input: BridgeInput, at: number) {
+  capture(id: string, input: BridgeInput, receivedAt: number) {
     const route = this.route(input.peerId);
+    // Old inbox records and callbacks have only the local receipt time.
+    // A VK timestamp can shorten the existing deadline, never extend it.
+    const sent = route.provider === "opencode" ? input.vkSentAtMs : undefined;
+    const at = sent === undefined ? receivedAt :
+      Number.isSafeInteger(sent) && sent > 0 ? Math.min(sent, receivedAt) : 0;
     const inactive = route.provider === "opencode" && !this.admitted(this.byPeer(input.peerId)!);
     const blocked = route.provider === "opencode" && (inactive ||
       !!this.compaction(route.bindingId!) || this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
@@ -352,9 +357,13 @@ export class OpenCodeJournal {
     return rows.map(r => JSON.parse(r.data) as Operation);
   }
 
+  dispatchDeadline(r: Receipt): number {
+    return r.at > 0 ? r.at + 120_000 : 0;
+  }
+
   prepare(key: string, r: Receipt, input: TextInput): Operation {
     const op: Operation = { id: r.operationId, key, bindingId: r.bindingId!, generation: r.revision, revision: 1,
-      state: "prepared", input, expires: r.at + 120_000 };
+      state: "prepared", input, expires: this.dispatchDeadline(r) };
     this.db.prepare("INSERT INTO opencode_operations(id,inbox_id,binding_id,message_id,part_id,revision,state,data) VALUES(?,?,?,?,?,?,?,?)")
       .run(op.id, key, op.bindingId, input.messageID, input.parts[0].id, op.revision, op.state, JSON.stringify(op));
     return op;

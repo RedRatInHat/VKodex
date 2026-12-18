@@ -242,11 +242,15 @@ export class DesktopVkGateway implements BridgeChat {
       const id = context.conversationMessageId;
       if (!Number.isSafeInteger(id) || !id || id <= 0) return;
       const edited = context.is(["message_edit"]);
+      // Both Long Poll and history recovery enter here. A missing VK date
+      // must not give an old pilot message a fresh dispatch window.
+      const timing = !edited && actions?.openCode?.ownsPeer(context.peerId)
+        ? { vkSentAtMs: Number.isSafeInteger(context.createdAt) ? context.createdAt * 1_000 : 0 }
+        : undefined;
       // Never fetch VK file metadata or truncate forwarded context for the
       // text-only pilot, even while the paired application is disconnected.
-      if (!edited && actions?.openCode?.ownsPeer(context.peerId) &&
-        (context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
-        await onInput({ eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId,
+      if (timing && (context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
+        await onInput({ ...timing, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId,
           text: context.text ?? "", hasAttachments: true });
         return;
       }
@@ -262,7 +266,7 @@ export class DesktopVkGateway implements BridgeChat {
       let attachments: RemoteAttachment[] = []; let attachmentError: string | undefined;
       try { attachments = await collectVkFiles(context); }
       catch (error) { attachmentError = error instanceof ActionRejectedError ? error.message : "Не удалось получить вложения из VK. Сообщение не отправлено."; }
-      await onInput({ eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
+      await onInput({ ...timing, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
         ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
         ...(attachmentError ? { hasAttachments: true, attachmentError } : {}) });
       this.logger?.info({ peerId: context.peerId, messageId: id }, "VK ingress handler completed");

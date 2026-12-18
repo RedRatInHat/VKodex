@@ -91,6 +91,8 @@ export interface OwnerAccess { readonly ownerId: number; readonly groupId: numbe
 
 export interface BridgeInput {
   readonly mergedEventIds?: readonly string[];
+  /** Original VK message time in milliseconds for OpenCode. Zero means the transport supplied no valid date. */
+  readonly vkSentAtMs?: number;
   readonly eventId: string;
   readonly peerId: number;
   readonly senderId: number;

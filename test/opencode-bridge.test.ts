@@ -607,13 +607,75 @@ test("an event received during uncertainty remains refused after late confirmati
   assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:9"])), "done");
 });
 
+test("late VK prompts cannot start a fresh OpenCode turn via Long Poll or history recovery", async t => {
+  const s = await scenario(t, false, true);
+  const vk = new VK({ token: "test-only" });
+  t.mock.method(vk.updates, "startPolling", async () => {});
+  t.mock.method(vk.updates, "stop", async () => {});
+  const now = Math.floor(Date.now() / 1000);
+  const msg = (id: number, date: number | undefined, text: string) => ({
+    peer_id: peer, from_id: 42, conversation_message_id: id, id: 0, date, text, out: 0, attachments: [],
+  });
+  const history = [msg(8, now - 300, "old recovery"), msg(9, now - 15, "recent recovery")];
+  t.mock.method(vk.api, "callWithRequest", async () => ({ count: history.length, items: history }) as never);
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
+  const { manager, store } = s.state;
+  await gateway.start(e => manager.handle(e), store);
+  try {
+    gateway.startReconciliation(store);
+    const cursor = "vk-inbound-cursor:" + peer;
+    for (let i = 0; i < 200 && store.getValue(cursor) !== 9; ++i)
+      await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(store.getValue(cursor), 9);
+    for (const message of [msg(8, now, "duplicate"), msg(10, now - 300, "old poll"),
+      msg(11, undefined, "undated"), msg(12, now, "recent poll")]) {
+      await vk.updates.handleWebhookUpdate({ type: "message_new", group_id: 101,
+        event_id: "lp-" + message.conversation_message_id, v: "5.199", object: { message, client_info: {} } });
+    }
+    await manager.idle();
+    await s.state.worker.flush();
+  } finally { await gateway.stop(); }
+  assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["recent recovery", "recent poll"]);
+  assert.equal(s.vk.filter(m => m.peerId === peer && m.view.text.includes("Срок отправки истёк")).length, 3);
+  for (const id of [8, 10, 11]) {
+    const key = JSON.stringify([peer, "message:" + id]);
+    assert.equal(store.inputState(key), "done");
+    assert.equal(store.openCode!.operation(store.openCode!.receipt(key)!.operationId), null);
+  }
+  s.reboot();
+  s.state.manager.recoverInputs();
+  await s.state.manager.idle();
+  await s.send(8, "late retry");
+  await s.send(13, "after restart");
+  assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["recent recovery", "recent poll", "after restart"]);
+});
+
+test("the VK deadline can expire during the final membership check without creating an uncertain operation", async t => {
+  const s = await scenario(t, false, true);
+  const key = JSON.stringify([peer, "message:8"]);
+  const journal = s.state.store.openCode!;
+  s.onMembers(() => {
+    const receipt = journal.receipt(key);
+    if (receipt && journal.operation(receipt.operationId)?.state === "prepared") s.jump(60_000);
+  });
+  await s.send(8, "late on last check", { vkSentAtMs: Date.now() - 80_000 });
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  assert.equal(journal.operation(journal.receipt(key)!.operationId)?.state, "cancelled");
+  assert.equal(s.state.store.inputState(key), "done");
+  assert.equal(s.vk.at(-1)?.peerId, peer);
+  assert.match(s.vk.at(-1)!.view.text, /Срок отправки истёк/);
+});
+
 test("real VK event parser and history recovery share a single operation and ignore an untrusted sender", async t => {
   const s = await scenario(t);
   const vk = new VK({ token: "test-only" });
   const poll = t.mock.method(vk.updates, "startPolling", async () => {});
   t.mock.method(vk.updates, "stop", async () => {});
   const msg = (id: number, from: number, text: string) => ({
-    peer_id: peer, from_id: from, conversation_message_id: id, id: 0, date: 123, text, out: 0, attachments: [],
+    peer_id: peer, from_id: from, conversation_message_id: id, id: 0,
+    date: Math.floor(Date.now() / 1000) - 10, text, out: 0, attachments: [],
   });
   const incoming = msg(8, 42, "one");
   const later = msg(9, 42, "one");
@@ -1291,7 +1353,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
     await gateway.start(input => runtime.handle(input), store);
     const send = (id: number, text: string, where = peer) => vk.updates.handleWebhookUpdate({
       type: "message_new", group_id: 101, event_id: "e" + id, v: "5.199", object: { client_info: {}, message: {
-        id: 0, date: 123, conversation_message_id: id, peer_id: where, from_id: 42, text, out: 0, attachments: [],
+        id: 0, date: Math.floor(Date.now() / 1000), conversation_message_id: id, peer_id: where, from_id: 42, text, out: 0, attachments: [],
       } },
     });
     return { shutdown, store, vk, send };
@@ -1410,6 +1472,26 @@ function compactRecords() {
   const summary = answer("msg_summary", "private summary");
   return [marker, { ...summary, info: { ...summary.info, ...selection.model, agent: "compaction", summary: true, parentID: id } }];
 }
+
+test("the VK deadline survives a restart and an old compact cannot summarize the newer session", async t => {
+  const s = await scenario(t, false, true, true);
+  const { store } = s.state;
+  const sentAt = Date.now() - 80_000;
+  const event = { peerId: peer, senderId: 42, eventId: "message:8", text: "/compact", vkSentAtMs: sentAt };
+  store.receiveInput(event);
+  s.reboot();
+  s.jump(60_000);
+  let calls = 0;
+  s.state.sdk.summarize = async () => { calls++; return { data: true }; };
+  s.state.manager.recoverInputs();
+  await s.state.manager.idle();
+  assert.equal(calls, 0);
+  await s.state.worker.flush();
+  assert.match(s.vk.at(-1)!.view.text, /Срок команды \/compact истёк/);
+  assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:8"])), "done");
+  await s.send(9, "/compact");
+  assert.equal(calls, 1);
+});
 
 test("compact survives a lost reply and a restart, refuses concurrent inputs and confirms one pair before continuation", async t => {
   const s = await scenario(t, false, true, true);

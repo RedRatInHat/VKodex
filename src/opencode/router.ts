@@ -665,8 +665,11 @@ class SessionRoute {
   }
 
   private async compact(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, button?: string) {
-    const refuse = () => this.commandReply(b, input, key, r, { text: "Сжатие не запущено. Проверь свободную сессию и обнови /menu." });
-    if (r.blocked || this.blocking(b) || this.journal.compaction(b.id) || this.now() >= r.at + 120_000) return refuse();
+    const deadline = this.journal.dispatchDeadline(r);
+    const refuse = () => this.commandReply(b, input, key, r, { text: this.now() >= deadline
+      ? "Срок команды /compact истёк. Сжатие не запущено."
+      : "Сжатие не запущено. Проверь свободную сессию и обнови /menu." });
+    if (r.blocked || this.blocking(b) || this.journal.compaction(b.id) || this.now() >= deadline) return refuse();
     const { client, snap } = await this.observe(b);
     const after = this.readyForCompact(b, client, snap);
     if (!after || !client.compact) return refuse();
@@ -674,7 +677,7 @@ class SessionRoute {
     const op = this.store.atomic(() => {
       this.requireLive(b, client);
       const at = this.now();
-      if (at >= r.at + 120_000 || this.blocking(b) || !this.store.currentInput(input)) return;
+      if (at >= deadline || this.blocking(b) || !this.store.currentInput(input)) return;
       if (button) {
         const permit = this.store.getValue<CompactButton>(button);
         if (!permit || permit.after !== after || permit.bindingId !== b.id || permit.generation !== b.revision ||
@@ -713,10 +716,13 @@ class SessionRoute {
       this.commandReply(b, input, key, r, { text, ...(buttons ? { buttons } : {}) });
     const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
     const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в OpenCode.");
+    const deadline = this.journal.dispatchDeadline(r);
+    const expired = () => reply("Срок команды /model истёк. Выбор модели не изменён.");
+    if (this.now() >= deadline) return expired();
     const button = action && action !== "oc:models:" + b.id ? action : undefined;
     const card = button && this.store.getValue<ModelCard>(cardKey);
     if (button && (!card || !card.actions.includes(button) || card.until <= this.now())) return stale();
-    if (r.blocked || this.blocking(b) || this.now() >= r.at + 120_000) return unavailable();
+    if (r.blocked || this.blocking(b)) return unavailable();
     const requested = card ? card.ids[card.actions.indexOf(button!)] :
       action ? undefined : input.text.trim().split(/\s+/u).slice(1).join(" ") || undefined;
     const id = card ? requested : grant.ids.find(value => grant.providerID + "/" + value === requested);
@@ -740,7 +746,8 @@ class SessionRoute {
           (!input.action && handle.conversationMessageId === position)) return stale();
     }
     this.requireLive(b, client);
-    if (this.now() >= r.at + 120_000 || !this.store.currentInput(input) || this.blocking(b) ||
+    if (this.now() >= deadline) return expired();
+    if (!this.store.currentInput(input) || this.blocking(b) ||
         (card && (card.after !== list.after || card.until <= this.now()))) return stale();
     const stamp = { after: list.after, epoch: client.epoch, until: this.now() + 120_000 };
     this.store.atomic(() => {
@@ -813,7 +820,8 @@ class SessionRoute {
       this.pilot.permitsInput?.(input.text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
     if (this.journal.compaction(b.id)) return refuse("Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь.");
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
-    if (this.now() >= r.at + 120_000) return refuse("Срок отправки истёк. Запрос не отправлен.");
+    const expired = "Срок отправки истёк. Запрос не отправлен.";
+    if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(expired);
     const order = b.models && this.modelOrder(b);
     const position = messagePosition(input);
     if (order && position <= order.chosen)
@@ -838,7 +846,8 @@ class SessionRoute {
     await this.members();
     const op = this.store.atomic(() => {
       this.requireLive(b, client);
-      if (this.now() >= prepared.expires || !this.store.currentInput(input) || this.blocking(b) || this.journal.compaction(b.id) ||
+      if (this.now() >= prepared.expires) return;
+      if (!this.store.currentInput(input) || this.blocking(b) || this.journal.compaction(b.id) ||
         prepared.bindingId !== b.id || prepared.generation !== b.revision || prepared.input.parts[0].text !== input.text ||
         this.store.inputState(key) !== "preparing") throw Error("Stale dispatch");
       if (choice) {
@@ -851,7 +860,7 @@ class SessionRoute {
       this.store.markInputSending([key]);
       return this.journal.move(prepared, "dispatching", { epoch: client.epoch, until: this.now() + 20_000 });
     });
-    if (!op) return refuse(changed);
+    if (!op) return refuse(this.now() >= prepared.expires ? expired : changed);
     try {
       const attempted = await client.submit(op.input, choice?.after);
       this.requireLive(b, client);

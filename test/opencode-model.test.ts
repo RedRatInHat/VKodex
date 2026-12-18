@@ -97,6 +97,19 @@ async function scenario(t: TestContext) {
     restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
 }
 
+test("a delayed VK model command cannot arm the next prompt or extend its own deadline", async t => {
+  const s = await scenario(t);
+  const old = { vkSentAtMs: Date.now() - 180_000, eventId: "message:80" };
+  assert.match((await s.send("/model qa/org/v2", old)).text, /Срок команды \/model истёк/);
+  assert.equal(s.flags.list, 0);
+  await s.send("fresh");
+  assert.equal(s.calls[0]?.model.modelID, "v1");
+  const future = { vkSentAtMs: Date.now() + 600_000, eventId: "message:90" };
+  s.jump();
+  await s.send("/model qa/org/v2", future);
+  assert.equal(s.flags.list, 0);
+});
+
 test("OpenCode model choice is scoped, is not itself a prompt and is confirmed by the actual reply", async t => {
   const f = await scenario(t);
   assert.equal(f.flags.list, 0);
