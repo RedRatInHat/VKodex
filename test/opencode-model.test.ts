@@ -26,7 +26,7 @@ async function scenario(t: TestContext) {
   const calls: TextInput[] = [];
   const events: unknown[] = [];
   const flags = { busy: false, connected: true, otherModel: false, list: 0, disappear: false, manual: false,
-    concurrent: false, approved: true };
+    concurrent: false, approved: true, floor: undefined as number | undefined };
   const pair = (id: string, text: string, reply: string, modelID: string, partID = "prt_" + id) => {
     events.push({ info: { role: "user", sessionID, id, agent: initial.agent, model: { providerID, modelID } },
       parts: [{ id: partID, messageID: id, sessionID, type: "text", text }] },
@@ -46,11 +46,11 @@ async function scenario(t: TestContext) {
   const published: { peer: number; view: View }[] = [];
   let id = 10, clock = Date.now();
   const chat = {
-    pilotMembers: async () => [42, -137], pilotFloor: async () => 8,
+    pilotMembers: async () => [42, -137], pilotFloor: async () => flags.floor ?? id,
     sendChecked: async (peer: number, view: View, _id: number, before: () => Promise<void>) => {
       await before();
       published.push({ peer, view });
-      return { peerId: peer, conversationMessageId: 200 + published.length };
+      return { peerId: peer, conversationMessageId: ++id };
     }, findSent: async () => null,
   } as unknown as BridgeChat;
   function boot() {
@@ -85,7 +85,9 @@ async function scenario(t: TestContext) {
   let state = boot();
   t.after(() => state.store.close());
   const send = async (text: string, changes: Partial<BridgeInput> = {}) => {
-    await state.manager.handle({ peerId, senderId: access.ownerId, eventId: "message:" + ++id, text, ...changes });
+    const eventId = changes.eventId ?? "message:" + ++id;
+    if (eventId.startsWith("message:")) id = Math.max(id, Number(eventId.slice(8)));
+    await state.manager.handle({ peerId, senderId: access.ownerId, eventId, text, ...changes });
     await state.worker.flush();
     return published.at(-1)!.view;
   };
@@ -198,4 +200,45 @@ test("OpenCode model menu button uses the same command path and partial choices 
   await f.send("/model qa/v1");
   await f.send("explicit");
   assert.deepEqual(f.calls.map(c => c.parts[0].text), ["explicit"]);
+});
+
+test("a recovered VK prompt cannot spend a later text or button model selection", async t => {
+  for (const source of ["command", "callback"]) {
+    const f = await scenario(t);
+    if (source === "command") {
+      await f.send("/model qa/org/v2", { eventId: "message:55" });
+    } else {
+      const menu = await f.send("/model");
+      f.flags.floor = 55;
+      await f.send("", { action: menu.buttons![1]!.action, eventId: "callback:choose" });
+    }
+    const older = await f.send("history replay", { eventId: "message:54" });
+    assert.equal(f.calls.length, 0, source);
+    assert.match(older.text, /не отправлен/iu);
+    await f.send("intended", { eventId: "message:61" });
+    assert.deepEqual(f.calls.map(c => [c.parts[0].text, c.model.modelID]), [["intended", "org/v2"]]);
+    f.restart();
+    await f.send("even older", { eventId: "message:53" });
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test("older model commands cannot replace a newer selection or arm after a later accepted prompt", async t => {
+  const f = await scenario(t);
+  await f.send("/model qa/org/v2", { eventId: "message:40" });
+  assert.match((await f.send("/model qa/v1", { eventId: "message:38" })).text, /устарел/iu);
+  await f.send("first", { eventId: "message:48" });
+  assert.match((await f.send("/model qa/v1", { eventId: "message:46" })).text, /устарел/iu);
+  await f.send("second");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2", "org/v2"]);
+});
+
+test("a model button requires a VK history position no earlier than its delivered card", async t => {
+  const f = await scenario(t);
+  const menu = await f.send("/model", { eventId: "message:40" });
+  f.flags.floor = 39;
+  const stale = await f.send("", { action: menu.buttons![1]!.action, eventId: "callback:lagging" });
+  assert.match(stale.text, /устарел|недоступ/iu);
+  await f.send("unchanged");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["v1"]);
 });

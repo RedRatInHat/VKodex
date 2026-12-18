@@ -21,7 +21,16 @@ export interface OpenCodePilot {
 }
 type CompactButton = { bindingId: string; generation: number; epoch: string; after: string; until: number };
 type ModelChoice = { after: string; epoch: string; until: number; id: string };
-type ModelCard = Omit<ModelChoice, "id"> & { ids: string[]; actions: string[] };
+type ModelCard = Omit<ModelChoice, "id"> & { delivery: string; ids: string[]; actions: string[] };
+type ModelOrder = { chosen: number; submitted: number };
+
+function deliveryKey(b: OpenCodeBinding, key: string) {
+  return ["oc", b.id, b.revision, key].join(":");
+}
+
+function messagePosition(input: BridgeInput) {
+  return Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
+}
 type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number };
@@ -149,7 +158,7 @@ class SessionRoute {
   }
 
   private queue(b: OpenCodeBinding, key: string, view: View, parent?: string) {
-    const id = ["oc", b.id, b.revision, key].join(":");
+    const id = deliveryKey(b, key);
     this.store.atomic(() => {
       this.store.enqueue(id, b.peerId, view, b.id);
       if (parent) this.store.setValue("oc-parent:" + id, parent);
@@ -512,6 +521,12 @@ class SessionRoute {
       { text: "Проверяю завершение сжатия в OpenCode. До подтверждения ввод приостановлен. Повторять команду не нужно." });
   }
 
+  // Recovery can deliver older messages after a choice or a prompt. Keep
+  // these positions even after the choice is consumed or the bridge restarts.
+  private modelOrder(b: OpenCodeBinding): ModelOrder {
+    return this.store.getValue<ModelOrder>("oc-model-order:" + b.id) ?? { chosen: b.floor, submitted: b.floor };
+  }
+
   // One short-lived choice for the next VK prompt. Never change Desktop
   // defaults. Refreshing the card invalidates its old single-use buttons.
   private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, action?: string) {
@@ -534,19 +549,32 @@ class SessionRoute {
     if (!list || this.awaiting(b, snap, this.now()) || !list.ids.every(value => grant.ids.includes(value)) ||
         (id && !list.ids.includes(id))) return unavailable();
     await this.members();
+    const order = this.modelOrder(b);
+    // A VK callback has no message position of its own. Bound it by the
+    // visible card and the current end of the same owner's conversation.
+    const position = id && input.action ? await this.chat.pilotFloor!(b.peerId) : messagePosition(input);
+    if (id && (!Number.isSafeInteger(position) || position <= Math.max(order.chosen, order.submitted))) return stale();
+    if (card) {
+      if (!card.delivery || card.epoch !== client.epoch) return stale();
+      const handle = this.store.deliveryHandle(card.delivery);
+      if (handle?.peerId !== b.peerId || !Number.isSafeInteger(handle.conversationMessageId) ||
+          handle.conversationMessageId <= b.floor || handle.conversationMessageId > position ||
+          (!input.action && handle.conversationMessageId === position)) return stale();
+    }
     this.requireLive(b, client);
     if (this.now() >= r.at + 120_000 || !this.store.currentInput(input) || this.blocking(b) ||
-        (card && (card.epoch !== client.epoch || card.after !== list.after || card.until <= this.now()))) return stale();
+        (card && (card.after !== list.after || card.until <= this.now()))) return stale();
     const stamp = { after: list.after, epoch: client.epoch, until: this.now() + 120_000 };
     this.store.atomic(() => {
       if (id) {
+        this.store.setValue("oc-model-order:" + b.id, { ...order, chosen: position } satisfies ModelOrder);
         this.store.setValue(cardKey, null);
         this.store.setValue("oc-model-choice:" + b.id, { ...stamp, id } satisfies ModelChoice);
         return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
           ". Отправь его в течение двух минут. Сверю модель по ответу OpenCode.");
       }
       const actions = list.ids.map(() => "oc:model:" + randomUUID());
-      this.store.setValue(cardKey, { ...stamp, ids: list.ids, actions } satisfies ModelCard);
+      this.store.setValue(cardKey, { ...stamp, delivery: deliveryKey(b, r.operationId), ids: list.ids, actions } satisfies ModelCard);
       const commands = list.ids.map(value => "/model " + grant.providerID + "/" + value);
       reply("OpenCode · стандартный режим\nМодель последнего запроса — " +
         grant.providerID + "/" + snap.selection.model.modelID +
@@ -570,8 +598,8 @@ class SessionRoute {
     };
     if (input.senderId !== b.owner || input.conversationTitle !== undefined) return;
     if (!input.action && input.editOfMessageId === undefined) {
-      const id = /^message:(\d+)$/u.exec(input.eventId)?.[1];
-      if (!id || !Number.isSafeInteger(Number(id)) || Number(id) <= b.floor) return;
+      const id = messagePosition(input);
+      if (!Number.isSafeInteger(id) || id <= b.floor) return;
     }
     if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined ||
       input.mergedEventIds || input.replyToMessageId !== undefined)
@@ -604,6 +632,10 @@ class SessionRoute {
     if (this.journal.compaction(b.id)) return refuse("Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь.");
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
     if (this.now() >= r.at + 120_000) return refuse("Срок отправки истёк. Запрос не отправлен.");
+    const order = b.models && this.modelOrder(b);
+    const position = messagePosition(input);
+    if (order && position <= order.chosen)
+      return refuse("Сообщение пришло из истории до выбора модели. Запрос не отправлен.");
     const choiceKey = "oc-model-choice:" + b.id;
     const choice = b.models && this.store.getValue<ModelChoice>(choiceKey);
     const { client, snap } = await this.observe(b, !!choice);
@@ -632,6 +664,8 @@ class SessionRoute {
         this.store.setValue(choiceKey, null);
         this.store.setValue("oc-model-proof:" + b.id + ":" + prepared.input.messageID, choice.id);
       }
+      if (order) this.store.setValue("oc-model-order:" + b.id,
+        { ...order, submitted: Math.max(order.submitted, position) } satisfies ModelOrder);
       this.store.markInputSending([key]);
       return this.journal.move(prepared, "dispatching", { epoch: client.epoch, until: this.now() + 20_000 });
     });
