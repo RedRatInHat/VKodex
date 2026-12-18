@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { openPilot } from "../src/opencode/pipe.js";
 import type { PluginHost } from "../src/opencode/pilot.js";
@@ -19,8 +20,8 @@ const invoke = async (...args: string[]) => {
 test("operator builds a separate project, waits for the exact control, pairs once and can stop without a turn",
   { skip: process.platform !== "win32", timeout: 90_000 }, async t => {
     await assert.rejects(invoke("prepare", process.cwd(), String(process.pid), String(process.ppid)));
-    const { root, project, prompt, answer } = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
-    assert.equal(path.dirname(root), path.resolve(tmpdir()));
+    const { root, project, prompt, answer } = await invoke("prepare", realpathSync.native(tmpdir()), String(process.pid), String(process.ppid));
+    assert.equal(path.dirname(root), realpathSync.native(tmpdir()));
     assert.equal(path.dirname(project), root);
     assert.deepEqual(await readdir(project), ["opencode.json"]);
     const config = JSON.parse(await readFile(path.join(project, "opencode.json"), "utf8"));

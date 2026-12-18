@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -43,8 +44,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model"]) test(
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
     const compact = mode === "compact", existing = mode === "existing-project", model = mode === "model";
     const projectID = existing ? "a".repeat(40) : "global";
-    const argsBase = [tmpdir(), String(process.pid), String(process.ppid)];
-    const repo = existing ? await mkdtemp(path.join(tmpdir(), "opencode-sample-")) : "";
+    const argsBase = [realpathSync.native(tmpdir()), String(process.pid), String(process.ppid)];
+    const repo = existing ? await mkdtemp(path.join(realpathSync.native(tmpdir()), "opencode-sample-")) : "";
     if (existing) {
       await writeFile(path.join(repo, "opencode.json"), "existing configuration", { flag: "wx" });
       await assert.rejects(invoke("prepare-project", ...argsBase, repo, projectID, sessionID));
@@ -210,7 +211,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model"]) test(
       assert.equal(store.openCode!.boundary(store.openCode!.bindings()[0]!.id).ids.length, 4);
       // A directory with the old name is not the one the operator approved.
       const backup = repo + "-previous";
-      assert.equal(path.dirname(backup), path.resolve(tmpdir()));
+      assert.equal(path.dirname(backup), realpathSync.native(tmpdir()));
       await rename(repo, backup);
       await mkdir(repo);
       assert.equal(pipe.pilot.authorized!(), false);
@@ -222,7 +223,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model"]) test(
 
 test("an incompatible project plugin stays closed for pairing but the operator can still revoke it",
   { skip: process.platform !== "win32", timeout: 30_000 }, async () => {
-    const { root } = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
+    const { root } = await invoke("prepare", realpathSync.native(tmpdir()), String(process.pid), String(process.ppid));
     const file = path.join(root, "stage.json");
     const header = JSON.parse(await readFile(file, "utf8"));
     header.protocol = "vkodex.opencode/6";
@@ -236,7 +237,7 @@ test("an incompatible project plugin stays closed for pairing but the operator c
 
 test("the project carries a pinned relay with its private helper and rejects modified dependencies before pairing",
   { skip: process.platform !== "win32", timeout: 30_000 }, async () => {
-    const { root, project } = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
+    const { root, project } = await invoke("prepare", realpathSync.native(tmpdir()), String(process.pid), String(process.ppid));
     const runtime = path.join(root, "runtime");
     assert.deepEqual((await readdir(runtime)).sort(), ["managed-worker-powershell-worker.js", "package.json", "relay.mjs"]);
     assert.deepEqual(JSON.parse(await readFile(path.join(runtime, "package.json"), "utf8")), { type: "module" });

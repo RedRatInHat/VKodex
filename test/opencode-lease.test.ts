@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -71,7 +72,7 @@ test("partial or unknown runtime formats never become a fresh legacy lease", asy
 
 test("the operator only stages new empty data roots with the compatible lock layout",
   { skip: process.platform !== "win32" }, async () => {
-    const parent = await mkdtemp(path.join(tmpdir(), "oc-new-"));
+    const parent = await mkdtemp(path.join(realpathSync.native(tmpdir()), "oc-new-"));
     const cmd = (...args: string[]) => promisify(execFile)(process.execPath,
       ["scripts/opencode-pilot.mjs", "prepare-data", ...args], { windowsHide: true, timeout: 30_000 });
     await assert.rejects(cmd(parent, "extra"));

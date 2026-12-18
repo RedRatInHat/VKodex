@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { fork } from "node:child_process";
@@ -15,7 +16,7 @@ import { readWindowsProcessIdentityAsync } from "../src/desktop/windows-process-
 
 test("paired Windows pipe carries only a pinned session, wakes, closes, and reconnects with a fresh epoch",
   { skip: process.platform !== "win32", timeout: 60_000 }, async t => {
-    const directory = join(tmpdir(), "pilot-" + randomUUID());
+    const directory = join(realpathSync.native(tmpdir()), "pilot-" + randomUUID());
     const host = await readWindowsProcessIdentityAsync(process.pid);
     const app = await readWindowsProcessIdentityAsync(process.ppid);
     assert.ok(host && app);
@@ -96,7 +97,7 @@ test("catalog startup detects colliding pins before listening and preserves two 
     assert.ok(host && app);
     const selection = { agent: "build", model: { providerID: "test", modelID: "small" } };
     const provision = async (slot: number, peerId: number) => {
-      const directory = join(tmpdir(), "oc-slot-" + randomUUID());
+      const directory = join(realpathSync.native(tmpdir()), "oc-slot-" + randomUUID());
       const target = { projectID: "global", sessionID: "ses_P" + slot, version: "1.18.21", directory: process.cwd() };
       const pin = { pid: process.pid, ppid: process.ppid, target, expires: Date.now() + 120_000, texts: ["check"],
         witness: { prompt: "begin", answer: "ok", selection } };
@@ -105,7 +106,7 @@ test("catalog startup detects colliding pins before listening and preserves two 
       return { pin, source, directory };
     };
     const a = await provision(1, 2000000041), b = await provision(2, 2000000042), conflict = await provision(3, 2000000042);
-    const missing = join(tmpdir(), "oc-absent-" + randomUUID());
+    const missing = join(realpathSync.native(tmpdir()), "oc-absent-" + randomUUID());
     await assert.rejects(openPilotSet([b.directory, conflict.directory]));
     // A started check may finish long after the shared startup window.
     // A later, independent project should be ready without waiting for it.
