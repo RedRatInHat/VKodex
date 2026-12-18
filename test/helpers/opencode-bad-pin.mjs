@@ -1,4 +1,4 @@
-import { relay } from "../../src/opencode/pipe.js";
+import { relay } from "../../dist/src/opencode/pipe.js";
 
 // A failed child is not by itself proof that the wrong pin was rejected.
 // Only return fixed labels, never the child exception or any pairing data.
@@ -12,10 +12,10 @@ const expected = new Map([
 ]);
 let result = "unexpected-success";
 try {
-  await relay(process.argv[2]!, "incorrect");
+  await relay(process.argv[2], "incorrect");
 } catch (error) {
   result = error instanceof Error ? expected.get(error.message) ?? "unclassified" : "unknown";
-  const phase = error instanceof Error ? (error.cause as { phase?: string } | undefined)?.phase : undefined;
+  const phase = error instanceof Error ? error.cause?.phase : undefined;
   if (phase && /^(?:timeout|spawn-throw|process-error|output-format|exit-\d+(?:-[a-z-]+)?|helper-exit-\d+)$/u.test(phase))
     result += "/" + phase;
 }

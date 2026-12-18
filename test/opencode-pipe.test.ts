@@ -31,13 +31,13 @@ test("paired Windows pipe carries only a pinned session, wakes, closes, and reco
     const probe = async (names: string[]) => {
       const env: NodeJS.ProcessEnv = { SystemRoot: process.env.SystemRoot };
       for (const name of names) if (process.env[name]) env[name] = process.env[name];
-      const child = fork(resolve("dist/test/helpers/opencode-bad-pin.js"), [directory], {
+      const child = fork(resolve("test/helpers/opencode-bad-pin.mjs"), [directory], {
         execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, env,
       } as import("node:child_process").ForkOptions);
       let result = "exited";
       child.once("message", value => { if (typeof value === "string") result = value; });
-      await once(child, "exit");
-      return result;
+      const [code] = await once(child, "exit");
+      return result === "exited" ? "helper-exit-" + String(code) : result;
     };
     const observed = await probe([]);
     if (observed !== "pin-rejected") {
