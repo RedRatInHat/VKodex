@@ -578,3 +578,24 @@ test("health distinguishes a stale unsent delivery from missing VK acknowledgeme
   assert.equal(s.state.router.health().state, "degraded");
   assert.match(s.state.router.health().detail, /связь с приложением потеряна/);
 });
+
+test("Desktop compaction during a chat pauses OpenCode without submitting and does not replay the refused input", async t => {
+  const s = await scenario(t);
+  const msg = admitted(prepareText("local", selection));
+  s.messages.push({ ...msg, parts: [{ ...msg.parts[0], type: "compaction" }] });
+  await s.send(11, "do not dispatch while summarizing");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  assert.match(s.state.router.health().detail, /сжатие|сжимает/);
+  assert.match(s.vk.at(-1)!.view.text, /сжатие|сжимает/);
+  const hidden = answer("msg_internal_summary", "do not forward this summary");
+  s.messages.push({ ...hidden, info: { ...hidden.info, parentID: msg.info.id, summary: true } });
+  s.reboot();
+  await s.state.router.sync();
+  await s.send(11, "do not dispatch while summarizing");
+  await s.send(12, "new request");
+  await s.state.worker.flush();
+  assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["new request"]);
+  assert.ok(s.vk.some(m => m.view.text === "Ответ 1"));
+  assert.ok(!s.vk.some(m => m.view.text.includes("do not forward")));
+});

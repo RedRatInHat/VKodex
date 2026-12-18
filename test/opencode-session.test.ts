@@ -353,9 +353,9 @@ test("OpenCode V1: replay cannot bind to a pre-existing identical control input"
 });
 
 test("OpenCode V1: exhausted snapshot budget blocks dispatch before growing beyond readable history", async () => {
-  const f = fixture();
+  const f = pagedHistory(252);
   await f.session.attach();
-  for (let i = 1; i < 128; i++) f.messages.push(user("msg_" + i, "other", "prt_" + i));
+  f.messages.push(user("msg_extra", "other", "prt_extra"), assistant("msg_final"));
   await assert.rejects(f.session.submit(input, () => true), /capacity/);
   assert.equal(f.sent(), 0);
 });
@@ -460,5 +460,152 @@ test("a missing checkpoint crosses the scoped IPC without returning private cont
   assert.equal(f.sent(), 0);
   assert.equal(before.checkpoint.observed.length, 1);
   await assert.rejects(client.submit(input));
+  assert.equal(f.sent(), 0);
+});
+
+function pagedHistory(n: number) {
+  const f = pilot();
+  const prefix = Array.from({ length: n }, (_, i) => user("msg_prefix" + i, "local only", "prt_prefix" + i));
+  f.messages.unshift(...prefix);
+  const witness = { ...f.pin.witness, prefixIds: prefix.map(m => m.info.id) };
+  let pages = 0;
+  const read: SessionClient["messages"] = async ({ query }) => {
+    pages++;
+    const cursor = query.before;
+    const all = f.messages.map((m, i) => {
+      const row = m as { info: { id: string; time?: object } };
+      return { ...row, info: { ...row.info, time: { ...row.info.time, created: 100 + i } } };
+    });
+    const stop = cursor ? all.findIndex(m => m.info.id === JSON.parse(Buffer.from(cursor, "base64url").toString()).id) : all.length;
+    assert.ok(stop > 0);
+    const data = all.slice(Math.max(0, stop - query.limit), stop);
+    const headers = new Headers();
+    if (stop > query.limit) {
+      const row = data[0]!.info;
+      headers.set("X-Next-Cursor", Buffer.from(JSON.stringify({ id: row.id, time: row.time.created })).toString("base64url"));
+    }
+    return { data, response: { status: 200, headers } };
+  };
+  f.client.messages = read;
+  const session = new OpenCodeSession(f.client, target, witness);
+  return { ...f, witness, read, session, pages: () => pages };
+}
+
+test("paged V1 history excludes an approved long prefix and recovers replies after a concurrent append", async () => {
+  const f = pagedHistory(130);
+  const baseline = await f.session.attach();
+  assert.equal(baseline.ids.length, 132);
+  assert.ok(f.pages() >= 6);
+  let append = true;
+  f.client.messages = async q => {
+    const page = await f.read(q);
+    if (append) { append = false; f.messages.push(user(), assistant("msg_after")); }
+    return page;
+  };
+  const during = await f.session.read();
+  assert.deepEqual(during.finals, []);
+  assert.equal(during.count, 134);
+  const reconnected = new OpenCodeSession(f.client, target, f.witness);
+  await reconnected.attach(during.checkpoint);
+  const result = await reconnected.read([{ input, abandoned: false }]);
+  assert.deepEqual(result.confirmed, [input.messageID]);
+  assert.deepEqual(result.finals.map(m => m.id), ["msg_after"]);
+  assert.doesNotMatch(JSON.stringify(result), /local only/);
+  f.messages.splice(67, 1);
+  await assert.rejects(reconnected.read(), /gap|prefix/);
+  assert.equal(f.sent(), 0);
+});
+
+test("paged V1 history refuses a missing, forged, ignored or short cursor and a cumulative oversize response", async () => {
+  for (const fault of ["missing", "forged", "ignored", "short", "oversize", "wrong time"]) {
+    const f = pagedHistory(130);
+    if (fault === "oversize") for (const [i, m] of f.messages.slice(0, 130).entries())
+      f.messages[i] = user((m as ReturnType<typeof user>).info.id, "a".repeat(16_000), "prt_prefix" + i);
+    f.client.messages = async q => {
+      const page = await f.read(fault === "ignored" ? { ...q, query: { limit: q.query.limit } } : q);
+      const headers = page.response!.headers!;
+      const cursor = headers.get("x-next-cursor");
+      if (cursor && fault === "missing") headers.delete("x-next-cursor");
+      if (cursor && fault === "forged") headers.set("x-next-cursor", "invalid");
+      if (cursor && fault === "short") (page.data as unknown[]).pop();
+      if (cursor && fault === "wrong time") {
+        const v = JSON.parse(Buffer.from(cursor, "base64url").toString());
+        headers.set("x-next-cursor", Buffer.from(JSON.stringify({ ...v, time: v.time - 1 })).toString("base64url"));
+      }
+      return page;
+    };
+    await assert.rejects(f.session.attach(), /gap|conflict|cursor|prefix/, fault);
+    assert.ok(f.pages() <= 5);
+    assert.equal(f.sent(), 0);
+  }
+});
+
+test("a full oldest V1 page has an independently verifiable end and keeps the last two slots for a turn", async () => {
+  const f = pagedHistory(126);
+  assert.equal((await f.session.attach()).ids.length, 128);
+  await f.session.submit(input, () => true);
+  assert.equal(f.sent(), 1);
+  const g = pagedHistory(252);
+  await g.session.attach();
+  g.messages.push(user("msg_last", "work", "prt_last"));
+  await assert.rejects(g.session.submit(input, () => true), /capacity/);
+  assert.equal(g.sent(), 0);
+  g.messages.push(assistant("msg_last_answer"));
+  assert.equal((await g.session.read()).count, 256);
+  g.messages.push(user("msg_over", "over", "prt_over"));
+  await assert.rejects(g.session.read(), /gap|capacity/);
+});
+
+test("V1 compaction closes input until the matching summary finishes, then recovers without publishing it", async () => {
+  const f = fixture();
+  await f.session.attach();
+  const compact = user("msg_shrink", "private", "prt_shrink");
+  compact.parts[0]!.type = "compaction";
+  f.messages.push(compact);
+  assert.equal((await f.session.read()).status, "compacting");
+  await assert.rejects(f.session.submit(input, () => true));
+  const summary = assistant("msg_summary", "stop", "summary must stay in Desktop");
+  const end = { ...summary, info: { ...summary.info, parentID: "msg_shrink", summary: true } };
+  f.messages.push({ ...end, info: { ...end.info, time: {}, finish: undefined } });
+  assert.equal((await f.session.read()).status, "compacting");
+  assert.equal(f.sent(), 0);
+  f.messages[2] = end;
+  const snapshot = await f.session.read();
+  assert.equal(snapshot.status, "idle");
+  assert.doesNotMatch(JSON.stringify(snapshot), /summary must|private/);
+  const recovered = new OpenCodeSession(f.client, target);
+  await recovered.attach(snapshot.checkpoint);
+  await recovered.submit(input, () => true);
+  f.messages.push(user(), assistant("msg_post"));
+  const resumed = await recovered.read();
+  assert.deepEqual(resumed.finals.map(m => m.id), ["msg_post"]);
+  assert.equal(resumed.admission, "confirmed");
+});
+
+test("a mutable last response on an exactly full page does not turn into a false history gap", async () => {
+  const f = pagedHistory(60);
+  await f.session.attach();
+  f.messages.push(user(), assistant("msg_tail", "stop", "early"));
+  let first = true;
+  f.client.messages = async q => {
+    const result = await f.read(q);
+    if (first) { first = false; f.messages[63] = assistant("msg_tail", "stop", "complete"); }
+    return result;
+  };
+  const unstable = await f.session.read();
+  assert.equal(unstable.finals.length, 0);
+  assert.deepEqual((await f.session.read()).finals.map(m => m.text), ["complete"]);
+});
+
+test("an unmarked assistant reply to a compaction marker can never become a public final", async () => {
+  const f = fixture();
+  await f.session.attach();
+  const compact = user("msg_compact", "hidden", "prt_compact");
+  compact.parts[0]!.type = "compaction";
+  const reply = assistant("msg_unmarked", "stop", "private");
+  reply.info.parentID = compact.info.id;
+  f.messages.push(compact, reply);
+  await assert.rejects(f.session.read(), /compaction/);
+  await assert.rejects(f.session.submit(input, () => true));
   assert.equal(f.sent(), 0);
 });

@@ -15,7 +15,7 @@ type Query = { path: { id: string }; signal: AbortSignal };
 export interface SessionClient {
   get(options: Query): Promise<Result>;
   status(options: { signal: AbortSignal }): Promise<Result>;
-  messages(options: Query & { query: { limit: number } }): Promise<Result>;
+  messages(options: Query & { query: { limit: number; before?: string } }): Promise<Result>;
   promptAsync(options: Query & { body: TextInput }): Promise<Result>;
 }
 
@@ -31,12 +31,12 @@ export type TextInput = z.infer<typeof textInputSchema>;
 export type Selection = z.infer<typeof context>;
 export type DesktopWitness = {
   prompt: string; answer: string; selection: Selection;
-  /** Only for a pre-approved short session, in the order shown before the control pair. */
+  /** All locally approved IDs preceding the Desktop control pair, in exact order. */
   prefixIds?: readonly string[] | undefined;
 };
 const scope = z.object({ id: z.string(), projectID: z.string(), directory: z.string(), version: z.string(),
   parentID: z.never().optional(), revert: z.never().optional(),
-  time: z.object({ archived: z.never().optional(), compacting: z.never().optional() }).optional() });
+  time: z.object({ archived: z.never().optional(), compacting: z.number().optional() }).optional() });
 const message = z.object({
   info: z.object({ id: z.string().startsWith("msg_"), sessionID: z.string(), role: z.enum(["user", "assistant"]),
     agent: z.string().optional(), model: model.optional(), parentID: z.string().optional(),
@@ -54,7 +54,14 @@ export class HistoryGap extends Error {
   override readonly name = "HistoryGap";
 }
 
-const limit = 128;
+// Four bounded pages in the qualified V1 profile. Cap bytes across pages,
+// including private parts stripped before IPC. Keep time.created out of the
+// persisted message fingerprint so existing short checkpoints remain valid.
+export const sessionHistoryLimit = 256;
+const limit = sessionHistoryLimit;
+const pageSize = 64;
+const pageInfo = z.object({ info: z.object({ id: z.string(), time: z.object({ created: z.number().int().nonnegative() }) }) });
+const cursorShape = z.object({ id: z.string(), time: z.number().int().nonnegative() }).strict();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sameDirectory = (a: string, b: string) => path.isAbsolute(a) && path.isAbsolute(b) && path.relative(a, b) === "";
 
@@ -120,7 +127,7 @@ const messageID = z.string().startsWith("msg_").max(128);
 export const snapshotSchema = z.object({
   checkpoint: boundarySchema,
   confirmed: z.array(messageID).max(limit),
-  status: z.enum(["busy", "idle", "retry"]),
+  status: z.enum(["busy", "idle", "retry", "compacting"]),
   selection: context.strict(),
   admission: z.enum(["none", "confirmed", "unknown"]),
   finals: z.array(z.object({ id: messageID, parentID: messageID.optional(), text: z.string().min(1) }).strict()).max(limit),
@@ -137,7 +144,71 @@ export const snapshotSchema = z.object({
 });
 export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 
-// One small, existing V1 session. The caller serializes requests and owns
+// The 1.18.21 V1 SDK passes "before" through to its messages endpoint.
+// The server returns each page oldest first, starting with the newest page.
+async function readPages(client: SessionClient, query: Query): Promise<Message[]> {
+  const messages: Message[] = [];
+  let before: string | undefined;
+  let newer: { id: string; time: number } | undefined;
+  let bytes = 0;
+  for (;;) {
+    query.signal.throwIfAborted();
+    const params = before ? { before, limit: pageSize } : { limit: pageSize };
+    const result = await client.messages({ ...query, query: params });
+    const raw = data(result);
+    const next = result.response?.headers?.get("x-next-cursor") ?? null;
+    if (!Array.isArray(raw) || !raw.length || raw.length > pageSize ||
+      (next !== null && raw.length !== pageSize) || messages.length + raw.length > limit)
+      throw new HistoryGap("history gap");
+    bytes += Buffer.byteLength(JSON.stringify(raw));
+    if (bytes > 2_000_000) throw new HistoryGap("history gap");
+    if (next !== null || before) {
+      for (let i = raw.length - 1; i >= 0; --i) {
+        const entry = pageInfo.safeParse(raw[i]);
+        if (!entry.success) throw new HistoryGap("history gap");
+        const { id, time: { created: time } } = entry.data.info;
+        if (newer && (time > newer.time || (time === newer.time && id >= newer.id))) throw new HistoryGap("history conflict");
+        newer = { id, time };
+      }
+    }
+    messages.unshift(...z.array(message).parse(raw));
+    if (next === null) {
+      // A lost cursor on a full page must not turn a truncated tail into a baseline.
+      if (raw.length === pageSize) {
+        const check = await client.messages({ ...query, query: { ...params, limit: pageSize + 1 } });
+        const end = data(check);
+        if (check.response?.headers?.has("x-next-cursor") || !Array.isArray(end) || end.length !== raw.length ||
+          end.some((row, i) => row?.info?.id !== raw[i]?.info?.id)) throw new HistoryGap("history gap");
+      }
+      return messages;
+    }
+    if (messages.length >= limit) throw new HistoryGap("history capacity");
+    if (!/^[A-Za-z0-9_-]{1,512}$/u.test(next)) throw new HistoryGap("history cursor");
+    try {
+      const cursor = cursorShape.parse(JSON.parse(Buffer.from(next, "base64url").toString("utf8")));
+      if (cursor.id !== newer?.id || cursor.time !== newer.time) throw Error();
+    } catch { throw new HistoryGap("history cursor"); }
+    before = next;
+  }
+}
+
+// A manual compact adds a user marker and a separate private summary.
+// Session status alone can briefly report idle between those writes.
+function compacting(messages: Message[]) {
+  const markers = new Set(messages.filter(m => m.info.role === "user" && m.parts.some(p => p.type === "compaction"))
+    .map(m => m.info.id));
+  if (!markers.size) return false;
+  const finished = new Set<string>();
+  for (const { info } of messages) {
+    if (info.role !== "assistant" || !info.parentID || !markers.has(info.parentID)) continue;
+    if (!info.summary || info.error || (info.time?.completed && info.finish !== "stop"))
+      throw new HistoryGap("unverified compaction");
+    if (info.time?.completed) finished.add(info.parentID);
+  }
+  return finished.size !== markers.size;
+}
+
+// One existing V1 session. The caller serializes requests and owns
 // persistence. A snapshot may repeat finals; their IDs are stable outbox keys.
 export class OpenCodeSession {
   private boundary?: SessionBoundary;
@@ -154,11 +225,7 @@ export class OpenCodeSession {
     const actual = scope.parse(data(await this.client.get(query)));
     if (actual.id !== sessionID || actual.projectID !== projectID || actual.version !== version ||
       !sameDirectory(actual.directory, directory)) throw Error("scope mismatch");
-    const result = await this.client.messages({ ...query, query: { limit: limit + 1 } });
-    const values = data(result);
-    if (!Array.isArray(values) || values.length > limit || result.response?.headers?.has("x-next-cursor") ||
-      Buffer.byteLength(JSON.stringify(values)) > 2_000_000) throw new HistoryGap("history gap");
-    const messages = z.array(message).parse(values);
+    const messages = await readPages(this.client, query);
     const ids = new Set<string>();
     for (const m of messages) {
       if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
@@ -169,7 +236,8 @@ export class OpenCodeSession {
       }
     }
     const states = z.record(z.string(), z.unknown()).parse(data(await this.client.status({ signal })));
-    const status = states[sessionID] === undefined ? "idle" as const :
+    const status = compacting(messages) || actual.time?.compacting ? "compacting" as const :
+      states[sessionID] === undefined ? "idle" as const :
       z.object({ type: z.enum(["busy", "idle", "retry"]) }).parse(states[sessionID]).type;
     const latest = messages.findLast(m => m.info.role === "user");
     if (!latest) throw new HistoryGap("history gap");
@@ -300,7 +368,7 @@ export class OpenCodeSession {
       this.validate(current.messages);
       // Even a single-step reply needs space for a user and an assistant.
       if (current.messages.length + 2 > limit) throw new HistoryGap("pilot history capacity");
-      if (!matches(input, current.selection) || current.status === "retry" ||
+      if (!matches(input, current.selection) || current.status === "retry" || current.status === "compacting" ||
         current.messages.some(m => m.info.id === input.messageID || m.parts.some(p => p.id === input.parts[0].id)))
         throw Error("stale selection or duplicate");
       if (!authorized()) throw Error("expired authority");

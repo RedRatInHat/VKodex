@@ -5,7 +5,7 @@ import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, Owne
 import { isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
-import { HistoryGap, prepareText, type SessionSnapshot, type SessionTarget } from "./session.js";
+import { HistoryGap, prepareText, sessionHistoryLimit, type SessionSnapshot, type SessionTarget } from "./session.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
 import { protectedText } from "./text.js";
@@ -154,7 +154,7 @@ class SessionRoute {
     const key = "oc-state:" + b.id;
     const at = this.now();
     const previous = this.store.getValue<Status>(key);
-    const verified = state === "idle" || state === "busy" || state === "retry";
+    const verified = state === "idle" || state === "busy" || state === "retry" || state === "compacting";
     const confirmed = verified ? at : previous?.confirmed;
     // Only a successful observation of the original checkpoint clears a gap.
     const current = verified ? issue : issue ?? previous?.issue;
@@ -179,6 +179,7 @@ class SessionRoute {
     const state = fresh && last.state === "permissions" ? "permissions" : !link ? "offline" :
       fresh && link === this.attached ? last.state : "checking";
     const text = { idle: "агент свободен", busy: "агент работает", retry: "агент ждёт повторного подключения",
+      compacting: "идёт сжатие контекста, ввод приостановлен",
       offline: "связь с приложением потеряна", permissions: "состав беседы не подтверждён", checking: "проверяется связь" };
     const unknown = this.blocking(b);
     const pending = this.store.pendingDeliveries().filter(d => d.bindingId === b.id);
@@ -370,7 +371,10 @@ class SessionRoute {
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
     if (this.now() >= r.at + 120_000) return refuse("Срок отправки истёк. Запрос не отправлен.");
     const { client, snap } = await this.observe(b);
-    if (snap.status === "retry" || snap.count > 126 || snap.selection.model.variant || snap.unresolved)
+    if (snap.status === "compacting") return refuse("OpenCode сжимает контекст. Запрос не отправлен и не поставлен в очередь.");
+    if (snap.count + 2 > sessionHistoryLimit)
+      return refuse("Достигнут предел проверяемой истории OpenCode. Запрос не отправлен. Продолжи в приложении.");
+    if (snap.status === "retry" || snap.selection.model.variant || snap.unresolved)
       return refuse("Состояние сессии OpenCode требует проверки. Запрос не отправлен.");
     const prepared = this.journal.operation(r.operationId) ?? this.journal.prepare(key, r, prepareText(input.text, snap.selection));
     if (prepared.state !== "prepared" || prepared.input.agent !== snap.selection.agent ||
