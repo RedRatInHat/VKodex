@@ -525,13 +525,17 @@ class SessionRoute {
     });
   }
 
-  tick(wake = false) {
-    if (!this.allowed()) return;
-    if (wake) this.nextCheck = 0;
-    if (this.checking || this.now() < this.nextCheck) return;
+  invalidate() { this.nextCheck = 0; }
+
+  pollIfDue(): boolean {
+    const now = this.now();
+    if (this.checking || (now < this.nextCheck && this.nextCheck - now <= 10_000) || !this.allowed()) return false;
     this.checking = true;
-    this.nextCheck = this.now() + 10_000;
+    // A change during this read marks another observation due. A missing
+    // change notification is still covered by the periodic history check.
+    this.nextCheck = now + 10_000;
     void this.sync().catch(() => {}).finally(() => { this.checking = false; });
+    return true;
   }
 
   async stop() {
@@ -565,6 +569,7 @@ export class OpenCodeRouter {
   private stopped = false;
   private readonly peers = new Map<number, SessionRoute>();
   private readonly codes = new Map<string, SessionRoute>();
+  private nextRoute = 0;
 
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
@@ -676,8 +681,21 @@ export class OpenCodeRouter {
     await Promise.all(this.routes.map(route => route.sync()));
   }
 
-  tick(wake = false, source?: string) {
-    for (const route of this.routes) if (!source || route.pilot.source === source) route.tick(wake);
+  // A single Desktop response can emit hundreds of part deltas. They
+  // invalidate a snapshot, but must not each start a VK membership check.
+  invalidate(source?: string) {
+    for (const route of this.routes) if (!source || route.pilot.source === source) route.invalidate();
+  }
+
+  tick() {
+    if (this.stopped) return;
+    // One background read per shared one-second runtime tick. Rotate past
+    // busy routes. Explicit inputs and delivery always recheck membership.
+    for (let n = 0; n < this.routes.length; n++) {
+      const route = this.routes[this.nextRoute]!;
+      this.nextRoute = (this.nextRoute + 1) % this.routes.length;
+      if (route.pollIfDue()) break;
+    }
   }
 
   async stop() {

@@ -707,7 +707,7 @@ export class BridgeRuntime {
     this.managedReceiptReconciliation = work;
   }
 
-  openCodeChanged(source?: string): void { this.openCode?.tick(true, source); }
+  openCodeChanged(source?: string): void { this.openCode?.invalidate(source); }
 
   async handle(input: BridgeInput): Promise<void> {
     if (this.stopped) return;

@@ -283,3 +283,48 @@ test("a marker button and a marker binding cannot acquire owner-text capability 
   assert.equal(f.a.flags.reads, reads);
   assert.deepEqual(f.state.store.gatewayPeers().map(x => x.peerId), [f.b.peerId]);
 });
+
+test("one background observation per gateway tick, with fair service even when a busy source keeps waking", async t => {
+  const f = fixture(t);
+  await f.link();
+  const { router } = f.state;
+  const a = f.a.flags.reads, b = f.b.flags.reads;
+  router.invalidate(f.b.source);
+  // Each observation reads twice. Bravo has only one wake-up.
+  for (const expected of [[2, 0], [2, 2], [4, 2], [6, 2]]) {
+    router.invalidate(f.a.source);
+    router.tick();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual([f.a.flags.reads - a, f.b.flags.reads - b], expected);
+  }
+});
+
+test("changes during a pending read schedule one follow-up without blocking a different source", { timeout: 4000 }, async t => {
+  const f = fixture(t);
+  await f.link();
+  const { router } = f.state;
+  const a = f.a.flags.reads, b = f.b.flags.reads;
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  f.a.flags.paused = true;
+  router.tick();
+  await f.a.entered;
+  try {
+    for (let i = 0; i < 30; ++i) router.invalidate(f.a.source);
+    router.tick();
+    await flush();
+    assert.deepEqual([f.a.flags.reads - a, f.b.flags.reads - b], [1, 2]);
+  } finally {
+    f.a.release();
+    await flush();
+  }
+  router.tick();
+  await flush();
+  router.tick();
+  await flush();
+  assert.deepEqual([f.a.flags.reads - a, f.b.flags.reads - b], [4, 2]);
+  await router.stop();
+  router.invalidate(f.b.source);
+  router.tick();
+  await flush();
+  assert.equal(f.b.flags.reads - b, 2);
+});

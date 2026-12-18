@@ -41,7 +41,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
   const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true,
-    staleReceipt: 0 };
+    staleReceipt: 0, memberChecks: 0 };
   let clock = Date.now();
   const sdk: SessionClient = {
     get: async () => ({ data: { ...target, id: sessionID } }), status: async () => ({ data: {} }),
@@ -56,7 +56,10 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     },
   };
   const chat = {
-    pilotMembers: async () => flags.allowed ? [42, -101] : [42, -101, 3],
+    pilotMembers: async () => {
+      ++flags.memberChecks;
+      return flags.allowed ? [42, -101] : [42, -101, 3];
+    },
     pilotFloor: async () => 7,
     send: async (peerId: number, view: View, randomId: number) => {
       vk.push({ peerId, randomId, view });
@@ -873,4 +876,32 @@ test("a matching VK receipt at the admission floor cannot settle a new answer on
   await s.state.worker.flush();
   assert.equal(trace(), "delivered");
   assert.equal(s.vk.filter(m => m.view.text === "Ответ 1").length, 1);
+});
+
+test("a stream of OpenCode deltas cannot turn into VK membership polling per token", async t => {
+  const s = await scenario(t);
+  const { router, worker } = s.state;
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const initialChecks = s.flags.memberChecks;
+  for (let i = 0; i <= 100; ++i) {
+    if (i === 100) s.messages.push(answer("msg_tail", "last notification"));
+    router.invalidate();
+    if (i % 10 === 0) router.tick();
+    await flush();
+    s.jump(100);
+  }
+  assert.equal(s.flags.memberChecks - initialChecks, 11);
+  s.flags.allowed = false;
+  await worker.flush();
+  assert.equal(s.vk.filter(m => m.view.text === "last notification").length, 0);
+  assert.equal(s.flags.memberChecks - initialChecks, 12);
+  s.flags.allowed = true;
+  s.jump(11_000);
+  s.messages.push(answer("msg_missed", "missed notification"));
+  router.tick();
+  await flush();
+  await worker.flush();
+  assert.deepEqual(s.vk.filter(m => m.view.text.includes("notification")).map(m => m.view.text),
+    ["last notification", "missed notification"]);
+  assert.equal(s.inputs.length, 0);
 });
