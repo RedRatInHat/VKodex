@@ -40,6 +40,12 @@ Set `chatgpt.cliExecutable` in that VS Code profile to the generated launcher an
 pairing paths in `VKODEX_COMPANION_FILES`. The extension keeps its primary stdio connection.
 See the [Windows setup guide in Russian](docs/desktop-companion.md) for prerequisites, tests and rollback.
 
+### Experimental OpenCode Desktop support
+
+The [Windows pilot guide (Russian)](docs/opencode-pilot.md) covers an isolated test with one
+OpenCode session and a dedicated VK conversation for the owner and bot. This feature is off
+by default. Preparing the test directory leaves existing Codex bindings unchanged.
+
 ### Connection and input diagnostics
 
 The Desktop bridge creates a separate private JSONL journal under `BOT_DATA_DIR/diagnostics`.
