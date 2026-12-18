@@ -177,6 +177,21 @@ test("OpenCode pilot: exact pairing, serialized operations and bounded wakeups f
   assert.doesNotMatch(JSON.stringify(f.frames), /never serialize|"control"|prt_base/);
 });
 
+test("OpenCode pilot: a capacity refusal leaves the same channel readable", async () => {
+  const f = pilot();
+  const peer = connectPilot(f.host, f.pin, f.link);
+  const common = { epoch: peer.epoch, until: Date.now() + 5000, protocol: pilotProtocol };
+  await peer.receive({ ...common, seq: 1, kind: "attach" });
+  Object.assign(f.messages[0]!, { metadata: "x".repeat(1_997_000) });
+  await peer.receive({ ...common, seq: 2, kind: "submit", input });
+  assert.equal(f.sent(), 0);
+  assert.deepEqual(f.frames.at(-1), { kind: "submit-result", epoch: peer.epoch, seq: 2, attempted: false });
+  await peer.receive({ ...common, seq: 3, kind: "read" });
+  assert.equal(f.frames.at(-1)?.kind, "snapshot");
+  assert.equal(f.link.available(), true);
+  peer.dispose();
+});
+
 test("OpenCode pilot: foreign process, workspace, marker or overlapping instance cannot send", async () => {
   const f = pilot();
   assert.throws(() => connectPilot(f.host, { ...f.pin, pid: 0 }, f.link));
@@ -361,7 +376,8 @@ test("OpenCode V1: exhausted snapshot budget blocks dispatch before growing beyo
   const f = pagedHistory(252);
   await f.session.attach();
   f.messages.push(user("msg_extra", "other", "prt_extra"), assistant("msg_final"));
-  await assert.rejects(f.session.submit(input, () => true), /capacity/);
+  assert.equal(await f.session.submit(input, () => true), false);
+  assert.equal((await f.session.read()).count, 256);
   assert.equal(f.sent(), 0);
 });
 
@@ -545,6 +561,29 @@ test("paged V1 history refuses a missing, forged, ignored or short cursor and a 
   }
 });
 
+test("history capacity counts private bytes across pages and refuses before dispatch", async () => {
+  const f = pagedHistory(130);
+  Object.assign(f.messages[0]!, { metadata: "x".repeat(1_955_000) });
+  await f.session.attach();
+  const oversized = prepareText("я".repeat(8192), { model, agent });
+  let attempted = false;
+  f.client.promptAsync = async () => { attempted = true; return { response: { status: 204 } }; };
+  assert.equal(await f.session.submit(oversized, () => true), false);
+  assert.equal(attempted, false);
+  await f.session.submit(input, () => true);
+  assert.equal(attempted, true);
+});
+
+test("manual compact rechecks raw history size even when the public checkpoint did not change", async () => {
+  const f = compactFixture();
+  await f.session.attach();
+  assert.equal((await f.session.read()).compact?.after, "msg_last");
+  Object.assign(f.messages[0]!, { metadata: "x".repeat(1_997_000) });
+  assert.equal(await f.session.compact("msg_last", () => true), false);
+  assert.equal(f.calls(), 0);
+  assert.equal((await f.session.read()).compact?.after, undefined);
+});
+
 test("a full oldest V1 page has an independently verifiable end and keeps the last two slots for a turn", async () => {
   const f = pagedHistory(126);
   assert.equal((await f.session.attach()).ids.length, 128);
@@ -553,7 +592,7 @@ test("a full oldest V1 page has an independently verifiable end and keeps the la
   const g = pagedHistory(252);
   await g.session.attach();
   g.messages.push(user("msg_last", "work", "prt_last"));
-  await assert.rejects(g.session.submit(input, () => true), /capacity/);
+  assert.equal(await g.session.submit(input, () => true), false);
   assert.equal(g.sent(), 0);
   g.messages.push(assistant("msg_last_answer"));
   assert.equal((await g.session.read()).count, 256);

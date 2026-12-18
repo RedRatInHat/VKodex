@@ -93,7 +93,7 @@ async function scenario(t: TestContext) {
   };
   const menu = await send("/opencode", { peerId: 42 });
   await send("", { peerId: 42, eventId: "callback:activate", action: menu.buttons![0]!.action });
-  return { send, flags, calls, published, desktop, file, get state() { return state; },
+  return { send, flags, calls, published, desktop, file, events, get state() { return state; },
     restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
 }
 
@@ -179,6 +179,22 @@ test("catalog projects only the approved, connected text models of the pinned pr
     { modalities: { input: ["image"], output: ["text"] } }])
     assert.deepEqual(await options({ v1: { id: "v1", ...item }, "org/v2": { id: "org/v2" } }), ["org/v2"]);
   assert.deepEqual(await availableModels({ grant, provider: { list: async () => { throw Error("unavailable"); } } }), []);
+});
+
+test("insufficient history space cancels a one-shot model choice without a fallback or retry", async t => {
+  const f = await scenario(t);
+  await f.send("/model qa/org/v2");
+  Object.assign(f.events[0]!, { metadata: "x".repeat(1_988_000) });
+  const declined = await f.send("я".repeat(5000), { eventId: "message:51" });
+  assert.match(declined.text, /предел.*истории.*не отправлен/iu);
+  assert.equal(f.calls.length, 0);
+  f.restart();
+  await f.send("я".repeat(5000), { eventId: "message:51" });
+  await f.send("no fallback");
+  assert.equal(f.calls.length, 0);
+  await f.send("/model qa/v1");
+  await f.send("new request");
+  assert.deepEqual(f.calls.map(c => [c.parts[0].text, c.model.modelID]), [["new request", "v1"]]);
 });
 
 test("OpenCode model menu button uses the same command path and partial choices do not silently fall back", async t => {

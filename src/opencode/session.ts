@@ -70,6 +70,14 @@ export class HistoryGap extends Error {
 export const sessionHistoryLimit = 256;
 const limit = sessionHistoryLimit;
 const pageSize = 64;
+const historyByteLimit = 2_000_000;
+// Leave room for V1 metadata and a short reply. A longer reply or concurrent
+// Desktop append can still exceed the bound and must be reconciled normally.
+const turnReserve = 4096;
+function hasTurnSpace(history: { messages: Message[]; bytes: number }, input?: TextInput) {
+  const payloadBytes = input ? Buffer.byteLength(JSON.stringify(input)) : 0;
+  return history.messages.length + 2 <= limit && history.bytes + payloadBytes + turnReserve <= historyByteLimit;
+}
 const pageInfo = z.object({ info: z.object({ id: z.string(), time: z.object({ created: z.number().int().nonnegative() }) }) });
 const cursorShape = z.object({ id: z.string(), time: z.number().int().nonnegative() }).strict();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -185,7 +193,7 @@ export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 
 // The 1.18.21 V1 SDK passes "before" through to its messages endpoint.
 // The server returns each page oldest first, starting with the newest page.
-async function readPages(client: SessionClient, query: Query, schema: typeof message): Promise<Message[]> {
+async function readPages(client: SessionClient, query: Query, schema: typeof message) {
   const messages: Message[] = [];
   let before: string | undefined;
   let newer: { id: string; time: number } | undefined;
@@ -200,7 +208,7 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
       (next !== null && raw.length !== pageSize) || messages.length + raw.length > limit)
       throw new HistoryGap("history gap");
     bytes += Buffer.byteLength(JSON.stringify(raw));
-    if (bytes > 2_000_000) throw new HistoryGap("history gap");
+    if (bytes > historyByteLimit) throw new HistoryGap("history gap");
     if (next !== null || before) {
       for (let i = raw.length - 1; i >= 0; --i) {
         const entry = pageInfo.safeParse(raw[i]);
@@ -219,7 +227,7 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
         if (check.response?.headers?.has("x-next-cursor") || !Array.isArray(end) || end.length !== raw.length ||
           end.some((row, i) => row?.info?.id !== raw[i]?.info?.id)) throw new HistoryGap("history gap");
       }
-      return messages;
+      return { messages, bytes };
     }
     if (messages.length >= limit) throw new HistoryGap("history capacity");
     if (!/^[A-Za-z0-9_-]{1,512}$/u.test(next)) throw new HistoryGap("history cursor");
@@ -279,7 +287,7 @@ export class OpenCodeSession {
     const actual = scope.parse(data(await this.client.get(query)));
     if (actual.id !== sessionID || actual.projectID !== projectID || actual.version !== version ||
       !sameDirectory(actual.directory, directory)) throw Error("scope mismatch");
-    const messages = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
+    const { messages, bytes } = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
     const ids = new Set<string>();
     for (const m of messages) {
       if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
@@ -311,7 +319,7 @@ export class OpenCodeSession {
             !permittedModel(this.models.grant, selection.model)
           : digest(selection) !== digest(context.parse(this.witness.selection)))) throw new HistoryGap("witness mismatch");
     }
-    return { messages, selection, status };
+    return { messages, bytes, selection, status };
   }
 
   async attach(saved?: SessionBoundary, uncertain?: TextInput): Promise<SessionBoundary> {
@@ -443,7 +451,7 @@ export class OpenCodeSession {
     const last = b.messages.at(-1);
     let models: SessionSnapshot["models"];
     if ((compact || choices.length) && !this.pending && !this.inFlight && !unresolved && !b.selection.model.variant &&
-        b.messages.length + 2 <= limit && a.status === "idle" && b.status === "idle" &&
+        hasTurnSpace(a) && hasTurnSpace(b) && a.status === "idle" && b.status === "idle" &&
         last && finalText(last) && last.info.agent !== "compaction" &&
         last.info.parentID === b.messages.findLast(m => m.info.role === "user")?.info.id &&
         !this.attempted.has("compact:" + last.info.id) && digest(a.messages) === digest(b.messages)) {
@@ -468,7 +476,8 @@ export class OpenCodeSession {
     try {
       const current = await this.history();
       this.validate(current.messages);
-      if (current.status !== "idle" || this.fingerprint(current.messages) !== ready.fingerprint || !authorized()) return false;
+      if (!hasTurnSpace(current) || current.status !== "idle" ||
+          this.fingerprint(current.messages) !== ready.fingerprint || !authorized()) return false;
       const { providerID, modelID } = current.selection.model;
       this.attempted.add("compact:" + after);
       try {
@@ -495,8 +504,8 @@ export class OpenCodeSession {
       this.validate(current.messages);
       if (after !== undefined && (current.status !== "idle" || current.selection.agent !== input.agent ||
           this.fingerprint(current.messages) !== ready?.fingerprint)) return false;
-      // Even a single-step reply needs space for a user and an assistant.
-      if (current.messages.length + 2 > limit) throw new HistoryGap("pilot history capacity");
+      // Capacity is checked against the last raw SDK read before dispatch.
+      if (!hasTurnSpace(current, input)) return false;
       if ((after === undefined && !matches(input, current.selection)) || current.status === "retry" || current.status === "compacting" ||
         current.messages.some(m => m.info.id === input.messageID || m.parts.some(p => p.id === input.parts[0].id)))
         throw Error("stale selection or duplicate");

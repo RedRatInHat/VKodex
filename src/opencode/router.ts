@@ -647,8 +647,8 @@ class SessionRoute {
         !snap.models || snap.models.after !== choice.after || !snap.models.ids.includes(choice.id) ||
         !b.models!.ids.includes(choice.id))) return refuse(changed);
     if (snap.status === "compacting") return refuse("OpenCode сжимает контекст. Запрос не отправлен и не поставлен в очередь.");
-    if (snap.count + 2 > sessionHistoryLimit)
-      return refuse("Достигнут предел проверяемой истории OpenCode. Запрос не отправлен. Продолжи в приложении.");
+    const capacity = "Достигнут предел проверяемой истории OpenCode. Запрос не отправлен. Продолжи в приложении.";
+    if (snap.count + 2 > sessionHistoryLimit) return refuse(capacity);
     if (snap.status === "retry" || snap.selection.model.variant || snap.unresolved)
       return refuse("Состояние сессии OpenCode требует проверки. Запрос не отправлен.");
     const selection = choice && b.models ?
@@ -676,11 +676,14 @@ class SessionRoute {
     try {
       const attempted = await client.submit(op.input, choice?.after);
       this.requireLive(b, client);
-      if (attempted === false && choice) return this.store.atomic(() => {
+      if (attempted === false) return this.store.atomic(() => {
         this.journal.move(op, "cancelled");
-        this.store.setValue("oc-model-proof:" + b.id + ":" + op.input.messageID, null);
-        this.store.setValue(choiceKey, { ...choice, until: 0 });
-        refuse(changed);
+        if (choice) {
+          this.store.setValue("oc-model-proof:" + b.id + ":" + op.input.messageID, null);
+          this.store.setValue(choiceKey, { ...choice, until: 0 });
+        }
+        refuse(choice ? "Выбор модели устарел или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." : capacity);
+        this.store.finishInput(key);
       });
       await this.observe(b);
     } catch (error) { this.lost(b, error); }

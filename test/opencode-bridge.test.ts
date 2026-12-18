@@ -115,6 +115,27 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     reboot() { state.store.close(); state = boot(); } };
 }
 
+test("near the V1 byte limit a refused VK input stays cancelled and a shorter encoding can still run", async t => {
+  const s = await scenario(t, false, true);
+  const prior = admitted(prepareText("desktop", selection));
+  const file = { id: "prt_file", type: "file", sessionID, messageID: prior.info.id, mime: "image/png",
+    url: "data:image/png;base64," + "A".repeat(1_988_000) };
+  s.messages.push({ ...prior, parts: [...prior.parts, file] });
+  const over = "я".repeat(5000);
+  await s.send(9, over);
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  assert.equal(traceOpenCode(s.file, peer, 9)?.state, "cancelled");
+  assert.match(s.vk.at(-1)!.view.text, /предел.*истории.*не отправлен/iu);
+  assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:9"])), "done");
+  s.reboot();
+  await s.send(9, over);
+  await s.send(10, "a".repeat(5000));
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.inputs[0]!.parts[0].text, "a".repeat(5000));
+  assert.equal(traceOpenCode(s.file, peer, 10)?.state, "recorded");
+});
+
 test("one gateway isolates OpenCode, deduplicates by event and never merges two long identical prompts", async t => {
   const s = await scenario(t);
   await s.send(7, "before");
