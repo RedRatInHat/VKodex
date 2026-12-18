@@ -223,6 +223,97 @@ test("OpenCode V1: a stable answer does not authenticate a changing manual paren
   assert.ok(next.checkpoint.observed[0]?.settled);
 });
 
+function desktopFile(messageID = input.messageID) {
+  return { type: "file", id: "prt_file", messageID, sessionID: target.sessionID,
+    filename: "private-qa.png", mime: "image/png", url: "data:image/png;base64,YWJj",
+    source: { type: "file", path: "/private-qa.png", text: { start: 0, end: 4, value: "local-reference" } } };
+}
+
+test("V1 binds the file on the oldest page before dispatch, without resolving external URLs", async () => {
+  const f = pagedHistory(192);
+  const parent = user("msg_prefix0", "local only", "prt_prefix0");
+  const file = { ...desktopFile(parent.info.id), url: "file:///private-qa.png" };
+  f.messages[0] = { ...parent, parts: [...parent.parts, file] };
+  const saved = await f.session.attach();
+  assert.doesNotMatch(JSON.stringify(saved), /private-qa|local-reference|file:/);
+  file.url = "file:///another-qa.png";
+  await assert.rejects(f.session.submit(input, () => true), /history gap/);
+  assert.equal(f.sent(), 0);
+  await assert.rejects(new OpenCodeSession(f.client, target, f.witness).attach(saved), /history gap/);
+});
+
+test("V1 Desktop image or document stays bound to its answer through renewal, including file-only input", async () => {
+  for (const fileOnly of [false, true]) {
+    const f = fixture();
+    const s = new OpenCodeSession(f.client, target, undefined, true);
+    await s.attach();
+    const file = fileOnly ? { ...desktopFile(), filename: "private-qa.pdf", mime: "application/pdf",
+      url: "data:application/pdf;base64,YWJj" } : desktopFile();
+    const parent = (p: unknown) => ({ ...user(), parts: [...(fileOnly ? [] : user().parts), p] });
+    f.messages.push(parent(file));
+    assert.equal((await s.read()).checkpoint.observed[0]?.settled, undefined);
+    f.messages.push(assistant("msg_answer"));
+    const snap = snapshotSchema.parse(await s.read());
+    const saved = snap.checkpoint;
+    assert.ok(saved.observed.every(m => m.settled));
+    assert.equal(snap.finals[0]?.text, "ok");
+    assert.doesNotMatch(JSON.stringify(snap), /private-qa|local-reference|YWJj|base64|image\/png|application\/pdf/);
+    const renew = () => new OpenCodeSession(f.client, target, undefined, true, false, undefined,
+      { checkpoint: checkpointDigest(saved), observed: 2, legacy: [] });
+    f.messages[1] = parent({ ...file, source: { text: file.source.text, path: file.source.path, type: "file" } });
+    const grant = renew();
+    await grant.attach(saved);
+    assert.deepEqual((await grant.read()).checkpoint, saved);
+    for (const update of [
+      { url: file.url.replace("YWJj", "YWJk") }, { filename: "other" }, { mime: "image/gif" },
+      { source: { ...file.source, path: "/other" } }, { source: undefined },
+    ]) {
+      f.messages[1] = parent({ ...file, ...update });
+      await assert.rejects(grant.read(), /history gap/);
+      await assert.rejects(renew().attach(saved), /history gap/);
+    }
+    assert.equal(f.sent(), 0);
+  }
+});
+
+test("V1 changing or malformed attachments cannot qualify a stable public reply", async () => {
+  const f = fixture();
+  const s = new OpenCodeSession(f.client, target, undefined, true);
+  await s.attach();
+  const file = desktopFile();
+  let reads = 0;
+  f.client.messages = async () => ({ data: [...f.messages,
+    { ...user(), parts: [...user().parts, ++reads === 1 ? file : { ...file, url: file.url + "AAAA" }] },
+    assistant("msg_reply")] });
+  await assert.rejects(s.read(), /history gap/);
+  f.client.messages = async () => ({ data: [...f.messages,
+    { ...user(), parts: [...user().parts, { ...file, url: undefined }] }, assistant("msg_reply")] });
+  await assert.rejects(s.read(), /history gap/);
+});
+
+test("V1 tool attachments are private and their exact history is checked on reconnect", async () => {
+  for (const preamble of [false, true]) {
+    const f = fixture();
+    const s = new OpenCodeSession(f.client, target, undefined, true);
+    await s.attach();
+    const step = silentStep();
+    const file = desktopFile(step.info.id);
+    const [start, note, call, finish] = step.parts;
+    const tool = { ...call, state: { ...call.state, attachments: [file] } };
+    f.messages.push(user(), { ...step, parts: [start, ...(preamble ? assistant(step.info.id, "tool-calls", "update").parts : []),
+      note, tool, finish] }, assistant("msg_final"));
+    const snap = await s.read();
+    assert.equal(snap.progress.length, preamble ? 1 : 0);
+    assert.ok(snap.checkpoint.observed.every(m => m.settled));
+    assert.doesNotMatch(JSON.stringify(snap), /private-qa|local-reference|YWJj|base64/);
+    await new OpenCodeSession(f.client, target, undefined, true).attach(snap.checkpoint);
+    file.url = "data:image/png;base64,YWJk";
+    await assert.rejects(new OpenCodeSession(f.client, target, undefined, true).attach(snap.checkpoint), /history gap/);
+    file.sessionID = "ses_other";
+    await assert.rejects(new OpenCodeSession(f.client, target, undefined, true).attach(), /history gap|conflict/);
+  }
+});
+
 test("OpenCode V1: no retry after ambiguous call, exact history required on recovery", async () => {
   const f = fixture();
   let attempts = 0;
@@ -431,6 +522,14 @@ test("OpenCode pilot: a cached pre-checkpoint plugin and an old client cannot ex
   const old = { kind: "connected", pid: process.ppid, epoch: peer.epoch };
   assert.throws(() => new PilotClient(old, () => {}, () => {}));
   assert.throws(() => new PilotClient({ ...old, protocol: 999 }, () => {}, () => {}));
+  const prior = "vkodex.opencode/8";
+  assert.throws(() => new PilotClient({ ...old, protocol: prior }, () => {}, () => {}));
+  const cached = pilot();
+  cached.client.get = f.client.get;
+  const next = connectPilot(cached.host, cached.pin, cached.link);
+  await next.receive({ epoch: next.epoch, protocol: prior, kind: "attach", seq: 1, until: Date.now() + 5000 });
+  assert.equal(reads, 0);
+  assert.equal(cached.link.available(), false);
 });
 
 test("OpenCode pilot: a timeout or a late response from the old connection cannot cause a second call", async () => {

@@ -14,7 +14,7 @@ import { BridgeStore } from "../src/bridge/store.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { openPilot } from "../src/opencode/pipe.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
-import { pilotPin, pinHash, type PluginHost } from "../src/opencode/pilot.js";
+import { pilotPin, pilotProtocol, pinHash, type PluginHost } from "../src/opencode/pilot.js";
 import { checkpointDigest, OpenCodeSession, prepareText } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
@@ -102,6 +102,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       const prepare = () => invoke("prepare-renewal", parent, ...argsBase.slice(1), first.root, String(peerId));
       await assert.rejects(prepare());
       old.expires = meta.expires = Date.now() - 5000;
+      if (mode !== "renewal-compact") meta.protocol = "vkodex.opencode/8";
       await writeFile(doc, JSON.stringify(meta));
       await writeFile(approval, JSON.stringify(old));
       stage = await prepare();
@@ -110,6 +111,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "renew
       assert.equal(stage.prompt, first.prompt);
       const next = path.join(stage.root, "stage.json");
       const prepared = JSON.parse(await readFile(next, "utf8"));
+      assert.equal(prepared.protocol, pilotProtocol);
+      assert.notEqual(prepared.protocol, "vkodex.opencode/8");
       assert.deepEqual(prepared.existing.prefixIds, prefixIds ?? []);
       assert.equal(prepared.renewalOf, pinHash(pilotPin.parse(old)));
       if (mode === "renewal") {
@@ -369,7 +372,7 @@ test("an incompatible project plugin stays closed for pairing but the operator c
     const { root } = await invoke("prepare", realpathSync.native(tmpdir()), String(process.pid), String(process.ppid));
     const file = path.join(root, "stage.json");
     const header = JSON.parse(await readFile(file, "utf8"));
-    header.protocol = "vkodex.opencode/6";
+    header.protocol = "vkodex.opencode/8";
     await writeFile(file, JSON.stringify(header));
     await writeFile(path.join(root, "detected"), crypto.randomUUID(), { flag: "wx" });
     await assert.rejects(invoke("pair-owner", root, String(peerId), sessionID, "build", "qa", "v1", "42", "101"));

@@ -83,6 +83,45 @@ const cursorShape = z.object({ id: z.string(), time: z.number().int().nonnegativ
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sameDirectory = (a: string, b: string) => path.isAbsolute(a) && path.isAbsolute(b) && path.relative(a, b) === "";
 
+// V1 FilePart can occur directly or inside a tool result. Validate the
+// descriptor in SDK field order. A URL is opaque: bind inline bytes or the
+// exact external reference, never open a path or fetch the resource.
+const reference = z.object({ value: z.string(), start: z.number(), end: z.number() }).strict();
+const position = z.object({ line: z.number(), character: z.number() }).strict();
+const filePart = z.object({
+  type: z.literal("file"), id: z.string().startsWith("prt_"), sessionID: z.string(), messageID: z.string(),
+  mime: z.string().min(1), filename: z.string().optional(), url: z.string().min(1),
+  source: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("file"), path: z.string(), text: reference }).strict(),
+    z.object({ type: z.literal("symbol"), path: z.string(), text: reference, name: z.string(), kind: z.number(),
+      range: z.object({ start: position, end: position }).strict() }).strict(),
+  ]).optional(),
+});
+const toolFiles = z.object({ state: z.object({ attachments: z.array(filePart).optional() }).optional() });
+const rawParts = z.object({ parts: z.array(z.unknown()) });
+
+function bindFiles(m: Message, source: unknown[]) {
+  const ids = new Set(m.parts.map(p => p.id));
+  m.parts = m.parts.map((part, i) => {
+    if (part.type === "file") {
+      const file = filePart.safeParse(source[i]);
+      if (!file.success) throw new HistoryGap("history gap");
+      return { ...part, fileDigest: digest(file.data) };
+    }
+    if (part.type !== "tool") return part;
+    const result = toolFiles.safeParse(source[i]);
+    if (!result.success) throw new HistoryGap("history gap");
+    const files = result.data.state?.attachments;
+    if (!files?.length) return part;
+    for (const file of files) {
+      if (file.sessionID !== m.info.sessionID || file.messageID !== m.info.id || ids.has(file.id))
+        throw new HistoryGap("part conflict");
+      ids.add(file.id);
+    }
+    return { ...part, fileDigest: digest(files) };
+  });
+}
+
 function data(result: Result): unknown {
   if (result.error !== undefined || (result.response && result.response.status !== 200)) throw Error("unavailable");
   return result.data;
@@ -155,12 +194,11 @@ const finishedTool = z.object({
     input: z.record(z.string(), z.unknown()).transform(digest), output: z.string().transform(digest),
     time: z.object({ start: z.number().nonnegative(), end: z.number().positive() }).refine(t => t.start <= t.end) }),
 });
-function silentToolHash({ info, parts }: Message, raw: unknown) {
+function silentToolHash({ info, parts }: Message, source: unknown[]) {
   if (info.role !== "assistant" || info.error || info.summary || info.agent === "compaction" ||
       !info.parentID || info.finish !== "tool-calls" || !(info.time?.completed && info.time.completed > 0) ||
       parts[0]?.type !== "step-start" || parts.at(-1)?.type !== "step-finish" ||
       parts.some(p => p.synthetic || p.ignored || (p.type !== "reasoning" && p.text !== undefined))) return;
-  const source = z.object({ parts: z.array(z.unknown()) }).parse(raw).parts;
   if (!z.object({ reason: z.literal("tool-calls") }).safeParse(source.at(-1)).success) return;
   const calls = new Map<string, z.infer<typeof finishedTool>>();
   for (let i = 1; i < parts.length - 1; i++) {
@@ -276,7 +314,10 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
     }
     const page = z.array(schema).parse(raw);
     for (const [i, m] of page.entries()) {
-      const hash = silentToolHash(m, raw[i]);
+      if (!m.parts.some(p => p.type === "file" || p.type === "tool")) continue;
+      const source = rawParts.parse(raw[i]).parts;
+      bindFiles(m, source);
+      const hash = silentToolHash(m, source);
       if (hash) silent.set(m.info.id, hash);
     }
     messages.unshift(...page);
@@ -461,7 +502,8 @@ export class OpenCodeSession {
       if (info.role === "user") {
         if (this.shareProgress) {
           if (!first[i] || digest(first[i]) !== digest(m)) changing.add(info.id);
-          else if (parts.some(p => p.type === "text" && !p.ignored && !p.synthetic && p.text?.trim())) parents.set(info.id, m);
+          else if (parts.some(p => !p.ignored && !p.synthetic &&
+            (p.type === "file" || (p.type === "text" && p.text?.trim())))) parents.set(info.id, m);
         }
         continue;
       }
