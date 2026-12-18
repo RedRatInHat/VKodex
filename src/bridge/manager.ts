@@ -116,6 +116,7 @@ export class TaskManager {
   private readonly inputBatcher: InputBatcher;
   private readonly activeInputs = new Set<string>();
   private readonly tails = new Map<string, Promise<void>>();
+  private readonly openCodeConfigured: boolean;
   readonly panels: TaskPanels;
   readonly questions: TaskQuestions;
 
@@ -134,13 +135,15 @@ export class TaskManager {
     private readonly beforeTaskInput?: (binding: Binding, mode: TaskInputMode) => Promise<TaskInputScope>,
     private readonly suggestions = new TaskSuggestions(store),
     private readonly openCode?: OpenCodeRouter,
+    unavailableOpenCode = 0,
   ) {
     this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => {
       if (input.peerId === access.ownerId || [access.groupId, -access.groupId].includes(input.senderId)) return false;
       const binding = store.byPeer(input.peerId);
       return !!binding?.attached && !store.bindingRepeaterRoute(binding.id);
     }, 1500, 3000, store);
-    this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions, !!this.openCode);
+    this.openCodeConfigured = !!this.openCode || unavailableOpenCode > 0;
+    this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions, this.openCodeConfigured);
     this.questions = new TaskQuestions(desktop, store, gate, access.ownerId);
   }
 
@@ -380,6 +383,13 @@ export class TaskManager {
       }
       const incomingId = /^message:(\d+)$/u.exec(input.eventId);
       if (incomingId) this.store.observePeerMessage(input.peerId, Number(incomingId[1]));
+      // A failed optional startup must not turn a private OpenCode control
+      // into a Codex wizard input. No route or provider schema is needed here.
+      if (managerPeer && this.openCodeConfigured && !this.openCode && pilotCommand(input)) {
+        this.reply(input, { text: "OpenCode недоступен. При запуске моста не загрузилось ни одно подключение. " +
+          "Проверь плагин в OpenCode Desktop и срок действия допуска. Запросы в сессии не отправлены." });
+        finish(); return;
+      }
       if (input.hasAttachments && input.editOfMessageId === undefined) throw new ActionRejectedError(input.attachmentError ?? "Не удалось обработать вложения. Сообщение не отправлено; пришли фотографию или документ.");
       if (!input.action && input.senderId === this.access.ownerId && input.editOfMessageId === undefined) {
         if (/^\/buttons?(?:\s|$)/u.test(text)) {
@@ -449,6 +459,7 @@ export class TaskManager {
     const available = binding ? this.suggestions.availableId(binding) : undefined;
     const buttons = this.store.deliveredButtons(input.peerId, input.replyToMessageId)
       .filter(button => button.action === MENU_BUTTON.action || this.openCode?.availableAction(input, button.action) || available && suggestionCallback(button.action)?.id === available
+        || this.openCodeConfigured && input.peerId === this.access.ownerId && button.action === "oc:menu"
         || this.store.scopedAction(button.action, input.peerId, input.peerId === this.access.ownerId));
     if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
@@ -458,7 +469,7 @@ export class TaskManager {
   private async handleManager(input: BridgeInput): Promise<void> {
     const text = input.text.trim();
     if (text === "/help") {
-      this.reply(input, { text: this.openCode ? managerHelp + "\n/opencode — подключение и статус пилота OpenCode" : managerHelp });
+      this.reply(input, { text: this.openCodeConfigured ? managerHelp + "\n/opencode — подключение и статус пилота OpenCode" : managerHelp });
       return;
     }
     if (["/load", "/pc"].includes(text)) { this.reply(input, { text: await this.loadReport() }); return; }

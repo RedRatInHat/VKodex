@@ -360,7 +360,8 @@ export class BridgeRuntime {
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
     const suggestions = new TaskSuggestions(store, adapters.suggestionSampling);
     this.manager = new TaskManager(access, desktop, chat, store, this.gate, this.files, () => this.checkHealth(true), () => systemLoadText(fileRoot), projectlessRoot,
-      binding => this.releaseForExternalClient(binding), undefined, (binding, mode) => this.prepareTaskInput(binding, mode), suggestions, this.openCode);
+      binding => this.releaseForExternalClient(binding), undefined, (binding, mode) => this.prepareTaskInput(binding, mode), suggestions,
+      this.openCode, this.unavailableOpenCode);
     this.mirror = new TaskMirror(store, 3_500, now, suggestions);
     this.activity = new TaskActivity(store, now);
     if (!this.startupAdmission) this.unsubscribeCreation = desktop.onCreationUpdate?.(update => this.acceptCreation(update)) ?? null;

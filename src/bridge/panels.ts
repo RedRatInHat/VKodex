@@ -187,7 +187,7 @@ export class TaskPanels {
   constructor(private readonly access: OwnerAccess, private readonly desktop: CodexTasks, private readonly chat: BridgeChat, private readonly store: BridgeStore,
     private readonly gate: AccessGate, private readonly healthCheck?: () => Promise<BridgeHealthSnapshot>,
     private readonly beforeReveal?: (binding: Binding) => Promise<void>,
-    private readonly suggestions = new TaskSuggestions(store), private readonly openCodeAvailable = false) {
+    private readonly suggestions = new TaskSuggestions(store), private readonly openCodeConfigured = false) {
     this.transfers = new TaskTransfers(store, desktop);
   }
 
@@ -1344,7 +1344,10 @@ export class TaskPanels {
       "Выбери проект, затем задачу, чтобы открыть связанную VK-беседу. /menu — открыть меню снова.",
     ];
     const buttons = [this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 }), this.token(this.access.ownerId, state, "Новая задача", { type: "new" }), this.button(this.access.ownerId, state, "Проекты", "projects")];
-    if (this.openCodeAvailable) buttons.push({ label: "OpenCode", action: "oc:menu" });
+    if (this.openCodeConfigured) {
+      text.push("Сессии и статус OpenCode — кнопка «OpenCode» или /opencode.");
+      buttons.push({ label: "OpenCode", action: "oc:menu" });
+    }
     if (this.desktop.capabilities.accountUsage && this.desktop.accountUsage) buttons.push(this.button(this.access.ownerId, state, "Лимиты Codex", "limits"));
     if (this.healthCheck) buttons.push(this.button(this.access.ownerId, state, "Проверить здоровье", "health"));
     buttons.push(this.button(this.access.ownerId, state, "Обновить", "home"));

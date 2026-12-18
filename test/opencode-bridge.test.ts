@@ -538,6 +538,7 @@ test("the manager shows the opted-in provider, button and text lead to the same 
   const home = await dashboard(20, "/menu");
   const oc = home.buttons?.find(item => item.label === "OpenCode");
   assert.ok(oc, home.text);
+  assert.match(home.text, /\/opencode/u);
   const viaButton = await dashboard(21, "", { eventId: "callback:provider", action: oc.action });
   assert.match(viaButton.text, /ses_Pilot/);
   assert.ok(viaButton.text.includes(basename(target.directory)));
@@ -545,6 +546,57 @@ test("the manager shows the opted-in provider, button and text lead to the same 
   assert.equal((await dashboard(23, "/button " + oc.action)).text, viaButton.text);
   assert.match((await dashboard(24, "/help")).text, /\/opencode/);
   assert.equal(s.inputs.length, 0);
+});
+
+test("a configured but unavailable OpenCode catalog still has a private status, unlike an unconfigured bridge", async t => {
+  for (const unavailableOpenCode of [0, 2]) {
+    const store = new BridgeStore();
+    t.after(() => store.close());
+    const sent: View[] = [];
+    const chat = {
+      send: async (peerId: number, view: View) => {
+        assert.equal(peerId, access.ownerId);
+        return { peerId, conversationMessageId: 100 + sent.push(view) };
+      },
+    } as unknown as BridgeChat;
+    const fail = (): never => { throw Error("Unexpected Codex work"); };
+    const desktop = { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks;
+    const runtime = new BridgeRuntime(access, desktop, chat, store, {
+      states: { subscribe: fail, close() {} }, history: { enable: fail, disable: fail, poll: fail }, observe: fail,
+      unavailableOpenCode,
+    });
+    const ask = async (n: number, text: string, fields: Partial<BridgeInput> = {}) => {
+      await runtime.handle({ peerId: 42, senderId: 42, eventId: "message:" + n, text, ...fields });
+      return sent.at(-1)!;
+    };
+    const home = await ask(1, "/menu");
+    const entry = home.buttons?.find(b => b.action === "oc:menu");
+    const help = await ask(2, "/help");
+    if (!unavailableOpenCode) {
+      assert.equal(entry, undefined);
+      assert.doesNotMatch(home.text + help.text, /opencode/iu);
+      continue;
+    }
+    // A slash-prefixed command could otherwise be taken for a POSIX workspace.
+    const draft = { id: "draft", stage: "workspace" as const, projectId: null, projectTitle: "Без проекта" };
+    store.saveDraft(draft);
+    const status = await ask(3, "/opencode");
+    assert.match(status.text, /OpenCode.*недоступ/iu);
+    assert.match(status.text, /плагин/iu);
+    assert.ok(entry);
+    assert.match(help.text, /\/opencode/u);
+    assert.match((await ask(4, "/buttons", { replyToMessageId: 101 })).text, /\/button oc:menu/u);
+    assert.equal((await ask(5, "/button oc:menu")).text, status.text);
+    assert.equal((await ask(6, "", { action: entry.action, eventId: "callback:status" })).text, status.text);
+    assert.equal((await ask(7, "", { action: "oc:" + randomUUID(), eventId: "callback:expired" })).text, status.text);
+    const before = sent.length;
+    await ask(8, "/opencode", { senderId: 99 });
+    await ask(3, "/opencode");
+    assert.equal(sent.length, before);
+    assert.deepEqual(store.getDraft(), draft);
+    assert.equal(store.openCode, undefined);
+    assert.deepEqual(store.bindings(), []);
+  }
 });
 
 test("status refresh stays local and a stale control or edited message never becomes a prompt", async t => {
