@@ -41,6 +41,86 @@ const resume = (turns: JsonObject[], nextCursor: string | null = null) => ({
 });
 const unsubscribed = { status: "unsubscribed" };
 
+test("App Server delivers a completed async notice without a timestamp once, even in final-only mode", async t => {
+  const rpc = new FakeRpc();
+  const notice = { ...item("notice", "Still working."), delivery: "async", questions: null };
+  const old = { ...notice, id: "old", text: "Before attachment" };
+  const initial = resume([turn("live", "inProgress", [old])]);
+  initial.thread.status.type = "active";
+  rpc.responses.set("thread/resume", [initial]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const states: TaskState[] = [];
+  const transport = new AppServerTaskStateTransport(rpc);
+  const stream = transport.subscribe({ hostId: "local", threadId: "task" }, state => states.push(state), assert.fail);
+  t.after(() => { stream.close(); transport.close(); });
+  await stream.start();
+  const baseline = observeAppServerTaskState(states.at(-1)!, null, Date.now() - 1000);
+  assert.deepEqual(baseline.events.map(e => e.type), ["status"]);
+  const update = (method: string, value: JsonObject) => rpc.notify(method, { threadId: "task", turnId: "live", item: value });
+  update("item/started", { ...notice, text: "Partial", completedAtMs: Date.now() });
+  rpc.notify("item/agentMessage/delta", { threadId: "task", turnId: "live", itemId: "notice", delta: " text" });
+  const partial = observeAppServerTaskState(states.at(-1)!, baseline.checkpoint);
+  assert.deepEqual(partial.events, []);
+  update("item/completed", { ...notice, id: "question", questions: [{ title: "Choose" }] });
+  update("item/completed", { ...notice, id: "malformed", questions: {} });
+  update("item/completed", { ...notice, id: "empty", text: "  " });
+  update("item/completed", notice);
+  const live = observeAppServerTaskState(states.at(-1)!, partial.checkpoint);
+  assert.deepEqual(live.events, [{ type: "message", id: notice.id, turnId: "live", text: notice.text }]);
+  assert.equal(live.details.status, "running");
+  assert.deepEqual(live.questions, []);
+  update("item/completed", notice);
+  assert.deepEqual(observeAppServerTaskState(states.at(-1)!, live.checkpoint).events, []);
+
+  const store = new BridgeStore(); t.after(() => store.close());
+  const b = store.ensureBinding({ hostId: "local", threadId: "task", title: "Test", workspace: "/test", updatedAt: 1 });
+  store.setChat(b.id, 200_000_0001, 17);
+  store.setBindingDisplayMode(b.id, "final-only");
+  const mirror = new TaskMirror(store);
+  for (let i = 0; i < 2; i++) mirror.acceptObservation(b.id, live.events, []);
+  assert.deepEqual(store.pendingDeliveries().map(d => d.view), [{ text: notice.text }]);
+  assert.deepEqual(store.finalDeliveries(b.id, "live"), []);
+});
+
+test("App Server reconnect suppresses untimed history, stale turns and quiet automation notices", () => {
+  const notice = { ...item("notice", "Update"), delivery: "async", questions: null };
+  const base: TaskState = { kind: "app-server", runtimeStatus: "active", turns: [
+    turn("old", "inProgress", [{ ...notice, id: "orphan", completedAtMs: 2_100 }], 2),
+    turn("live", "inProgress", [
+      { ...notice, id: "history" },
+      { ...notice, id: "quiet", completedAtMs: 2_200, text:
+        "<heartbeat><automation_id>example</automation_id><decision>DONT_NOTIFY</decision><message>Private</message></heartbeat>" },
+      { ...notice, id: "public", completedAtMs: 2_300 },
+    ], 2),
+  ] };
+  const previous = { since: 1_000, lastObservedAt: 2_000, activeAtAttach: ["live"], active: ["live"],
+    quietTurnIds: ["live"], seen: {} };
+  const resumed = observeAppServerTaskState(base, previous, 3_000, { rebaseline: true });
+  assert.deepEqual(resumed.events, [{ type: "message", turnId: "live", id: "public", text: "Update" }]);
+  const repeated = observeAppServerTaskState(base, resumed.checkpoint, 4_000, { rebaseline: true });
+  assert.deepEqual(repeated.events, []);
+});
+
+test("App Server async notices respect the attachment boundary and cannot mask a completed final", () => {
+  const notice = { ...item("notice", "Update"), delivery: "async", questions: [] };
+  const snapshot: TaskState = { kind: "app-server", runtimeStatus: "idle", turns: [
+    turn("live", "completed", [
+      { ...notice, id: "past", completedAtMs: 2_000 },
+      item("final", "Done"),
+      { ...notice, completedAtMs: 2_500 },
+      { ...notice, id: "history" },
+      { ...notice, id: "ask", questions: [{ title: "Which?" }], completedAtMs: 2_900 },
+    ]),
+  ] };
+  const prior = { since: 1_000, lastObservedAt: 2_000, activeAtAttach: ["live"], active: ["live"], seen: {} };
+  const result = observeAppServerTaskState(snapshot, prior, 3_000, { rebaseline: true });
+  assert.deepEqual(result.events.filter(e => e.type !== "status").map(e => [e.type, e.id]), [
+    ["final", "final"], ["message", "notice"],
+  ]);
+  assert.deepEqual(observeAppServerTaskState(snapshot, result.checkpoint, 4_000).events, []);
+  assert.deepEqual(observeAppServerTaskState(snapshot, null, 3_000).events, []);
+});
+
 test("a live App Server stream emits only acknowledged agent sends, once, including in a turn already running at attach", async () => {
   const rpc = new FakeRpc();
   const send = (id: string, prompt: string) => ({ id, type: "mcpToolCall", server: "codex_app", tool: "send_message_to_thread",

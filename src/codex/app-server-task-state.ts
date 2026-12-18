@@ -48,6 +48,10 @@ interface NativeSnapshot extends TaskState {
 
 function conversationItem(item: unknown, threadId: string, turnId: string, completedAtMs?: number): JsonObject | null {
   if (!isObject(item)) return null;
+  // App Server can omit the item's timestamp. Only a live item/completed
+  // notification supplies a fallback, never the time we read a history page.
+  if (item.type === "agentMessage" && item.delivery === "async" && completedAtMs !== undefined)
+    return { ...item, completedAtMs: item.completedAtMs ?? completedAtMs };
   if (item.type === "userMessage" || item.type === "agentMessage") return item;
   const mail = nativeAgentCommunication(item, turnId, threadId);
   return mail ? { ...mail, completedAtMs: item.completedAtMs ?? completedAtMs,
@@ -85,6 +89,7 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   // Native turn timestamps have one-second precision. Floor the attachment
   // boundary so a turn started later in the same second is not classified as history.
   const since = previous?.since ?? Math.floor(now / 1_000) * 1_000;
+  const asyncMessagesSince = previous?.asyncMessagesSince ?? previous?.lastObservedAt ?? now;
   // During an active turn the initial page can also mark interrupted history
   // inProgress. Once the live turn completes those older rows never become live.
   const latest = turns.at(-1);
@@ -122,7 +127,7 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
     const startedWhileDisconnected = rebaseline && lastObservedAt !== undefined
       && (turn.startedAt > lastObservedAt || newInBoundarySecond);
     const operationIds: string[] = [];
-    const agentItems = turn.items.filter(item => item.type === "agentMessage");
+    const agentItems = turn.items.filter(item => item.type === "agentMessage" && item.delivery !== "async");
     const automationHeartbeat = quietTurns.has(turn.id)
       || turn.items.some(item => item.type === "userMessage" && isAutomationHeartbeatInput(textInput(item.content)));
     if (automationHeartbeat) quietTurns.add(turn.id);
@@ -139,7 +144,16 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
         if (at >= options.agentMessagesSince && (!item.delegation || at >= (options.delegationsSince ?? options.agentMessagesSince))) {
           emit({ type: "agentCommunication", id, turnId: turn.id, text: item.text }, previous === null, true);
         }
-      } else if (item.type === "agentMessage" && typeof item.text === "string" && item.delivery !== "async" && eligible) {
+      } else if (item.type === "agentMessage" && typeof item.text === "string" && eligible) {
+        if (item.delivery === "async") {
+          const plain = item.questions == null || Array.isArray(item.questions) && item.questions.length === 0;
+          const at = item.completedAtMs;
+          if (plain && typeof at === "number" && Number.isSafeInteger(at) && at > asyncMessagesSince && at <= now) {
+            const text = automationHeartbeat ? visibleAutomationHeartbeatOutput(item.text) : item.text;
+            if (text?.trim()) emit({ type: "message", id, turnId: turn.id, text }, false, true);
+          }
+          continue;
+        }
         // Codex streams final_answer text before the turn completes. Its first
         // delta must not be mirrored as a separate VK commentary message.
         if (item.phase === "commentary") {
@@ -183,7 +197,7 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
     nextModel: snapshot.model, nextEffort: snapshot.effort, context: snapshot.context,
   };
   return {
-    checkpoint: { since, lastObservedAt: now, activeAtAttach, active, seen,
+    checkpoint: { since, lastObservedAt: now, asyncMessagesSince, activeAtAttach, active, seen,
       ...(quietTurns.size ? { quietTurnIds: [...quietTurns].slice(-256) } : {}) }, events, details,
     questions: Array.isArray(snapshot.questions) ? snapshot.questions : [], inputs, inputTurnIds,
     latestTurnId: latest?.id ?? "runtime", activeTurnId: active.at(-1) ?? null,
@@ -321,7 +335,8 @@ class AppServerTaskStream implements TaskStateStream {
     if (notification.method === "turn/started" || notification.method === "turn/completed") upsert(notification.params.turn);
     else if (notification.method === "item/started" || notification.method === "item/completed") {
       if (notification.method === "item/started" && isObject(notification.params.item)
-        && isNativeFunctionOutput(notification.params.item)) return;
+        && (isNativeFunctionOutput(notification.params.item) ||
+          notification.params.item.type === "agentMessage" && notification.params.item.delivery === "async")) return;
       const turnId = string(notification.params.turnId);
       const item = turnId && conversationItem(notification.params.item, this.task.threadId, turnId,
         notification.method === "item/completed" ? Date.now() : undefined);
