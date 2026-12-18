@@ -28,6 +28,26 @@ test("paired Windows pipe carries only a pinned session, wakes, closes, and reco
     const config = { source: randomUUID(), peerId: 2_000_000_003, pin, host, app, replies: ["done"] };
     await commission(directory, config);
     await assert.rejects(commission(directory, config));
+    const probe = async (names: string[]) => {
+      const env: NodeJS.ProcessEnv = { SystemRoot: process.env.SystemRoot };
+      for (const name of names) if (process.env[name]) env[name] = process.env[name];
+      const child = fork(resolve("dist/test/helpers/opencode-bad-pin.js"), [directory], {
+        execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, env,
+      } as import("node:child_process").ForkOptions);
+      let result = "exited";
+      child.once("message", value => { if (typeof value === "string") result = value; });
+      await once(child, "exit");
+      return result;
+    };
+    const observed = await probe([]);
+    if (observed !== "pin-rejected") {
+      const temp = ["TEMP", "TMP"];
+      const profile = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH"];
+      const system = ["ProgramData", "ProgramFiles", "ProgramFiles(x86)", "SystemDrive", "windir"];
+      for (const [name, vars] of Object.entries({ temp, profile, system, all: [...temp, ...profile, ...system] }))
+        t.diagnostic(name + ": " + await probe(vars));
+    }
+    assert.equal(observed, "pin-rejected", "relay must reach its pin comparison");
     const pipe = await openPilot(directory);
     t.after(() => pipe.close());
     let wakes = 0;
