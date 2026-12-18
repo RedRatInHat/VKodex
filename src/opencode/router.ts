@@ -35,6 +35,8 @@ type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" |
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number };
 class MembershipUnavailable extends Error {}
+class ChatBoundaryUnavailable extends Error {}
+const reservedByCodex = "Эта беседа уже привязана к Codex. Для OpenCode нужна свободная беседа. Прежняя связь сохранена.";
 type Status = {
   at: number;
   confirmed?: number;
@@ -261,18 +263,24 @@ class SessionRoute {
     return this.journal.pending(b.id).find(op => op.state !== "abandoned_unresolved");
   }
 
+  private async chatBoundary() {
+    const floor = await this.chat.pilotFloor!(this.pilot.peerId).catch(() => 0);
+    if (!Number.isSafeInteger(floor) || floor < 1) throw new ChatBoundaryUnavailable();
+    return floor;
+  }
+
   private async bind() {
     if (this.binding() || this.store.byPeer(this.pilot.peerId)) throw Error("Bound peer");
     await this.members();
-    const floor = await this.chat.pilotFloor!(this.pilot.peerId);
+    const floor = await this.chatBoundary();
     const client = this.pilot.connection();
     if (!client || this.observedEpochs.has(client.epoch)) throw Error("Missing paired plugin");
     this.observedEpochs.add(client.epoch);
     try {
       const boundary = await client.attach();
       await this.members();
-      if (floor !== await this.chat.pilotFloor!(this.pilot.peerId) || client !== this.pilot.connection() || !this.allowed())
-        throw Error("Changed pilot");
+      if (floor !== await this.chatBoundary()) throw new ChatBoundaryUnavailable();
+      if (client !== this.pilot.connection() || !this.allowed()) throw Error("Changed pilot");
       this.store.atomic(() => {
         const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
           target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
@@ -309,6 +317,7 @@ class SessionRoute {
   }
 
   private async manage(input: BridgeInput, key: string) {
+    if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
     const b = this.binding();
     const code = buttonCommand(input);
     if (!code || code === "oc:menu") {
@@ -335,7 +344,15 @@ class SessionRoute {
     const { action, op, compact } = this.decision(input, b);
     if (b && compact) return this.reviewCompact(input, key, b, compact, action.kind);
     if (action.kind === "bind") {
-      await this.bind();
+      try { await this.bind(); }
+      catch (error) {
+        if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
+        if (error instanceof ChatBoundaryUnavailable)
+          return this.manager(key, "Не удалось подтвердить номер последнего сообщения VK. Беседа не подключена. Проверь доступ бота и наличие сообщения в свободной беседе. Во время подключения ничего туда не отправляй.");
+        if (error instanceof MembershipUnavailable)
+          return this.manager(key, "Состав беседы не подтверждён. Для подключения нужны только владелец и бот.");
+        throw error;
+      }
       return this.manager(key, "Пилот OpenCode подключён.");
     }
     if (!b || !op) throw Error("Missing operation");
@@ -786,7 +803,8 @@ class SessionRoute {
     try {
       const b = this.binding();
       if (!this.allowed()) return { name: "opencode", state: "degraded", detail: "Допуск OpenCode завершён. Отправка остановлена." };
-      if (!b) return { name: "opencode", state: "degraded", detail: "Ожидается подключение в /opencode." };
+      if (!b) return { name: "opencode", state: "degraded",
+        detail: this.store.byPeer(this.pilot.peerId) ? reservedByCodex : "Ожидается подключение в /opencode." };
       return this.summary(b);
     } catch { return { name: "opencode", state: "failed", detail: "Назначение OpenCode требует проверки." }; }
   }

@@ -120,6 +120,50 @@ function fixture(t: TestContext) {
     reboot(entries = [b, a], edit?: () => void) { state.store.close(); edit?.(); state = boot(entries); } };
 }
 
+test("a peer reserved by Codex never offers a new OpenCode binding, including a stale button", async t => {
+  const f = fixture(t);
+  f.reboot([f.a]);
+  const { store, router } = f.state;
+  const button = (await f.menu()).buttons![0]!;
+  const codex = store.ensureBinding({ hostId: "local", threadId: "one", sourceId: "desktop",
+    title: "private task", workspace: process.cwd(), updatedAt: 1 });
+  store.setChat(codex.id, f.a.peerId, 41);
+  const original = store.getBinding(codex.id);
+  let remoteReads = 0;
+  f.chat.pilotMembers = async () => { remoteReads++; return [42, -101]; };
+  for (const card of [await f.menu(), await f.menu("", button.action)]) {
+    assert.match(card.text, /уже привязана.*Codex/iu);
+    assert.equal(card.buttons?.length ?? 0, 0);
+    assert.doesNotMatch(card.text, /private task/u);
+  }
+  assert.match(router.health().detail, /уже привязана.*Codex/iu);
+  assert.equal(remoteReads, 0);
+  assert.equal(f.a.flags.reads, 0);
+  assert.equal(store.openCode!.bindings().length, 0);
+  assert.deepEqual(store.getBinding(codex.id), original);
+  assert.ok(f.sent.every(m => m.peerId === 42));
+});
+
+test("a missing or changed VK message boundary cancels pairing without publishing", async t => {
+  for (const changed of [false, true]) {
+    const f = fixture(t);
+    f.reboot([f.a]);
+    let reads = 0;
+    f.chat.pilotFloor = async () => {
+      if (!changed) throw Error("private VK error detail");
+      return ++reads;
+    };
+    const activate = (await f.menu()).buttons![0]!;
+    const answer = await f.menu("", activate.action);
+    assert.match(answer.text, /бесед.*не подключена/iu);
+    assert.doesNotMatch(answer.text, /private VK/u);
+    assert.equal(f.state.store.openCode!.bindings().length, 0);
+    assert.equal(f.a.inputs.length, 0);
+    assert.equal(f.a.flags.reads > 0, changed);
+    assert.ok(f.sent.every(m => m.peerId === 42));
+  }
+});
+
 async function startupHealth(f: ReturnType<typeof fixture>, pilots: OpenCodePilot[], options: { unavailable?: number; sync?: boolean } = {}) {
   const store = new BridgeStore(f.file, { openCode: pilots.length > 0 });
   try {

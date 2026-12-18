@@ -397,7 +397,33 @@ test("VK readback needs the exact sender, peer, text and random_id; permission c
   assert.equal(await gateway.findSent(peer, view, 122), null);
   data = { items: [receipt] };
   assert.deepEqual(await gateway.findSent(peer, view, 122), { peerId: peer, conversationMessageId: 350 });
+  await assert.rejects(gateway.pilotFloor(peer));
+});
+
+test("VK pairing uses only an exact conversation cursor, never the contents or global ID of a message", async t => {
+  const vk = new VK({ token: "test-only" });
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const gateway = new DesktopVkGateway(config, vk, 0);
+  const row = { peer: { id: peer, type: "chat" }, chat_settings: { state: "in" },
+    last_message_id: 938, last_conversation_message_id: 350 };
+  let data: unknown = { count: 1, items: [row] };
+  const methods: string[] = [];
+  t.mock.method(vk.api, "callWithRequest", async (request: { method: string }) => {
+    methods.push(request.method);
+    if (!data) throw Error("refused");
+    return data as never;
+  });
   assert.equal(await gateway.pilotFloor(peer), 350);
+  for (const bad of [{ peer: { id: peer + 1, type: "chat" } }, { peer: { id: peer, type: "user" } },
+    { chat_settings: { state: "left" } }, { last_conversation_message_id: undefined },
+    { last_conversation_message_id: 0 }, { last_conversation_message_id: 2.5 }]) {
+    data = { count: 1, items: [{ ...row, ...bad }] };
+    await assert.rejects(gateway.pilotFloor(peer));
+  }
+  for (data of [{ count: 1, items: [] }, { count: 1, items: [row, row] }, { count: 2, items: [row] }, null])
+    await assert.rejects(gateway.pilotFloor(peer));
+  assert.equal(methods.length, 11);
+  assert.deepEqual([...new Set(methods)], ["messages.getConversationsById"]);
 });
 
 test("a private manager warning with a lost VK acknowledgment cannot be retried blindly", async t => {
@@ -800,8 +826,15 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
       if (method === "messages.sendMessageEventAnswer") return 1 as never;
       if (method === "messages.getConversationMembers")
         return { count: 2, items: [{ member_id: 42 }, { member_id: -101 }] } as never;
+      if (method === "messages.getConversationsById") {
+        assert.equal(params.group_id, 101);
+        assert.deepEqual(params.peer_ids, [peer]);
+        return { count: 1, items: [{ peer: { id: peer, type: "chat" }, chat_settings: { state: "in" },
+          last_message_id: 515, last_conversation_message_id: 7 }] } as never;
+      }
       if (method === "messages.getHistory") {
-        if (params.count === 1) return { items: [{ peer_id: peer, conversation_message_id: 7 }] } as never;
+        assert.equal(params.count, 100);
+        assert.ok(sent.some(m => m.text.startsWith("я")), "no history request before a delivery needs verification");
         return { items: sent.filter(m => m.peer_id === params.peer_id) } as never;
       }
       assert.equal(method, "messages.send");
@@ -853,6 +886,8 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   await first.vk.updates.handleWebhookUpdate({ type: "message_event", group_id: 101, event_id: "cb", v: "5.199",
     object: { user_id: 42, peer_id: 42, event_id: "event-1", payload: JSON.parse(button.payload), conversation_message_id: 8 } });
   assert.equal(first.store.openCode!.bindings().length, 1);
+  assert.equal(calls.filter(c => c === "messages.getConversationsById").length, 2);
+  assert.ok(!calls.includes("messages.getHistory"));
   await first.send(11, "hello");
   assert.deepEqual(submitted, ["hello"]);
   assert.equal(first.store.pendingDeliveries().filter(d => d.firstView).length, 1);

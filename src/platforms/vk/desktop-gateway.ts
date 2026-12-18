@@ -374,11 +374,14 @@ export class DesktopVkGateway implements BridgeChat {
   }
 
   async pilotFloor(peer: number): Promise<number> {
-    const result = await this.vk.api.messages.getHistory({ peer_id: peer, count: 1, group_id: this.config.access.groupId });
-    const last = result.items[0];
-    if (!last || last.peer_id !== peer || !Number.isSafeInteger(last.conversation_message_id) || last.conversation_message_id < 1)
-      throw Error("Missing VK baseline");
-    return last.conversation_message_id;
+    // Pairing needs only the conversation-local cursor. Reading the body
+    // of the previous message requires unrelated history permissions.
+    const result = await this.vk.api.messages.getConversationsById({ peer_ids: [peer], group_id: this.config.access.groupId });
+    const chat = result.items[0];
+    if (result.count !== 1 || result.items.length !== 1 || !chat || chat.peer.id !== peer || chat.peer.type !== "chat" ||
+        chat.chat_settings?.state !== "in" || !Number.isSafeInteger(chat.last_conversation_message_id) ||
+        chat.last_conversation_message_id < 1) throw Error("Missing VK baseline");
+    return chat.last_conversation_message_id;
   }
 
   async findSent(peer: number, view: View, randomId: number): Promise<MessageHandle | null> {
