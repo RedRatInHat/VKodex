@@ -32,7 +32,7 @@ const compactAttempt = z.object({
   at: z.number().int().positive(),
 }).strict();
 export type CompactAttempt = z.infer<typeof compactAttempt>;
-export type Receipt = InputRoute & { inactive?: true; blocked: boolean; operationId: string; at: number; peerId: number; senderId: number };
+export type Receipt = InputRoute & { inactive?: true; connection?: string | null; blocked: boolean; operationId: string; at: number; peerId: number; senderId: number };
 
 // No schema changes on the default path. A disabled installation that has
 // previously opted in still needs to recognise its peers and reject replay.
@@ -113,10 +113,12 @@ export class OpenCodeJournal {
   private recoveryFailed = false;
   private readonly quarantined = new Set<string>();
   private catalog?: (destination: Destination) => boolean;
+  private connection?: (peer: number) => string | null | undefined;
 
-  scopeToCatalog(admit: (destination: Destination) => boolean) {
+  scopeToCatalog(admit: (destination: Destination) => boolean, connection?: (peer: number) => string | null | undefined) {
     if (!this.enabled || this.catalog) throw Error("OpenCode catalog already configured or disabled");
     this.catalog = admit;
+    if (connection) this.connection = connection;
   }
 
   private admitted(destination: Destination) {
@@ -209,7 +211,9 @@ export class OpenCodeJournal {
     const inactive = route.provider === "opencode" && !this.admitted(this.byPeer(input.peerId)!);
     const blocked = route.provider === "opencode" && (inactive ||
       !!this.compaction(route.bindingId!) || this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
-    const receipt: Receipt = { ...route, ...(inactive ? { inactive: true } : {}), blocked,
+    const connection = route.provider === "opencode" ? this.connection?.(input.peerId) : undefined;
+    const receipt: Receipt = { ...route, ...(inactive ? { inactive: true } : {}),
+      ...(connection === undefined ? {} : { connection }), blocked,
       peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
     this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(id, JSON.stringify(receipt));
   }

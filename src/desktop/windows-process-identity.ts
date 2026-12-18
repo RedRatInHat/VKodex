@@ -45,8 +45,12 @@ export function readWindowsProcessIdentity(pid: number, timeoutMs = 10_000): Pro
 /** The background reconciler must not block bridge ticks while PowerShell
  * checks a process birth identity. It uses the same read-only query and bound. */
 export async function readWindowsProcessIdentityAsync(pid: number): Promise<ProcessIdentity | null> {
-  const query = processIdentityQuery(pid);
-  const result = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+  const result = await runQuery(processIdentityQuery(pid));
+  return parsedIdentity(pid, result.stdout, result.stderr);
+}
+
+function runQuery(query: ReturnType<typeof processIdentityQuery>) {
+  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
     execFile(query.executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query.script], {
       encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 4096,
       env: { ...process.env, PSModulePath: query.modulePath },
@@ -55,5 +59,30 @@ export async function readWindowsProcessIdentityAsync(pid: number): Promise<Proc
       else resolve({ stdout, stderr });
     });
   });
-  return parsedIdentity(pid, result.stdout, result.stderr);
+}
+
+/** Read just the supplied host and its actual parent. Reject a recycled PID
+ * or a parent which started after its child. Never request command lines. */
+export async function readWindowsProcessPair(pid: number) {
+  const query = processIdentityQuery(pid);
+  query.script = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);" +
+    `$h=[Diagnostics.Process]::GetProcessById(${pid});$null=$h.Handle;` +
+    `$pp=([wmi]"Win32_Process.Handle='${pid}'").ParentProcessId;` +
+    "$a=[Diagnostics.Process]::GetProcessById($pp);$null=$a.Handle;" +
+    "if($h.Id -eq $a.Id -or $h.StartTime -lt $a.StartTime){exit 2};" +
+    "foreach($p in @($h,$a)){[Console]::WriteLine($p.Id);" +
+    "[Console]::WriteLine($p.StartTime.ToUniversalTime().Ticks);[Console]::WriteLine($p.MainModule.FileName)};" +
+    "if($a.HasExited -or $h.HasExited){exit 2}";
+  const { stdout, stderr } = await runQuery(query);
+  const fields = stdout.trimEnd().split(/\r?\n/u);
+  if (stderr.trim() || fields.length !== 6 || fields[0] !== String(pid))
+    throw Error('Windows process pair unavailable');
+  function member(index: number) {
+    const id = fields[index]!, image = fields[index + 2]!;
+    const identity = parsedIdentity(Number(id), fields[index + 1], '');
+    if (!identity || !/^[1-9]\d{0,9}$/u.test(id) || !path.win32.isAbsolute(image))
+      throw Error('Windows process pair unavailable');
+    return { ...identity, image };
+  }
+  return { host: member(0), app: member(3) };
 }

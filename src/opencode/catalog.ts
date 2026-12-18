@@ -6,19 +6,25 @@ import type { OpenCodePilot } from "./router.js";
 
 // An operator pin is the only discovery source. No listing of unapproved
 // projects, and no fallback to a similarly named project after a restart.
-export function checkCatalog(pilots: readonly Pick<OpenCodePilot, "source" | "target" | "peerId">[]) {
-  const peers = new Set<number>(), sources = new Set<string>(), sessions = new Set<string>();
+type CatalogEntry = Pick<OpenCodePilot, "source" | "target" | "peerId">;
+export function catalogConflicts(pilots: readonly CatalogEntry[]) {
+  const conflicts = new Set<number>();
   if (!pilots.length || pilots.length > VK_MAX_INLINE_BUTTONS) throw Error("Invalid OpenCode catalog size");
-  for (const pilot of pilots) {
+  for (const [index, pilot] of pilots.entries()) {
     const { peerId, source, target } = pilot;
     if (!Number.isSafeInteger(peerId) || peerId <= 2_000_000_000 || !z.string().uuid().safeParse(source).success ||
         !isAbsolute(target.directory) || !target.projectID || target.version !== "1.18.21" ||
-        !/^ses_[a-zA-Z0-9]{1,124}$/u.test(target.sessionID) || peers.has(peerId) || sources.has(source) ||
-        sessions.has(target.sessionID)) throw Error("Ambiguous or invalid OpenCode catalog");
-    peers.add(peerId);
-    sources.add(source);
-    sessions.add(target.sessionID);
+        !/^ses_[a-zA-Z0-9]{1,124}$/u.test(target.sessionID)) throw Error("Invalid OpenCode catalog");
+    // The catalog is limited to one VK keyboard. Check every entry, even
+    // rejected ones, so transitive collisions cannot select a winner.
+    if (pilots.some((p, j) => index !== j && (p.peerId === peerId || p.source === source ||
+        p.target.sessionID === target.sessionID))) conflicts.add(index);
   }
+  return conflicts;
+}
+
+export function checkCatalog(pilots: readonly CatalogEntry[]) {
+  if (catalogConflicts(pilots).size) throw Error("Ambiguous or invalid OpenCode catalog");
 }
 
 export function ownerFeatures({ ownerText }: Pick<OpenCodePilot, "ownerText">) {

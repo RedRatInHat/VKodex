@@ -177,6 +177,7 @@ const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
   { states, ...(passiveStates ? { passiveStates } : {}), observe, history: new RolloutTaskHistoryRecovery(), suggestionSampling,
     ...(pilot?.pilots.length && !startupAdmission ? { openCode: pilot.pilots } : {}),
     ...(pilot?.unavailable && !startupAdmission ? { unavailableOpenCode: pilot.unavailable } : {}),
+    ...(pilot && "conflicts" in pilot && !startupAdmission ? { conflictingOpenCode: pilot.conflicts } : {}),
     ...(startupAdmission ? { startupAdmission } : {}),
     inspectExternalOwner: task => inspectThroughOwner(catalog.sourceHome(task), task.threadId),
     inspectManagedRestartTurn: (task, snapshot) => managedResolver.owns(task)

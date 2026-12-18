@@ -33,6 +33,7 @@ function sameRolloutPath(a: string, b: string): boolean {
 export interface BridgeRuntimeAdapters {
   readonly openCode?: OpenCodePilot | readonly OpenCodePilot[];
   readonly unavailableOpenCode?: number;
+  readonly conflictingOpenCode?: number;
   readonly suggestionSampling?: SuggestionSampling;
   /** Trusted startup gate, installed before any command callback. No unlock API. */
   readonly startupAdmission?: Readonly<{ readonly kind: "predecessor-maintenance"; readonly fenceId: string;
@@ -64,6 +65,7 @@ export class BridgeRuntime {
   private readonly gate: AccessGate;
   private readonly openCode?: OpenCodeRouter;
   private readonly unavailableOpenCode: number;
+  private readonly conflictingOpenCode: number;
   private readonly delivery: DeliveryWorker;
   private readonly manager: TaskManager;
   private readonly mirror: TaskMirror;
@@ -355,6 +357,7 @@ export class BridgeRuntime {
     this.gate = new AccessGate(access, store);
     this.files = fileRoot ? new TaskFiles(fileRoot, store, chat, this.gate, inboundFileLimits, stagedFilePilot) : undefined;
     this.unavailableOpenCode = this.startupAdmission ? 0 : adapters.unavailableOpenCode ?? 0;
+    this.conflictingOpenCode = this.startupAdmission ? 0 : adapters.conflictingOpenCode ?? 0;
     if (adapters.openCode && !this.startupAdmission) this.openCode = new OpenCodeRouter(access, store, chat, adapters.openCode, now);
     this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now, undefined, this.openCode);
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
@@ -467,7 +470,7 @@ export class BridgeRuntime {
     const actionableFailure = (binding: (typeof bindings)[number]): boolean => binding.failure !== null
       && (binding.connected || binding.streamMode !== "detached" || ["running", "approval"].includes(binding.status));
     const openCode = !this.startupAdmission && (this.store.openCode || this.unavailableOpenCode) &&
-      openCodeHealth(this.store.openCode, this.openCode, this.unavailableOpenCode, this.now());
+      openCodeHealth(this.store.openCode, this.openCode, this.unavailableOpenCode, this.now(), this.conflictingOpenCode);
     return { startedAt: this.startedAt, lastTickAt: this.lastTickAt, updateStartedAt: this.updateStartedAt, stopped: this.stopped, stagedFilePilot: this.stagedFilePilot,
       ...(openCode ? { openCode } : {}),
       ...(this.startupAdmission ? { startupAdmission: this.startupAdmission,

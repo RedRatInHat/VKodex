@@ -11,8 +11,8 @@ import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
-import { catalogView } from "../src/opencode/catalog.js";
-import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
+import { catalogConflicts, catalogView } from "../src/opencode/catalog.js";
+import { openCodeHealth, OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
 import { OpenCodeSession, type TextInput } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
@@ -525,6 +525,18 @@ test("a configured destination removed on restart remains reserved including mes
   assert.equal(f.a.inputs.length + f.b.inputs.length, 0);
   await f.send(f.a.peerId, "fresh", { eventId: "message:143" });
   assert.deepEqual(f.a.inputs, ["fresh"]);
+});
+
+test("catalog quarantines both sides of every conflicting identity and reports the count to Health", () => {
+  const a = endpoint("One", 2_000_000_014).connect();
+  const b = endpoint("Two", 2_000_000_015).connect();
+  const c = endpoint("Three", 2_000_000_016).connect();
+  const d = endpoint("Four", 2_000_000_017).connect();
+  const e = endpoint("Unaffected", 2_000_000_018).connect();
+  const slots = [a, { ...b, source: a.source }, { ...c, peerId: b.peerId }, { ...d, target: c.target }, e];
+  const conflicts = catalogConflicts(slots);
+  assert.deepEqual([...conflicts], [0, 1, 2, 3]);
+  assert.match(openCodeHealth(undefined, undefined, 4, Date.now(), conflicts.size)!.detail, /Конфликтующих назначений — 4/);
 });
 
 test("startup has no implicit precedence between two different operator configurations", async () => {

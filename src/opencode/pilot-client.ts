@@ -14,6 +14,7 @@ export class PilotClient {
   private closed = false;
   private pending?: Pending;
   readonly epoch: string;
+  readonly connectedAt = Date.now();
   constructor(hello: unknown, private readonly post: (request: PilotRequest) => void,
     private readonly wake: () => void, private readonly timeout = 15_000,
     expectedParent = process.ppid, private readonly disconnect?: () => void) {

@@ -18,7 +18,7 @@ export const renewalScope = renewalEvidence.extend({
 });
 export type PilotPin = {
   pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
-  expires: number; texts: readonly string[]; ownerText?: OwnerText | undefined;
+  expires: number | null; texts: readonly string[]; ownerText?: OwnerText | undefined;
   renewal?: z.infer<typeof renewalScope> | undefined;
 };
 const positive = z.number().int().positive().safe();
@@ -31,7 +31,7 @@ const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v
   models: modelGrant.optional(), files: z.literal(true).optional() }).strict()
   .refine(a => [a.models, a.compact, a.files].filter(Boolean).length <= 1);
 export const pilotPin = z.object({
-  pid: positive, ppid: positive, expires: positive, texts: markers, ownerText: audience.optional(),
+  pid: positive, ppid: positive, expires: positive.nullable(), texts: markers, ownerText: audience.optional(),
   renewal: renewalScope.optional(),
   target: z.object({ sessionID: z.string().regex(/^ses_[a-zA-Z0-9]+$/), projectID: label,
     directory: z.string().refine(v => path.isAbsolute(v)), version: z.literal("1.18.21") }).strict(),
@@ -40,10 +40,16 @@ export const pilotPin = z.object({
       .refine(ids => new Set(ids).size === ids.length).optional(),
     selection: z.object({ agent: label,
     model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
-}).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0)
+}).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0 && pin.expires !== null)
   .refine(pin => !pin.renewal || (pin.ownerText && (pin.target.projectID === "global" ||
     (pin.witness.prefixIds && existingProjectID.safeParse(pin.target.projectID).success))))
   .refine(pin => !pin.ownerText?.models || permittedModel(pin.ownerText.models, pin.witness.selection.model));
+
+// Only explicit owner grants can outlive the initial Desktop. Diagnostic
+// markers and historical numeric receipts never gain permanent authority.
+export function pinCurrent(pin: PilotPin, now = Date.now()): boolean {
+  return pin.expires === null ? !!pin.ownerText : pin.expires > now && pin.expires <= now + 3_600_000;
+}
 
 export function permitsInput(pin: PilotPin, text: string): boolean {
   return pin.ownerText ? ordinaryInput(text) : pin.texts.includes(text);
@@ -55,7 +61,7 @@ export function pinHash(pin: PilotPin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/11";
+export const pilotProtocol = "vkodex.opencode/12";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
@@ -114,7 +120,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const pin = pilotPin.parse(config);
   const { target } = pin;
   if (!link.available() || target.version !== "1.18.21" || process.pid !== pin.pid || process.ppid !== pin.ppid ||
-    !Number.isSafeInteger(pin.expires) || pin.expires <= Date.now() || pin.expires > Date.now() + 3_600_000 ||
+    !pinCurrent(pin) ||
     !path.isAbsolute(target.directory) || !path.isAbsolute(host.directory) ||
     path.relative(target.directory, host.directory) !== "" || host.project.id !== target.projectID ||
     !/^ses_[a-zA-Z0-9]+$/.test(target.sessionID) || !pin.witness.prompt || !pin.witness.answer) {
@@ -130,8 +136,8 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
     pin.ownerText?.compact === true, models, pin.renewal, pin.ownerText?.files ? host.client.provider : undefined);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
-  const expiry = setTimeout(dispose, pin.expires - Date.now());
-  expiry.unref();
+  const expiry = pin.expires === null ? undefined : setTimeout(dispose, pin.expires - Date.now());
+  expiry?.unref();
   live.set(key, dispose);
 
   function dispose() {
@@ -142,7 +148,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
     link.close();
   }
   function valid() {
-    return !closed && !failed && live.get(key) === dispose && link.available() && Date.now() < pin.expires;
+    return !closed && !failed && live.get(key) === dispose && link.available() && pinCurrent(pin);
   }
   function event(raw: unknown) {
     if (closed) return;

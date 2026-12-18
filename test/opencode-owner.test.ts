@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { realpathSync } from "node:fs";
-import { execFile } from "node:child_process";
+import { execFile, fork, type ForkOptions } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -110,6 +111,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       if (mode === "renewal") meta.protocol = "vkodex.opencode/8";
       if (mode === "renewal-project-model") meta.protocol = "vkodex.opencode/9";
       if (mode === "renewal-compact") meta.protocol = "vkodex.opencode/10";
+      if (mode === "renewal-files") meta.protocol = "vkodex.opencode/11";
       await writeFile(doc, JSON.stringify(meta));
       await writeFile(approval, JSON.stringify(old));
       stage = await prepare();
@@ -256,6 +258,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     const result = renewal ? await invoke("pair-renewal", root, String(peerId), first.root, file, path.join(first.root, "proof.json"))
       : await invoke(...args, "42", "101", ...(model ? ["v1,v2"] : []));
     assert.equal(result.mode, model ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : "owner-text");
+    assert.equal(stage.expires, null);
+    assert.equal(result.expires, null);
     const pipe = await openPilot(result.pairing);
     t.after(() => pipe.close());
     for (let i = 0; i < 200 && !pipe.pilot.connection(); i++) await delay(100);
@@ -386,6 +390,94 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       assert.equal(report.operations.unresolved, 0);
     }
     assert.equal(pipe.pilot.authorized!(), false);
+  });
+
+test("owner pairing survives a Desktop PID change and either startup order without reapproval",
+  { skip: process.platform !== "win32", timeout: 110_000 }, async t => {
+    function desktop() {
+      const child = fork(path.resolve("test/helpers/opencode-project-host.mjs"), [], {
+        execArgv: [], env: { SystemRoot: process.env.SystemRoot },
+        stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+      } as ForkOptions);
+      const exited = once(child, "exit");
+      const stop = async () => { if (child.connected) child.disconnect(); await exited; };
+      t.after(stop);
+      return { pid: child.pid!, stop, async load(stage: object) {
+        const message = once(child, "message");
+        child.send(stage);
+        return Promise.race([message.then(([value]) => value), exited.then(() => "host exited")]);
+      } };
+    }
+    async function ready(pipe: Awaited<ReturnType<typeof openPilot>>) {
+      for (let i = 0; i < 250 && !pipe.pilot.connection(); i++) await delay(100);
+      const connection = pipe.pilot.connection();
+      assert.ok(connection);
+      return connection;
+    }
+    const a = desktop();
+    const stage = await invoke("prepare", realpathSync.native(tmpdir()), String(a.pid), String(process.pid));
+    assert.equal(await a.load(stage), true);
+    const { pairing } = await invoke("pair-owner", stage.root, String(peerId), "ses_Restart", "build", "qa", "v1", "42", "101");
+    const first = await openPilot(pairing);
+    t.after(() => first.close());
+    const original = await ready(first);
+    const checkpoint = await original.attach();
+    assert.deepEqual(checkpoint.ids, ["msg_a", "msg_b"]);
+    await a.stop();
+    first.close();
+    await assert.rejects(original.read());
+    const second = await openPilot(pairing);
+    t.after(() => second.close());
+    assert.equal(second.pilot.connection(), undefined);
+    const b = desktop();
+    assert.notEqual(b.pid, a.pid);
+    assert.equal(await b.load(stage), true);
+    const next = await ready(second);
+    assert.notEqual(next.epoch, original.epoch);
+    assert.deepEqual(await next.attach(checkpoint), checkpoint);
+    second.close();
+    await delay(500);
+    const third = await openPilot(pairing);
+    t.after(() => third.close());
+    const returned = await ready(third);
+    assert.notEqual(returned.epoch, next.epoch);
+    assert.deepEqual(await returned.attach(checkpoint), checkpoint);
+    const control = third.pilot.control!;
+    const live = control.state();
+    assert.equal(live.enabled, true);
+    const competing = desktop();
+    assert.equal(await competing.load(stage), true);
+    for (let i = 0; i < 150 && !third.pilot.conflicting!(); i++) await delay(100);
+    assert.equal(third.pilot.conflicting!(), true);
+    assert.equal(third.pilot.connection(), undefined);
+    await competing.stop();
+    assert.equal(third.pilot.conflicting!(), true);
+    control.set(live.revision, false);
+    assert.equal(third.pilot.connection(), undefined);
+    await assert.rejects(returned.read());
+    const disabled = control.state();
+    assert.equal(disabled.enabled, false);
+    assert.notEqual(live.revision, disabled.revision);
+    assert.throws(() => control.set(live.revision, true));
+    await b.stop();
+    third.close();
+    const suspended = await openPilot(pairing);
+    t.after(() => suspended.close());
+    assert.deepEqual(suspended.pilot.control!.state(), disabled);
+    const c = desktop();
+    assert.equal(await c.load(stage), true);
+    await delay(2000);
+    assert.equal(suspended.pilot.connection(), undefined);
+    suspended.pilot.control!.set(disabled.revision, true);
+    const resumed = await ready(suspended);
+    assert.deepEqual(await resumed.attach(checkpoint), checkpoint);
+    assert.notEqual(resumed.epoch, returned.epoch);
+    await invoke("stop", stage.root);
+    assert.equal(suspended.pilot.authorized?.(), false);
+    await c.stop();
+    await assert.rejects(openPilot(pairing));
+    const d = desktop();
+    assert.equal(await d.load(stage), false);
   });
 
 test("an incompatible project plugin stays closed for pairing but the operator can still revoke it",

@@ -1,34 +1,40 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { lstat } from "node:fs/promises";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createServer, connect, type TLSSocket } from "node:tls";
 import { z } from "zod";
 import { DefaultFilesystem, WindowsDpapiProtector } from "../desktop/managed-worker-private-state.js";
-import { readWindowsProcessIdentityAsync } from "../desktop/windows-process-identity.js";
+import { readWindowsProcessIdentityAsync, readWindowsProcessPair } from "../desktop/windows-process-identity.js";
 import { PilotClient } from "./pilot-client.js";
-import { permitsInput, pilotHello, pilotPin, pinHash } from "./pilot.js";
+import { readControl, type ConnectionControl } from "./connection-control.js";
+import { permitsInput, pilotHello, pilotPin, pinCurrent, pinHash } from "./pilot.js";
 import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
-import { checkCatalog } from "./catalog.js";
+import { catalogConflicts } from "./catalog.js";
 import { VK_MAX_INLINE_BUTTONS } from "../bridge/contracts.js";
 
-// One bounded Windows commissioning, separate from both providers' credentials.
+// One Windows commissioning, separate from both providers' credentials.
 // The inherited child and the bridge read the same user-protected local pin.
 // Only the pin's hash crosses the inherited channel. No TCP listener.
 const positive = z.number().int().positive().safe();
 const identity = z.object({ pid: positive, birthTicks: z.string().regex(/^\d{1,24}$/) }).strict();
 const markers = z.array(z.string().min(1).max(2048)).max(32);
 const config = z.object({ pin: pilotPin, host: identity, app: identity, source: z.string().uuid(),
+  activation: z.string().uuid().optional(),
   peerId: positive.refine(v => v > 2_000_000_000), replies: markers, staged: z.literal(true).optional(),
   directoryId: z.string().regex(/^\d+:\d+$/u).optional() }).strict()
-  .refine(pair => !pair.directoryId || !!pair.staged && (!!pair.pin.witness.prefixIds?.length || !!pair.pin.renewal))
-  .refine(pair => !pair.pin.renewal || !!pair.directoryId)
+  .refine(pair => !pair.directoryId || !!pair.staged &&
+    (pair.pin.expires === null || !!pair.pin.witness.prefixIds?.length || !!pair.pin.renewal))
+  .refine(pair => !!pair.directoryId || (!pair.pin.renewal && pair.pin.expires !== null))
+  .refine(pair => !!pair.activation === (pair.pin.expires === null))
   .refine(pair => pair.pin.ownerText ? pair.staged === true && pair.replies.length === 0 &&
     pair.pin.ownerText.source === pair.source && pair.pin.ownerText.peerId === pair.peerId : pair.replies.length > 0);
 type Pair = z.infer<typeof config>;
-const sealed = z.object({ config, secret: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+const programs = z.object({ host: z.string().min(1), app: z.string().min(1) }).strict();
+const sealed = z.object({ config, programs: programs.optional(), secret: z.string().regex(/^[a-f0-9]{64}$/) })
+  .strict().refine(pair => (pair.config.pin.expires === null) === !!pair.programs);
 const file = "opencode-pilot.v1.dpapi";
 
 
@@ -42,11 +48,34 @@ export function directoryId(directory: string) {
   return String(stat.dev) + ":" + String(stat.ino);
 }
 
+function programId(image: string) {
+  const stat = lstatSync(image, { bigint: true });
+  const resolved = realpathSync.native(image);
+  if (!stat.isFile() || !stat.ino || path.relative(image, resolved))
+    throw Error("Changed Desktop image");
+  return JSON.stringify([resolved.toLowerCase(), String(stat.dev), String(stat.ino)]);
+}
+
+// At commissioning record both programs from the actual parent-child pair.
+// Later the application may be offline when the gateway starts. Authenticate
+// a new incarnation on both sides only when the local relay connects.
+async function verifyHost(pid: number, expected: z.infer<typeof programs> | Pair) {
+  const { host, app } = await readWindowsProcessPair(pid);
+  const observed = { host: programId(host.image), app: programId(app.image) };
+  if ("pin" in expected) {
+    if (host.pid !== expected.host.pid || app.pid !== expected.app.pid ||
+      host.birthTicks !== expected.host.birthTicks || app.birthTicks !== expected.app.birthTicks)
+      throw Error("Changed Desktop process");
+  } else if (observed.host !== expected.host || observed.app !== expected.app) throw Error("Changed Desktop program");
+  return observed;
+}
+
 async function validate(pair: Pair) {
   const { pin, app, host } = pair;
   if (pair.directoryId && directoryId(pin.target.directory) !== pair.directoryId) throw Error("Project replaced");
-  if (pin.pid !== host.pid || pin.ppid !== app.pid || app.pid === host.pid ||
-    pin.expires <= Date.now() || pin.expires > Date.now() + 3600_000) throw Error("Expired pilot");
+  if (pin.pid !== host.pid || pin.ppid !== app.pid || app.pid === host.pid || !pinCurrent(pin))
+    throw Error("Invalid pilot");
+  if (pin.expires === null) return;
   const [a, b] = await Promise.all([readWindowsProcessIdentityAsync(host.pid), readWindowsProcessIdentityAsync(app.pid)]);
   if (a?.birthTicks !== host.birthTicks || b?.birthTicks !== app.birthTicks) throw Error("Changed pilot");
 }
@@ -62,9 +91,10 @@ export async function commission(directory: string, value: unknown): Promise<voi
   checkPath(directory);
   const pair = config.parse(value);
   await validate(pair);
+  const approved = pair.pin.expires === null ? await verifyHost(pair.host.pid, pair) : undefined;
   const fs = new DefaultFilesystem();
   await fs.ensureProtectedDirectory(directory);
-  const raw = Buffer.from(JSON.stringify({ config: pair, secret: randomBytes(32).toString("hex") }));
+  const raw = Buffer.from(JSON.stringify({ config: pair, programs: approved, secret: randomBytes(32).toString("hex") }));
   try {
     const blob = await new WindowsDpapiProtector().protect(raw);
     await fs.writeExclusive(path.join(directory, file), blob);
@@ -74,7 +104,7 @@ export async function commission(directory: string, value: unknown): Promise<voi
 // The local stop marker and the project loader are independent of the
 // gateway's event loop. Recheck at the point of use, including delivery.
 function permitted(directory: string, pair: Pair): boolean {
-  if (Date.now() >= pair.pin.expires) return false;
+  if (!pinCurrent(pair.pin)) return false;
   if (!pair.staged) return true;
   try {
     return (!pair.directoryId || directoryId(pair.pin.target.directory) === pair.directoryId) &&
@@ -104,7 +134,9 @@ async function readPair(directory: string, signal?: AbortSignal) {
     await validate(pair.config);
     signal?.throwIfAborted();
     if (!permitted(directory, pair.config)) throw Error("Revoked pilot");
-    return { settings: pair.config, key: Buffer.from(pair.secret, "hex"),
+    const ready = pair.config.activation && path.join(path.dirname(directory), "ready-" + pair.config.activation);
+    if (ready) readControl(ready);
+    return { settings: pair.config, approved: pair.programs, ready, key: Buffer.from(pair.secret, "hex"),
       pipe: "\\\\.\\pipe\\vkodex-opencode-" + pair.config.source };
   } finally { raw.fill(0); }
 }
@@ -147,21 +179,23 @@ export function pilotDirectories(single?: string, list?: string): string[] {
 type LoadedPair = Awaited<ReturnType<typeof readPair>>;
 
 export async function openPilotSet(directories: readonly string[], deadline = AbortSignal.timeout(10_000)) {
-  if (!directories.length || directories.length > VK_MAX_INLINE_BUTTONS ||
-      new Set(directories.map(d => path.resolve(d).toLowerCase())).size !== directories.length)
-    throw Error("Duplicate or invalid OpenCode pilot paths");
+  if (!directories.length || directories.length > VK_MAX_INLINE_BUTTONS) throw Error("Invalid OpenCode pilot paths");
+  const paths = directories.map(d => path.resolve(d).toLowerCase());
+  const collisions = new Set<number>();
+  paths.forEach((p, i) => { if (paths.indexOf(p) !== paths.lastIndexOf(p)) collisions.add(i); });
   // The gateway also serves Codex. Give all optional Windows checks one
   // startup window, with at most two outstanding checks. Only this function
   // opens listeners, after validating the complete set of ready slots.
-  const slots: { directory: string; pair: LoadedPair }[] = [];
+  const slots: { index: number; directory: string; pair: LoadedPair }[] = [];
   const queue = directories.entries();
   const load = async () => {
     for (const [index, directory] of queue) {
       if (deadline.aborted) return;
+      if (paths.indexOf(paths[index]!) !== index) continue;
       try {
         const pair = await readPair(directory, deadline);
         if (deadline.aborted) { pair.key.fill(0); return; }
-        slots[index] = { directory, pair };
+        slots[index] = { index, directory, pair };
       } catch { /* Missing/revoked slots do not grant access. */ }
     }
   };
@@ -174,15 +208,17 @@ export async function openPilotSet(directories: readonly string[], deadline = Ab
   }
   const prepared = slots.filter(Boolean);
   try {
-    if (prepared.length) checkCatalog(prepared.map(({ pair: { settings } }) => ({
+    const conflicts = !prepared.length ? [] : catalogConflicts(prepared.map(({ pair: { settings } }) => ({
       peerId: settings.peerId, source: settings.source, target: settings.pin.target,
     })));
+    for (const i of conflicts) collisions.add(prepared[i]!.index);
   } catch (error) {
     for (const { pair } of prepared) pair.key.fill(0);
     throw error;
   }
   const handles: Awaited<ReturnType<typeof listen>>[] = [];
-  for (const { directory, pair } of prepared) {
+  for (const { index, directory, pair } of prepared) {
+    if (collisions.has(index)) { pair.key.fill(0); continue; }
     try {
       if (!permitted(directory, pair.settings)) throw Error("Expired pilot");
       handles.push(await listen(directory, pair));
@@ -191,6 +227,7 @@ export async function openPilotSet(directories: readonly string[], deadline = Ab
   return {
     pilots: handles.map(handle => handle.pilot),
     unavailable: directories.length - handles.length,
+    conflicts: collisions.size,
     onChange(wake: (source: string) => void) {
       for (const handle of handles) handle.onChange(() => wake(handle.pilot.source));
     },
@@ -202,25 +239,49 @@ export async function openPilot(directory: string) {
   return listen(directory, await readPair(directory));
 }
 
-async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
+async function listen(directory: string, { settings, approved, ready, key, pipe }: LoadedPair) {
   const { source, peerId, pin } = settings;
   const sockets = new Set<TLSSocket>();
   let current: PilotClient | undefined;
-  let locked = false;
-  const authorized = () => !locked && permitted(directory, settings);
+  let closed = false, conflict = false;
+  const authorized = () => !closed && permitted(directory, settings);
   let wake = () => {};
+  const control: ConnectionControl | undefined = ready ? {
+    state: () => readControl(ready),
+    set(expected, enabled) {
+      const before = readControl(ready);
+      if (!authorized() || before.revision !== expected || before.enabled === enabled)
+        throw Error("Stale OpenCode control");
+      const revision = randomUUID();
+      const next = ready + "." + revision;
+      writeFileSync(next, JSON.stringify({ enabled, revision }), { flag: "wx", mode: 0o600, flush: true });
+      renameSync(next, ready);
+      if (!enabled) conflict = false;
+      for (const socket of sockets) socket.destroy();
+      current?.close();
+      current = undefined;
+      wake();
+    },
+  } : undefined;
+  const enabled = () => {
+    try { return authorized() && !conflict && (!control || control.state().enabled); }
+    catch { return false; }
+  };
   const server = createServer({ ...tls, dhparam: "auto", handshakeTimeout: 5000,
-    pskCallback: (_, id) => id === source && authorized() ? key : null }, socket => {
+    pskCallback: (_, id) => id === source && enabled() ? key : null }, socket => {
     socket.on("error", () => socket.destroy());
-    if (locked || sockets.size > 0) {
-      locked = true;
+    if (!enabled()) return void socket.destroy();
+    if ([...sockets].some(other => !other.destroyed)) {
+      conflict = true;
       current?.close();
       for (const other of sockets) other.destroy();
       socket.destroy();
+      wake();
       return;
     }
     sockets.add(socket);
-    const timeout = setTimeout(() => socket.destroy(), 5000);
+    const timeout = setTimeout(() => socket.destroy(), approved ? 12_000 : 5000);
+    let verifying = false;
     let client: PilotClient | undefined;
     socket.on("close", () => {
       clearTimeout(timeout);
@@ -231,13 +292,20 @@ async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
     });
     try {
       const post = transport(socket, value => {
-        if (!authorized()) return void socket.destroy();
+        if (verifying || !enabled()) return void socket.destroy();
         if (!client) {
           const hello = pilotHello.parse(value);
-          client = new PilotClient(hello, post, () => wake(), 15_000, pin.pid, () => socket.destroy());
-          clearTimeout(timeout);
-          current = client;
-          wake();
+          verifying = true;
+          const admit = async () => {
+            if (approved) await verifyHost(hello.pid, approved);
+            if (socket.destroyed || !enabled() || current) return void socket.destroy();
+            client = new PilotClient(hello, post, () => wake(), 15_000, approved ? hello.pid : pin.pid, () => socket.destroy());
+            clearTimeout(timeout);
+            verifying = false;
+            current = client;
+            wake();
+          };
+          void admit().catch(() => socket.destroy());
         } else client.receive(value);
       });
     } catch { socket.destroy(); }
@@ -245,7 +313,7 @@ async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
   server.maxConnections = 4;
   server.on("tlsClientError", (_, socket) => socket.destroy());
   const close = () => {
-    locked = true;
+    closed = true;
     current?.close();
     current = undefined;
     for (const socket of sockets) socket.destroy();
@@ -255,10 +323,11 @@ async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
   server.on("error", close);
   server.listen({ path: pipe, readableAll: false, writableAll: false });
   await once(server, "listening");
-  const expiry = setTimeout(close, pin.expires - Date.now());
-  expiry.unref();
+  const expiry = pin.expires === null ? undefined : setTimeout(close, pin.expires - Date.now());
+  expiry?.unref();
   const pilot: OpenCodePilot = {
-    peerId, source, target: pin.target, authorized, connection: () => authorized() ? current : undefined,
+    peerId, source, target: pin.target, authorized, conflicting: () => conflict, connection: () => enabled() ? current : undefined,
+    ...(control ? { control } : {}),
     ...(pin.renewal ? { renewal: { bindingId: pin.renewal.bindingId, checkpoint: pin.renewal.checkpoint,
       previous: pin.renewal.previous, tag: pinHash(pin), prefixIds: pin.witness.prefixIds } } : {}),
     ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
@@ -271,10 +340,20 @@ async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
 export async function relay(directory: string, digest: string) {
   if (!process.send || !process.connected) throw Error("Missing inherited channel");
   const first = once(process, "message");
-  const { settings, key, pipe } = await readPair(directory);
-  if (settings.pin.pid !== process.ppid || digest !== pinHash(settings.pin)) throw Error("Wrong parent");
+  const { settings, approved, ready, key, pipe } = await readPair(directory);
+  const decision = ready ? readControl(ready) : undefined;
+  if (decision && !decision.enabled) throw Error("OpenCode disconnected");
+  if (digest !== pinHash(settings.pin) || (!approved && settings.pin.pid !== process.ppid))
+    throw Error("Wrong parent");
+  if (approved) await verifyHost(process.ppid, approved);
   const hello = pilotHello.parse((await first)[0]);
-  if (hello.pid !== process.ppid || !process.connected) throw Error("Wrong pilot");
+  const available = () => {
+    if (!permitted(directory, settings)) return false;
+    if (!ready) return true;
+    const current = readControl(ready);
+    return current.enabled && current.revision === decision?.revision;
+  };
+  if (hello.pid !== process.ppid || !process.connected || !available()) throw Error("Wrong pilot");
   const socket = connect({ ...tls, path: pipe,
     pskCallback: () => ({ psk: key, identity: settings.source }), checkServerIdentity: () => undefined });
   const close = () => {
@@ -290,7 +369,7 @@ export async function relay(directory: string, digest: string) {
   socket.setTimeout(0);
   if (!socket.authorized || !process.connected) return close();
   const post = transport(socket, frame => {
-    if (!process.send || !process.connected || !permitted(directory, settings)) return close();
+    if (!process.send || !process.connected || !available()) return close();
     process.send(frame as object, (error: Error | null) => { if (error) close(); });
   });
   process.on("message", data => { try { post(data); } catch { close(); } });

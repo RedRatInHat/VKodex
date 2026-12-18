@@ -12,7 +12,10 @@ export function bindPilotChild(host: PluginHost, pin: PilotPin, child: ChildProc
   }
   const connection = (() => {
     try {
-      return connectPilot(host, pin, { available: () => child.connected, close, post(frame: PilotFrame) {
+      // The sealed grant retains its original digest. The relay and gateway
+      // verify this incarnation against the commissioned program identities.
+      const local = pin.expires === null ? { ...pin, pid: process.pid, ppid: process.ppid } : pin;
+      return connectPilot(host, local, { available: () => child.connected, close, post(frame: PilotFrame) {
         post(frame);
         if (frame.kind === "attached") onAttached?.();
       } });

@@ -492,6 +492,37 @@ function pilot() {
   return { ...f, host, pin, frames, link };
 }
 
+test("owner pairing survives 59/60/61 minutes and a day, but old commands still expire", async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const f = pilot();
+  assert.throws(() => connectPilot(f.host, { ...f.pin, expires: null }, f.link));
+  const ownerText = { source: crypto.randomUUID(), peerId: 2_000_000_025, ownerId: 42, groupId: 101 };
+  const grant = { ...f.pin, expires: null, texts: [], ownerText };
+  const p = connectPilot(f.host, grant, f.link);
+  t.after(p.dispose);
+  let seq = 0;
+  const header = () => ({ protocol: pilotProtocol, epoch: p.epoch, seq: ++seq, until: Date.now() + 5000 });
+  await p.receive({ ...header(), kind: "attach" });
+  assert.equal(f.frames.at(-1)?.kind, "attached");
+  for (const minutes of [59, 60, 61, 1440]) {
+    t.mock.timers.setTime(start + minutes * 60_000);
+    await p.receive({ ...header(), kind: "read" });
+    assert.equal(f.frames.length, seq);
+    assert.equal(f.frames.at(-1)?.kind, "snapshot");
+    assert.ok(f.link.available());
+  }
+  await p.receive({ ...header(), until: start + 5000, kind: "submit", input });
+  assert.equal(f.sent(), 0);
+  assert.equal(f.link.available(), false);
+  const fresh = pilot();
+  const restarted = connectPilot(fresh.host, grant, fresh.link);
+  t.after(restarted.dispose);
+  assert.notEqual(restarted.epoch, p.epoch);
+  await restarted.receive({ ...header(), epoch: restarted.epoch, seq: 1, kind: "attach" });
+  assert.equal(fresh.frames.at(-1)?.kind, "attached");
+});
+
 test("OpenCode pilot: exact pairing, serialized operations and bounded wakeups for one session", async () => {
   const f = pilot();
   const p = connectPilot(f.host, f.pin, f.link);

@@ -116,7 +116,17 @@ test("catalog startup detects colliding pins before listening and preserves two 
     };
     const a = await provision(1, 2000000041), b = await provision(2, 2000000042), conflict = await provision(3, 2000000042);
     const missing = join(realpathSync.native(tmpdir()), "oc-absent-" + randomUUID());
-    await assert.rejects(openPilotSet([b.directory, conflict.directory]));
+    const partial = await openPilotSet([a.directory, b.directory, conflict.directory]);
+    try {
+      assert.equal(partial.conflicts, 2);
+      assert.equal(partial.unavailable, 2);
+      assert.deepEqual(partial.pilots.map(p => p.source), [a.source]);
+    } finally { partial.close(); }
+    const repeated = await openPilotSet([a.directory, a.directory]);
+    try {
+      assert.equal(repeated.conflicts, 2);
+      assert.deepEqual(repeated.pilots, []);
+    } finally { repeated.close(); }
     // A started check may finish long after the shared startup window.
     // A later, independent project should be ready without waiting for it.
     const deadline = new AbortController();

@@ -37,7 +37,7 @@ function admitted(body: TextInput) {
     parts: body.parts.map(p => ({ ...p, sessionID, messageID: id })) };
 }
 
-async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false) {
+async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false, persistent = false) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
@@ -92,6 +92,11 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     },
   };
   const source = randomUUID();
+  let stateOfPair = { revision: randomUUID() as string, enabled: true };
+  const control = { state: () => stateOfPair, set(revision: string, enabled: boolean) {
+    assert.equal(revision, stateOfPair.revision);
+    stateOfPair = { enabled, revision: randomUUID() };
+  } };
   const boot = () => {
     const store = new BridgeStore(file, { openCode: true });
     store.recover();
@@ -99,14 +104,15 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       small: { id: "small", attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
     } }] } }) };
     const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact, undefined, grant, files ? provider : undefined);
-    const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
+    const link = { epoch: randomUUID(), connectedAt: clock, attach: session.attach.bind(session), read: session.read.bind(session),
       compact: (after: string) => session.compact(after, () => true),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
     const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer, ...(renewal ? { renewal } : {}),
       ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}),
         ...(files ? { files: true as const } : {}) } } : {}),
-      connection: () => flags.offline ? undefined : link, authorized: () => flags.authorized }, () => clock);
+      ...(persistent ? { control } : {}),
+      connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }, () => clock);
     const gate = new AccessGate(access, store);
     const desktop = dashboard ? { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks :
       new Proxy({} as CodexTasks, { get(_, method) { throw Error("Unexpected Codex call " + String(method)); } });
@@ -144,6 +150,67 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     },
     reboot() { state.store.close(); state = boot(); } };
 }
+
+test("persistent owner can disconnect one session offline, and only a new private command resumes it", async t => {
+  const s = await scenario(t, false, true, false, false, true);
+  const original = s.state.store.openCode!.bindings();
+  const manage = async (id: number, action?: string) => {
+    await s.send(id, action ? "" : "/opencode", { peerId: 42,
+      ...(action ? { eventId: "callback:" + id, action } : {}) });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  s.flags.offline = true;
+  const off = (await manage(3)).buttons?.find(b => b.label === "Отключить");
+  assert.ok(off);
+  await s.send(4, "", { peerId: 42, senderId: 43, eventId: "callback:other", action: off.action });
+  assert.doesNotMatch(s.state.router.health().detail, /отключено владельцем/iu);
+  assert.match((await manage(5, off.action)).text, /отключено/iu);
+  s.flags.offline = false;
+  s.reboot();
+  await s.state.router.sync();
+  assert.match(s.state.router.health().detail, /отключено владельцем/iu);
+  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+  await s.send(8, "/status");
+  await s.state.worker.flush();
+  assert.equal(s.vk.at(-1)?.peerId, access.ownerId);
+  assert.match(s.vk.at(-1)!.view.text, /отключено владельцем/iu);
+  await s.send(9, "while disabled");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  const on = (await manage(6)).buttons?.find(b => b.label === "Подключить снова");
+  assert.ok(on);
+  s.flags.allowed = false;
+  await manage(7, on.action);
+  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+  s.flags.allowed = true;
+  await manage(8, on.action);
+  await manage(9, off.action);
+  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), original);
+  s.reboot();
+  await s.send(10, "after explicit restart");
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.inputs[0]?.parts[0].text, "after explicit restart");
+});
+
+test("persistent pairing never turns offline, backfilled or pre-restart VK messages into a new turn", async t => {
+  const s = await scenario(t, false, true, false, false, true);
+  const receive = (id: number) => s.state.store.receiveInput({
+    peerId: peer, senderId: 42, eventId: "message:" + id, text: "old " + id,
+  });
+  receive(8);
+  s.flags.offline = true;
+  receive(9);
+  s.flags.offline = false;
+  s.jump(10_000);
+  s.reboot();
+  s.state.manager.recoverInputs();
+  await s.state.manager.idle();
+  await s.send(10, "from history", { vkSentAtMs: Date.now() - 2000 });
+  assert.equal(s.inputs.length, 0);
+  await s.send(11, "fresh");
+  assert.equal(s.inputs.length, 1);
+});
 
 test("renewing an expired OpenCode pilot fences old inputs, late replies and callbacks across a gateway restart", async t => {
   const s = await scenario(t, false, true);

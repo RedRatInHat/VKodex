@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { bindPilotChild } from "./pilot-ipc.js";
-import { pilotPin, pinHash, type PilotPin, type PluginHost } from "./pilot.js";
+import { pilotPin, pinCurrent, pinHash, type PilotPin, type PluginHost } from "./pilot.js";
 
 export type DesktopLoader = {
   pin: PilotPin; pairing: string; executable: string; relay: string; relaySha256: string;
@@ -38,8 +38,8 @@ export function desktopPilot(options: DesktopLoader) {
     path.basename(executable).toLowerCase() !== "node.exe" || !/^[a-f0-9]{64}$/u.test(relaySha256))
     throw Error("Invalid pilot loader");
   return async (host: PluginHost) => {
-    const allowed = () => process.platform === "win32" && process.pid === pin.pid && process.ppid === pin.ppid &&
-      pin.expires > Date.now() && pin.expires - Date.now() <= 3_600_000 &&
+    const allowed = () => process.platform === "win32" && pinCurrent(pin) &&
+      (pin.expires === null || (process.pid === pin.pid && process.ppid === pin.ppid)) &&
       host.project.id === pin.target.projectID && path.isAbsolute(host.directory) && !path.relative(pin.target.directory, host.directory);
     if (!allowed()) return {};
     let disposed = false, attempts = 0;
@@ -60,15 +60,16 @@ export function desktopPilot(options: DesktopLoader) {
           stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true, env: { SystemRoot: process.env.SystemRoot } };
         const next = fork(relay, [pairing, pinHash(pin)], launch);
         child = next;
-        next.once("error", () => { void dispose(); });
-        next.once("exit", () => {
+        next.once("error", () => { if (next.connected) next.disconnect(); });
+        next.once("close", () => {
           if (child !== next) return;
           child = undefined;
           active = undefined;
-          if (disposed || !allowed() || ++attempts > 10) return;
+          if (disposed || !allowed()) return;
           // Re-arm only the observation channel. No requests survive a
           // disconnect; a new epoch must attach from the bridge checkpoint.
-          timer = setTimeout(() => { void start(); }, Math.min(30_000, 2000 * attempts));
+          attempts = Math.min(15, attempts + 1);
+          timer = setTimeout(() => { void start(); }, 2000 * attempts);
           timer.unref();
         });
         // Count consecutive connection failures, not successful bridge restarts.

@@ -10,13 +10,16 @@ import { encodeFile, fileBytes, fileCount } from "./attachments.js";
 import { downloadVkFile } from "../bridge/files.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
+import type { ConnectionControl } from "./connection-control.js";
 import { protectedText } from "./text.js";
 
-type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact">>;
+type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact" | "connectedAt">>;
 export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
   readonly renewal?: Renewal;
   readonly ownerText?: OwnerText;
+  readonly control?: ConnectionControl;
+  readonly conflicting?: () => boolean;
   readonly connection: () => Link | undefined;
   readonly authorized?: () => boolean;
   readonly permitsInput?: (text: string) => boolean;
@@ -34,14 +37,16 @@ function deliveryKey(b: OpenCodeBinding, key: string) {
 function messagePosition(input: BridgeInput) {
   return Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
 }
-type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release";
+type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release" | "disconnect" | "reconnect";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
-  generation?: number; operation?: string; revision?: number };
+  generation?: number; operation?: string; revision?: number; controlRevision?: string };
 class MembershipUnavailable extends Error {}
 class ChatBoundaryUnavailable extends Error {}
 const offlinePilot = "Нет связи с плагином OpenCode. Подключение не выполнено. После восстановления связи открой /opencode.";
 const checkingMarker = "Сверка служебной отметки VK занимает до 90 секунд. Состояние подключения — /opencode.";
 const awaitingRenewal = "Срок прежнего доступа завершён. Подтверди новый допуск в личном менеджере через /opencode.";
+const disconnected = "Подключение OpenCode отключено владельцем. Сессия и история сохранены.";
+const conflicting = "Конфликт подключений OpenCode. Закрой лишний экземпляр проекта, затем отключи и снова подключи сессию в /opencode.";
 const reservedByCodex = "Эта беседа уже привязана к Codex. Для OpenCode нужна свободная беседа. Прежняя связь сохранена.";
 const desktopAction = {
   question: "агент задал вопрос. Ответь в OpenCode Desktop",
@@ -68,9 +73,9 @@ const unavailable = "OpenCode сейчас недоступен. Запрос н
 const notAdmitted = "При обработке сообщения подключение OpenCode было недоступно. Запрос не отправлен.";
 // This fixed owner receipt is independent of the revoked route. It contains
 // neither session data nor actions, and cannot unlock any prior delivery.
-function declineInactive(store: BridgeStore, access: OwnerAccess, input: BridgeInput, receipt: Receipt) {
+function declineInactive(store: BridgeStore, access: OwnerAccess, input: BridgeInput, receipt: Receipt, reason = notAdmitted) {
   if (store.openCode!.declineInactive(input, receipt, access))
-    store.enqueue("oc-private:inactive:" + access.groupId + ":" + receipt.operationId, access.ownerId, { text: notAdmitted });
+    store.enqueue("oc-private:inactive:" + access.groupId + ":" + receipt.operationId, access.ownerId, { text: reason });
 }
 
 // An unsupported command is never a prompt. Do not echo its parameters.
@@ -154,6 +159,16 @@ class SessionRoute {
       isDeepStrictEqual(b.target, this.pilot.target);
   }
 
+  exchanging() {
+    try { return this.allowed() && !this.pilot.conflicting?.() && (this.pilot.control?.state().enabled ?? true); }
+    catch { return false; }
+  }
+
+  inputConnection() {
+    if (!this.pilot.control) return undefined;
+    return this.exchanging() ? this.pilot.connection()?.epoch ?? null : null;
+  }
+
   owns(action: Action) { return action.destination === this.destination; }
 
   private binding() {
@@ -199,9 +214,12 @@ class SessionRoute {
     });
   }
 
-  private button(label: string, kind: Decision, op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">): Button {
+  private button(label: string, kind: Decision, op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">,
+    binding?: OpenCodeBinding): Button {
     const action = "oc:" + randomUUID();
     const value: Action = { kind, until: this.now() + 600_000, owner: this.access.ownerId, destination: this.destination,
+      ...(this.pilot.control ? { controlRevision: this.pilot.control.state().revision } : {}),
+      ...(binding ? { bindingId: binding.id, generation: binding.revision } : {}),
       ...(kind === "bind" && this.pilot.renewal ? { bindingId: this.pilot.renewal.bindingId, generation: 1 } : {}),
       ...(op ? { operation: op.id, revision: op.revision, bindingId: op.bindingId, generation: op.generation } : {}) };
     this.store.setValue(action, value);
@@ -271,7 +289,8 @@ class SessionRoute {
       fresh && link === this.attached ? last.state : "checking";
     const text = { ...desktopAction, idle: "агент свободен", busy: "агент работает", retry: "агент ждёт повторного подключения",
       compacting: "идёт сжатие контекста, ввод приостановлен",
-      offline: "связь с приложением потеряна", permissions: "состав беседы не подтверждён", checking: "проверяется связь" };
+      offline: "связь с приложением потеряна" + (this.pilot.control ? ", жду автоматического подключения" : ""),
+      permissions: "состав беседы не подтверждён", checking: "проверяется связь" };
     return { state, text, last, fresh, link, now };
   }
 
@@ -287,6 +306,8 @@ class SessionRoute {
       if (this.store.byPeer(this.pilot.peerId)) return "беседа занята Codex";
       const b = this.binding();
       if (this.pairing) return "проверяется отметка VK";
+      if (this.pilot.conflicting?.()) return "конфликт подключений";
+      if (b && this.pilot.control && !this.pilot.control.state().enabled) return "отключено владельцем";
       if (b && !this.active(b)) return "нужно подтвердить новый допуск";
       if (!b) return this.readyToBind() ? "плагин на связи · подключить" : "нет связи с плагином";
       if (this.blocking(b) || this.journal.compaction(b.id)) return "требуется сверка · открыть карточку";
@@ -457,6 +478,14 @@ class SessionRoute {
       action.owner !== this.access.ownerId || action.destination !== this.destination || action.until <= this.now() ||
       b?.id !== action.bindingId || b?.revision !== action.generation) throw Error("Expired OpenCode button");
     if (b && this.active(b) !== (action.kind !== "bind")) throw Error("Stale OpenCode window");
+    const control = this.pilot.control?.state();
+    if (control?.revision !== action.controlRevision) throw Error("Stale connection control");
+    if (action.kind === "disconnect" || action.kind === "reconnect") {
+      if (!b?.ownerText || !control || control.enabled !== (action.kind === "disconnect"))
+        throw Error("Stale connection control");
+      return { action };
+    }
+    if (control && !control.enabled) throw Error("OpenCode disconnected");
     if (action.kind === "compact-warn" || action.kind === "compact-release") {
       const compact = b?.compact && this.journal.compaction(b.id);
       if (!compact || compact.id !== action.operation || this.now() < compact.at + 150_000) throw Error("Stale compaction");
@@ -485,6 +514,11 @@ class SessionRoute {
       const project = projectLabel(this.pilot);
       const card = this.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       if (this.pairing) return this.manager(key, card + checkingMarker);
+      if (this.pilot.conflicting?.()) return this.manager(key, card + conflicting, b?.ownerText && this.active(b) && this.pilot.control
+        ? [this.button("Отключить", "disconnect", undefined, b)] : undefined);
+      if (b?.ownerText && this.active(b) && this.pilot.control && !this.pilot.control.state().enabled)
+        return this.manager(key, card + disconnected + " После подключения сверю пропущенные ответы. Ввод из VK за паузу не отправится.",
+          [this.button("Подключить снова", "reconnect", undefined, b)]);
       if ((!b || !this.active(b)) && !this.readyToBind()) return this.manager(key, card + offlinePilot);
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
@@ -504,10 +538,27 @@ class SessionRoute {
       const options = compact && this.now() >= compact.at + 150_000
         ? [this.button("Сверить сжатие", "compact-warn", { ...compact, revision: 1 })]
         : op ? this.options(op) : undefined;
-      return this.manager(key, card + mode + "\n" + this.report(b), options);
+      const buttons = options ?? [];
+      if (b.ownerText && this.pilot.control) buttons.push(this.button("Отключить", "disconnect", undefined, b));
+      return this.manager(key, card + mode + "\n" + this.report(b), buttons.length ? buttons : undefined);
     }
     input = { ...input, action: code };
     const { action, op, compact } = this.decision(input, b);
+    if (b && (action.kind === "disconnect" || action.kind === "reconnect")) {
+      const enable = action.kind === "reconnect";
+      if (enable) {
+        try { await this.members(); }
+        catch { return this.manager(key, "Состав беседы не подтверждён. Подключение осталось выключенным."); }
+      }
+      this.decision(input, this.binding());
+      this.pilot.control!.set(action.controlRevision!, enable);
+      this.attached?.close();
+      delete this.attached;
+      this.invalidate();
+      this.store.setValue("oc-model-card:" + b.id, null);
+      this.store.setValue("oc-model-choice:" + b.id, null);
+      return this.manager(key, enable ? "Подключение включено. Жду связи с Desktop и сверю историю. Проверка — /opencode." : disconnected);
+    }
     if (b && compact) return this.reviewCompact(input, key, b, compact, action.kind);
     if (action.kind === "bind") {
       if (this.pairing) return this.manager(key, checkingMarker);
@@ -550,9 +601,10 @@ class SessionRoute {
     });
   }
 
-  private requireLive(b: OpenCodeBinding, client: Link) {
+  private requireLive(b: OpenCodeBinding, client: Link, receipt?: Receipt) {
     const current = this.binding();
-    if (!this.allowed() || !this.active(b) || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision)
+    if (!this.exchanging() || !this.active(b) || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision ||
+        (receipt && this.pilot.control && receipt.connection !== client.epoch))
       throw Error("Stale pilot link");
   }
 
@@ -696,7 +748,7 @@ class SessionRoute {
     if (!after || !client.compact) return refuse();
     await this.members();
     const op = this.store.atomic(() => {
-      this.requireLive(b, client);
+      this.requireLive(b, client, r);
       const at = this.now();
       if (at >= deadline || this.blocking(b) || !this.store.currentInput(input)) return;
       if (button) {
@@ -766,7 +818,7 @@ class SessionRoute {
           handle.conversationMessageId <= (this.journal.window(b)?.floor ?? b.floor) || handle.conversationMessageId > position ||
           (!input.action && handle.conversationMessageId === position)) return stale();
     }
-    this.requireLive(b, client);
+    this.requireLive(b, client, r);
     if (this.now() >= deadline) return expired();
     if (!this.store.currentInput(input) || this.blocking(b) ||
         (card && (card.after !== list.after || card.until <= this.now()))) return stale();
@@ -863,6 +915,12 @@ class SessionRoute {
         (b.models ? ", /model" : "") + (b.files ? " и текст с вложениями (PNG, JPEG, WebP, PDF, всего до 1 МБ)" :
           b.ownerText ? " и обычный текст" : " и контрольные сообщения") + (after ? ". Сжатие — /compact." : "."), buttons);
     }
+    if (this.pilot.control) {
+      const current = this.pilot.connection();
+      if (!current || r.connection !== current.epoch || (input.vkSentAtMs !== undefined &&
+        (current.connectedAt === undefined || input.vkSentAtMs < current.connectedAt)))
+        return refuse("При получении сообщения связь с OpenCode отсутствовала или сменилась. Запрос не отправлен.");
+    }
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
     const button = input.action ?? /^\/button\s+(oc:(?:compact|model|models):[0-9a-f-]{36})$/u.exec(input.text.trim())?.[1];
     if (b.models && ((!input.action && command === "/model") || button === models ||
@@ -915,7 +973,7 @@ class SessionRoute {
       !isDeepStrictEqual(prepared.input.model, selection.model)) return refuse("Параметры OpenCode изменились. Запрос не отправлен.");
     await this.members();
     const op = this.store.atomic(() => {
-      this.requireLive(b, client);
+      this.requireLive(b, client, r);
       if (this.now() >= prepared.expires) return;
       if (!this.store.currentInput(input) || this.blocking(b) || this.journal.compaction(b.id) ||
         prepared.bindingId !== b.id || prepared.generation !== b.revision || prepared.input.parts[0].text !== input.text ||
@@ -977,8 +1035,11 @@ class SessionRoute {
       })) return;
       try {
         const allowed = this.allowed();
-        if (r.provider === "opencode" && (r.inactive || !allowed))
-          return declineInactive(this.store, this.access, input, r);
+        if (r.provider === "opencode" && (r.inactive || !this.exchanging())) {
+          const reason = allowed && isTaskMenuRequest(input) && this.pilot.control && !this.pilot.control.state().enabled
+            ? disconnected : allowed && this.pilot.conflicting?.() ? conflicting : notAdmitted;
+          return declineInactive(this.store, this.access, input, r, reason);
+        }
         if (!allowed || !this.store.currentInput(input)) throw Error("Stale route");
         if (input.senderId !== this.access.ownerId) return;
         if (input.peerId === this.access.ownerId) {
@@ -1017,7 +1078,7 @@ class SessionRoute {
     return this.serial(async () => {
       if (this.pairing) return this.settleMarker();
       const b = this.binding();
-      if (!b || !this.allowed() || !this.active(b)) return;
+      if (!b || !this.exchanging() || !this.active(b)) return;
       try { await this.observe(b); }
       catch (error) { this.lost(b, error); }
       // A crash can leave dispatching without the normal interactive receipt.
@@ -1032,7 +1093,7 @@ class SessionRoute {
     const now = this.now();
     // An observed revocation permanently invalidates this attempt. Allow
     // local cleanup even if the grant has not returned on the next tick.
-    if (!this.allowed() && !this.pairing) return false;
+    if (!this.exchanging() && !this.pairing) return false;
     if (this.checking || (now < this.nextCheck && this.nextCheck - now <= 10_000)) return false;
     this.checking = true;
     // A change during this read marks another observation due. A missing
@@ -1054,6 +1115,9 @@ class SessionRoute {
       if (!this.allowed()) return { name: "opencode", state: "degraded", detail: "Допуск OpenCode завершён. Отправка остановлена." };
       const b = this.binding();
       if (this.pairing) return { name: "opencode", state: "degraded", detail: checkingMarker };
+      if (this.pilot.conflicting?.()) return { name: "opencode", state: "degraded", detail: conflicting };
+      if (b && this.pilot.control && !this.pilot.control.state().enabled)
+        return { name: "opencode", state: "ok", detail: disconnected };
       if (b && !this.active(b)) return { name: "opencode", state: "degraded", detail: awaitingRenewal };
       if (!b) return { name: "opencode", state: "degraded",
         detail: this.store.byPeer(this.pilot.peerId) ? reservedByCodex : "Ожидается подключение в /opencode." };
@@ -1066,7 +1130,7 @@ class SessionRoute {
       isDeepStrictEqual(d.view, { text: this.pairing!.text, silent: true }) &&
       (cmid === undefined || (Number.isSafeInteger(cmid) && cmid > 0));
     const b = this.binding();
-    return !!b && this.active(b) && b.id === d.bindingId && b.peerId === d.peerId &&
+    return !!b && this.exchanging() && this.active(b) && b.id === d.bindingId && b.peerId === d.peerId &&
       d.key.startsWith(["oc", b.id, b.revision, ""].join(":")) &&
       (cmid === undefined || cmid > Math.max(this.journal.window(b)?.floor ?? 0, this.journal.deliveryFloor(b, d.key)));
   }
@@ -1094,8 +1158,8 @@ export class OpenCodeRouter {
     }
     store.openCode!.scopeToCatalog(destination => {
       const route = this.peers.get(destination.peerId);
-      return !!route && route.matches(destination) && route.allowed() && route.active(destination);
-    });
+      return !!route && route.matches(destination) && route.exchanging() && route.active(destination);
+    }, peer => this.peers.get(peer)?.inputConnection());
   }
 
   private entries() { return this.routes.filter(route => route.allowed()); }
@@ -1215,10 +1279,10 @@ export class OpenCodeRouter {
   accepts(d: Delivery): boolean {
     if (this.stopped || d.kind !== "send" || d.revision !== 1) return false;
     if (d.key.startsWith("oc:pair:")) return d.bindingId === null && !!this.peers.get(d.peerId)?.ownsDelivery(d);
-    if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.allowed() ?? false;
+    if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.exchanging() ?? false;
     if (d.peerId !== this.access.ownerId || d.bindingId !== null) return false;
     if (d.key.startsWith("oc-private:inactive:" + this.access.groupId + ":"))
-      return d.view.text === notAdmitted && !d.view.buttons;
+      return [notAdmitted, disconnected, conflicting].includes(d.view.text) && !d.view.buttons;
     // Owner navigation is independent of any one session, including the
     // neutral response to an empty catalog. Never relay an outdated list.
     if (d.key.startsWith("oc-private:list:")) return d.key.startsWith(this.listKey(this.entries()));
@@ -1307,10 +1371,11 @@ export class OpenCodeRouter {
 // The session list reflects this launch. A saved operation or delivery can
 // outlive that list, including on a compatible launch with OpenCode disabled.
 export function openCodeHealth(journal: OpenCodeJournal | undefined, router: OpenCodeRouter | undefined,
-  unavailable: number, now: number): HealthCheckResult | undefined {
+  unavailable: number, now: number, conflicts = 0): HealthCheckResult | undefined {
   const active = router?.health();
   const details: string[] = [];
   if (unavailable) details.push("Недоступно подключений OpenCode при запуске — " + unavailable + ".");
+  if (conflicts) details.push("Конфликтующих назначений — " + conflicts + ". Проверь повторы бесед, источников и сессий.");
   try {
     const pending = journal?.inactiveWork();
     if (pending) {

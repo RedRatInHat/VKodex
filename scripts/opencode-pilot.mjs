@@ -29,7 +29,7 @@ const renewedProject = projectScope.extend({ projectID: z.literal("global"),
   prefixIds: z.union([z.tuple([]), projectScope.shape.prefixIds]) });
 const header = z.object({ existing: z.union([projectScope, renewedProject]).optional(), source: z.string().uuid(), app: shape, host: shape,
   renewalOf: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
-  protocol: z.literal(pilotProtocol), expires: z.number().int().positive(),
+  protocol: z.literal(pilotProtocol), expires: z.null(),
   relaySha256: z.string().regex(/^[0-9a-f]{64}$/), pluginSha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
 function check(ok) { if (!ok) throw Error("Invalid pilot environment"); }
 const write = (p, content) => fs.writeExclusive(p, Buffer.from(content));
@@ -98,7 +98,10 @@ async function priorApproval(directory, peer) {
   const read = async name => Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8");
   // Read historical receipts only. Old plugins lack the wait guard or
   // attachment proof, so activate() still requires the current protocol.
-  const stage = header.extend({ protocol: z.enum([pilotProtocol, "vkodex.opencode/8", "vkodex.opencode/9", "vkodex.opencode/10"]) })
+  const stage = z.union([header, header.extend({
+    protocol: z.enum(["vkodex.opencode/8", "vkodex.opencode/9", "vkodex.opencode/10", "vkodex.opencode/11"]),
+    expires: z.number().int().positive(),
+  })])
     .parse(JSON.parse(await read("stage.json")));
   check(path.basename(root) === safeName(stage.source));
   const token = z.string().uuid().parse(await read("detected"));
@@ -124,7 +127,7 @@ async function inspect(file, directory, peer) {
 async function expired(directory, peer) {
   const { pin, root, stage } = await priorApproval(directory, peer);
   const { target } = pin;
-  check(pin.expires <= Date.now() && await external(target.directory) === target.directory);
+  check(pin.expires !== null && pin.expires <= Date.now() && await external(target.directory) === target.directory);
   try { await lstat(path.join(root, "stopped")); throw Error("Revoked"); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
   if (stage.existing) check(directoryId(target.directory) === stage.existing.directoryId);
@@ -191,7 +194,7 @@ async function prepare(parent, hostId, appId, previous, existingProject, project
   if (previous) await write(path.join(root, "renewal"), "pending");
   const project = existing?.directory ?? path.join(root, "project");
   if (!existing) await mkdir(project);
-  const stage = { root, project, existing, pid: host.pid, ppid: app.pid, expires: Date.now() + 3_600_000,
+  const stage = { root, project, existing, pid: host.pid, ppid: app.pid, expires: null,
     pairing: path.join(root, "private"), executable: process.execPath, ...await stageRelay(root) };
   const data = await bundle({
     stdin: { resolveDir: base, contents: 'import { projectPlugin } from "./dist/src/opencode/project-plugin.js";' +
@@ -230,7 +233,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
     try { await lstat(file("stopped")); return false; }
     catch (error) { return error.code === "ENOENT"; }
   };
-  check(await running() && stage.expires > Date.now() && /^[1-9]\d{9}$/.test(peer));
+  check(await running() && /^[1-9]\d{9}$/.test(peer));
   const token = z.string().uuid().parse(await read("detected"));
   check(await relayDigest(file("runtime/relay.mjs")) === stage.relaySha256 &&
     sha(await readFile(file(entryName(stage.pluginSha256)))) === stage.pluginSha256);
@@ -260,7 +263,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const pin = pilotPin.parse(resume ? {
     ...resume.old, renewal: resume.renewal, pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires,
   } : {
-    pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: normal ? [] : inputs,
+    pid: stage.host.pid, ppid: stage.app.pid, expires: normal ? null : Date.now() + 3_600_000, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
       ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}),
       ...(files ? { files: true } : {}),
@@ -270,12 +273,16 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
       selection: { agent, model: { providerID, modelID } } },
   });
   const pairing = file("private");
-  await commission(pairing, { pin, staged: true, directoryId: existing?.directoryId, source: stage.source, peerId: Number(peer), host: stage.host, app: stage.app, replies: normal ? [] : replies });
+  const folder = existing?.directoryId ?? (normal ? directoryId(pin.target.directory) : undefined);
+  await commission(pairing, { pin, staged: true, directoryId: folder, source: stage.source, peerId: Number(peer),
+    ...(normal ? { activation: token } : {}),
+    host: stage.host, app: stage.app, replies: normal ? [] : replies });
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
-  await write(file("ready-" + token), "ready");
+  if (normal) await json(file("ready-" + token), { enabled: true, revision: randomUUID() });
+  else await write(file("ready-" + token), "ready");
   return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : "owner-text", expires: stage.expires } :
-    { pairing, inputs, replies, manual, expires: stage.expires };
+    { pairing, inputs, replies, manual, expires: pin.expires };
 }
 
 try {

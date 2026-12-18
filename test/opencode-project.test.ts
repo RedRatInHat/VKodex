@@ -4,11 +4,12 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { openPilot } from "../src/opencode/pipe.js";
+import { desktopPilot, relayDigest } from "../src/opencode/desktop-plugin.js";
 import type { PluginHost } from "../src/opencode/pilot.js";
 
 const invoke = async (...args: string[]) => {
@@ -16,6 +17,40 @@ const invoke = async (...args: string[]) => {
     { windowsHide: true, timeout: 30_000 });
   return JSON.parse(result.stdout);
 };
+
+test("the Desktop loader keeps trying past ten offline relays with a bounded delay and stops on dispose",
+  { skip: process.platform !== "win32", timeout: 30_000 }, async t => {
+    const root = await mkdtemp(path.join(realpathSync.native(tmpdir()), "oc-backoff-"));
+    const dir = path.join(root, "runtime"), relay = path.join(dir, "relay.mjs");
+    await mkdir(dir);
+    await writeFile(path.join(dir, "package.json"), '{"type":"module"}');
+    await writeFile(path.join(dir, "managed-worker-powershell-worker.js"), "// offline test");
+    await writeFile(relay, 'import {appendFileSync} from "node:fs";' +
+      'process.once("message", () => {appendFileSync("../tries", "x"); process.disconnect()});');
+    const count = async () => (await readFile(path.join(root, "tries"), "utf8")).length;
+    const realTimer = setTimeout;
+    const next = () => new Promise<void>(resolve => realTimer(resolve, 60));
+    const load = desktopPilot({ pairing: root, executable: process.execPath, relay, relaySha256: await relayDigest(relay),
+      pin: { pid: process.pid, ppid: process.ppid, expires: null, texts: [],
+        ownerText: { source: crypto.randomUUID(), ownerId: 42, groupId: 101, peerId: 2000000020 },
+        target: { directory: root, sessionID: "ses_Offline", projectID: "global", version: "1.18.21" },
+        witness: { prompt: "begin", answer: "ok", selection: { agent: "build", model: { providerID: "qa", modelID: "v1" } } } } });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const hooks = await load({ project: { id: "global" }, directory: root,
+      client: { session: new Proxy({} as PluginHost["client"]["session"], { get() { throw Error("Unexpected SDK call"); } }) } });
+    assert.ok(hooks.dispose);
+    t.after(hooks.dispose);
+    for (let i = 0; i < 100; i++) {
+      await next();
+      if (await count().catch(() => 0) >= 17) break;
+      t.mock.timers.tick(30_000);
+    }
+    assert.equal(await count(), 17);
+    await hooks.dispose();
+    t.mock.timers.tick(86_400_000);
+    await next();
+    assert.equal(await count(), 17);
+  });
 
 test("operator builds a separate project, waits for the exact control, pairs once and can stop without a turn",
   { skip: process.platform !== "win32", timeout: 90_000 }, async t => {
