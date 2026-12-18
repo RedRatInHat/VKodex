@@ -609,3 +609,24 @@ test("an unmarked assistant reply to a compaction marker can never become a publ
   await assert.rejects(f.session.submit(input, () => true));
   assert.equal(f.sent(), 0);
 });
+
+test("progress is gated before IPC and restricted to stable, public text before the tool invocation", async () => {
+  const f = fixture();
+  const owner = new OpenCodeSession(f.client, target, undefined, true);
+  await owner.attach();
+  await f.session.attach();
+  const step = (id: string, text: string) => {
+    const base = assistant(id, "tool-calls", text);
+    const part = (type: string) => ({ type, messageID: id, sessionID: "ses_A", id: "prt_" + type + id });
+    return { ...base, parts: [part("step-start"), { ...part("reasoning"), text: "private" }, ...base.parts,
+      { ...part("tool"), state: { output: "private" } }, { ...part("text"), text: "private", time: { end: 90 } },
+      part("step-finish")] };
+  };
+  f.messages.push(user(), step("msg_valid", "visible"), step("msg_protected", "password: sample"),
+    assistant("msg_notool", "tool-calls", "private"));
+  assert.deepEqual((await f.session.read()).progress, []);
+  const snap = await owner.read();
+  assert.deepEqual(snap.progress, [{ id: "msg_valid", parentID: input.messageID, text: "visible" }]);
+  assert.doesNotMatch(JSON.stringify(snap), /private|password|sample/);
+  assert.deepEqual(snap.finals, []);
+});

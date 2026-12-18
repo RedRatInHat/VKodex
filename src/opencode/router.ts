@@ -252,7 +252,7 @@ class SessionRoute {
       const project = projectLabel(this.pilot);
       const card = ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       const mode = this.pilot.ownerText
-        ? "Обычный текст владельца и уточнения пойдут в эту сессию. Новые публичные ответы увидит выбранная беседа."
+        ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы."
         : "Разрешены только контрольные сообщения пилота.";
       if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? Старые сообщения останутся в приложении.",
         [this.button(this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
@@ -326,18 +326,41 @@ class SessionRoute {
   private publish(b: OpenCodeBinding, snap: SessionSnapshot) {
     const keys = new Set(snap.checkpoint.observed.map(x => x.id));
     const sent = new Map(snap.finals.map(m => [m.id, m]));
+    const steps = new Map((b.ownerText ? snap.progress : []).map(m => [m.id, m]));
+    const factKey = (id: string) => "oc-fact:" + b.id + ":" + b.revision + ":" + id;
+    const body = (m: { parentID?: string | undefined; text: string }) => JSON.stringify([m.parentID, m.text.trim()]);
+    const finalBodies = new Set(snap.finals.map(body));
+    const finished = new Set(snap.finals.filter(m => m.parentID && this.store.getValue(factKey(m.id)) === "final")
+      .map(m => m.parentID));
+    const posted = new Set<string>();
     const other = new Map(snap.outcomes.map(m => [m.id, m.state]));
     for (const id of keys) {
+      const step = steps.get(id);
       const item = sent.get(id);
       const state = other.get(id);
-      if (!item && !state) continue;
-      const key = "oc-fact:" + b.id + ":" + b.revision + ":" + id;
-      const fact = item ? "final" : state!;
+      if (!item && !step && !state) continue;
+      const key = factKey(id);
       const previous = this.store.getValue<string>(key);
+      if (step) {
+        const signature = body(step);
+        if (previous === "progress") { posted.add(signature); continue; }
+        if (previous || posted.has(signature) || finished.has(step.parentID) || finalBodies.has(signature) ||
+          this.pilot.permitsOutput?.(step.text) === false) continue;
+        const parts = publicParts("OpenCode · ход работы\n\n" + step.text);
+        if (!parts.length) continue;
+        parts.forEach((text, i) => this.queue(b, id + ":progress:" + i, { text }));
+        this.store.setValue(key, "progress");
+        posted.add(signature);
+        continue;
+      }
+      const fact = item ? "final" : state!;
       if (previous === fact) continue;
       if (previous && previous !== "unresolved") throw new HistoryGap("Changed final");
       if (item) {
-        const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(item.text);
+        if (item.parentID) finished.add(item.parentID);
+        const text = item.parentID && posted.has(body(item)) ?
+          "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
+        const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(text);
         if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." });
         parts.forEach((text, i) => this.queue(b, id + ":final:" + i, { text }));
       } else if (state) this.queue(b, id + ":" + state, { text: outcomeText[state] });

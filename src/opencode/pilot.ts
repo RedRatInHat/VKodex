@@ -41,7 +41,7 @@ export function pinHash(pin: PilotPin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/4";
+export const pilotProtocol = "vkodex.opencode/5";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
@@ -103,7 +103,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const key = target.sessionID;
   const prev = live.get(key);
   if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
-  const session = new OpenCodeSession(host.client.session, target, pin.witness);
+  const session = new OpenCodeSession(host.client.session, target, pin.witness, !!pin.ownerText);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
   const expiry = setTimeout(dispose, pin.expires - Date.now());

@@ -58,8 +58,14 @@ test("a local owner-text commission and separate manager approval admit an ordin
       promptAsync: async ({ body }) => {
         calls.push(body.parts[0].text);
         const id = "msg_final" + calls.length;
+        const step = "msg_update" + calls.length;
+        const part = (type: string) => ({ id: "prt_" + type + calls.length, sessionID, messageID: step, type });
         messages.push({ info: { sessionID, id: body.messageID, role: "user", ...selection },
           parts: [{ ...body.parts[0], sessionID, messageID: body.messageID }] },
+        { info: { sessionID, id: step, role: "assistant", parentID: body.messageID, finish: "tool-calls", time: { completed: 1 } },
+          parts: [part("step-start"), { ...part("reasoning"), text: "not public" },
+            { ...part("text"), text: "Проверяю " + calls.length, time: { end: 1 } },
+            { ...part("tool"), state: { output: "not public" } }, part("step-finish")] },
         { info: { sessionID, id, role: "assistant", parentID: body.messageID, finish: "stop", time: { completed: 2 } },
           parts: [{ id: "prt_reply" + calls.length, messageID: id, sessionID, type: "text", time: { end: 1 }, text: "Ответ " + calls.length }] });
         return { response: { status: 204 } };
@@ -111,6 +117,7 @@ test("a local owner-text commission and separate manager approval admit an ordin
     await send("/opencode", { peerId: 42 });
     const card = sent.at(-1)!;
     assert.match(card.text, /обычный текст/iu);
+    assert.match(card.text, /ходе работы/iu);
     assert.ok(card.action);
     assert.equal(reads, 0);
     assert.equal(store.gatewayPeers().length, 0);
@@ -128,6 +135,9 @@ test("a local owner-text commission and separate manager approval admit an ordin
     alone = false;
     await send("Нельзя");
     assert.deepEqual(calls, [original, "Уточнение в тот же ход"]);
+    assert.deepEqual(sent.filter(m => m.text.includes("Проверяю")).map(m => m.text),
+      ["OpenCode · ход работы\n\nПроверяю 1", "OpenCode · ход работы\n\nПроверяю 2"]);
+    assert.ok(!sent.some(m => m.text.includes("not public")));
     assert.deepEqual(sent.filter(m => m.text.startsWith("Ответ ")).map(m => [m.peerId, m.text]),
       [[peerId, "Ответ 1"], [peerId, "Ответ 2"]]);
     assert.ok(!JSON.stringify(sent).includes("test-fixture"));

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
+import { protectedText } from "./text.js";
 
 // Narrow view of the V1 client supplied to a project plugin. No credentials,
 // server discovery, owner acquisition, session creation, or unrestricted RPC.
@@ -107,11 +108,26 @@ function finalText(m: Message) {
   const { info, parts } = m;
   if (info.role !== "assistant" || info.error || info.summary || !info.time?.completed ||
     info.finish !== "stop" || parts.some(p => p.type === "tool")) return null;
+  const text = visibleText(parts);
+  return text ? { id: info.id, ...(info.parentID ? { parentID: info.parentID } : {}), text } : null;
+}
+
+function visibleText(parts: Message["parts"]) {
   const visible = parts.filter(p => p.type === "text" && !p.synthetic && !p.ignored);
   if (!visible.length || visible.some(p => !p.time?.end || p.text === undefined)) return null;
   const text = visible.map(p => p.text).join("");
-  if (!text.trim()) return null;
-  return { id: info.id, ...(info.parentID ? { parentID: info.parentID } : {}), text };
+  return text.trim() ? text : null;
+}
+
+// Only the visible preamble of a completed tool step, never a tool's data
+// or any private part. Qualify the parent from this post-binding history.
+function publicStep({ info, parts }: Message, parents: Set<string>) {
+  const tool = parts.findIndex(p => p.type === "tool");
+  if (info.role !== "assistant" || info.error || info.summary || !info.time?.completed ||
+    info.finish !== "tool-calls" || !info.parentID || !parents.has(info.parentID) || tool < 1 ||
+    parts[0]?.type !== "step-start" || parts.at(-1)?.type !== "step-finish") return;
+  const text = visibleText(parts.slice(0, tool))?.trim();
+  if (text && !protectedText(text)) return { id: info.id, parentID: info.parentID, text };
 }
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -131,15 +147,17 @@ export const snapshotSchema = z.object({
   selection: context.strict(),
   admission: z.enum(["none", "confirmed", "unknown"]),
   finals: z.array(z.object({ id: messageID, parentID: messageID.optional(), text: z.string().min(1) }).strict()).max(limit),
+  progress: z.array(z.object({ id: messageID, parentID: messageID, text: z.string().min(1) }).strict()).max(limit),
   outcomes: z.array(z.object({ id: messageID, state: z.enum(["aborted", "failed", "no_text", "unresolved"]) }).strict()).max(limit),
   unresolved: z.number().int().nonnegative(),
   count: z.number().int().positive().max(limit),
 }).strict().refine(s => {
   const seen = new Map(s.checkpoint.observed.map(item => [item.id, item.settled]));
   const ids = [...s.checkpoint.ids, ...s.checkpoint.observed.map(item => item.id)];
-  const facts = [...s.confirmed, ...s.finals.map(m => m.id), ...s.outcomes.map(m => m.id)];
+  const facts = [...s.confirmed, ...s.finals.map(m => m.id), ...s.progress.map(m => m.id), ...s.outcomes.map(m => m.id)];
   return ids.length === s.count && new Set(ids).size === ids.length && new Set(facts).size === facts.length &&
     s.confirmed.every(id => seen.get(id)) && s.finals.every(m => seen.get(m.id) && !!m.text.trim()) &&
+    s.progress.every(m => seen.get(m.id) && seen.has(m.parentID) && m.parentID !== m.id && !!m.text.trim() && !protectedText(m.text)) &&
     s.outcomes.every(m => seen.has(m.id)) && s.unresolved === s.outcomes.filter(m => m.state === "unresolved").length;
 });
 export type SessionSnapshot = z.infer<typeof snapshotSchema>;
@@ -216,7 +234,7 @@ export class OpenCodeSession {
   private readonly attempted = new Set<string>();
   private inFlight = false;
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
-    private readonly witness?: DesktopWitness) {}
+    private readonly witness?: DesktopWitness, private readonly shareProgress = false) {}
 
   private async history() {
     const { sessionID, projectID, version, directory } = this.target;
@@ -311,14 +329,25 @@ export class OpenCodeSession {
     const observed = fresh.map((m, i) => this.boundary?.observed[i] ?? { id: m.info.id });
     const settled = new Map(observed.map(entry => [entry.id, entry]));
     const finals: SessionSnapshot["finals"] = [];
+    const progress: SessionSnapshot["progress"] = [];
+    const parents = new Set<string>();
     const outcomes: SessionSnapshot["outcomes"] = [];
     let unresolved = 0;
     for (const [i, m] of fresh.entries()) {
       const { info, parts } = m;
-      if (info.role !== "assistant" || info.summary) continue;
+      if (info.role === "user") {
+        if (this.shareProgress && parts.some(p => p.type === "text" && !p.ignored && !p.synthetic && p.text?.trim()) &&
+          first[i] && digest(first[i]) === digest(m)) parents.add(info.id);
+        continue;
+      }
+      if (info.summary) continue;
       const item = finalText(m);
       const stable = first[i] !== undefined && digest(first[i]) === digest(m);
-      if (item && stable) {
+      const step = stable && this.shareProgress ? publicStep(m, parents) : undefined;
+      if (step) {
+        progress.push(step);
+        settled.set(step.id, { id: step.id, settled: digest(m) });
+      } else if (item && stable) {
         finals.push(item);
         settled.set(item.id, { id: item.id, settled: digest(m) });
       } else if (stable && info.error) {
@@ -356,7 +385,7 @@ export class OpenCodeSession {
     }
     this.boundary.observed = Array.from(settled.values());
     return { checkpoint: structuredClone(this.boundary), status: b.status, selection: b.selection, confirmed,
-      count: b.messages.length, admission: proof, finals, outcomes, unresolved };
+      count: b.messages.length, admission: proof, finals, progress, outcomes, unresolved };
   }
 
   async submit(candidate: TextInput, authorized: () => boolean): Promise<void> {

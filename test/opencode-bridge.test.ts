@@ -33,7 +33,7 @@ function admitted(body: TextInput) {
     parts: [{ ...body.parts[0], sessionID, messageID: id }] };
 }
 
-async function scenario(t: { after(fn: () => void): void }, dashboard = false) {
+async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   const messages: unknown[] = [initial(), answer("msg_before", "do not deliver")];
   const inputs: TextInput[] = [];
@@ -72,11 +72,12 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false) {
   const boot = () => {
     const store = new BridgeStore(file, { openCode: true });
     store.recover();
-    const session = new OpenCodeSession(sdk, target);
+    const session = new OpenCodeSession(sdk, target, undefined, ownerText);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
     const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer,
+      ...(ownerText ? { ownerText: { ...access, source, peerId: peer } } : {}),
       connection: () => flags.offline ? undefined : link, authorized: () => flags.authorized }, () => clock);
     const gate = new AccessGate(access, store);
     const desktop = dashboard ? { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks :
@@ -598,4 +599,74 @@ test("Desktop compaction during a chat pauses OpenCode without submitting and do
   assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["new request"]);
   assert.ok(s.vk.some(m => m.view.text === "Ответ 1"));
   assert.ok(!s.vk.some(m => m.view.text.includes("do not forward")));
+});
+
+function publicStep(id: string, parentID: string, text: string) {
+  const item = answer(id, text);
+  const part = (type: string) => ({ id: "prt_" + type + "_" + id, messageID: id, sessionID, type });
+  return { info: { ...item.info, parentID, finish: "tool-calls" },
+    parts: [part("step-start"), { ...part("reasoning"), text: "hidden" }, ...item.parts,
+      { ...part("text"), text: "internal", synthetic: true }, { ...part("tool"), state: { output: "internal" } },
+      part("step-finish")] };
+}
+
+test("owner route publishes a verified preamble before the final and neither hidden parts nor duplicates on recovery", async t => {
+  const s = await scenario(t, false, true);
+  const start = admitted(prepareText("desktop user", selection));
+  const end = answer("msg_end", "готово");
+  const parentID = start.info.id;
+  const step = publicStep("msg_step", parentID, "сверяю\n\n");
+  s.messages.push(start, step, publicStep("msg_copy", parentID, "сверяю"),
+    { ...end, info: { ...end.info, parentID } });
+  await s.state.router.sync();
+  s.reboot();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  s.reboot();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  const texts = s.vk.filter(m => m.peerId === peer).slice(1).map(m => m.view.text);
+  assert.deepEqual(texts, ["OpenCode · ход работы\n\nсверяю", "готово"]);
+  s.messages[3] = publicStep("msg_step", parentID, "замена");
+  await s.state.router.sync();
+  assert.match(s.state.router.health().detail, /Историю нужно сверить/);
+});
+
+test("a repeated final from the same parent avoids a second body, but identical messages from two turns remain distinct", async t => {
+  const s = await scenario(t, false, true);
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  for (let i = 0; i < 2; i++) {
+    const user = admitted(prepareText("desktop", selection));
+    const parentID = user.info.id;
+    const end = answer("msg_done" + i, "итог");
+    s.messages.push(user, publicStep("msg_step" + i, parentID, "итог"));
+    if (i === 0) { await flush(); s.reboot(); }
+    s.messages.push({ ...end, info: { ...end.info, parentID } });
+    await flush();
+  }
+  const texts = s.vk.filter(m => m.peerId === peer).slice(1).map(m => m.view.text);
+  assert.equal(texts.length, 3);
+  assert.equal(texts[0], "OpenCode · ход работы\n\nитог");
+  assert.match(texts[1]!, /совпадает/);
+  assert.equal(texts[2], "итог");
+});
+
+test("unapproved, protected and incomplete step text cannot leak or arrive after a published final", async t => {
+  for (const owner of [false, true]) {
+    const s = await scenario(t, false, owner);
+    const start = admitted(prepareText("desktop request", selection));
+    const parentID = start.info.id;
+    const first = publicStep("msg_pending", parentID, "late");
+    const end = answer("msg_end", "разрешённый итог");
+    s.messages.push(start, { ...first, info: { ...first.info, time: {} } },
+      publicStep("msg_key", parentID, "password: example"),
+      publicStep("msg_other", "msg_control", "outside boundary"),
+      { ...end, info: { ...end.info, parentID } });
+    await s.state.router.sync();
+    await s.state.worker.flush();
+    s.messages[3] = first;
+    await s.state.router.sync();
+    await s.state.worker.flush();
+    assert.deepEqual(s.vk.filter(m => m.peerId === peer).slice(1).map(m => m.view.text), ["разрешённый итог"]);
+  }
 });
