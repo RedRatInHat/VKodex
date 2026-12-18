@@ -68,6 +68,9 @@ export class DeliveryWorker {
         if (!this.openCode || !this.openCode.accepts(delivery)) continue;
         const lane = this.openCode.deliveryLane(delivery);
         if (held.has(lane)) continue;
+        // A denied readback keeps its lane ordered without consuming a
+        // delivery attempt or polling VK again after a process restart.
+        if (this.openCode.readbackBlocked(delivery)) { held.add(lane); continue; }
         if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(lane); continue; }
         if (attempted >= this.maxDeliveriesPerFlush) return;
         attempted++;
@@ -81,6 +84,7 @@ export class DeliveryWorker {
           this.retries.delete(delivery.id);
         } catch (error) {
           held.add(lane);
+          if (this.openCode.readbackBlocked(delivery)) { this.retries.delete(delivery.id); continue; }
           this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
           if (error instanceof ChatRateLimitError) {
             this.store.setValue("vk-delivery-paused-until", this.now() + error.retryAfterMs);

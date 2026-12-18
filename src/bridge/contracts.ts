@@ -42,6 +42,7 @@ export class FileUploadRejectedError extends Error {}
 export class FileUploadStorageFullError extends Error {}
 /** The document upload failed before docs.save was invoked, so one retry is safe. */
 export class FileUploadPreSaveError extends Error {}
+export class ChatHistoryDeniedError extends Error {}
 export class ChatRateLimitError extends Error {
   constructor(readonly retryAfterMs: number) { super("VK временно ограничил частоту запросов. Отправка продолжится после паузы."); }
 }

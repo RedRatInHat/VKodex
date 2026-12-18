@@ -4,13 +4,13 @@ import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
-import { VK } from "vk-io";
+import { APIError, VK } from "vk-io";
 import { DesktopVkGateway } from "../src/platforms/vk/desktop-gateway.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { BridgeRuntime } from "../src/bridge/runtime.js";
 import { traceOpenCode } from "../src/opencode/journal.js";
-import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
+import { ChatHistoryDeniedError, type BridgeChat, type BridgeInput, type View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
@@ -45,7 +45,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
   const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true,
-    staleReceipt: 0, memberChecks: 0 };
+    staleReceipt: 0, memberChecks: 0, denied: false, reads: 0 };
   let clock = Date.now();
   const sdk: SessionClient = {
     get: async () => ({ data: { ...target, id: sessionID } }), status: async () => ({ data: {} }),
@@ -75,6 +75,8 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       return chat.send(peerId, view, id);
     },
     findSent: async (peerId: number, view: View, id: number) => {
+      ++flags.reads;
+      if (flags.denied) throw new ChatHistoryDeniedError();
       const at = vk.findIndex(m => m.randomId === id && m.peerId === peerId && m.view.text === view.text);
       return at < 0 || flags.dropReceipt ? null : { peerId, conversationMessageId: flags.staleReceipt || at + 1 + vkFloor };
     },
@@ -199,6 +201,58 @@ test("VK accepted a final but lost its acknowledgment, restart checks the receip
   await s.state.worker.flush();
   assert.equal(s.vk.filter(m => m.view.text === "Ответ 1").length, 1);
   assert.equal(s.state.store.pendingDeliveries().some(d => d.view.text === "Ответ 1"), false);
+});
+
+test("manager history access denial survives restart, never suppresses a new reply and requires a fresh owner decision", async t => {
+  const s = await scenario(t);
+  s.flags.loseVK = true;
+  await s.send(10, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const original = s.vk.at(-1)!.randomId;
+  s.flags.loseVK = false;
+  s.flags.denied = true;
+  s.jump();
+  await s.state.worker.flush();
+  s.reboot();
+  s.jump();
+  await s.state.worker.flush();
+  assert.equal(s.flags.reads, 1);
+  const pending = s.state.store.pendingDeliveries().find(d => d.id === original);
+  assert.ok(pending);
+  await assert.rejects(s.state.router.deliver(pending), /Inactive OpenCode delivery/);
+  assert.equal(s.flags.reads, 1);
+  assert.equal(s.state.router.health().state, "degraded");
+  assert.match(s.state.router.health().detail, /VK.+код 15/u);
+  const command = async (id: number) => {
+    await s.send(id, "/opencode", { peerId: 42 });
+    await s.state.worker.flush();
+    const cmd = s.vk.at(-1)!.view.text.match(/\/opencode verify [0-9a-f]{16}/u)?.[0];
+    assert.ok(cmd);
+    return cmd;
+  };
+  const first = await command(11);
+  await s.send(12, first, { peerId: 42, senderId: 73 });
+  await s.send(13, first, { peerId: 42, hasAttachments: true });
+  await s.send(14, first, { peerId: 42, editOfMessageId: 11 });
+  await s.send(15, first);
+  await s.state.worker.flush();
+  assert.equal(s.flags.reads, 1);
+  await s.send(16, first, { peerId: 42 });
+  await s.state.worker.flush();
+  const fresh = await command(17);
+  assert.notEqual(first, fresh);
+  assert.equal(s.flags.reads, 2);
+  s.flags.denied = false;
+  await s.send(18, first, { peerId: 42 });
+  await s.state.worker.flush();
+  assert.equal(s.flags.reads, 2);
+  await s.send(19, fresh, { peerId: 42 });
+  await s.state.worker.flush();
+  assert.equal(s.flags.reads, 3);
+  assert.equal(s.inputs.length, 0);
+  assert.equal(s.vk.filter(m => m.randomId === original).length, 1);
+  assert.equal(s.state.store.pendingDeliveries().length, 0);
+  assert.doesNotMatch(s.state.router.health().detail, /код 15/u);
 });
 
 test("owner-only warning and guarded release preserve the old ID, reject stale controls and signal late proof once", async t => {
@@ -805,6 +859,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   const calls: string[] = [];
   const submitted: string[] = [];
   const reply = "я".repeat(3700);
+  let denied = true;
   const sdk: SessionClient = {
     get: async () => ({ data: { ...target, id: sessionID } }),
     status: async () => ({ data: {} }), messages: async () => ({ data: messages }),
@@ -835,6 +890,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
       if (method === "messages.getHistory") {
         assert.equal(params.count, 100);
         assert.ok(sent.some(m => m.text.startsWith("я")), "no history request before a delivery needs verification");
+        if (denied) throw new APIError({ error_code: 15, error_msg: "private gateway details", request_params: [] });
         return { items: sent.filter(m => m.peer_id === params.peer_id) } as never;
       }
       assert.equal(method, "messages.send");
@@ -898,12 +954,30 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   assert.equal(traceOpenCode(file, peer, 12), null);
   assert.equal(sent.filter(m => m.text.startsWith("я")).length, 1);
   await first.shutdown();
+  const refused = await boot();
+  await refused.send(11, "hello");
+  await refused.send(2, "/opencode", 42);
+  const notice = sent.at(-1)!;
+  assert.equal(notice.peer_id, 42);
+  assert.match(notice.text, /VK.+код 15/u);
+  assert.doesNotMatch(notice.text, /private gateway details|яя/);
+  const recheck = notice.text.match(/\/opencode verify [0-9a-f]{16}/u)?.[0];
+  assert.ok(recheck);
+  assert.equal(calls.filter(c => c === "messages.getHistory").length, 1);
+  await refused.shutdown();
   const second = await boot();
   await second.send(11, "hello");
+  await second.send(3, "/opencode", 42);
+  assert.equal(calls.filter(c => c === "messages.getHistory").length, 1);
+  assert.equal(sent.filter(m => m.text.startsWith("я")).length, 1);
+  assert.deepEqual(traceOpenCode(file, peer, 11)!.fragments.map(f => f.state), ["unknown", "queued"]);
+  denied = false;
+  await second.send(4, recheck, 42);
   for (let i = 0; i < 100 && second.store.pendingDeliveries().length; ++i)
     await new Promise(resolve => setTimeout(resolve, 25));
   assert.deepEqual(submitted, ["hello"]);
   assert.equal(second.store.pendingDeliveries().length, 0);
+  assert.equal(calls.filter(c => c === "messages.getHistory").length, 2);
   const fragments = sent.filter(m => m.text.startsWith("я"));
   assert.equal(fragments.length, 2);
   assert.equal(fragments.map(m => m.text).join(""), reply);

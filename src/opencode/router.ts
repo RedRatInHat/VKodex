@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { catalogView, checkCatalog, entryCode, projectLabel } from "./catalog.js";
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
-import { isTaskMenuRequest } from "../bridge/contracts.js";
+import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, type SessionSnapshot, type SessionTarget } from "./session.js";
@@ -110,7 +110,7 @@ class SessionRoute {
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
-    readonly pilot: OpenCodePilot, private readonly now: () => number = Date.now) {
+    readonly pilot: OpenCodePilot, private readonly notice: () => string, private readonly now: () => number = Date.now) {
     if (!store.openCode?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.sendChecked || !chat.findSent ||
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
     this.journal = store.openCode;
@@ -324,7 +324,7 @@ class SessionRoute {
       if (!code && input.text.trim() !== "/opencode") return this.manager(key, "Для управления пилотом отправь /opencode.");
       const target = this.pilot.target;
       const project = projectLabel(this.pilot);
-      const card = ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
+      const card = this.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
           (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "") +
@@ -831,7 +831,7 @@ export class OpenCodeRouter {
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
-    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, now));
+    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, () => this.readbackNotice(), now));
     for (const route of this.routes) {
       if (this.codes.has(route.code)) throw Error("Ambiguous OpenCode selection");
       this.peers.set(route.pilot.peerId, route);
@@ -862,13 +862,49 @@ export class OpenCodeRouter {
     return "oc-private:list:" + routes.map(r => r.code).sort().join(",") + ":";
   }
 
-  private finish(input: BridgeInput, key: string, view?: View) {
+  private readbackKey(d: Delivery) {
+    return ["oc-readback", this.access.groupId, this.access.ownerId, d.peerId, d.bindingId, d.id, d.revision].join(":");
+  }
+
+  readbackBlocked(d: Delivery) {
+    return !!d.firstView && !!this.store.getValue<string>(this.readbackKey(d));
+  }
+
+  private denials() {
+    return this.store.pendingDeliveries().flatMap(d => {
+      if (!d.firstView || !this.accepts(d)) return [];
+      const key = this.readbackKey(d);
+      const nonce = this.store.getValue<string>(key);
+      return nonce ? [{ key, nonce, delivery: d }] : [];
+    });
+  }
+
+  private readbackNotice() {
+    const entry = this.denials()[0];
+    if (!entry) return "";
+    const where = entry.delivery.bindingId ? "в беседе " + entry.delivery.peerId : "в личном менеджере";
+    return "VK запретил сверку доставки " + where + " (код 15). Повторной отправки не будет. " +
+      "После восстановления доступа проверь квитанцию командой\n/opencode verify " + entry.nonce + "\n\n";
+  }
+
+  private finish(input: BridgeInput, key: string, view?: View, verify?: string) {
     this.store.atomic(() => {
       if (!this.store.claimInput(key)) return;
       const receipt = this.store.openCode!.receipt(key);
       if (receipt?.provider === "opencode") declineInactive(this.store, this.access, input, receipt);
       if (view && input.peerId === this.access.ownerId && input.senderId === this.access.ownerId &&
-          this.store.currentInput(input)) this.store.enqueue(this.listKey(this.entries()) + key, this.access.ownerId, view);
+          this.store.currentInput(input)) {
+        if (verify && receipt && receipt.provider !== "opencode") {
+          const entry = this.denials().find(item => item.nonce === verify);
+          if (entry) {
+            // Keep firstView. Only the original readback is eligible, with
+            // the same audience check and positive proof as before.
+            this.store.setValue(entry.key, null);
+            view = { text: "Сверка квитанции разрешена. Сообщение не отправляется заново. Состояние — /opencode." };
+          }
+        }
+        this.store.enqueue(this.listKey(this.entries()) + key, this.access.ownerId, view);
+      }
       this.store.finishInput(key);
     });
     return Promise.resolve();
@@ -881,6 +917,11 @@ export class OpenCodeRouter {
     }
     if (input.senderId !== this.access.ownerId) return this.finish(input, key);
     const action = buttonCommand(input);
+    const verify = !action && /^\/opencode verify ([0-9a-f]{16})$/u.exec(input.text.trim())?.[1];
+    if (verify && Number.isSafeInteger(messagePosition(input)) && messagePosition(input) > 0 &&
+        !input.hasAttachments && !input.attachments?.length && !input.attachmentError && input.editOfMessageId === undefined &&
+        !input.mergedEventIds && input.replyToMessageId === undefined)
+      return this.finish(input, key, { text: "Сверка недоступна. Открой /opencode." }, verify);
     const code = action?.startsWith("oc:pick:") ? action.slice(8) :
       !action ? /^\/opencode\s+([0-9a-f]{16})$/iu.exec(input.text.trim())?.[1]?.toLowerCase() : undefined;
     if (code) {
@@ -894,7 +935,8 @@ export class OpenCodeRouter {
     } else if (action === "oc:menu" || input.text.trim() === "/opencode") {
       if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
         return this.finish(input, key, { text: "Отправь /opencode отдельным сообщением." });
-      return this.finish(input, key, catalogView(this.entries()));
+      const view = catalogView(this.entries());
+      return this.finish(input, key, { ...view, text: this.readbackNotice() + view.text });
     }
     return this.finish(input, key, { text: "Выбор недоступен. Открой /opencode." });
   }
@@ -922,13 +964,17 @@ export class OpenCodeRouter {
   async deliver(d: Delivery) {
     const route = d.key.startsWith("oc-private:") ? undefined : this.peers.get(d.peerId);
     const active = () => this.accepts(d) && this.store.isPending(d) && (!route || route.ownsDelivery(d));
-    if (!active()) throw Error("Inactive OpenCode delivery");
+    if (!active() || this.readbackBlocked(d)) throw Error("Inactive OpenCode delivery");
     const check = async () => {
       await route?.members();
       if (!active()) throw Error("Stale delivery");
     };
     if (d.firstView) await check();
-    const receipt = d.firstView ? await this.chat.findSent!(d.peerId, d.firstView, d.id) :
+    const receipt = d.firstView ? await this.chat.findSent!(d.peerId, d.firstView, d.id).catch((error: unknown) => {
+      if (error instanceof ChatHistoryDeniedError && this.store.isPending(d))
+        this.store.setValue(this.readbackKey(d), randomUUID().replaceAll("-", "").slice(0, 16));
+      throw error;
+    }) :
       await this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
         await check();
         if (!this.store.openCode!.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
@@ -964,6 +1010,15 @@ export class OpenCodeRouter {
   }
 
   health(): HealthCheckResult {
+    const current = this.routeHealth();
+    const denied = this.denials().length;
+    if (!denied) return current;
+    return { ...current, state: current.state === "failed" ? "failed" : "degraded",
+      detail: "VK запретил сверку доставки (код 15). Остановлено проверок — " + denied +
+        ". После восстановления доступа открой /opencode в личном менеджере. " + current.detail };
+  }
+
+  private routeHealth(): HealthCheckResult {
     if (this.routes.length === 1) return this.routes[0]!.health();
     const checks = this.routes.map(route => ({ code: route.code, ...route.health() }));
     return { name: "opencode", state: checks.some(item => item.state === "failed") ? "failed" :

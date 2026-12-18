@@ -4,7 +4,7 @@ import { boundedInteractiveView } from "../../bridge/interactive-view.js";
 import { diagnosticOutput } from "../../lib/console-output.js";
 import type { Logger } from "pino";
 import type { BridgeChat, BridgeInput, HealthCheckResult, MessageHandle, View } from "../../bridge/contracts.js";
-import { ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, VK_MAX_INLINE_BUTTONS, isSharedTaskCallback, suggestionCallback, type VkDocumentRecord } from "../../bridge/contracts.js";
+import { ChatHistoryDeniedError, ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, VK_MAX_INLINE_BUTTONS, isSharedTaskCallback, suggestionCallback, type VkDocumentRecord } from "../../bridge/contracts.js";
 import type { DesktopBridgeConfig } from "../../bridge/config.js";
 import { ActionRejectedError, UncertainActionError } from "../../core/codex-tasks.js";
 import { isObject } from "../../desktop/ipc-client.js";
@@ -385,7 +385,11 @@ export class DesktopVkGateway implements BridgeChat {
   }
 
   async findSent(peer: number, view: View, randomId: number): Promise<MessageHandle | null> {
-    const result = await this.vk.api.messages.getHistory({ peer_id: peer, count: 100, group_id: this.config.access.groupId });
+    const result = await this.vk.api.messages.getHistory({ peer_id: peer, count: 100, group_id: this.config.access.groupId })
+      .catch((error: unknown) => {
+        if (error instanceof APIError && error.code === 15) throw new ChatHistoryDeniedError();
+        throw error;
+      });
     const hits = result.items.filter(m => m.peer_id === peer && m.from_id === -this.config.access.groupId && m.random_id === randomId);
     const m = hits[0];
     if (hits.length !== 1 || !m || m.text !== view.text || !Number.isSafeInteger(m.conversation_message_id) ||
