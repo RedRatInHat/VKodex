@@ -7,10 +7,13 @@ import type { BridgeStore } from "../bridge/store.js";
 import type { Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
 import { HistoryGap, prepareText, type SessionSnapshot, type SessionTarget } from "./session.js";
 import type { PilotClient } from "./pilot-client.js";
+import type { OwnerText } from "./pilot.js";
+import { protectedText } from "./text.js";
 
 type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close">;
 export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
+  readonly ownerText?: OwnerText;
   readonly connection: () => Link | undefined;
   readonly authorized?: () => boolean;
   readonly permitsInput?: (text: string) => boolean;
@@ -45,7 +48,7 @@ const maxParts = 32;
 function publicParts(text: string): string[] {
   // Refuse the whole message before splitting so a credential spanning a
   // fragment boundary cannot escape. The pilot may further restrict output.
-  if (/-----BEGIN [\w ]*PRIVATE KEY-----|(?:password|authorization|cookie|api[_ -]?key|access[_ -]?token|пароль)\s*[:=]|(?:Bearer\s+|sk-|vk1\.a\.|gh[pousr]_)[a-zA-Z0-9_.\/+-]{8,}/iu.test(text) ||
+  if (protectedText(text) ||
     text.length > 3500 * maxParts) return [];
   const parts: string[] = [];
   for (let i = 0; i < text.length;) {
@@ -84,17 +87,21 @@ class SessionRoute {
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
     this.journal = store.openCode;
     this.code = entryCode(pilot, access);
-    this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId]);
+    this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId,
+      ...(pilot.ownerText ? ["owner-text"] : [])]);
   }
 
   allowed() {
+    const scope = this.pilot.ownerText;
+    if (scope && (scope.peerId !== this.pilot.peerId || scope.source !== this.pilot.source ||
+        scope.ownerId !== this.access.ownerId || scope.groupId !== this.access.groupId)) return false;
     try { return !this.stopped && this.pilot.authorized?.() !== false; }
     catch { return false; }
   }
 
   matches(b: Destination) {
     return b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
-      b.source === this.pilot.source && isDeepStrictEqual(b.target, this.pilot.target);
+      b.source === this.pilot.source && !!b.ownerText === !!this.pilot.ownerText && isDeepStrictEqual(b.target, this.pilot.target);
   }
 
   owns(action: Action) { return action.destination === this.destination; }
@@ -208,7 +215,8 @@ class SessionRoute {
         throw Error("Changed pilot");
       this.store.atomic(() => {
         const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
-          target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary });
+          target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
+          ...(this.pilot.ownerText ? { ownerText: true } : {}) });
         this.status(b, "idle");
         this.queue(b, "start", { text: "OpenCode подключён. Пересылаются новые ответы этой сессии. Состояние — /status." });
       });
@@ -242,10 +250,13 @@ class SessionRoute {
       const target = this.pilot.target;
       const project = projectLabel(this.pilot);
       const card = ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
-      if (!b) return this.manager(key, card + "Подключить выделенную беседу? Старые сообщения останутся в приложении.",
-        [this.button("Подключить", "bind")]);
+      const mode = this.pilot.ownerText
+        ? "Обычный текст владельца и уточнения пойдут в эту сессию. Новые публичные ответы увидит выбранная беседа."
+        : "Разрешены только контрольные сообщения пилота.";
+      if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? Старые сообщения останутся в приложении.",
+        [this.button(this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
       const op = this.blocking(b);
-      return this.manager(key, card + this.report(b), op ? this.options(op) : undefined);
+      return this.manager(key, card + mode + "\n" + this.report(b), op ? this.options(op) : undefined);
     }
     input = { ...input, action: code };
     const { action, op } = this.decision(input, b);

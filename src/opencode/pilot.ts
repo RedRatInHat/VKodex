@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
+import { ordinaryInput } from "./text.js";
 import { z } from "zod";
 import {
   HistoryGap, OpenCodeSession, boundarySchema, recoveryChecks, snapshotSchema, textInputSchema, type DesktopWitness,
@@ -8,16 +9,19 @@ import {
 
 // Only the pinned project and inherited IPC child are visible to this module.
 export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient } };
+export type OwnerText = { source: string; peerId: number; ownerId: number; groupId: number };
 export type PilotPin = {
   pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
-  expires: number; texts: readonly string[];
+  expires: number; texts: readonly string[]; ownerText?: OwnerText | undefined;
 };
 const positive = z.number().int().positive().safe();
 const label = z.string().min(1).max(256);
 const marker = z.string().min(1).max(2048);
-const markers = z.array(marker).min(1).max(32);
+const markers = z.array(marker).max(32);
+const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v => v > 2_000_000_000),
+  ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive }).strict();
 export const pilotPin = z.object({
-  pid: positive, ppid: positive, expires: positive, texts: markers,
+  pid: positive, ppid: positive, expires: positive, texts: markers, ownerText: audience.optional(),
   target: z.object({ sessionID: z.string().regex(/^ses_[a-zA-Z0-9]+$/), projectID: label,
     directory: z.string().refine(v => path.isAbsolute(v)), version: z.literal("1.18.21") }).strict(),
   witness: z.object({ prompt: marker, answer: marker,
@@ -25,7 +29,11 @@ export const pilotPin = z.object({
       .refine(ids => new Set(ids).size === ids.length).optional(),
     selection: z.object({ agent: label,
     model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
-}).strict();
+}).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0);
+
+export function permitsInput(pin: PilotPin, text: string): boolean {
+  return pin.ownerText ? ordinaryInput(text) : pin.texts.includes(text);
+}
 
 export function pinHash(pin: PilotPin) {
   return createHash("sha256").update(JSON.stringify(pilotPin.parse(pin))).digest("hex");
@@ -83,7 +91,7 @@ function concerns(raw: unknown, sessionID: string): boolean {
 const live = new Map<string, () => void>();
 
 export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink) {
-  const pin = structuredClone(config);
+  const pin = pilotPin.parse(config);
   const { target } = pin;
   if (!link.available() || target.version !== "1.18.21" || process.pid !== pin.pid || process.ppid !== pin.ppid ||
     !Number.isSafeInteger(pin.expires) || pin.expires <= Date.now() || pin.expires > Date.now() + 3_600_000 ||
@@ -136,7 +144,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       reportGap = attached || (op.kind === "attach" && !!op.saved);
       const id = { epoch, seq };
       if (op.kind === "attach") {
-        if (attached || (op.uncertain && !pin.texts.includes(op.uncertain.parts[0].text))) return dispose();
+        if (attached || (op.uncertain && !permitsInput(pin, op.uncertain.parts[0].text))) return dispose();
         dirty = false;
         const boundary = await session.attach(op.saved, op.uncertain);
         if (!authorized() || (dirty && !op.saved)) return dispose();
@@ -153,7 +161,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         link.post({ ...id, kind: "snapshot", snapshot });
         return;
       }
-      if (!pin.texts.includes(op.input.parts[0].text)) return dispose();
+      if (!permitsInput(pin, op.input.parts[0].text)) return dispose();
       await session.submit(op.input, authorized);
       if (!authorized()) return dispose();
       link.post({ ...id, kind: "attempted" });

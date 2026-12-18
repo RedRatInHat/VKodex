@@ -20,7 +20,7 @@ function endpoint(name: string, peerId: number) {
   const selection = { agent: "build", model: { providerID: "qa", modelID: "tiny" } };
   const messages: unknown[] = [{ info: { id: "msg_control", sessionID, role: "user", ...selection }, parts: [] }];
   const inputs: string[] = [];
-  const flags = { paused: false, authorized: true, record: true, reads: 0 };
+  const flags = { paused: false, authorized: true, record: true, reads: 0, ownerText: false };
   let release!: () => void, observed!: () => void;
   const pause = new Promise<void>(resolve => { release = resolve; });
   const entered = new Promise<void>(resolve => { observed = resolve; });
@@ -47,7 +47,8 @@ function endpoint(name: string, peerId: number) {
     }, target);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       submit: (input: TextInput) => session.submit(input, () => true), close() {} };
-    return { source, peerId, target, authorized: () => flags.authorized, connection: () => link };
+    return { source, peerId, target, authorized: () => flags.authorized, connection: () => link,
+      ...(flags.ownerText ? { ownerText: { source, peerId, ...access } } : {}) };
   }
   return { source, target, peerId, connect, flags, inputs, release, entered };
 }
@@ -258,4 +259,27 @@ test("an unconfirmed private alert for one agent must not suppress navigation or
   assert.match(b.text, /ses_Bravo/);
   assert.equal(f.sent.filter(s => s.view.text === waiting.text).length, 1);
   assert.equal(f.a.inputs.length, 1);
+});
+
+test("a marker button and a marker binding cannot acquire owner-text capability after a restart", async t => {
+  const f = fixture(t);
+  const list = await f.menu();
+  const pick = list.buttons![0]!.action;
+  const card = await f.menu("", pick);
+  const action = card.buttons![0]!.action;
+  f.a.flags.ownerText = true;
+  f.reboot();
+  assert.match((await f.menu("", pick)).text, /недоступен/);
+  assert.match((await f.menu("", action)).text, /недоступен/);
+  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  f.a.flags.ownerText = false;
+  f.reboot([f.a, f.b]);
+  await f.link();
+  f.a.flags.ownerText = true;
+  f.reboot();
+  const reads = f.a.flags.reads;
+  await f.send(f.a.peerId, "unsafe");
+  assert.deepEqual(f.a.inputs, []);
+  assert.equal(f.a.flags.reads, reads);
+  assert.deepEqual(f.state.store.gatewayPeers().map(x => x.peerId), [f.b.peerId]);
 });

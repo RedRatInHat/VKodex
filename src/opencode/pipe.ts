@@ -8,7 +8,8 @@ import { z } from "zod";
 import { DefaultFilesystem, WindowsDpapiProtector } from "../desktop/managed-worker-private-state.js";
 import { readWindowsProcessIdentityAsync } from "../desktop/windows-process-identity.js";
 import { PilotClient } from "./pilot-client.js";
-import { pilotHello, pilotPin, pinHash } from "./pilot.js";
+import { permitsInput, pilotHello, pilotPin, pinHash } from "./pilot.js";
+import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
 import { checkCatalog } from "./catalog.js";
 import { VK_MAX_INLINE_BUTTONS } from "../bridge/contracts.js";
@@ -18,9 +19,11 @@ import { VK_MAX_INLINE_BUTTONS } from "../bridge/contracts.js";
 // Only the pin's hash crosses the inherited channel. No TCP listener.
 const positive = z.number().int().positive().safe();
 const identity = z.object({ pid: positive, birthTicks: z.string().regex(/^\d{1,24}$/) }).strict();
-const markers = z.array(z.string().min(1).max(2048)).min(1).max(32);
+const markers = z.array(z.string().min(1).max(2048)).max(32);
 const config = z.object({ pin: pilotPin, host: identity, app: identity, source: z.string().uuid(),
-  peerId: positive.refine(v => v > 2_000_000_000), replies: markers, staged: z.literal(true).optional() }).strict();
+  peerId: positive.refine(v => v > 2_000_000_000), replies: markers, staged: z.literal(true).optional() }).strict()
+  .refine(pair => pair.pin.ownerText ? pair.staged === true && pair.replies.length === 0 &&
+    pair.pin.ownerText.source === pair.source && pair.pin.ownerText.peerId === pair.peerId : pair.replies.length > 0);
 type Pair = z.infer<typeof config>;
 const sealed = z.object({ config, secret: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const file = "opencode-pilot.v1.dpapi";
@@ -216,7 +219,9 @@ async function listen(directory: string, { settings, key, pipe }: LoadedPair) {
   expiry.unref();
   const pilot: OpenCodePilot = {
     peerId, source, target: pin.target, authorized, connection: () => authorized() ? current : undefined,
-    permitsInput: text => pin.texts.includes(text), permitsOutput: text => settings.replies.includes(text),
+    ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
+    permitsInput: text => permitsInput(pin, text),
+    permitsOutput: text => pin.ownerText ? !protectedText(text) : settings.replies.includes(text),
   };
   return { pilot, onChange(fn: () => void) { wake = fn; }, close() { clearTimeout(expiry); close(); } };
 }

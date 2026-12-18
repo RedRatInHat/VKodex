@@ -73,7 +73,7 @@ async function prepare(parent, hostId, appId) {
   return { root, project, prompt, answer, expires: stage.expires, pluginSha256 };
 }
 
-async function activate(command, directory, peer, sessionID, agent, providerID, modelID, prefix) {
+async function activate(command, directory, peer, sessionID, agent, providerID, modelID, ...options) {
   const root = await external(directory);
   check(/^opencode-pilot-[a-f0-9-]{36}$/.test(path.basename(root)));
   await fs.ensureProtectedDirectory(root);
@@ -94,24 +94,30 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   check(sha(await readFile(relay)) === stage.relaySha256 &&
     sha(await readFile(file(entryName(stage.pluginSha256)))) === stage.pluginSha256);
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
+  const normal = command === "pair-owner";
+  if (normal) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
+  const prefix = options[normal ? 2 : 0];
   const pin = pilotPin.parse({
-    pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: inputs,
+    pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: normal ? [] : inputs,
+    ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
+      ownerId: Number(options[0]), groupId: Number(options[1]) } } : {}),
     target: { directory: file("project"), sessionID, projectID: "global", version: "1.18.21" },
     witness: { prompt, answer, ...(prefix === undefined ? {} : { prefixIds: prefix.split(",") }),
       selection: { agent, model: { providerID, modelID } } },
   });
   const pairing = file("private");
-  await commission(pairing, { pin, staged: true, source: stage.source, peerId: Number(peer), host: stage.host, app: stage.app, replies });
+  await commission(pairing, { pin, staged: true, source: stage.source, peerId: Number(peer), host: stage.host, app: stage.app, replies: normal ? [] : replies });
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
   await write(file("ready-" + token), "ready");
-  return { pairing, inputs, replies, manual, expires: stage.expires };
+  return normal ? { pairing, mode: "owner-text", expires: stage.expires } :
+    { pairing, inputs, replies, manual, expires: stage.expires };
 }
 
 try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare" && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
-    (command === "stop" && args.length === 1));
+    (command === "pair-owner" && [8, 9].includes(args.length)) || (command === "stop" && args.length === 1));
   const result = command === "prepare" ? await prepare(...args) : await activate(command, ...args);
   console.log(JSON.stringify(result));
 } catch {

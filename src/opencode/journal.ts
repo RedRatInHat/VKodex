@@ -7,7 +7,7 @@ import type { BridgeStore } from "../bridge/store.js";
 import { HistoryGap, boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
 export type Destination = {
-  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number;
+  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true;
 };
 export type OpenCodeBinding = Destination & { id: string; revision: number };
 type InputRoute = {
@@ -75,10 +75,11 @@ export class OpenCodeJournal {
       // absent, revoked, or unreadable. A new key must not duplicate a chat.
       const conflict = this.db.prepare("SELECT 1 FROM bridge_bindings WHERE provider='opencode' " +
         "AND (source_id=? OR thread_id=? OR peer_id=?) LIMIT 1").get(source, target.sessionID, peerId);
-      if (this.recoveryFailed || conflict || !this.admitted(value) ||
+      if (this.recoveryFailed || conflict || !this.admitted(value) || (value.ownerText && !this.catalog) ||
         (!this.catalog && this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()))
         throw Error("OpenCode pilot already bound or unavailable");
-      const binding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor };
+      const binding: OpenCodeBinding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor,
+        ...(value.ownerText ? { ownerText: true } : {}) };
       // attached belongs to Codex. Preserve a hard off switch even for older
       // read-only helpers that don't know about the provider column.
       this.db.prepare("INSERT INTO bridge_bindings(id,provider,host_id,thread_id,source_id,title,peer_id,chat_id,chat_state,attached) " +
@@ -127,7 +128,7 @@ export class OpenCodeJournal {
       try {
         const b = JSON.parse(row.destination) as OpenCodeBinding;
         if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id ||
-          b.revision !== 1 || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
+          b.revision !== 1 || (b.ownerText !== undefined && b.ownerText !== true) || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
         valid.push(b);
       } catch { this.quarantined.add(row.id); }
     }

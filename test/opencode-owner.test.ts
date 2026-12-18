@@ -1,0 +1,138 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
+import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
+import { TaskManager } from "../src/bridge/manager.js";
+import { BridgeStore } from "../src/bridge/store.js";
+import type { CodexTasks } from "../src/core/codex-tasks.js";
+import { openPilot } from "../src/opencode/pipe.js";
+import { OpenCodeRouter } from "../src/opencode/router.js";
+import { pilotPin, pinHash, type PluginHost } from "../src/opencode/pilot.js";
+import { prepareText } from "../src/opencode/session.js";
+
+const access = { ownerId: 42, groupId: 101 };
+const peerId = 2_000_000_025;
+const sessionID = "ses_Owner";
+const selection = { agent: "build", model: { providerID: "qa", modelID: "v1" } };
+const invoke = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
+  ["scripts/opencode-pilot.mjs", ...args], { windowsHide: true, timeout: 30_000 })).stdout);
+
+test("ordinary text needs its own complete audience; an empty marker list is never a wildcard", () => {
+  const sample = { pid: 25, ppid: 50, expires: Date.now() + 20_000, texts: [],
+    target: { sessionID, directory: process.cwd(), version: "1.18.21", projectID: "global" },
+    witness: { prompt: "hello", answer: "ok", selection } };
+  const ownerText = { ...access, peerId, source: crypto.randomUUID() };
+  const approved = { ...sample, ownerText };
+  assert.throws(() => pilotPin.parse(sample));
+  assert.throws(() => pilotPin.parse({ ...approved, texts: ["one"] }));
+  for (const replacement of [{ peerId: 42 }, { ownerId: 0 }, { groupId: -101 }, { source: "invalid" }, { extra: true }])
+    assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, ...replacement } }));
+  const pin = pilotPin.parse(approved);
+  assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
+});
+
+test("a local owner-text commission and separate manager approval admit an ordinary prompt through the real relay",
+  { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
+    const stage = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
+    const { root, project, prompt, answer } = stage;
+    const config = JSON.parse(await readFile(path.join(project, "opencode.json"), "utf8"));
+    const { VKodexPilot } = await import(config.plugin[0]);
+    const calls: string[] = [];
+    let reads = 0;
+    const messages: unknown[] = [
+      { info: { id: "msg_0", sessionID, role: "user", ...selection },
+        parts: [{ id: "prt_0", messageID: "msg_0", sessionID, type: "text", text: prompt }] },
+      { info: { id: "msg_1", sessionID, role: "assistant", parentID: "msg_0", finish: "stop", time: { completed: 2 } },
+        parts: [{ id: "prt_1", messageID: "msg_1", sessionID, type: "text", text: answer, time: { end: 1 } }] },
+    ];
+    const host: PluginHost = { directory: project, project: { id: "global" }, client: { session: {
+      get: async () => ({ data: { id: sessionID, projectID: "global", version: "1.18.21", directory: project } }),
+      status: async () => ({ data: calls.length ? { [sessionID]: { type: "busy" } } : {} }),
+      messages: async () => { reads++; return { data: messages }; },
+      promptAsync: async ({ body }) => {
+        calls.push(body.parts[0].text);
+        const id = "msg_final" + calls.length;
+        messages.push({ info: { sessionID, id: body.messageID, role: "user", ...selection },
+          parts: [{ ...body.parts[0], sessionID, messageID: body.messageID }] },
+        { info: { sessionID, id, role: "assistant", parentID: body.messageID, finish: "stop", time: { completed: 2 } },
+          parts: [{ id: "prt_reply" + calls.length, messageID: id, sessionID, type: "text", time: { end: 1 }, text: "Ответ " + calls.length }] });
+        return { response: { status: 204 } };
+      },
+    } } };
+    const plugin = await VKodexPilot(host);
+    t.after(async () => { await plugin.dispose(); });
+    const args = ["pair-owner", root, String(peerId), sessionID, "build", "qa", "v1"];
+    await assert.rejects(invoke(...args));
+    await assert.rejects(invoke(...args, "0", "101"));
+    const result = await invoke(...args, "42", "101");
+    assert.equal(result.mode, "owner-text");
+    const pipe = await openPilot(result.pairing);
+    t.after(() => pipe.close());
+    for (let i = 0; i < 200 && !pipe.pilot.connection(); i++) await delay(100);
+    const client = pipe.pilot.connection();
+    assert.ok(client);
+    const sent: { peerId: number; text: string; action?: string | undefined }[] = [];
+    let alone = true;
+    const chat = {
+      pilotMembers: async () => alone ? [42, -101] : [42, -101, 75],
+      pilotFloor: async () => 3,
+      sendChecked: async (peerId: number, view: View, _id: number, verify: () => Promise<void>) => {
+        await verify();
+        sent.push({ peerId, text: view.text, action: view.buttons?.[0]?.action });
+        return { peerId, conversationMessageId: sent.length + 3 };
+      },
+      findSent: async () => null,
+    } as unknown as BridgeChat;
+    for (const other of [{ ownerId: 99, groupId: 101 }, { ownerId: 42, groupId: 100 }]) {
+      const store = new BridgeStore(":memory:", { openCode: true });
+      const invalid = new OpenCodeRouter(other, store, chat, pipe.pilot);
+      assert.equal(invalid.health().state, "degraded");
+      assert.match(invalid.health().detail, /допуск|полномочия/iu);
+      store.close();
+    }
+    const store = new BridgeStore(":memory:", { openCode: true });
+    t.after(() => store.close());
+    const router = new OpenCodeRouter(access, store, chat, pipe.pilot);
+    const gate = new AccessGate(access, store);
+    const worker = new DeliveryWorker(chat, store, gate, 0, Date.now, 100, router);
+    const manager = new TaskManager(access, {} as CodexTasks, chat, store, gate, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, router);
+    let id = 6;
+    const send = async (text: string, changes: Partial<BridgeInput> = {}) => {
+      await manager.handle({ peerId, senderId: 42, eventId: "message:" + ++id, text, ...changes });
+      await worker.flush();
+    };
+    await send("/opencode", { peerId: 42 });
+    const card = sent.at(-1)!;
+    assert.match(card.text, /обычный текст/iu);
+    assert.ok(card.action);
+    assert.equal(reads, 0);
+    assert.equal(store.gatewayPeers().length, 0);
+    await send("", { peerId: 42, eventId: "callback:owner", action: card.action });
+    assert.equal(store.gatewayPeers().length, 1);
+    assert.equal(store.openCode!.bindings()[0]!.ownerText, true);
+    const original = "Сначала проверь первую строку.\nЗатем вторую.";
+    await send(original, { eventId: "message:60" });
+    await send(original, { eventId: "message:60" });
+    await send("Уточнение в тот же ход");
+    await send("Чужой запрос", { senderId: 777 });
+    await send(" /cmd unsafe");
+    await send("password: test-fixture");
+    await send("Лишний файл", { hasAttachments: true });
+    alone = false;
+    await send("Нельзя");
+    assert.deepEqual(calls, [original, "Уточнение в тот же ход"]);
+    assert.deepEqual(sent.filter(m => m.text.startsWith("Ответ ")).map(m => [m.peerId, m.text]),
+      [[peerId, "Ответ 1"], [peerId, "Ответ 2"]]);
+    assert.ok(!JSON.stringify(sent).includes("test-fixture"));
+    await assert.rejects(client.submit(prepareText("/stop", selection)));
+    assert.equal(calls.length, 2);
+    await invoke("stop", root);
+    assert.equal(pipe.pilot.authorized!(), false);
+  });
