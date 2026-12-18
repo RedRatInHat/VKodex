@@ -2758,6 +2758,85 @@ test("reconnection shares one catalog read across subscriptions and starts them 
   await pending;
 });
 
+for (const maintenance of [false, true]) {
+  test(`passive reconnect rotates past failing chats and restores active ones first (maintenance=${maintenance})`, async t => {
+    const attempts: string[] = [];
+    const passive: TaskStateTransport = {
+      readOnly: true,
+      subscribe(task) {
+        attempts.push(task.threadId);
+        return { task, readOnly: true, start: async () => { throw new TaskNotOpenError(); },
+          verifyOwner: async () => {}, close() {} };
+      },
+      close() {},
+    };
+    const admission = maintenance
+      ? { kind: "predecessor-maintenance" as const, fenceId: "fixture-fence", snapshotSha256: "a".repeat(64) } : undefined;
+    const s = runtimeSetup(t, undefined, undefined, undefined, undefined, undefined, undefined, undefined, passive,
+      undefined, admission);
+    const tasks = Array.from({ length: 44 }, (_, i) => ({
+      ...ref, threadId: i ? `reconnect-${i}` : ref.threadId, title: "Fixture", workspace: "/fixture", updatedAt: 1,
+    }));
+    for (const [i, task] of tasks.entries()) {
+      if (i) s.store.setChat(s.store.ensureBinding(task).id, s.peerId + i, 17 + i);
+    }
+    s.desktop.listTasks = async () => tasks;
+    const ordered = s.store.bindings();
+    const busy = ordered.slice(-2);
+    for (const [i, binding] of busy.entries())
+      s.store.setValue("task-details:" + binding.id, { status: i ? "approval" : "running" });
+    // The production one-second tick and five-second failure backoff leave the
+    // first 30 chats ready again before a fixed-order scan reaches the tail.
+    for (let i = 0; i < 8; i++) {
+      const before = attempts.length;
+      await s.runtime.tick();
+      assert.ok(attempts.length - before <= 6);
+      s.advance(1_000);
+    }
+    assert.equal(new Set(attempts).size, tasks.length, "every session got an observation attempt");
+    for (const binding of busy) assert.ok(attempts.slice(0, 6).includes(binding.threadId));
+    assert.equal(s.follows().filter(Boolean).length, 0, "no write-capable subscription");
+  });
+}
+
+test("passive reconnect shares the last free slot with late arrivals while five starts hang", async t => {
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const attempts: string[] = [];
+  const passive: TaskStateTransport = {
+    readOnly: true,
+    subscribe(task) {
+      attempts.push(task.threadId);
+      const wait = attempts.length <= 5;
+      return { task, readOnly: true, start: async () => {
+        if (wait) await stalled;
+        throw new TaskNotOpenError();
+      }, verifyOwner: async () => {}, close() {} };
+    },
+    close() {},
+  };
+  const s = runtimeSetup(t, undefined, passive);
+  const tasks = [{ ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 }];
+  s.desktop.listTasks = async () => tasks;
+  function add() {
+    const task = { ...tasks[0]!, threadId: `pending-${tasks.length}` };
+    s.store.setChat(s.store.ensureBinding(task).id, s.peerId + tasks.length, 17 + tasks.length);
+    tasks.push(task);
+  }
+  while (tasks.length < 15) add();
+  try {
+    for (let i = 0; i < 24; i++) {
+      if (i === 2) add();
+      await s.runtime.tick(false);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(attempts.length, 6 + i);
+      s.advance(1_000);
+    }
+    assert.equal(new Set(attempts).size, tasks.length);
+    for (const id of attempts.slice(0, 5)) assert.equal(attempts.lastIndexOf(id), attempts.indexOf(id));
+  } finally { release(); }
+});
+
 test("a stalled VK send does not hold up task reconciliation", async t => {
   const s = runtimeSetup(t);
   let release!: () => void;

@@ -106,6 +106,7 @@ export class BridgeRuntime {
   private readonly enabledFallbacks = new Set<string>();
   /** Next position in the stable binding order for a detached-rollout poll. */
   private historyPollCursor = 0;
+  private lastPassiveAttempt?: string;
   /** Native resume of a large task may take minutes; it must not hold the health/update loop. */
   private readonly connecting = new Map<string, Promise<void>>();
   private readonly connectionGenerations = new Map<string, number>();
@@ -1310,7 +1311,7 @@ export class BridgeRuntime {
     this.activity.tick();
     this.closeInactiveSubscriptions();
     const bindings = this.store.bindings();
-    for (const binding of bindings) {
+    for (const binding of this.observationOrder(bindings)) {
       if (!binding.attached || binding.peerId === null) continue;
       this.prepareBindingObservation(binding);
       if (this.matchesConnection(binding)) { this.connections.maintain(binding.id); continue; }
@@ -1434,6 +1435,19 @@ export class BridgeRuntime {
     });
   }
 
+  // Failed subscriptions can become eligible again before a fixed-order
+  // scan reaches every chat. Rotate only when a subscription actually starts.
+  private observationOrder(bindings: Binding[]): Binding[] {
+    const last = bindings.findIndex(binding => binding.id === this.lastPassiveAttempt);
+    if (last >= 0) return bindings.slice(last + 1).concat(bindings.slice(0, last + 1));
+    const busy: Binding[] = [], rest: Binding[] = [];
+    for (const binding of bindings) {
+      if (binding.attached && binding.peerId !== null && this.isObservingActiveTurn(binding.id)) busy.push(binding);
+      else rest.push(binding);
+    }
+    return busy.concat(rest);
+  }
+
   private update(): void {
     if (this.stopped) return;
     this.mirror.tick();
@@ -1441,7 +1455,7 @@ export class BridgeRuntime {
     this.closeInactiveSubscriptions();
     this.activity.tick();
     const bindings = this.store.bindings();
-    for (const binding of bindings) {
+    for (const binding of this.observationOrder(bindings)) {
       this.prepareBindingObservation(binding);
       // A final can enter the durable VK outbox before an earlier, lost
       // turn/start acknowledgement is recovered. Repair older stranded
@@ -1601,6 +1615,7 @@ export class BridgeRuntime {
       diagnosticEvent("connection.skip", { bindingId: binding.id, threadId: task.threadId, intent, reason: "no-passive-route" });
       this.enableRolloutFallback(current); return Promise.resolve();
     }
+    if (intent === "observe") this.lastPassiveAttempt = binding.id;
     const generation = this.store.streamGeneration(binding.id);
     this.connectionGenerations.set(binding.id, generation);
     this.connectionAttempts.set(binding.id, Symbol("task-connection"));
