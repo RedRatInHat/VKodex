@@ -8,6 +8,7 @@ import { VK } from "vk-io";
 import { DesktopVkGateway } from "../src/platforms/vk/desktop-gateway.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import { BridgeRuntime } from "../src/bridge/runtime.js";
 import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
@@ -726,4 +727,110 @@ test("busy OpenCode is not a missing result; an explicit interruption also settl
   assert.equal(s.state.router.health().state, "ok");
   assert.equal(s.inputs.length, 1);
   assert.match(s.vk.at(-1)!.view.text, /прерван/);
+});
+
+test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK ACK and cold restart", { timeout: 12_000 }, async t => {
+  const file = join(mkdtempSync(join(tmpdir(), "opencode-runtime-")), "bridge.db");
+  const source = randomUUID();
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const messages: unknown[] = [initial(), answer("msg_earlier", "not public")];
+  const sent: { peer_id: number; from_id: number; conversation_message_id: number;
+    text: string; random_id: number; keyboard?: string }[] = [];
+  const calls: string[] = [];
+  const submitted: string[] = [];
+  const reply = "я".repeat(3700);
+  const sdk: SessionClient = {
+    get: async () => ({ data: { ...target, id: sessionID } }),
+    status: async () => ({ data: {} }), messages: async () => ({ data: messages }),
+    promptAsync: async ({ body }) => {
+      submitted.push(body.parts[0].text);
+      const result = answer("msg_full", reply);
+      messages.push(admitted(body), { ...result, info: { ...result.info, parentID: body.messageID } });
+      return { response: { status: 204 } };
+    },
+  };
+  let active = 0;
+  const boot = async () => {
+    const vk = new VK({ token: "test-only" });
+    t.mock.method(vk.updates, "startPolling", async () => { assert.equal(++active, 1); });
+    t.mock.method(vk.updates, "stop", async () => { --active; });
+    t.mock.method(vk.api, "callWithRequest", async (request: { method: string; params: Record<string, unknown> }) => {
+      const { method, params } = request;
+      calls.push(method);
+      if (method === "messages.sendMessageEventAnswer") return 1 as never;
+      if (method === "messages.getConversationMembers")
+        return { count: 2, items: [{ member_id: 42 }, { member_id: -101 }] } as never;
+      if (method === "messages.getHistory") {
+        if (params.count === 1) return { items: [{ peer_id: peer, conversation_message_id: 7 }] } as never;
+        return { items: sent.filter(m => m.peer_id === params.peer_id) } as never;
+      }
+      assert.equal(method, "messages.send");
+      const destination = (params.peer_ids as number[])[0]!;
+      assert.ok(destination === peer || destination === 42);
+      if (destination === peer) assert.equal(calls.at(-2), "messages.getConversationMembers");
+      const message = { peer_id: destination, from_id: -101, random_id: Number(params.random_id),
+        conversation_message_id: sent.length + 8, text: String(params.message),
+        ...(params.keyboard ? { keyboard: String(params.keyboard) } : {}) };
+      sent.push(message);
+      if (message.text.startsWith("я") && message.text.length > 3000) throw Error("ACK lost after VK recorded the fragment");
+      return [message] as never;
+    });
+    const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
+    const store = new BridgeStore(file, { openCode: true });
+    const session = new OpenCodeSession(sdk, target, undefined, true);
+    const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
+      submit: (body: TextInput) => session.submit(body, () => true), close() {} };
+    const fail = (): never => { throw Error("OpenCode traffic reached a Codex operation"); };
+    const runtime = new BridgeRuntime(access, { capabilities: {} } as CodexTasks, gateway, store, {
+      states: { subscribe: fail, close() {} }, history: { enable: fail, disable: fail, poll: fail }, observe: fail,
+      openCode: { source, target, peerId: peer, ownerText: { ...access, peerId: peer, source },
+        connection: () => link, authorized: () => true },
+    }, Date.now, undefined, undefined, 60_000, async () => ({
+      state: "ok", checkedAt: Date.now(), pid: 42, uptimeSeconds: 60, checks: [],
+    }));
+    let closed = false;
+    const shutdown = async () => {
+      if (closed) return;
+      closed = true;
+      await gateway.stop();
+      await runtime.stop();
+      store.close();
+    };
+    t.after(shutdown);
+    runtime.start();
+    await gateway.start(input => runtime.handle(input), store);
+    const send = (id: number, text: string, where = peer) => vk.updates.handleWebhookUpdate({
+      type: "message_new", group_id: 101, event_id: "e" + id, v: "5.199", object: { client_info: {}, message: {
+        id: 0, date: 123, conversation_message_id: id, peer_id: where, from_id: 42, text, out: 0, attachments: [],
+      } },
+    });
+    return { shutdown, store, vk, send };
+  };
+  const first = await boot();
+  await first.send(1, "/opencode", 42);
+  assert.equal(sent[0]?.peer_id, 42);
+  const button = JSON.parse(sent[0]!.keyboard!).buttons[0][0].action;
+  await first.vk.updates.handleWebhookUpdate({ type: "message_event", group_id: 101, event_id: "cb", v: "5.199",
+    object: { user_id: 42, peer_id: 42, event_id: "event-1", payload: JSON.parse(button.payload), conversation_message_id: 8 } });
+  assert.equal(first.store.openCode!.bindings().length, 1);
+  await first.send(11, "hello");
+  assert.deepEqual(submitted, ["hello"]);
+  assert.equal(first.store.pendingDeliveries().filter(d => d.firstView).length, 1);
+  assert.equal(sent.filter(m => m.text.startsWith("я")).length, 1);
+  await first.shutdown();
+  const second = await boot();
+  await second.send(11, "hello");
+  for (let i = 0; i < 100 && second.store.pendingDeliveries().length; ++i)
+    await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(submitted, ["hello"]);
+  assert.equal(second.store.pendingDeliveries().length, 0);
+  const fragments = sent.filter(m => m.text.startsWith("я"));
+  assert.equal(fragments.length, 2);
+  assert.equal(fragments.map(m => m.text).join(""), reply);
+  assert.ok(fragments.every(m => m.peer_id === peer));
+  assert.equal(new Set(sent.map(m => m.random_id)).size, sent.length);
+  assert.ok(calls.includes("messages.sendMessageEventAnswer"));
+  assert.equal(second.store.bindings().length, 0);
+  await second.shutdown();
+  assert.equal(active, 0);
 });
