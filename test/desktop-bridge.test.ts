@@ -925,6 +925,39 @@ test("stale goal panel cannot pause or resume a different goal", async t => {
   }
 });
 
+test("goal resume refuses a newer revision even if the displayed objective and status match", async t => {
+  for (const entry of ["button", "command"]) {
+    const s = setup(t); s.attach(); s.desktop.capabilities.goals = true;
+    const original: TaskGoal = { threadId: task.threadId, objective: "Original", status: "paused",
+      tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 };
+    s.desktop.goal = original;
+    if (entry === "button") {
+      await s.handle("/goal", peerId);
+      s.desktop.goal = { ...original, updatedAt: 2 };
+      await clickPanel(s, "Возобновить");
+    } else {
+      let reads = 0;
+      s.desktop.getGoal = async () => ++reads <= 2 ? original : { ...original, updatedAt: 2 };
+      await s.handle("/goal resume", peerId);
+    }
+    assert.deepEqual(s.desktop.goalUpdates, []);
+    assert.equal(s.desktop.goalContinuations, 0);
+  }
+});
+
+test("goal resume treats a changed budget in the native receipt as uncertain", async t => {
+  const s = setup(t); const binding = s.attach(); s.desktop.capabilities.goals = true;
+  s.desktop.goal = { threadId: task.threadId, objective: "Continue", status: "paused",
+    tokenBudget: 1000, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 };
+  s.desktop.activateGoalWithReceipt = async () => ({
+    receipt: { mode: "started", turnId: "unmatched" },
+    goal: { ...s.desktop.goal!, tokenBudget: null, status: "active" },
+  });
+  await s.handle("/goal resume", peerId);
+  assert.equal(s.store.getValue<{ phase: string }>(`goal-continuation:${binding.id}`)?.phase, "uncertain");
+  assert.doesNotMatch(panelView(s).text, /Новый ход запущен/u);
+});
+
 test("goal usage progress alone does not invalidate a pause", async t => {
   const s = setup(t); s.attach(); s.desktop.capabilities.goals = true;
   const original = { threadId: task.threadId, objective: "Original", status: "active" as const,

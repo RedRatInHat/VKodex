@@ -25,6 +25,7 @@ interface PanelState {
   goalTokenBudget?: number | null;
   /** Stable goal identity and editable fields, captured when this panel was shown. */
   goalBaselineKey?: string | null;
+  goalResumeUpdatedAt?: number;
   targetSourceId?: string;
   targetSourceLabel?: string;
   targetProjectId?: string | null;
@@ -107,6 +108,11 @@ function goalIntentKey(goal: TaskGoal | null): string | null {
   if (!goal) return null;
   return createHash("sha256").update(JSON.stringify([goal.threadId, goal.objective, goal.status,
     goal.tokenBudget, goal.createdAt])).digest("hex");
+}
+// An older resume must not apply after a pause → resume → pause cycle.
+// A running goal's usage updates must still allow the user to pause it.
+function sameResumeRevision(expected: TaskGoal, current: TaskGoal | null): boolean {
+  return current !== null && current.updatedAt === expected.updatedAt && goalIntentKey(current) === goalIntentKey(expected);
 }
 const elapsed = (seconds: number): string => {
   if (seconds < 60) return `${seconds} сек.`;
@@ -428,7 +434,9 @@ export class TaskPanels {
         if (words.length !== 1 || !["pause", "resume", "clear"].includes(first ?? "")) {
           throw new ActionRejectedError("Формат: /goal pause, /goal resume, /goal clear или /goal set <бюджет> <текст>.");
         }
-        state.view = "goal"; state.goalBaselineKey = goalIntentKey(await this.goal(binding));
+        const baseline = await this.goal(binding);
+        state.view = "goal"; state.goalBaselineKey = goalIntentKey(baseline);
+        if (baseline) state.goalResumeUpdatedAt = baseline.updatedAt;
         await run(first === "pause" ? "goalPause" : first === "resume" ? "goalResume" : "goalClear");
         return true;
       }
@@ -795,7 +803,7 @@ export class TaskPanels {
         if (state.view !== "goal" || !state.goalBaselineKey) throw new ActionRejectedError("Меню цели устарело. Открой /goal заново.");
         const current = await this.goal(binding);
         if (!current || !["paused", "blocked", "usageLimited", "budgetLimited"].includes(current.status)) throw new ActionRejectedError("Эту цель сейчас нельзя возобновить. Обнови /goal.");
-        if (goalIntentKey(current) !== state.goalBaselineKey)
+        if (current.updatedAt !== state.goalResumeUpdatedAt || goalIntentKey(current) !== state.goalBaselineKey)
           throw new ActionRejectedError("Цель изменилась после открытия меню. Обнови /goal.");
         consume();
         const attempt = this.beginGoalContinuation(binding, current);
@@ -921,6 +929,7 @@ export class TaskPanels {
   private async renderGoal(binding: Binding, state: PanelState, note?: string): Promise<void> {
     const goal = await this.goal(binding);
     state.goalBaselineKey = goalIntentKey(goal);
+    if (goal) state.goalResumeUpdatedAt = goal.updatedAt;
     const buttons: Button[] = [];
     if (!goal || goal.status === "complete") buttons.push(this.button(binding.peerId!, state, goal ? "Новая цель" : "Задать цель", "goalObjective"));
     else {
@@ -1108,14 +1117,14 @@ export class TaskPanels {
     let receipt: GoalContinuationReceipt;
     let updated: TaskGoal;
     try {
-      if (goalIntentKey(await this.goal(binding)) !== goalIntentKey(goal))
+      if (!sameResumeRevision(goal, await this.goal(binding)))
         throw new ActionRejectedError("Цель изменилась до нативного запуска. Обнови /goal.");
       const activation = await this.desktop.activateGoalWithReceipt(binding, attempt.operationId);
       receipt = activation.receipt;
       updated = activation.goal;
       if (!validGoalContinuationReceipt(receipt) || updated?.threadId !== binding.threadId
         || updated?.status !== "active" || updated.objective !== goal.objective
-        || updated.createdAt !== goal.createdAt) throw new UncertainActionError();
+        || updated.createdAt !== goal.createdAt || updated.tokenBudget !== goal.tokenBudget) throw new UncertainActionError();
     } catch (error) {
       if (error instanceof NativeGoalReceiptUnavailableError)
         return this.requestGoalStatusActivation(binding, goal, attempt);
@@ -1147,7 +1156,7 @@ export class TaskPanels {
         if (!this.desktop.prepareGoalRuntime)
           throw new ActionRejectedError("Для задачи не подтверждён постоянный исполнитель цели.");
         await this.desktop.prepareGoalRuntime(binding);
-        if (goalIntentKey(goal) !== goalIntentKey(await this.goal(binding)))
+        if (!sameResumeRevision(goal, await this.goal(binding)))
           throw new ActionRejectedError("Цель изменилась во время подключения. Обнови /goal и проверь её состояние.");
         updated = await this.desktop.setGoal!(binding, { status: "active" });
       }

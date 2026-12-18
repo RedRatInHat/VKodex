@@ -149,8 +149,15 @@ export class ConnectedDesktopTasks implements DesktopTasks {
 
   healthGoal(task: TaskRef) { return this.getGoal(task); }
 
-  resumeGoalOnNativeOwner(task: TaskRef, expected: import("./contracts.js").TaskGoal) {
-    return this.goals?.resumeOnNativeOwner?.(task, expected) ?? Promise.resolve(null);
+  async resumeGoalOnNativeOwner(task: TaskRef, expected: import("./contracts.js").TaskGoal) {
+    // A native adapter may support goal resume independently of Companion.
+    // Only a discovery miss allows checking the remaining client route.
+    const updated = await this.goals?.resumeOnNativeOwner?.(task, expected);
+    if (updated != null) return updated;
+    const link = this.live?.companions?.forTask(task);
+    if (link) throw new ActionRejectedError(
+      `Companion v1 не поддерживает возобновление цели. Открой эту задачу в ${link.client} и возобнови цель там.`);
+    return null;
   }
 
   async setGoal(task: TaskRef, update: TaskGoalUpdate) {

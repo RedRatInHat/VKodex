@@ -8,10 +8,15 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AppServerRpc } from "../src/codex/app-server-connection.js";
 import { AppServerRejectedError, AppServerUnavailableError } from "../src/codex/app-server-connection.js";
-import { ActionRejectedError, UncertainActionError } from "../src/core/codex-tasks.js";
+import { ActionRejectedError, UncertainActionError, type TaskGoal } from "../src/core/codex-tasks.js";
 import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
 import { resolveOwnerServer } from "../src/desktop/owner-launcher.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import { AccessGate } from "../src/bridge/delivery.js";
+import { TaskPanels } from "../src/bridge/panels.js";
+import { createDesktopRouting } from "../src/desktop/desktop-routing.js";
+import { ProfileDesktopGoals } from "../src/desktop/metadata.js";
+import { OwnerTransportError } from "../src/desktop/owner-transport.js";
 import { bindingSource } from "../src/desktop/companion-bindings.js";
 import { companionSpec } from "../src/desktop/companion-profile.js";
 import {
@@ -100,6 +105,69 @@ const noNetwork = (): AppServerRpc => ({
   onServerRequest() {},
   async close() {},
 });
+
+for (const [entry, client] of [["button", profile], ["command", ide]] as const) {
+  for (const outcome of ["paused", "blocked", "legacy-active", "unknown"] as const) {
+    test(`Companion v1: goal resume via ${entry}, ${outcome}`, async t => {
+      const store = new BridgeStore();
+      const routes = new CompanionRoutes([client], sources, noNetwork);
+      t.after(async () => { await routes.close(); store.close(); });
+      const peerId = 2_000_000_044;
+      const binding = store.ensureBinding({ ...task, title: "Synthetic", workspace: home, updatedAt: 1 });
+      store.setChat(binding.id, peerId, 44);
+      const goal: TaskGoal = { threadId, objective: "test", status: outcome === "blocked" ? "blocked" : "paused",
+        tokenBudget: null, tokensUsed: 12, timeUsedSeconds: 4, createdAt: 1, updatedAt: 2 };
+      const forbidden = () => assert.fail("Unexpected writer or ordinary prompt");
+      let probes = 0;
+      const goals = new ProfileDesktopGoals(() => home, () => ({
+        get: async () => ({ ...goal }), set: forbidden, clear: forbidden,
+      }), async (_home, id, expected) => {
+        probes++;
+        assert.equal(id, threadId);
+        assert.equal(expected.updatedAt, goal.updatedAt);
+        if (outcome === "unknown") throw new OwnerTransportError("unknown", "fixture");
+        if (outcome !== "legacy-active") return null;
+        return Object.assign(goal, { status: "active" as const });
+      });
+      const base = new ConnectedDesktopTasks({ listTasks: async () => [], listProjects: async () => [] },
+        forbidden, undefined, undefined, goals, { companions: routes });
+      const { tasks } = createDesktopRouting(base, { readOnly: true, subscribe: forbidden, close() {} }, [], store);
+      const access = { ownerId: 3, groupId: 4 };
+      const panels = new TaskPanels(access, tasks, {
+        createConversation: forbidden, renameConversation: forbidden, inviteLink: forbidden,
+        send: forbidden, edit: forbidden, delete: forbidden, uploadDocument: forbidden,
+      }, store, new AccessGate(access, store));
+      const input = { peerId, senderId: 3, eventId: randomUUID(), text: "/goal resume" };
+      if (entry === "button") {
+        assert.ok(await panels.text({ ...input, text: "/goal" }));
+        const button = store.pendingDeliveries().at(-1)?.view.buttons?.find(b => b.label === "Возобновить");
+        assert.ok(button);
+        const action = store.scopedAction(button.action, peerId, false);
+        assert.ok(action?.type === "panel" && action.command === "goalResume");
+        await panels.action({ ...input, text: "", action: button.action }, action);
+        assert.equal(store.scopedAction(button.action, peerId, false), null);
+      } else assert.ok(await panels.text(input));
+      const attempt = store.getValue<{ phase: string; receipt?: unknown }>("goal-continuation:" + binding.id);
+      const response = store.pendingDeliveries().at(-1)!.view.text;
+      assert.equal(attempt?.receipt, undefined);
+      if (outcome === "legacy-active") {
+        assert.equal(attempt?.phase, "statusOnlyActive");
+        assert.match(response, /не подтверждён отдельной квитанцией/u);
+      } else if (outcome === "unknown") {
+        assert.equal(attempt?.phase, "uncertain");
+        assert.doesNotMatch(response, /не поддерживает/u);
+        await assert.rejects(panels.text({ ...input, eventId: randomUUID() }), ActionRejectedError);
+      } else {
+        assert.equal(attempt?.phase, "rejected");
+        assert.equal(goal.status, outcome);
+        assert.ok(response.includes(client.client));
+        assert.match(response, /Companion v1 не поддерживает возобновление цели/u);
+        assert.doesNotMatch(response, /не назначен постоянный исполнитель/u);
+      }
+      assert.equal(probes, 1);
+    });
+  }
+}
 
 for (const client of [profile, ide]) {
   test("companion forwards files as one text item for start and steer in " + client.client, async () => {
