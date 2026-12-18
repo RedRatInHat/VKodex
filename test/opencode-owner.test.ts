@@ -34,10 +34,12 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
   for (const replacement of [{ peerId: 42 }, { ownerId: 0 }, { groupId: -101 }, { source: "invalid" }, { extra: true }])
     assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, ...replacement } }));
   const pin = pilotPin.parse(approved);
+  assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, compact: true } })));
+  assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, compact: "yes" } }));
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
 });
 
-test("a local owner-text commission and separate manager approval admit an ordinary prompt through the real relay",
+for (const compact of [false, true]) test("local approval through the real relay with compact=" + compact,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
     const stage = await invoke("prepare", tmpdir(), String(process.pid), String(process.ppid));
     const { root, project, prompt, answer } = stage;
@@ -45,6 +47,7 @@ test("a local owner-text commission and separate manager approval admit an ordin
     const { VKodexPilot } = await import(config.plugin[0]);
     const calls: string[] = [];
     let reads = 0;
+    const commands: unknown[] = [];
     const messages: unknown[] = [
       { info: { id: "msg_0", sessionID, role: "user", ...selection },
         parts: [{ id: "prt_0", messageID: "msg_0", sessionID, type: "text", text: prompt }] },
@@ -55,6 +58,15 @@ test("a local owner-text commission and separate manager approval admit an ordin
       get: async () => ({ data: { id: sessionID, projectID: "global", version: "1.18.21", directory: project } }),
       status: async () => ({ data: calls.length ? { [sessionID]: { type: "busy" } } : {} }),
       messages: async () => { reads++; return { data: messages }; },
+      summarize: async ({ path, body }) => {
+        commands.push({ path, body });
+        messages.push({ info: { sessionID, id: "msg_m", role: "user", ...selection },
+          parts: [{ id: "prt_m", sessionID, messageID: "msg_m", type: "compaction", auto: false }] },
+        { info: { id: "msg_s", role: "assistant", sessionID, parentID: "msg_m", agent: "compaction", ...selection.model,
+          finish: "stop", time: { completed: 3 }, summary: true },
+          parts: [{ id: "prt_s", sessionID, messageID: "msg_s", type: "text", text: "not public", time: { end: 2 } }] });
+        return { data: true };
+      },
       promptAsync: async ({ body }) => {
         calls.push(body.parts[0].text);
         const id = "msg_final" + calls.length;
@@ -73,11 +85,11 @@ test("a local owner-text commission and separate manager approval admit an ordin
     } } };
     const plugin = await VKodexPilot(host);
     t.after(async () => { await plugin.dispose(); });
-    const args = ["pair-owner", root, String(peerId), sessionID, "build", "qa", "v1"];
+    const args = [compact ? "pair-owner-compact" : "pair-owner", root, String(peerId), sessionID, "build", "qa", "v1"];
     await assert.rejects(invoke(...args));
     await assert.rejects(invoke(...args, "0", "101"));
     const result = await invoke(...args, "42", "101");
-    assert.equal(result.mode, "owner-text");
+    assert.equal(result.mode, compact ? "owner-text-compact" : "owner-text");
     const pipe = await openPilot(result.pairing);
     t.after(() => pipe.close());
     for (let i = 0; i < 200 && !pipe.pilot.connection(); i++) await delay(100);
@@ -119,11 +131,15 @@ test("a local owner-text commission and separate manager approval admit an ordin
     assert.match(card.text, /обычный текст/iu);
     assert.match(card.text, /ходе работы/iu);
     assert.ok(card.action);
+    assert.equal(card.text.includes("/compact"), compact);
     assert.equal(reads, 0);
     assert.equal(store.gatewayPeers().length, 0);
     await send("", { peerId: 42, eventId: "callback:owner", action: card.action });
     assert.equal(store.gatewayPeers().length, 1);
     assert.equal(store.openCode!.bindings()[0]!.ownerText, true);
+    await send("/compact");
+    assert.deepEqual(commands, compact ? [{ path: { id: sessionID }, body: selection.model }] : []);
+    assert.equal(sent.some(m => m.text.includes("подтверждено завершение сжатия")), compact);
     const original = "Сначала проверь первую строку.\nЗатем вторую.";
     id = 60;
     await send(original, { eventId: "message:60" });

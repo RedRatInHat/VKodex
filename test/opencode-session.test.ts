@@ -632,3 +632,75 @@ test("progress is gated before IPC and restricted to stable, public text before 
   assert.doesNotMatch(JSON.stringify(snap), /private|password|sample/);
   assert.deepEqual(snap.finals, []);
 });
+
+function compactFixture(enabled = true) {
+  const f = fixture();
+  const last = assistant("msg_last");
+  f.messages[0] = user();
+  f.messages.push(last);
+  let calls = 0;
+  f.client.summarize = async req => {
+    calls++;
+    assert.deepEqual(req.path, { id: target.sessionID });
+    assert.deepEqual(req.body, model);
+    return { data: true };
+  };
+  const session = new OpenCodeSession(f.client, target, undefined, true, enabled);
+  const marker = { info: { ...user().info, id: "msg_marker" },
+    parts: [{ type: "compaction", auto: false, sessionID: target.sessionID, messageID: "msg_marker", id: "prt_mark" }] };
+  const summary = assistant("msg_summary", "stop", "private summary text");
+  return { ...f, session, calls: () => calls, marker, summary: { ...summary,
+    info: { ...summary.info, ...model, agent: "compaction", summary: true, parentID: marker.info.id } } };
+}
+
+test("manual compact requires a fresh stable finished answer and confirms a private summary by ID only", async () => {
+  const f = compactFixture();
+  await f.session.attach();
+  const ready = await f.session.read();
+  assert.equal(ready.compact?.after, "msg_last");
+  assert.equal(await f.session.compact("msg_last", () => true), true);
+  assert.equal(await f.session.compact("msg_last", () => true), false);
+  assert.equal(f.calls(), 1);
+  assert.deepEqual((await f.session.read()).compact?.completed, []);
+  f.messages.push(f.marker);
+  assert.equal((await f.session.read()).status, "compacting");
+  f.messages.push(f.summary);
+  const done = await f.session.read();
+  assert.equal(done.status, "idle");
+  assert.deepEqual(done.compact, { completed: [{ marker: "msg_marker", summary: "msg_summary" }] });
+  assert.deepEqual(done.finals, []);
+  assert.doesNotMatch(JSON.stringify(done), /private summary text/);
+  f.summary.parts[0]!.text = "edited";
+  await assert.rejects(f.session.read(), /history gap/);
+});
+
+test("manual compact refuses changed scope, busy or changed history, lost permission and unapproved callers", async () => {
+  for (const mode of ["busy", "changed", "owner", "no-sdk", "off", "permission", "stale", "no-read"]) {
+    const f = compactFixture(mode !== "off");
+    if (mode === "no-sdk") delete f.client.summarize;
+    await f.session.attach();
+    if (mode !== "no-read") await f.session.read();
+    if (mode === "busy") f.client.status = async () => ({ data: { ses_A: { type: "busy" } } });
+    if (mode === "changed") f.messages.push(user("msg_other", "manual", "prt_other"));
+    if (mode === "owner") f.origin.projectID = "changed";
+    const call = f.session.compact(mode === "stale" ? "msg_unknown" : "msg_last", () => mode !== "permission");
+    if (mode === "owner") await assert.rejects(call);
+    else assert.equal(await call, false, mode);
+    assert.equal(f.calls(), 0, mode);
+  }
+});
+
+test("auto compaction, another model or a partial summary is not proof of manual compact", async () => {
+  for (const mode of ["auto", "model", "partial", "empty"]) {
+    const f = compactFixture();
+    await f.session.attach();
+    if (mode === "auto") f.marker.parts[0]!.auto = true;
+    if (mode === "model") f.summary.info.modelID = "other";
+    if (mode === "partial") f.summary.info.time.completed = 0;
+    if (mode === "empty") f.summary.parts.length = 0;
+    f.messages.push(f.marker, f.summary);
+    const snap = await f.session.read();
+    assert.deepEqual(snap.compact?.completed, [], mode);
+    assert.doesNotMatch(JSON.stringify(snap), /private summary text/);
+  }
+});

@@ -4,13 +4,13 @@ import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { isTaskMenuRequest } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
-import type { Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
+import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, type SessionSnapshot, type SessionTarget } from "./session.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
 import { protectedText } from "./text.js";
 
-type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close">;
+type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact">>;
 export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
   readonly ownerText?: OwnerText;
@@ -19,7 +19,8 @@ export interface OpenCodePilot {
   readonly permitsInput?: (text: string) => boolean;
   readonly permitsOutput?: (text: string) => boolean;
 }
-type Decision = "bind" | "check" | "wait" | "warn" | "release";
+type CompactButton = { bindingId: string; generation: number; epoch: string; after: string; until: number };
+type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number };
 class MembershipUnavailable extends Error {}
@@ -94,7 +95,7 @@ class SessionRoute {
     this.journal = store.openCode;
     this.code = entryCode(pilot, access);
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId,
-      ...(pilot.ownerText ? ["owner-text"] : [])]);
+      ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : [])]);
   }
 
   allowed() {
@@ -107,7 +108,8 @@ class SessionRoute {
 
   matches(b: Destination) {
     return b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
-      b.source === this.pilot.source && !!b.ownerText === !!this.pilot.ownerText && isDeepStrictEqual(b.target, this.pilot.target);
+      b.source === this.pilot.source && !!b.ownerText === !!this.pilot.ownerText &&
+      !!b.compact === !!this.pilot.ownerText?.compact && isDeepStrictEqual(b.target, this.pilot.target);
   }
 
   owns(action: Action) { return action.destination === this.destination; }
@@ -144,7 +146,7 @@ class SessionRoute {
     });
   }
 
-  private button(label: string, kind: Decision, op?: Operation): Button {
+  private button(label: string, kind: Decision, op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">): Button {
     const action = "oc:" + randomUUID();
     const value: Action = { kind, until: this.now() + 600_000, owner: this.access.ownerId, destination: this.destination,
       ...(op ? { operation: op.id, revision: op.revision, bindingId: op.bindingId, generation: op.generation } : {}) };
@@ -206,6 +208,7 @@ class SessionRoute {
       compacting: "идёт сжатие контекста, ввод приостановлен",
       offline: "связь с приложением потеряна", permissions: "состав беседы не подтверждён", checking: "проверяется связь" };
     const unknown = this.blocking(b);
+    const compact = this.journal.compaction(b.id);
     const pending = this.store.pendingDeliveries().filter(d => d.bindingId === b.id);
     // OpenCode deliveries are all immutable sends ordered by their durable ID.
     const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
@@ -215,13 +218,14 @@ class SessionRoute {
     // Count time only up to the latest successful read. A stale timer cannot
     // by itself promote an unobserved idle transition to a missing result.
     const missing = waiting && waiting.idleSince !== undefined && last.at - waiting.idleSince >= 30_000;
-    const ok = (state === "idle" || state === "busy") && !missing && !last?.issue && !unknown && !unconfirmed &&
+    const ok = (state === "idle" || state === "busy") && !missing && !last?.issue && !compact && !unknown && !unconfirmed &&
       (!pending.length || (age !== undefined && age < 30_000));
     const issue = last?.issue === "history" ? "Историю нужно сверить. Ввод приостановлен. " :
       last?.issue === "ambiguous" ? "Результат требует сверки. Ввод приостановлен. " : "";
     const recording = waiting ? "Сообщение из VK записано в OpenCode. " +
       (missing ? "Итог не сопоставлен. Сверка продолжается, запрос не повторялся. " : "") : "";
     const detail = "OpenCode — " + text[state] + ". " + issue + recording +
+      (compact ? "Жду подтверждения сжатия. Ввод приостановлен. Сверка в /opencode. " : "") +
       (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
       (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
       (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "") +
@@ -248,7 +252,7 @@ class SessionRoute {
       this.store.atomic(() => {
         const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
           target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
-          ...(this.pilot.ownerText ? { ownerText: true } : {}) });
+          ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}) });
         this.status(b, "idle");
         this.queue(b, "start", { text: "OpenCode подключён. Пересылаются новые ответы этой сессии. Состояние — /status." });
       });
@@ -261,6 +265,11 @@ class SessionRoute {
     if (!action || input.senderId !== this.access.ownerId || input.peerId !== this.access.ownerId ||
       action.owner !== this.access.ownerId || action.destination !== this.destination || action.until <= this.now() ||
       b?.id !== action.bindingId || b?.revision !== action.generation) throw Error("Expired OpenCode button");
+    if (action.kind === "compact-warn" || action.kind === "compact-release") {
+      const compact = b?.compact && this.journal.compaction(b.id);
+      if (!compact || compact.id !== action.operation || this.now() < compact.at + 150_000) throw Error("Stale compaction");
+      return { action, compact };
+    }
     const op = b && this.blocking(b);
     if (action.kind !== "bind" && (!op || op.state !== "still_unknown" || op.id !== action.operation || op.revision !== action.revision))
       throw Error("Expired operation");
@@ -283,15 +292,21 @@ class SessionRoute {
       const project = projectLabel(this.pilot);
       const card = ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       const mode = this.pilot.ownerText
-        ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы."
+        ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
+          (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "")
         : "Разрешены только контрольные сообщения пилота.";
       if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? Старые сообщения останутся в приложении.",
-        [this.button(this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
+        [this.button(this.pilot.ownerText?.compact ? "Текст и сжатие" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
       const op = this.blocking(b);
-      return this.manager(key, card + mode + "\n" + this.report(b), op ? this.options(op) : undefined);
+      const compact = this.journal.compaction(b.id);
+      const options = compact && this.now() >= compact.at + 150_000
+        ? [this.button("Сверить сжатие", "compact-warn", { ...compact, revision: 1 })]
+        : op ? this.options(op) : undefined;
+      return this.manager(key, card + mode + "\n" + this.report(b), options);
     }
     input = { ...input, action: code };
-    const { action, op } = this.decision(input, b);
+    const { action, op, compact } = this.decision(input, b);
+    if (b && compact) return this.reviewCompact(input, key, b, compact, action.kind);
     if (action.kind === "bind") {
       await this.bind();
       return this.manager(key, "Пилот OpenCode подключён.");
@@ -347,6 +362,17 @@ class SessionRoute {
         this.journal.move(op, "recorded");
         this.store.finishInput(op.key);
         if (op.state === "abandoned_unresolved") this.manager(op.id + ":late", "OpenCode подтвердил запись ранее закрытого запроса №" + op.id.slice(0, 8) + ".");
+      }
+      const compact = this.journal.compaction(b.id);
+      if (compact && b.compact && snap.compact) {
+        const ids = [...snap.checkpoint.ids, ...snap.checkpoint.observed.map(entry => entry.id)];
+        const { count, after } = compact;
+        if (ids[count - 1] !== after) throw new HistoryGap("Changed compaction boundary");
+        const pair = snap.compact.completed.find(p => p.marker === ids[count] && p.summary === ids[count + 1]);
+        if (pair) {
+          this.journal.finishCompact(compact, pair);
+          this.queue(b, compact.id + ":done", { text: "В сессии OpenCode подтверждено завершение сжатия." });
+        }
       }
       this.publish(b, snap);
       this.status(b, snap.status, snap.unresolved ? "ambiguous" : undefined, snap);
@@ -406,6 +432,62 @@ class SessionRoute {
     }
   }
 
+  private async reviewCompact(input: BridgeInput, key: string, b: OpenCodeBinding, op: CompactAttempt, kind: Decision) {
+    const { snap } = await this.observe(b);
+    if (!this.journal.compaction(b.id)) return this.manager(key, this.report(b));
+    if (snap.status !== "idle" || snap.unresolved || !snap.compact)
+      return this.manager(key, "Сессия ещё занята или требует сверки. Ожидание продолжается.");
+    if (kind === "compact-warn") return this.manager(key,
+      "Сжатие могло начаться. Проверь сессию в OpenCode. Закрыть ожидание без повторного запуска? Это не отменяет сжатие.",
+      [this.button("Закрыть без повтора", "compact-release", { ...op, revision: 1 })]);
+    this.store.atomic(() => {
+      if (kind !== "compact-release" || this.decision(input, this.binding()).compact?.id !== op.id) throw Error("Stale compact");
+      this.journal.finishCompact(op, "released");
+      this.manager(key, "Ожидание закрыто. Сжатие не повторялось. Его результат остался неподтверждённым.");
+    });
+  }
+
+  private readyForCompact(b: OpenCodeBinding, client: Link, snap: SessionSnapshot) {
+    const after = snap.compact?.after;
+    if (b.compact && client.compact && after && snap.status === "idle" && !snap.unresolved &&
+        !this.journal.sealed(b.id, after) && !this.journal.compaction(b.id) &&
+        !this.blocking(b) && !this.awaiting(b, snap, this.now())) return after;
+  }
+
+  private async compact(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, button?: string) {
+    const refuse = () => this.queue(b, r.operationId, { text: "Сжатие не запущено. Проверь свободную сессию и обнови /menu." });
+    if (r.blocked || this.blocking(b) || this.journal.compaction(b.id) || this.now() >= r.at + 120_000) return refuse();
+    const { client, snap } = await this.observe(b);
+    const after = this.readyForCompact(b, client, snap);
+    if (!after || !client.compact) return refuse();
+    await this.members();
+    const op = this.store.atomic(() => {
+      this.requireLive(b, client);
+      const at = this.now();
+      if (at >= r.at + 120_000 || this.blocking(b) || !this.store.currentInput(input)) return;
+      if (button) {
+        const permit = this.store.getValue<CompactButton>(button);
+        if (!permit || permit.after !== after || permit.bindingId !== b.id || permit.generation !== b.revision ||
+            permit.epoch !== client.epoch || permit.until <= at) return;
+        this.store.setValue(button, null);
+      }
+      return this.journal.startCompact({ id: r.operationId, key, bindingId: b.id, generation: 1,
+        epoch: client.epoch, after, count: snap.count, at });
+    });
+    if (!op) return refuse();
+    try {
+      const attempted = await client.compact(after);
+      this.requireLive(b, client);
+      if (attempted === false) return this.store.atomic(() => {
+        this.journal.finishCompact(op, "refused");
+        refuse();
+      });
+      await this.observe(b);
+    } catch (error) { this.lost(b, error); }
+    if (this.journal.compaction(b.id)) this.queue(b, op.id + ":waiting",
+      { text: "Проверяю завершение сжатия в OpenCode. До подтверждения ввод приостановлен. Повторять команду не нужно." });
+  }
+
   private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {
     const refuse = (text: string, buttons?: Button[]) => {
       const pending = this.journal.operation(r.operationId);
@@ -422,13 +504,27 @@ class SessionRoute {
       return refuse("Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const refresh = "oc:status:" + b.id + ":" + b.revision;
     if (isTaskMenuRequest(input) || input.action === refresh || (!input.action && input.text.trim() === "/button " + refresh)) {
-      await this.observe(b).catch(error => this.lost(b, error));
-      return refuse(this.report(b) + "\nДоступны /menu, /status и обычный текст.", [{ label: "Обновить", action: refresh }]);
+      const current = await this.observe(b).catch(error => this.lost(b, error));
+      const buttons: Button[] = [{ label: "Обновить", action: refresh }];
+      const after = current && this.readyForCompact(b, current.client, current.snap);
+      if (current && after) {
+        const action = "oc:compact:" + randomUUID();
+        this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
+          until: this.now() + 120_000 } satisfies CompactButton);
+        buttons.push({ label: "Сжать контекст", action });
+      }
+      return refuse(this.report(b) + "\nДоступны /menu, /status" +
+        (b.ownerText ? " и обычный текст" : " и контрольные сообщения") + (after ? ". Сжатие — /compact." : "."), buttons);
     }
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
+    const button = input.action ?? /^\/button\s+(oc:compact:[0-9a-f-]{36})$/u.exec(input.text.trim())?.[1];
+    if (b.compact && ((!input.action && input.text.trim() === "/compact") || (button && /^oc:compact:[0-9a-f-]{36}$/u.test(button))))
+      return this.compact(input, key, r, b, button);
+    if (b.compact && !input.action && command === "/compact") return refuse("Пришли /compact отдельно, без параметров.");
     if (!input.action && unsupported.has(command)) return refuse("OpenCode · " + command + "\n" + unsupported.get(command));
     if (input.action || command.startsWith("/") || !input.text.trim() || input.text.length > 8192 ||
       this.pilot.permitsInput?.(input.text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
+    if (this.journal.compaction(b.id)) return refuse("Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь.");
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
     if (this.now() >= r.at + 120_000) return refuse("Срок отправки истёк. Запрос не отправлен.");
     const { client, snap } = await this.observe(b);
@@ -443,7 +539,7 @@ class SessionRoute {
     await this.members();
     const op = this.store.atomic(() => {
       this.requireLive(b, client);
-      if (this.now() >= prepared.expires || !this.store.currentInput(input) || this.blocking(b) ||
+      if (this.now() >= prepared.expires || !this.store.currentInput(input) || this.blocking(b) || this.journal.compaction(b.id) ||
         prepared.bindingId !== b.id || prepared.generation !== b.revision || prepared.input.parts[0].text !== input.text ||
         this.store.inputState(key) !== "preparing") throw Error("Stale dispatch");
       this.store.markInputSending([key]);

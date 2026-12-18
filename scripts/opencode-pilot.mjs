@@ -94,13 +94,14 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   check(sha(await readFile(relay)) === stage.relaySha256 &&
     sha(await readFile(file(entryName(stage.pluginSha256)))) === stage.pluginSha256);
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
-  const normal = command === "pair-owner";
+  const compact = command === "pair-owner-compact";
+  const normal = compact || command === "pair-owner";
   if (normal) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
   const prefix = options[normal ? 2 : 0];
   const pin = pilotPin.parse({
     pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
-      ownerId: Number(options[0]), groupId: Number(options[1]) } } : {}),
+      ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}) } } : {}),
     target: { directory: file("project"), sessionID, projectID: "global", version: "1.18.21" },
     witness: { prompt, answer, ...(prefix === undefined ? {} : { prefixIds: prefix.split(",") }),
       selection: { agent, model: { providerID, modelID } } },
@@ -110,14 +111,14 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
   await write(file("ready-" + token), "ready");
-  return normal ? { pairing, mode: "owner-text", expires: stage.expires } :
+  return normal ? { pairing, mode: compact ? "owner-text-compact" : "owner-text", expires: stage.expires } :
     { pairing, inputs, replies, manual, expires: stage.expires };
 }
 
 try {
   const [command, ...args] = process.argv.slice(2);
   check((["prepare", "trace"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
-    (command === "pair-owner" && [8, 9].includes(args.length)) || (command === "stop" && args.length === 1));
+    (["pair-owner", "pair-owner-compact"].includes(command) && [8, 9].includes(args.length)) || (command === "stop" && args.length === 1));
   const result = command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "prepare" ? await prepare(...args) : await activate(command, ...args);

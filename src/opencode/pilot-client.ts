@@ -80,6 +80,10 @@ export class PilotClient {
     return snapshot;
   }
 
+  async compact(after: string): Promise<boolean> {
+    return (await this.call({ kind: "compact", after }, "compact-result")).attempted;
+  }
+
   async submit(input: TextInput): Promise<void> {
     await this.call({ kind: "submit", input }, "attempted");
   }

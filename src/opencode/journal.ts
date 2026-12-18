@@ -7,7 +7,7 @@ import type { BridgeStore } from "../bridge/store.js";
 import { HistoryGap, boundarySchema, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
 export type Destination = {
-  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true;
+  peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true;
 };
 export type OpenCodeBinding = Destination & { id: string; revision: number };
 type InputRoute = {
@@ -19,6 +19,12 @@ export type Operation = {
   state: "prepared" | "dispatching" | "still_unknown" | "recorded" | "abandoned_unresolved" | "cancelled";
   input: TextInput; expires: number; epoch?: string; until?: number; abandonedAt?: number;
 };
+const compactAttempt = z.object({
+  id: z.string().uuid(), key: z.string().min(1), bindingId: z.string().uuid(), generation: z.literal(1),
+  epoch: z.string().uuid(), after: z.string().startsWith("msg_").max(128), count: z.number().int().positive(),
+  at: z.number().int().positive(),
+}).strict();
+export type CompactAttempt = z.infer<typeof compactAttempt>;
 export type Receipt = InputRoute & { blocked: boolean; operationId: string; at: number; peerId: number; senderId: number };
 
 // No schema changes on the default path. A disabled installation that has
@@ -76,10 +82,11 @@ export class OpenCodeJournal {
       const conflict = this.db.prepare("SELECT 1 FROM bridge_bindings WHERE provider='opencode' " +
         "AND (source_id=? OR thread_id=? OR peer_id=?) LIMIT 1").get(source, target.sessionID, peerId);
       if (this.recoveryFailed || conflict || !this.admitted(value) || (value.ownerText && !this.catalog) ||
+        (value.compact && value.ownerText !== true) ||
         (!this.catalog && this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()))
         throw Error("OpenCode pilot already bound or unavailable");
       const binding: OpenCodeBinding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor,
-        ...(value.ownerText ? { ownerText: true } : {}) };
+        ...(value.ownerText ? { ownerText: true } : {}), ...(value.compact ? { compact: true } : {}) };
       // attached belongs to Codex. Preserve a hard off switch even for older
       // read-only helpers that don't know about the provider column.
       this.db.prepare("INSERT INTO bridge_bindings(id,provider,host_id,thread_id,source_id,title,peer_id,chat_id,chat_state,attached) " +
@@ -128,6 +135,7 @@ export class OpenCodeJournal {
       try {
         const b = JSON.parse(row.destination) as OpenCodeBinding;
         if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id ||
+          (b.compact !== undefined && (b.compact !== true || !b.ownerText)) ||
           b.revision !== 1 || (b.ownerText !== undefined && b.ownerText !== true) || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
         valid.push(b);
       } catch { this.quarantined.add(row.id); }
@@ -157,7 +165,7 @@ export class OpenCodeJournal {
   capture(id: string, input: BridgeInput, at: number) {
     const route = this.route(input.peerId);
     const blocked = route.provider === "opencode" && (!this.admitted(this.byPeer(input.peerId)!) ||
-      this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
+      !!this.compaction(route.bindingId!) || this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
     const receipt: Receipt = { ...route, blocked, peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
     this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(id, JSON.stringify(receipt));
   }
@@ -188,14 +196,67 @@ export class OpenCodeJournal {
 
   deliveryFloor(b: OpenCodeBinding, key: string): number {
     const parent = this.store.getValue<string>("oc-parent:" + key);
-    if (!parent) return b.floor;
+    if (!parent) {
+      // Replies to slash commands can also lose their VK acknowledgment.
+      // A prior delivery with the same body must not settle this command.
+      const operation = key.split(":")[3];
+      if (!operation || !z.string().uuid().safeParse(operation).success) return b.floor;
+      const source = this.store.getValue<string>("oc-command:" + operation);
+      if (!source) return b.floor;
+      const receipt = this.receipt(source);
+      if (receipt?.operationId !== operation || receipt.bindingId !== b.id || receipt.revision !== b.revision)
+        throw Error("Invalid VK command origin");
+      return this.messageFloor(b, source);
+    }
     const row = this.db.prepare("SELECT inbox_id FROM opencode_operations WHERE binding_id=? AND message_id=?")
       .get(b.id, parent) as { inbox_id: string } | undefined;
     if (!row) return b.floor; // The parent was sent directly in Desktop.
-    const [, event] = z.tuple([z.literal(b.peerId), z.string().regex(/^message:\d+$/u)]).parse(JSON.parse(row.inbox_id));
+    return this.messageFloor(b, row.inbox_id);
+  }
+
+  private messageFloor(b: OpenCodeBinding, key: string) {
+    const [, event] = z.tuple([z.literal(b.peerId), z.string().regex(/^message:\d+$/u)]).parse(JSON.parse(key));
     const cmid = Number(event.slice("message:".length));
     if (!Number.isSafeInteger(cmid) || cmid <= b.floor) throw Error("Invalid VK origin");
     return cmid;
+  }
+
+  // summarize has no external idempotency key. Seal the precise history
+  // position before dispatch, even if both the ACK and the process are lost.
+  compaction(id: string): CompactAttempt | null {
+    const raw = this.store.getValue<unknown>("oc-compact:" + id);
+    if (raw === null) return null;
+    const op = compactAttempt.parse(raw);
+    const receipt = this.receipt(op.key);
+    if (op.bindingId !== id || receipt?.operationId !== op.id || receipt.bindingId !== id ||
+      receipt.revision !== op.generation || this.store.inputState(op.key) !== "uncertain")
+      throw Error("Inconsistent OpenCode compaction");
+    return op;
+  }
+
+  sealed(id: string, after: string) {
+    return this.store.getValue<string>("oc-compact-after:" + id + ":" + after) !== null;
+  }
+
+  startCompact(value: CompactAttempt) {
+    const op = compactAttempt.parse(value);
+    if (this.compaction(op.bindingId) || this.sealed(op.bindingId, op.after) ||
+        this.store.inputState(op.key) !== "preparing") throw Error("Stale compaction");
+    this.store.markInputSending([op.key]);
+    this.store.finishInput(op.key, true);
+    if (/^message:\d+$/u.test(JSON.parse(op.key)[1]))
+      this.store.setValue("oc-command:" + op.id, op.key);
+    this.store.setValue("oc-compact-after:" + op.bindingId + ":" + op.after, op.id);
+    this.store.setValue("oc-compact:" + op.bindingId, op);
+    return op;
+  }
+
+  finishCompact(op: CompactAttempt, result: "refused" | "released" | { marker: string; summary: string }) {
+    if (this.compaction(op.bindingId)?.id !== op.id) throw Error("Stale compaction");
+    this.store.setValue("oc-compact-result:" + op.id, { ...op, result });
+    this.store.setValue("oc-compact:" + op.bindingId, null);
+    if (result === "refused") this.store.setValue("oc-compact-after:" + op.bindingId + ":" + op.after, null);
+    if (result !== "released") this.store.finishInput(op.key);
   }
 
   recordedIds(id: string): Set<string> {
@@ -240,6 +301,7 @@ export class OpenCodeJournal {
       try {
         this.store.atomic(() => {
           this.boundary(binding.id);
+          this.compaction(binding.id);
           for (const op of this.pending(binding.id)) {
             if (op.bindingId !== binding.id || op.generation !== binding.revision) throw Error("Stale OpenCode operation");
             if (op.state === "dispatching") this.move(op, "still_unknown");

@@ -20,7 +20,7 @@ function endpoint(name: string, peerId: number) {
   const selection = { agent: "build", model: { providerID: "qa", modelID: "tiny" } };
   const messages: unknown[] = [{ info: { id: "msg_control", sessionID, role: "user", ...selection }, parts: [] }];
   const inputs: string[] = [];
-  const flags = { paused: false, authorized: true, record: true, reads: 0, ownerText: false };
+  const flags = { paused: false, authorized: true, record: true, reads: 0, ownerText: false, compact: false };
   let release!: () => void, observed!: () => void;
   const pause = new Promise<void>(resolve => { release = resolve; });
   const entered = new Promise<void>(resolve => { observed = resolve; });
@@ -48,7 +48,7 @@ function endpoint(name: string, peerId: number) {
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       submit: (input: TextInput) => session.submit(input, () => true), close() {} };
     return { source, peerId, target, authorized: () => flags.authorized, connection: () => link,
-      ...(flags.ownerText ? { ownerText: { source, peerId, ...access } } : {}) };
+      ...(flags.ownerText ? { ownerText: { source, peerId, ...access, ...(flags.compact ? { compact: true as const } : {}) } } : {}) };
   }
   return { source, target, peerId, connect, flags, inputs, release, entered };
 }
@@ -327,4 +327,23 @@ test("changes during a pending read schedule one follow-up without blocking a di
   router.tick();
   await flush();
   assert.equal(f.b.flags.reads - b, 2);
+});
+
+test("both local approval and a new manager selection are required to add compact", async t => {
+  const f = fixture(t);
+  f.a.flags.ownerText = true;
+  f.reboot([f.a, f.b]);
+  const pick = (await f.menu()).buttons![0]!.action;
+  const old = (await f.menu("", pick)).buttons![0]!.action;
+  f.a.flags.compact = true;
+  f.reboot([f.a, f.b]);
+  assert.match((await f.menu("", pick)).text, /недоступен/);
+  assert.match((await f.menu("", old)).text, /недоступен/);
+  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  f.a.flags.compact = false;
+  f.reboot([f.a, f.b]);
+  await f.link();
+  f.a.flags.compact = true;
+  f.reboot();
+  assert.deepEqual(f.state.store.gatewayPeers().map(x => x.peerId), [f.b.peerId]);
 });

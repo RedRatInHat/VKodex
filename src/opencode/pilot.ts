@@ -9,7 +9,7 @@ import {
 
 // Only the pinned project and inherited IPC child are visible to this module.
 export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient } };
-export type OwnerText = { source: string; peerId: number; ownerId: number; groupId: number };
+export type OwnerText = { source: string; peerId: number; ownerId: number; groupId: number; compact?: true | undefined };
 export type PilotPin = {
   pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
   expires: number; texts: readonly string[]; ownerText?: OwnerText | undefined;
@@ -19,7 +19,7 @@ const label = z.string().min(1).max(256);
 const marker = z.string().min(1).max(2048);
 const markers = z.array(marker).max(32);
 const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v => v > 2_000_000_000),
-  ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive }).strict();
+  ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive, compact: z.literal(true).optional() }).strict();
 export const pilotPin = z.object({
   pid: positive, ppid: positive, expires: positive, texts: markers, ownerText: audience.optional(),
   target: z.object({ sessionID: z.string().regex(/^ses_[a-zA-Z0-9]+$/), projectID: label,
@@ -41,7 +41,7 @@ export function pinHash(pin: PilotPin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/6";
+export const pilotProtocol = "vkodex.opencode/7";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
@@ -49,6 +49,7 @@ const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("attach"), saved: boundarySchema.optional(),
     uncertain: textInputSchema.optional() }).strict(),
   z.object({ ...header, kind: z.literal("read"), checks: recoveryChecks.optional() }).strict(),
+  z.object({ ...header, kind: z.literal("compact"), after: z.string().startsWith("msg_").max(128) }).strict(),
   z.object({ ...header, kind: z.literal("submit"), input: textInputSchema }).strict(),
 ]);
 export type PilotRequest = z.infer<typeof request>;
@@ -56,6 +57,7 @@ const reply = { epoch: identity.epoch, seq: header.seq };
 export const pilotFrame = z.discriminatedUnion("kind", [
   z.object({ epoch: identity.epoch, kind: z.literal("changed") }).strict(),
   z.object({ ...reply, kind: z.literal("attached"), boundary: boundarySchema }).strict(),
+  z.object({ ...reply, kind: z.literal("compact-result"), attempted: z.boolean() }).strict(),
   z.object({ ...reply, kind: z.literal("attempted") }).strict(),
   z.object({ ...reply, kind: z.literal("history-gap") }).strict(),
   z.object({ ...reply, kind: z.literal("snapshot"), snapshot: snapshotSchema }).strict(),
@@ -103,7 +105,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const key = target.sessionID;
   const prev = live.get(key);
   if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
-  const session = new OpenCodeSession(host.client.session, target, pin.witness, !!pin.ownerText);
+  const session = new OpenCodeSession(host.client.session, target, pin.witness, !!pin.ownerText, pin.ownerText?.compact === true);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
   const expiry = setTimeout(dispose, pin.expires - Date.now());
@@ -159,6 +161,13 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         const snapshot = await session.read(op.checks);
         if (!authorized()) return dispose();
         link.post({ ...id, kind: "snapshot", snapshot });
+        return;
+      }
+      if (op.kind === "compact") {
+        if (!pin.ownerText?.compact) return dispose();
+        const attempted = await session.compact(op.after, authorized);
+        if (!authorized()) return dispose();
+        link.post({ ...id, kind: "compact-result", attempted });
         return;
       }
       if (!permitsInput(pin, op.input.parts[0].text)) return dispose();

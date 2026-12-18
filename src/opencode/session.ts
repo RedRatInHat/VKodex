@@ -18,6 +18,7 @@ export interface SessionClient {
   status(options: { signal: AbortSignal }): Promise<Result>;
   messages(options: Query & { query: { limit: number; before?: string } }): Promise<Result>;
   promptAsync(options: Query & { body: TextInput }): Promise<Result>;
+  summarize?(options: Query & { body: TextInput["model"] }): Promise<Result>;
 }
 
 const model = z.object({ providerID: z.string().min(1), modelID: z.string().min(1), variant: z.string().optional() });
@@ -50,7 +51,13 @@ const message = z.object({
     messageID: z.string(), text: z.string().optional(), ignored: z.boolean().optional(),
     synthetic: z.boolean().optional(), time: z.object({ end: z.number().optional() }).optional() })),
 });
-type Message = z.infer<typeof message>;
+// Only newly approved compact-capable sessions include these fields in
+// their fingerprints. Do not invalidate older text-only checkpoints.
+const compactMessage = message.extend({
+  info: message.shape.info.extend({ providerID: z.string().optional(), modelID: z.string().optional() }),
+  parts: z.array(message.shape.parts.element.extend({ auto: z.boolean().optional() })),
+});
+type Message = z.infer<typeof compactMessage>;
 export class HistoryGap extends Error {
   override readonly name = "HistoryGap";
 }
@@ -142,6 +149,9 @@ export type RecoveryChecks = z.infer<typeof recoveryChecks>;
 const messageID = z.string().startsWith("msg_").max(128);
 export const snapshotSchema = z.object({
   checkpoint: boundarySchema,
+  compact: z.object({ after: messageID.optional(),
+    completed: z.array(z.object({ marker: messageID, summary: messageID }).strict()).max(limit / 2),
+  }).strict().optional(),
   confirmed: z.array(messageID).max(limit),
   status: z.enum(["busy", "idle", "retry", "compacting"]),
   selection: context.strict(),
@@ -154,7 +164,12 @@ export const snapshotSchema = z.object({
 }).strict().refine(s => {
   const seen = new Map(s.checkpoint.observed.map(item => [item.id, item.settled]));
   const ids = [...s.checkpoint.ids, ...s.checkpoint.observed.map(item => item.id)];
-  const facts = [...s.confirmed, ...s.finals.map(m => m.id), ...s.progress.map(m => m.id), ...s.outcomes.map(m => m.id)];
+  const pairs = s.compact?.completed ?? [];
+  if (s.compact?.after && (s.compact.after !== ids.at(-1) || s.status !== "idle" || s.unresolved || s.count + 2 > limit))
+    return false;
+  if (pairs.some(({ marker, summary }) => !seen.get(marker) || !seen.get(summary) ||
+      ids.indexOf(summary) !== ids.indexOf(marker) + 1)) return false;
+  const facts = [...pairs.flatMap(p => [p.marker, p.summary]), ...s.confirmed, ...s.finals.map(m => m.id), ...s.progress.map(m => m.id), ...s.outcomes.map(m => m.id)];
   return ids.length === s.count && new Set(ids).size === ids.length && new Set(facts).size === facts.length &&
     s.confirmed.every(id => seen.get(id)) && s.finals.every(m => seen.get(m.id) && !!m.text.trim()) &&
     s.progress.every(m => seen.get(m.id) && seen.has(m.parentID) && m.parentID !== m.id && !!m.text.trim() && !protectedText(m.text)) &&
@@ -164,7 +179,7 @@ export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 
 // The 1.18.21 V1 SDK passes "before" through to its messages endpoint.
 // The server returns each page oldest first, starting with the newest page.
-async function readPages(client: SessionClient, query: Query): Promise<Message[]> {
+async function readPages(client: SessionClient, query: Query, allowCompact: boolean): Promise<Message[]> {
   const messages: Message[] = [];
   let before: string | undefined;
   let newer: { id: string; time: number } | undefined;
@@ -189,7 +204,7 @@ async function readPages(client: SessionClient, query: Query): Promise<Message[]
         newer = { id, time };
       }
     }
-    messages.unshift(...z.array(message).parse(raw));
+    messages.unshift(...(allowCompact ? z.array(compactMessage) : z.array(message)).parse(raw));
     if (next === null) {
       // A lost cursor on a full page must not turn a truncated tail into a baseline.
       if (raw.length === pageSize) {
@@ -226,6 +241,19 @@ function compacting(messages: Message[]) {
   return finished.size !== markers.size;
 }
 
+function manualSummary(marker: Message | undefined, summary: Message, selection: Selection) {
+  if (!marker || marker.info.role !== "user" || marker.parts.length !== 1 ||
+      marker.parts[0]?.type !== "compaction" || marker.parts[0].auto !== false ||
+      marker.info.agent !== selection.agent || marker.info.model?.variant ||
+      marker.info.model?.providerID !== selection.model.providerID || marker.info.model.modelID !== selection.model.modelID)
+    return false;
+  const { info, parts } = summary;
+  return info.role === "assistant" && info.parentID === marker.info.id && info.agent === "compaction" &&
+    info.summary && !info.error && info.finish === "stop" && !!info.time?.completed &&
+    info.providerID === selection.model.providerID && info.modelID === selection.model.modelID &&
+    !parts.some(p => p.type === "tool") && !!visibleText(parts);
+}
+
 // One existing V1 session. The caller serializes requests and owns
 // persistence. A snapshot may repeat finals; their IDs are stable outbox keys.
 export class OpenCodeSession {
@@ -233,8 +261,10 @@ export class OpenCodeSession {
   private pending?: TextInput;
   private readonly attempted = new Set<string>();
   private inFlight = false;
+  private compactReady?: { after: string; fingerprint: string };
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
-    private readonly witness?: DesktopWitness, private readonly shareProgress = false) {}
+    private readonly witness?: DesktopWitness, private readonly shareProgress = false,
+    private readonly allowCompact = false) {}
 
   private async history() {
     const { sessionID, projectID, version, directory } = this.target;
@@ -243,7 +273,7 @@ export class OpenCodeSession {
     const actual = scope.parse(data(await this.client.get(query)));
     if (actual.id !== sessionID || actual.projectID !== projectID || actual.version !== version ||
       !sameDirectory(actual.directory, directory)) throw Error("scope mismatch");
-    const messages = await readPages(this.client, query);
+    const messages = await readPages(this.client, query, this.allowCompact);
     const ids = new Set<string>();
     for (const m of messages) {
       if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
@@ -320,6 +350,7 @@ export class OpenCodeSession {
   }
 
   async read(checks: RecoveryChecks = []): Promise<SessionSnapshot> {
+    delete this.compactReady;
     if (!this.boundary) throw Error("missing boundary");
     const a = await this.history();
     const first = this.validate(a.messages);
@@ -332,6 +363,7 @@ export class OpenCodeSession {
     const progress: SessionSnapshot["progress"] = [];
     const parents = new Set<string>();
     const outcomes: SessionSnapshot["outcomes"] = [];
+    const compact: SessionSnapshot["compact"] = this.allowCompact && this.client.summarize ? { completed: [] } : undefined;
     let unresolved = 0;
     for (const [i, m] of fresh.entries()) {
       const { info, parts } = m;
@@ -340,7 +372,16 @@ export class OpenCodeSession {
           first[i] && digest(first[i]) === digest(m)) parents.add(info.id);
         continue;
       }
-      if (info.summary) continue;
+      if (info.summary || info.agent === "compaction") {
+        const marker = fresh[i - 1];
+        if (compact && marker && first[i] && manualSummary(marker, m, b.selection) &&
+          digest(first[i - 1]) === digest(marker) && digest(first[i]) === digest(m)) {
+          compact.completed.push({ marker: marker.info.id, summary: info.id });
+          settled.set(marker.info.id, { id: marker.info.id, settled: digest(marker) });
+          settled.set(info.id, { id: info.id, settled: digest(m) });
+        }
+        continue;
+      }
       const item = finalText(m);
       const identity = { id: info.id, ...(info.parentID ? { parentID: info.parentID } : {}) };
       const stable = first[i] !== undefined && digest(first[i]) === digest(m);
@@ -384,12 +425,44 @@ export class OpenCodeSession {
         delete this.pending;
       }
     }
+    const last = b.messages.at(-1);
+    if (compact && !this.pending && !this.inFlight && !unresolved && !b.selection.model.variant &&
+        b.messages.length + 2 <= limit && a.status === "idle" && b.status === "idle" &&
+        last && finalText(last) && last.info.agent !== "compaction" &&
+        last.info.parentID === b.messages.findLast(m => m.info.role === "user")?.info.id &&
+        !this.attempted.has("compact:" + last.info.id) && digest(a.messages) === digest(b.messages)) {
+      compact.after = last.info.id;
+      this.compactReady = { after: last.info.id, fingerprint: this.fingerprint(b.messages) };
+    }
     this.boundary.observed = Array.from(settled.values());
     return { checkpoint: structuredClone(this.boundary), status: b.status, selection: b.selection, confirmed,
-      count: b.messages.length, admission: proof, finals, progress, outcomes, unresolved };
+      count: b.messages.length, admission: proof, finals, progress, outcomes, unresolved, ...(compact ? { compact } : {}) };
+  }
+
+  // V1 has no client-generated id for summarize. The response is neither
+  // proof of completion nor a retry signal. Only an observed pair can settle it.
+  async compact(after: string, authorized: () => boolean): Promise<boolean> {
+    const ready = this.compactReady;
+    if (!this.allowCompact || !this.client.summarize || !ready || ready.after !== after ||
+        this.pending || this.inFlight || this.attempted.has("compact:" + after)) return false;
+    this.inFlight = true;
+    delete this.compactReady;
+    try {
+      const current = await this.history();
+      this.validate(current.messages);
+      if (current.status !== "idle" || this.fingerprint(current.messages) !== ready.fingerprint || !authorized()) return false;
+      const { providerID, modelID } = current.selection.model;
+      this.attempted.add("compact:" + after);
+      try {
+        void this.client.summarize({ path: { id: this.target.sessionID }, body: { providerID, modelID },
+          signal: AbortSignal.timeout(120_000) }).catch(() => {});
+      } catch { /* The transport might already have dispatched the command. */ }
+      return true;
+    } finally { this.inFlight = false; }
   }
 
   async submit(candidate: TextInput, authorized: () => boolean): Promise<void> {
+    delete this.compactReady;
     const input = textInputSchema.parse(candidate);
     if (!this.boundary || this.pending || this.inFlight || this.attempted.has(input.messageID)) throw Error("input blocked");
     this.inFlight = true;

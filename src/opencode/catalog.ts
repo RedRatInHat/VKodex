@@ -24,7 +24,7 @@ export function checkCatalog(pilots: readonly Pick<OpenCodePilot, "source" | "ta
 export function entryCode(pilot: OpenCodePilot, access: OwnerAccess) {
   const { directory, projectID, sessionID, version } = pilot.target;
   const identity = [access.ownerId, access.groupId, pilot.peerId, pilot.source, directory, projectID, sessionID, version,
-    ...(pilot.ownerText ? ["owner-text"] : [])];
+    ...(pilot.ownerText ? ["owner-text"] : []), ...(pilot.ownerText?.compact ? ["compact"] : [])];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16);
 }
 

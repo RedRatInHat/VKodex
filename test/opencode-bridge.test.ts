@@ -35,9 +35,11 @@ function admitted(body: TextInput) {
     parts: [{ ...body.parts[0], sessionID, messageID: id }] };
 }
 
-async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false) {
+async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
-  const messages: unknown[] = [initial(), answer("msg_before", "do not deliver")];
+  const vkFloor = compact ? 1000 : 7;
+  const baseline = answer("msg_before", "do not deliver");
+  const messages: unknown[] = [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
   const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true,
@@ -64,7 +66,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     send: async (peerId: number, view: View, randomId: number) => {
       vk.push({ peerId, randomId, view });
       if (flags.loseVK) throw Error("lost response");
-      return { peerId, conversationMessageId: flags.staleReceipt || vk.length + 7 };
+      return { peerId, conversationMessageId: flags.staleReceipt || vk.length + vkFloor };
     },
     sendChecked: async (peerId: number, view: View, id: number, authorize: () => Promise<void>) => {
       await authorize();
@@ -72,19 +74,20 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     },
     findSent: async (peerId: number, view: View, id: number) => {
       const at = vk.findIndex(m => m.randomId === id && m.peerId === peerId && m.view.text === view.text);
-      return at < 0 || flags.dropReceipt ? null : { peerId, conversationMessageId: flags.staleReceipt || at + 8 };
+      return at < 0 || flags.dropReceipt ? null : { peerId, conversationMessageId: flags.staleReceipt || at + 1 + vkFloor };
     },
   };
   const source = randomUUID();
   const boot = () => {
     const store = new BridgeStore(file, { openCode: true });
     store.recover();
-    const session = new OpenCodeSession(sdk, target, undefined, ownerText);
+    const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
+      compact: (after: string) => session.compact(after, () => true),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
     const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer,
-      ...(ownerText ? { ownerText: { ...access, source, peerId: peer } } : {}),
+      ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}) } } : {}),
       connection: () => flags.offline ? undefined : link, authorized: () => flags.authorized }, () => clock);
     const gate = new AccessGate(access, store);
     const desktop = dashboard ? { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks :
@@ -904,4 +907,144 @@ test("a stream of OpenCode deltas cannot turn into VK membership polling per tok
   assert.deepEqual(s.vk.filter(m => m.view.text.includes("notification")).map(m => m.view.text),
     ["last notification", "missed notification"]);
   assert.equal(s.inputs.length, 0);
+});
+
+function compactRecords() {
+  const id = "msg_marker";
+  const marker = { info: { ...initial().info, id },
+    parts: [{ type: "compaction", auto: false, messageID: id, sessionID, id: "prt_marker" }] };
+  const summary = answer("msg_summary", "private summary");
+  return [marker, { ...summary, info: { ...summary.info, ...selection.model, agent: "compaction", summary: true, parentID: id } }];
+}
+
+test("compact survives a lost reply and a restart, refuses concurrent inputs and confirms one pair before continuation", async t => {
+  const s = await scenario(t, false, true, true);
+  let calls = 0;
+  s.state.sdk.summarize = async () => { calls++; throw Error("ambiguous"); };
+  await s.send(9, "/compact");
+  assert.equal(calls, 1);
+  const key = JSON.stringify([peer, "message:9"]);
+  assert.equal(s.state.store.inputState(key), "uncertain");
+  s.reboot();
+  await s.send(9, "/compact");
+  await s.send(10, "must not run");
+  await s.send(11, "/compact");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  assert.equal(calls, 1);
+  assert.match(s.state.router.health().detail, /сжатия/);
+  const [marker, summary] = compactRecords();
+  s.messages.push(marker);
+  await s.state.router.sync();
+  assert.equal(s.state.store.inputState(key), "uncertain");
+  s.messages.push(summary);
+  await s.state.router.sync();
+  assert.equal(s.state.store.inputState(key), "done");
+  s.reboot();
+  await s.state.router.sync();
+  await s.send(12, "resume");
+  await s.state.worker.flush();
+  assert.equal(calls, 1);
+  assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["resume"]);
+  assert.equal(s.vk.filter(m => /подтверждено завершение сжатия/i.test(m.view.text)).length, 1);
+  assert.doesNotMatch(JSON.stringify(s.vk), /private summary|do not deliver/);
+  assert.equal(s.vk.filter(m => m.view.text === "Ответ 1").length, 1);
+});
+
+test("compact button and command enforce the same owner, feature gate, history, idle and time constraints", async t => {
+  for (const enabled of [false, true]) {
+    const s = await scenario(t, false, true, enabled);
+    let calls = 0;
+    s.state.sdk.summarize = async () => { calls++; return { data: true }; };
+    const menu = async (id: number) => {
+      await s.send(id, "/menu");
+      await s.state.worker.flush();
+      return s.vk.at(-1)?.view.buttons?.find(b => /Сжать/.test(b.label))?.action;
+    };
+    const action = await menu(9);
+    assert.equal(!!action, enabled);
+    await s.send(10, "/compact unexpected");
+    await s.send(11, "/compact", { senderId: 77 });
+    await s.send(12, "/compact", { hasAttachments: true });
+    if (!action) {
+      await s.send(13, "/compact");
+      assert.equal(calls, 0);
+      continue;
+    }
+    await s.send(13, "", { action, eventId: "callback:other", senderId: 77 });
+    await s.send(14, "next");
+    await s.send(15, "", { action, eventId: "callback:stale" });
+    s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+    await s.send(16, "/compact");
+    assert.equal(await menu(17), undefined);
+    s.state.sdk.status = async () => ({ data: {} });
+    const expired = (await menu(18))!;
+    s.jump(130_000);
+    await s.send(19, "", { action: expired, eventId: "callback:expired" });
+    assert.equal(calls, 0);
+    // Restore real admission time before accepting a distinct, fresh command.
+    s.jump(-130_000);
+    const current = (await menu(20))!;
+    assert.ok(current);
+    await s.send(21, "", { action: current, eventId: "callback:ok" });
+    await s.send(22, "/button " + current);
+    assert.equal(calls, 1);
+    assert.equal(s.inputs.length, 1);
+  }
+});
+
+test("an intervening Desktop turn cannot settle a compact attempt, even with a later valid private summary", async t => {
+  const s = await scenario(t, false, true, true);
+  s.state.sdk.summarize = async () => ({ data: true });
+  await s.send(9, "/compact");
+  s.messages.push(admitted(prepareText("manual", selection)), ...compactRecords());
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:9"])), "uncertain");
+  assert.equal(s.state.router.health().state, "degraded");
+  assert.doesNotMatch(JSON.stringify(s.vk), /подтверждено завершение|private summary/);
+});
+
+
+test("only a fresh private confirmation after a new idle read can release compact without replaying its anchor", async t => {
+  const s = await scenario(t, false, true, true);
+  let calls = 0;
+  s.state.sdk.summarize = async () => { calls++; return { data: true }; };
+  await s.send(9, "/compact");
+  const control = async (id: number, action?: string) => {
+    await s.send(id, action ? "" : "/opencode", { peerId: 42, ...(action ? { action } : {}) });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  assert.equal((await control(10)).buttons, undefined);
+  s.jump(160_000);
+  const check = (await control(11)).buttons![0]!.action;
+  const confirm = (await control(12, check)).buttons![0]!.action;
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  assert.match((await control(13, confirm)).text, /занята/);
+  s.state.sdk.status = async () => ({ data: {} });
+  assert.match((await control(14, confirm)).text, /закрыто/);
+  assert.match((await control(15, confirm)).text, /недоступно/);
+  s.jump(-160_000);
+  s.reboot();
+  await s.send(16, "/compact");
+  assert.equal(calls, 1);
+  await s.send(17, "continue");
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:9"])), "uncertain");
+});
+
+test("compact delivery cannot use a VK receipt from before the command", async t => {
+  const s = await scenario(t, false, true, true);
+  s.state.sdk.summarize = async () => { s.messages.push(...compactRecords()); return { data: true }; };
+  s.flags.staleReceipt = 71;
+  await s.send(72, "/compact");
+  await s.state.worker.flush();
+  assert.equal(s.state.store.pendingDeliveries().length, 1);
+  assert.equal(s.state.router.health().state, "degraded");
+  s.flags.staleReceipt = 73;
+  s.jump();
+  await s.state.worker.flush();
+  assert.equal(s.state.store.pendingDeliveries().length, 0);
+  assert.equal(s.vk.filter(m => m.view.text.includes("подтверждено завершение сжатия")).length, 1);
 });
