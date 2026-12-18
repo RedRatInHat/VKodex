@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { fork, type ForkOptions } from "node:child_process";
 import { once } from "node:events";
 import { OpenCodeSession, prepareText, type SessionClient, type SessionTarget } from "../src/opencode/session.js";
@@ -271,7 +272,9 @@ test("OpenCode pilot: inherited IPC client can submit, observe and disconnect wi
     let sent = 0;
     const options: ForkOptions & { windowsHide: true } = {
       execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "inherit", "ipc"], windowsHide: true,
-      env: process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {},
+      // The test-only tsx loader needs its cache in the same scratch directory
+      // as the parent, even when the system temp directory is read-only.
+      env: process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, TEMP: tmpdir() } : { TMPDIR: tmpdir() },
     };
     const child = fork(new URL("./opencode-pilot-child.mjs", import.meta.url), options);
     const exit = once(child, "exit");
