@@ -115,7 +115,8 @@ test("OpenCode model choice is scoped, is not itself a prompt and is confirmed b
   assert.equal(f.flags.list, 0);
   const menu = await f.send("/model");
   assert.match(menu.text, /qa\/org\/v2/);
-  assert.equal(menu.buttons?.length, 2);
+  assert.equal(menu.buttons?.length, 3);
+  assert.equal(menu.buttons?.at(-1)?.label, "Меню задачи");
   assert.doesNotMatch(JSON.stringify(menu), /other|not public/);
   const token = menu.buttons![1]!.action;
   const chosen = await f.send("", { eventId: "callback:pick", action: token });
@@ -221,6 +222,42 @@ test("insufficient history space cancels a one-shot model choice without a fallb
   await f.send("/model qa/v1");
   await f.send("new request");
   assert.deepEqual(f.calls.map(c => [c.parts[0].text, c.model.modelID]), [["new request", "v1"]]);
+});
+
+test("OpenCode menu distinguishes the actual model from a one-shot selection and returns without spending it", async t => {
+  const f = await scenario(t);
+  const choice = await f.send("/model qa/org/v2");
+  const back = choice.buttons?.find(button => button.label === "Меню задачи");
+  assert.ok(back);
+  const home = await f.send("", { eventId: "callback:back", action: back.action });
+  assert.match(home.text, /Модель: qa\/v1[\s\S]*Следующий ход: qa\/org\/v2/u);
+  assert.deepEqual(await f.send("/menu"), home);
+  assert.equal(f.calls.length, 0);
+  await f.send("use selection");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2"]);
+  const after = await f.send("/menu");
+  assert.doesNotMatch(after.text, /Следующий ход:/u);
+  assert.match(after.text, /Модель: qa\/org\/v2/u);
+});
+
+test("OpenCode menu hides stale or unavailable model choices after a changed session or catalog", async t => {
+  for (const change of ["provider", "expiry", "desktop", "connection", "busy"]) {
+    const f = await scenario(t);
+    await f.send("/model qa/org/v2");
+    if (change === "provider") f.flags.connected = false;
+    if (change === "expiry") f.jump();
+    if (change === "desktop") f.desktop();
+    if (change === "connection") f.restart();
+    if (change === "busy") f.flags.busy = true;
+    const menu = await f.send("/menu");
+    assert.doesNotMatch(menu.text, /org\/v2|not public/);
+    assert.match(menu.text, /выбор модели устарел/iu);
+    if (change === "provider" || change === "busy") {
+      assert.equal(menu.buttons?.some(b => b.label === "Модель"), false);
+      assert.equal((await f.send("/status")).buttons?.some(b => b.label === "Модель"), false);
+    }
+    assert.equal(f.calls.length, 0);
+  }
 });
 
 test("OpenCode model menu button uses the same command path and partial choices do not silently fall back", async t => {

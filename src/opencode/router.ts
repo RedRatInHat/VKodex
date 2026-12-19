@@ -370,23 +370,30 @@ class SessionRoute {
     } catch { return "назначение требует проверки"; }
   }
 
-  private summary(b: OpenCodeBinding): HealthCheckResult {
-    const { state, text, last, fresh, link, now } = this.currentStatus(b);
-    const unknown = this.blocking(b);
-    const compact = this.journal.compaction(b.id);
+  private deliveryStatus(b: OpenCodeBinding, now: number) {
     const pending = this.store.pendingDeliveries().filter(d => d.bindingId === b.id);
     // OpenCode deliveries are all immutable sends ordered by their durable ID.
     const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
     const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
     const unconfirmed = pending.some(d => d.firstView);
     const hold = this.heldDelivery && pending[0]?.id === this.heldDelivery.id ? this.heldDelivery : undefined;
+    const detail = (hold ? "Доставка приостановлена — " + membershipIssues[hold.reason] + ". " : "") +
+      (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
+      (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "");
+    return { detail, ok: !unconfirmed && !hold && (!pending.length || (age !== undefined && age < 30_000)) };
+  }
+
+  private summary(b: OpenCodeBinding): HealthCheckResult {
+    const { state, text, last, fresh, link, now } = this.currentStatus(b);
+    const unknown = this.blocking(b);
+    const compact = this.journal.compaction(b.id);
+    const delivery = this.deliveryStatus(b, now);
     const waiting = !unknown && last && !last.issue && fresh && !!link && link === this.attached && last.awaiting;
     // Count time only up to the latest successful read. A stale timer cannot
     // by itself promote an unobserved idle transition to a missing result.
     const missing = waiting && waiting.idleSince !== undefined && last.at - waiting.idleSince >= 30_000;
     const ok = (state === "idle" || state === "busy" || state === "question" || state === "permission") &&
-      !missing && !last?.issue && !compact && !unknown && !unconfirmed && !hold &&
-      (!pending.length || (age !== undefined && age < 30_000));
+      !missing && !last?.issue && !compact && !unknown && delivery.ok;
     const issue = last?.issue === "history" ? "Историю нужно сверить. Ввод приостановлен. " :
       last?.issue === "ambiguous" ? "Результат требует сверки. Ввод приостановлен. " : "";
     const recording = waiting ? "Сообщение из VK записано в OpenCode. " +
@@ -394,9 +401,7 @@ class SessionRoute {
     const detail = "OpenCode — " + text[state] + ". " + issue + recording +
       (compact ? "Жду подтверждения сжатия. Ввод приостановлен. Сверка в /opencode. " : "") +
       (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
-      (hold ? "Доставка приостановлена — " + membershipIssues[hold.reason] + ". " : "") +
-      (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
-      (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "") +
+      delivery.detail +
       (last?.confirmed !== undefined ? " Последнее подтверждение — " + new Date(last.confirmed).toLocaleString("ru-RU") + "." : "");
     return { name: "opencode", state: ok ? "ok" : "degraded", detail };
   }
@@ -912,13 +917,25 @@ class SessionRoute {
     return this.store.getValue<ModelOrder>("oc-model-order:" + b.id) ?? { chosen: b.floor, submitted: b.floor };
   }
 
+  private selectableModels(b: OpenCodeBinding, snap: SessionSnapshot) {
+    const grant = b.models;
+    if (grant && snap.status === "idle" && !snap.unresolved && snap.models?.ids.every(id => grant.ids.includes(id)) &&
+        !this.awaiting(b, snap, this.now())) return snap.models;
+  }
+
+  private currentChoice(b: OpenCodeBinding, client: Link, snap: SessionSnapshot, choice: ModelChoice) {
+    return choice.epoch === client.epoch && choice.until > this.now() && snap.models?.after === choice.after &&
+      snap.models.ids.includes(choice.id) && b.models?.ids.includes(choice.id);
+  }
+
   // One short-lived choice for the next VK prompt. Never change Desktop
   // defaults. Refreshing the card invalidates its old single-use buttons.
   private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, action?: string) {
     const grant = b.models!;
     const cardKey = "oc-model-card:" + b.id;
-    const reply = (text: string, buttons?: Button[]) =>
-      this.commandReply(b, input, key, r, { text, ...(buttons ? { buttons } : {}) });
+    const back = { label: "Меню задачи", action: taskAction(b, this.journal.window(b)?.tag, "home") };
+    const reply = (text: string, buttons: Button[] = []) =>
+      this.commandReply(b, input, key, r, { text, buttons: [...buttons, back] });
     const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
     const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в OpenCode.");
     const deadline = this.journal.dispatchDeadline(r);
@@ -933,9 +950,8 @@ class SessionRoute {
     const id = card ? requested : grant.ids.find(value => grant.providerID + "/" + value === requested);
     if (requested && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
     const { client, snap } = await this.observe(b, true);
-    const list = snap.models;
-    if (!list || this.awaiting(b, snap, this.now()) || !list.ids.every(value => grant.ids.includes(value)) ||
-        (id && !list.ids.includes(id))) return unavailable();
+    const list = this.selectableModels(b, snap);
+    if (!list || (id && !list.ids.includes(id))) return unavailable();
     await this.members();
     const order = this.modelOrder(b);
     // A VK callback has no message position of its own. Bound it by the
@@ -1018,10 +1034,11 @@ class SessionRoute {
       commands.push(b.ownerText ? "Обычное сообщение продолжает сессию. Во время работы оно передаётся как уточнение."
         : "В этой беседе принимаются только контрольные сообщения.");
       commands.push("Управление подключением — /opencode в личном чате с ботом.");
+      if (this.creationEnabled(b)) commands.push("Новая сессия — /opencode new " + this.code + " в личном чате с ботом.");
       return { text: commands.join("\n"), buttons: [back] };
     }
 
-    const current = await this.observe(b).catch(error => this.lost(b, error));
+    const current = await this.observe(b, !!b.models && page !== "session").catch(error => this.lost(b, error));
     if (current && (current.snap.status === "question" || current.snap.status === "permission"))
       return { text: this.report(b) + "\nПосле ответа обнови состояние.", buttons: [refresh] };
     const snap = current?.snap;
@@ -1029,9 +1046,10 @@ class SessionRoute {
     const buttons: Button[] = [];
     const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
     const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
+    const selectable = idle && this.selectableModels(b, snap);
     if (page !== "session") {
       if (page === "status") buttons.push(refresh);
-      if (b.models && idle) buttons.push({ label: "Модель", action: modelMenuAction(b, tag) });
+      if (selectable) buttons.push({ label: "Модель", action: modelMenuAction(b, tag) });
       if (page === "home")
         buttons.push(refresh, button("Статус", "status"), button("О сессии", "session"), button("Команды", "help"));
       const after = current && !held && this.readyForCompact(b, current.client, current.snap);
@@ -1061,13 +1079,21 @@ class SessionRoute {
       else lines.push(this.report(b));
       return { text: lines.join("\n"), buttons: [refresh, back] };
     }
+    const choice = b.models && this.store.getValue<ModelChoice>("oc-model-choice:" + b.id);
+    const stale = choice && !(selectable && current && this.currentChoice(b, current.client, current.snap, choice));
+    if (choice && b.models && !stale)
+      lines.push("Следующий ход: " + b.models.providerID + "/" + choice.id + " · только для одного сообщения из VK");
+    const detailed = held || !current || (state === "idle" && !idle);
+    if (!detailed) lines.push("OpenCode Desktop подключён.", this.deliveryStatus(b, this.now()).detail);
     lines.push("");
-    if (held || !current || (state === "idle" && !idle)) lines.push(this.report(b));
-    else if (current.snap.count + 2 > sessionHistoryLimit || current.snap.selection.model.variant)
+    if (detailed) lines.push(this.report(b));
+    if (stale) lines.push("Выбор модели устарел. Перед отправкой выбери модель заново через /model.");
+    else if (current && !detailed && (current.snap.count + 2 > sessionHistoryLimit || current.snap.selection.model.variant))
       lines.push("Продолжи в OpenCode Desktop. Ввод из VK для этой сессии сейчас недоступен.");
-    else if (state === "busy" && b.ownerText) lines.push("Отправь уточнение сообщением в эту беседу.");
-    else if (idle) lines.push(b.ownerText ? "Сообщение в беседе продолжает эту задачу." : "Принимаются только контрольные сообщения.");
+    else if (!detailed && state === "busy" && b.ownerText) lines.push("Отправь уточнение сообщением в эту беседу.");
+    else if (!detailed && idle) lines.push(b.ownerText ? "Сообщение в беседе продолжает эту задачу." : "Принимаются только контрольные сообщения.");
     if (b.ownerText && !b.models) lines.push("Смена модели из VK для этой сессии не включена.");
+    else if (b.models && idle && !selectable && !stale) lines.push("Выбор модели сейчас недоступен. Обнови меню после проверки провайдера.");
     return { text: lines.join("\n").trimEnd(), buttons };
   }
 
@@ -1129,9 +1155,7 @@ class SessionRoute {
     const { client, snap } = await this.observe(b, !!choice);
     if (snap.status === "question" || snap.status === "permission") return refuse(waitingNotice(snap.status));
     const changed = "Выбор модели устарел. Запрос не отправлен. Сначала выбери модель через /model.";
-    if (choice && (choice.epoch !== client.epoch || choice.until <= this.now() ||
-        !snap.models || snap.models.after !== choice.after || !snap.models.ids.includes(choice.id) ||
-        !b.models!.ids.includes(choice.id))) return refuse(changed);
+    if (choice && !this.currentChoice(b, client, snap, choice)) return refuse(changed);
     if (snap.status === "compacting") return refuse("OpenCode сжимает контекст. Запрос не отправлен и не поставлен в очередь.");
     const capacity = "Достигнут предел проверяемой истории OpenCode. Запрос не отправлен. Продолжи в приложении.";
     if (snap.count + 2 > sessionHistoryLimit) return refuse(capacity);
