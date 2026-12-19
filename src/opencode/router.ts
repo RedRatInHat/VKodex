@@ -40,7 +40,17 @@ function messagePosition(input: BridgeInput) {
 type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release" | "disconnect" | "reconnect";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
   generation?: number; operation?: string; revision?: number; controlRevision?: string };
-class MembershipUnavailable extends Error {}
+const membershipIssues = {
+  lookup: "не удалось получить список участников из VK",
+  audience: "состав беседы не подтверждён",
+};
+class MembershipUnavailable extends Error {
+  constructor(readonly reason: keyof typeof membershipIssues) {
+    super(membershipIssues[reason]);
+  }
+
+  get notice() { return "Проверка доступа — " + membershipIssues[this.reason] + "."; }
+}
 class ChatBoundaryUnavailable extends Error {}
 const offlinePilot = "Нет связи с плагином OpenCode. Подключение не выполнено. После восстановления связи открой /opencode.";
 const checkingMarker = "Сверка служебной отметки VK занимает до 90 секунд. Состояние подключения — /opencode.";
@@ -127,6 +137,7 @@ class SessionRoute {
   private nextCheck = 0;
   private changes = 0;
   private checking = false;
+  private membershipIssue: keyof typeof membershipIssues = "audience";
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
@@ -189,9 +200,11 @@ class SessionRoute {
   }
 
   async members() {
-    const result: readonly number[] = await this.chat.pilotMembers!(this.pilot.peerId).catch(() => []);
+    let result: readonly number[];
+    try { result = await this.chat.pilotMembers!(this.pilot.peerId); }
+    catch { throw new MembershipUnavailable("lookup"); }
     if (!this.allowed() || result.length !== 2 || !result.includes(this.access.ownerId) || !result.includes(-this.access.groupId))
-      throw new MembershipUnavailable("Pilot membership unavailable");
+      throw new MembershipUnavailable("audience");
   }
 
   private serial(job: () => Promise<void>): Promise<void> {
@@ -273,6 +286,7 @@ class SessionRoute {
 
   private lost(b: OpenCodeBinding, error: unknown) {
     if (error instanceof HistoryGap) return this.status(b, "checking", "history");
+    if (error instanceof MembershipUnavailable) this.membershipIssue = error.reason;
     this.status(b, error instanceof MembershipUnavailable ? "permissions" : "offline");
   }
 
@@ -290,7 +304,7 @@ class SessionRoute {
     const text = { ...desktopAction, idle: "агент свободен", busy: "агент работает", retry: "агент ждёт повторного подключения",
       compacting: "идёт сжатие контекста, ввод приостановлен",
       offline: "связь с приложением потеряна" + (this.pilot.control ? ", жду автоматического подключения" : ""),
-      permissions: "состав беседы не подтверждён", checking: "проверяется связь" };
+      permissions: membershipIssues[this.membershipIssue], checking: "проверяется связь" };
     return { state, text, last, fresh, link, now };
   }
 
@@ -452,6 +466,7 @@ class SessionRoute {
 
   private async settleMarker() {
     const p = this.pairing!;
+    let reason = "Не удалось подтвердить отметку VK или состояние сессии.";
     try {
       if (!this.markerCurrent(p.key)) throw new ChatBoundaryUnavailable();
       const receipt = this.store.deliveryHandle(p.key);
@@ -462,14 +477,15 @@ class SessionRoute {
       if (!this.pilot.renewal) await this.members();
       if (!this.markerCurrent(p.key)) throw new ChatBoundaryUnavailable();
       this.activate(p.client, p.boundary, receipt.conversationMessageId);
-    } catch {
+    } catch (error) {
+      if (error instanceof MembershipUnavailable) reason = error.notice;
       const pending = this.store.pendingDeliveries().find(d => d.key === p.key);
       if (pending) this.store.completed(pending);
       p.client.close();
     }
     delete this.pairing;
     this.manager(p.key, this.attached === p.client ? "Пилот OpenCode подключён." :
-      "Подключение отменено. Не удалось подтвердить отметку VK или состояние сессии. Автоматического повтора не будет. Проверь /opencode.");
+      "Подключение отменено. " + reason + " Автоматического повтора не будет. Проверь /opencode.");
   }
 
   private decision(input: BridgeInput, b?: OpenCodeBinding) {
@@ -548,7 +564,10 @@ class SessionRoute {
       const enable = action.kind === "reconnect";
       if (enable) {
         try { await this.members(); }
-        catch { return this.manager(key, "Состав беседы не подтверждён. Подключение осталось выключенным."); }
+        catch (error) {
+          if (!(error instanceof MembershipUnavailable)) throw error;
+          return this.manager(key, error.notice + " Подключение осталось выключенным.");
+        }
       }
       this.decision(input, this.binding());
       this.pilot.control!.set(action.controlRevision!, enable);
@@ -571,7 +590,8 @@ class SessionRoute {
         if (error instanceof ChatBoundaryUnavailable)
           return this.manager(key, "Не удалось подтвердить номер последнего сообщения VK. Беседа не подключена. Проверь доступ бота и наличие сообщения в свободной беседе. Во время подключения ничего туда не отправляй.");
         if (error instanceof MembershipUnavailable)
-          return this.manager(key, "Состав беседы не подтверждён. Для подключения нужны только владелец и бот.");
+          return this.manager(key, error.notice + (error.reason === "lookup" ? " Подключение не выполнено." :
+            " Для подключения нужны только владелец и бот."));
         throw error;
       }
       // The marker's outcome gets a single private reply when it settles.
@@ -964,7 +984,8 @@ class SessionRoute {
     if (attached) {
       try {
         payload = withFiles(plain, await this.filesFor(input, b, client, this.journal.dispatchDeadline(r)));
-      } catch {
+      } catch (error) {
+        if (error instanceof MembershipUnavailable) throw error;
         return refuse("Не удалось загрузить или проверить все вложения. Весь запрос остался в VK. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно.");
       }
     }
@@ -1054,7 +1075,7 @@ class SessionRoute {
         }
       } catch (error) {
         const op = this.journal.operation(r.operationId);
-        if (error instanceof HistoryGap) {
+        if (error instanceof HistoryGap || error instanceof MembershipUnavailable) {
           const b = this.binding();
           if (b && (input.peerId === this.access.ownerId || b.id === r.bindingId)) this.lost(b, error);
         }
@@ -1067,7 +1088,8 @@ class SessionRoute {
           return declineInactive(this.store, this.access, input, r);
         if (op?.state !== "recorded") this.manager(key, error instanceof HistoryGap ?
           "Историю нужно сверить. Открой /opencode в личном менеджере." : input.action ? "Действие недоступно. Проверь /opencode." :
-          this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." : unavailable);
+          this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." :
+          error instanceof MembershipUnavailable ? error.notice + " Запрос не отправлен." : unavailable);
       } finally {
         if (!this.store.inputSettled(key)) this.store.finishInput(key);
       }

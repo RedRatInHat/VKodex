@@ -180,8 +180,12 @@ test("persistent owner can disconnect one session offline, and only a new privat
   assert.equal(s.inputs.length, 0);
   const on = (await manage(6)).buttons?.find(b => b.label === "Подключить снова");
   assert.ok(on);
+  s.onMembers(() => { throw Error("private diagnostic detail"); });
+  assert.match((await manage(70, on.action)).text, /список участников из VK.*выключенным/iu);
+  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+  s.onMembers(() => {});
   s.flags.allowed = false;
-  await manage(7, on.action);
+  assert.match((await manage(7, on.action)).text, /состав беседы.*выключенным/iu);
   assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
   s.flags.allowed = true;
   await manage(8, on.action);
@@ -306,6 +310,30 @@ test("a renewed OpenCode pilot with a hidden VK counter requires its own receipt
   await s.send(1210, "blocked");
   assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
   assert.equal(s.inputs.length, 0);
+});
+
+test("a VK member lookup failure while binding or confirming the VK marker leaves the route disabled", async t => {
+  for (const stage of ["before", "after"]) {
+    const s = await scenario(t, false, true);
+    s.renew("hidden");
+    await s.send(20, "/opencode", { peerId: 42 });
+    await s.state.worker.flush();
+    const button = s.vk.at(-1)!.view.buttons![0]!;
+    const fail = () => { throw Error("private diagnostic detail"); };
+    if (stage === "before") s.onMembers(fail);
+    await s.send(21, "", { peerId: 42, eventId: "callback:resume", action: button.action });
+    await s.state.worker.flush();
+    if (stage === "after") {
+      assert.ok(s.vk.at(-1)!.view.silent);
+      s.onMembers(fail);
+      await s.state.router.sync();
+      await s.state.worker.flush();
+    }
+    assert.equal(s.vk.at(-1)?.peerId, access.ownerId);
+    assert.match(s.vk.at(-1)!.view.text, /не удалось получить список участников из VK/iu);
+    assert.doesNotMatch(s.vk.at(-1)!.view.text, /private diagnostic detail|нужны только владелец/iu);
+    assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+  }
 });
 
 test("Desktop input during the last VK membership lookup cannot cross a renewed OpenCode boundary", async t => {
@@ -525,6 +553,58 @@ test("Desktop waits show only the action in VK and never steer a question, even 
     await s.send(18, "next");
     assert.deepEqual(s.inputs.map(m => m.parts[0].text), ["next"]);
   }
+});
+
+test("a failed VK member lookup is distinct from a rejected audience and never replays text", async t => {
+  const s = await scenario(t, false, true, false, false, true);
+  const before = s.vk.length;
+  s.onMembers(() => { throw Error("private diagnostic detail"); });
+  await s.send(9, "first");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  assert.equal(s.vk.length, before + 1);
+  assert.equal(s.vk.at(-1)?.peerId, access.ownerId);
+  const reason = /не удалось получить список участников из VK/iu;
+  assert.match(s.vk.at(-1)!.view.text, reason);
+  assert.match(s.vk.at(-1)!.view.text, /не отправлен/iu);
+  assert.doesNotMatch(s.vk.at(-1)!.view.text, /private diagnostic detail|OpenCode сейчас недоступен/);
+  assert.equal(s.state.router.health().state, "degraded");
+  assert.match(s.state.router.health().detail, reason);
+  assert.doesNotMatch(s.state.router.health().detail, /private diagnostic detail/);
+
+  s.onMembers(() => {});
+  s.flags.allowed = false;
+  await s.send(10, "second");
+  await s.state.worker.flush();
+  assert.equal(s.vk.at(-1)?.peerId, access.ownerId);
+  assert.match(s.vk.at(-1)!.view.text, /состав беседы/iu);
+  assert.match(s.state.router.health().detail, /состав беседы/iu);
+  assert.doesNotMatch(s.state.router.health().detail, reason);
+  s.flags.allowed = true;
+  await s.state.router.sync();
+  assert.equal(s.state.router.health().state, "ok");
+  await s.send(9, "first");
+  await s.send(10, "second");
+  assert.equal(s.inputs.length, 0);
+  await s.send(11, "new input");
+  assert.equal(s.inputs.length, 1);
+});
+
+test("a VK member lookup error after OpenCode dispatch keeps the receipt uncertain until observation", async t => {
+  const s = await scenario(t, false, true);
+  const before = s.vk.length;
+  s.onMembers(() => { if (s.inputs.length) throw Error("private diagnostic detail"); });
+  await s.send(9, "one");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.state.store.inputState(JSON.stringify([peer, "message:9"])), "uncertain");
+  assert.match(s.state.router.health().detail, /не удалось получить список участников из VK/iu);
+  assert.ok(s.vk.slice(before).every(m => m.peerId === access.ownerId && !/не отправлен|private diagnostic detail/i.test(m.view.text)));
+  s.onMembers(() => {});
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.vk.filter(m => m.peerId === peer && m.view.text === "Ответ 1").length, 1);
 });
 
 test("changed members, attachments and unsupported commands cannot leak into either provider", async t => {
@@ -876,6 +956,22 @@ test("VK file batch is consumed once, survives a late OpenCode receipt and leave
   assert.equal(s.vk.filter(m => m.view.text.includes("accepted both files")).length, 1);
   assert.equal(s.inputs.length, 1);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("a VK member lookup failure before downloading a file is not a file error", async t => {
+  const s = await scenario(t, false, true, false, true);
+  s.loadUsing(async () => {
+    s.onMembers(() => { throw Error("private diagnostic detail"); });
+    return [{ key: "1", kind: "file", fileName: "test.pdf", url: fileUrl }];
+  });
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(vkPdf));
+  await s.send(8, "read", batch(8));
+  await s.state.worker.flush();
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(s.inputs.length, 0);
+  assert.equal(s.vk.at(-1)?.peerId, access.ownerId);
+  assert.match(s.vk.at(-1)!.view.text, /список участников из VK.*не отправлен/iu);
+  assert.doesNotMatch(s.vk.at(-1)!.view.text, /private diagnostic detail|вложения/iu);
 });
 
 test("VK file batch rejects partial downloads, revoked membership and missing grants before submitting text", async t => {
