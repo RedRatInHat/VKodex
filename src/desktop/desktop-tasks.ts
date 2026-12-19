@@ -5,13 +5,25 @@ import { NativeGoalReceiptUnavailableError, type GoalResumeGuard, type GoalResum
 import { DesktopIpcClient, isObject, type IpcObject } from "./ipc-client.js";
 import { TaskSubscription } from "./subscription.js";
 import { taskDetails } from "./details.js";
-import { activeTurnsFromState, summarizeTurnState, turnsFromState } from "./projector.js";
+import { activeTurnsFromState, hasPendingInput, summarizeTurnState, turnsFromState } from "./projector.js";
 import { asyncQuestionReply, pendingCodexQuestions, type CodexQuestions } from "./questions.js";
 import { taskInput, type PreparedTaskInput } from "../core/task-input.js";
 import { comparablePath, sameRolloutSource } from "./paths.js";
 import { diagnosticEvent } from "../bridge/diagnostics.js";
 
 class TransientSubmissionStateError extends ActionRejectedError {}
+
+function standaloneInput(turn: IpcObject, operationId: string, text?: string): boolean {
+  if (!isObject(turn.params) || turn.params.clientUserMessageId !== operationId || !Array.isArray(turn.items)) return false;
+  const items = turn.items.filter(isObject);
+  const users = items.filter(item => item.type === "userMessage");
+  if (users.length > 1 || items.some(item => item.type === "steeringUserMessage")) return false;
+  const user = users[0];
+  if (user?.clientId != null && user.clientId !== operationId) return false;
+  const matches = (input: unknown) => Array.isArray(input) && input.length === 1 && isObject(input[0])
+    && input[0].type === "text" && input[0].text === text;
+  return text === undefined || matches(turn.params.input) && (!user || matches(user.content));
+}
 
 // A loaded desktop task publishes its full projected history in the initial
 // snapshot. Large, long-running threads can legitimately take several seconds
@@ -578,12 +590,16 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   private async interruptLive(task: TaskRef, expectedTurnId: string | undefined): Promise<void> {
     await this.follow(task, async (subscription, client) => {
       if (expectedTurnId && !activeTurnsFromState(subscription.current!).some(turn => turn.turnId === expectedTurnId)) return;
-      const reply = await client.request("thread-follower-interrupt-turn", expectedTurnId ? 4 : 3, {
-        conversationId: task.threadId, mode: "user-stop", ...(expectedTurnId ? { expectedTurnId } : {}),
-      }, { targetClientId: subscription.owner!, timeoutMs: 30_000, mutating: true });
-      const result = isObject(reply.result) && isObject(reply.result.result) ? reply.result.result : null;
-      if (!isObject(result) || result.ok !== true || typeof result.interruptedTurnId !== "string" || !result.interruptedTurnId || (expectedTurnId && result.interruptedTurnId !== expectedTurnId)) throw new UncertainActionError();
+      await this.interruptOwner(task, client, subscription.owner!, expectedTurnId);
     });
+  }
+
+  private async interruptOwner(task: TaskRef, client: DesktopIpcClient, owner: string, expectedTurnId?: string): Promise<void> {
+    const reply = await client.request("thread-follower-interrupt-turn", expectedTurnId ? 4 : 3, {
+      conversationId: task.threadId, mode: "user-stop", ...(expectedTurnId ? { expectedTurnId } : {}),
+    }, { targetClientId: owner, timeoutMs: 30_000, mutating: true });
+    const result = isObject(reply.result) && isObject(reply.result.result) ? reply.result.result : null;
+    if (!isObject(result) || result.ok !== true || typeof result.interruptedTurnId !== "string" || !result.interruptedTurnId || (expectedTurnId && result.interruptedTurnId !== expectedTurnId)) throw new UncertainActionError();
   }
 
   /**
@@ -844,47 +860,76 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   }
 
   async editLastUserTurn(request: EditLastUserTurnRequest): Promise<EditLastUserTurnResult> {
+    if (request.inputFiles?.length || !request.expectedOperationId || !request.expectedTurnId)
+      throw new ActionRejectedError("Можно заменить только подтверждённый текстовый запрос без вложений.");
     const prepared = taskInput(request);
-    const task = await this.catalogTask(request.task);
-    if (!task) throw new ActionRejectedError("Задача не найдена в каталоге Codex.");
+    const task = await this.pairedCatalogTask(request.task);
     return this.follow(task, async (subscription, client) => {
+      const owner = subscription.owner!;
+      if (task.rolloutPath && (!subscription.task.rolloutPath || !sameRolloutSource(task.rolloutPath, subscription.task.rolloutPath)))
+        throw new ActionRejectedError("Источник задачи изменился. Замена запроса остановлена.");
+      const prefix = turnsFromState(subscription.current!).slice(0, -1).map(turn => turn.turnId);
+      const sameHistory = (turns: IpcObject[]) => turns.length === prefix.length + 1
+        && prefix.every((id, i) => turns[i]?.turnId === id);
       const currentTarget = () => {
-        const latest = turnsFromState(subscription.current!).at(-1);
-        const params = latest && isObject(latest.params) ? latest.params : null;
-        if (!latest || latest.turnId !== request.expectedTurnId ||
-            params?.clientUserMessageId !== request.expectedOperationId) {
-          throw new ActionRejectedError("Это уже не последний запрос задачи. Изменение осталось только в VK; контекст Codex не затронут.");
+        const state = subscription.current;
+        if (!state || subscription.failure || subscription.owner !== owner)
+          throw new ActionRejectedError("Потеряно подтверждение владельца чата. Замена запроса остановлена.");
+        if (state.resumeState !== undefined && state.resumeState !== "resumed" || Array.isArray(state.requests) && state.requests.length)
+          throw new ActionRejectedError("Чат ещё загружается или ждёт подтверждения. Замена запроса остановлена.");
+        if (hasPendingInput(state))
+          throw new ActionRejectedError("В Desktop уже отправляется новый запрос. Правка осталась только в VK.");
+        const turns = turnsFromState(state);
+        const latest = turns.at(-1);
+        if (!sameHistory(turns) || !latest || latest.turnId !== request.expectedTurnId) {
+          throw new ActionRejectedError("Это уже не последний запрос задачи. Замена не отправлена.");
         }
-        const items = Array.isArray(latest.items) ? latest.items.filter(isObject) : [];
-        if (items.some(item => item.type === "steeringUserMessage")) {
-          throw new ActionRejectedError("После этого запроса в текущий ход уже пришло уточнение. Codex не умеет безопасно отредактировать только раннюю часть хода; изменение осталось только в VK.");
-        }
+        if (!standaloneInput(latest, request.expectedOperationId))
+          throw new ActionRejectedError("В ходе есть уточнение или не совпадает исходный запрос. Замена не отправлена.");
+        if (!["inProgress", "completed", "failed", "interrupted"].includes(String(latest.status)))
+          throw new ActionRejectedError("Состояние последнего хода не позволяет безопасно заменить запрос.");
         return latest;
       };
+      await request.beforeSend?.();
       const latest = currentTarget();
-      if (latest.status === "inProgress") await this.interruptLive(task, request.expectedTurnId);
-      else if (!["completed", "failed", "interrupted"].includes(String(latest.status))) {
-        throw new ActionRejectedError("Последний ход находится в состоянии, которое нельзя безопасно перезапустить редактированием.");
+      if (latest.status === "inProgress") {
+        const active = activeTurnsFromState(subscription.current!);
+        if (active.length !== 1 || active[0]?.turnId !== request.expectedTurnId)
+          throw new ActionRejectedError("Не удалось подтвердить единственный активный ход. Замена не отправлена.");
+        // Keep the original subscription for both writes. A successful stop
+        // acknowledgement alone does not mean the owner has settled the turn.
+        await this.interruptOwner(task, client, owner, request.expectedTurnId);
+        const stopDeadline = Date.now() + 3_000;
+        while (currentTarget().status === "inProgress" && Date.now() < stopDeadline)
+          await new Promise(resolve => setTimeout(resolve, 50));
+        await request.beforeSend?.();
       }
-      // Stopping an active turn awaits a second follower connection. During
-      // that gap another client may have started or steered a newer turn.
-      currentTarget();
+      if (currentTarget().status === "inProgress" || summarizeTurnState(subscription.current!).progress !== "none"
+        || isObject(subscription.current!.threadRuntimeStatus) && subscription.current!.threadRuntimeStatus.type === "active")
+        throw new ActionRejectedError("Остановка исходного хода не подтверждена. Замена не отправлена.");
       const reply = await client.request("thread-follower-edit-last-user-turn", 1, {
         conversationId: task.threadId,
         turnId: request.expectedTurnId,
         message: prepared.text,
-      }, { targetClientId: subscription.owner!, timeoutMs: 30_000, mutating: true });
+      }, { targetClientId: owner, timeoutMs: 30_000, mutating: true });
       if (!isObject(reply.result) || reply.result.ok !== true) throw new UncertainActionError();
 
-      // The owner starts a replacement turn before acknowledging the edit. Keep
-      // the receipt when its snapshot arrives promptly so repeated VK edits can
-      // still target exactly the replacement turn.
+      // v1 returns only an ACK. A new last turn could be a manual Desktop
+      // submission. Only accept the exact replacement in the same position.
       const deadline = Date.now() + 3_000;
       do {
-        const replacement = turnsFromState(subscription.current!).at(-1);
-        const replacementParams = replacement && isObject(replacement.params) ? replacement.params : null;
-        if (replacement && replacement.turnId !== request.expectedTurnId && typeof replacement.turnId === "string") {
-          return { turnId: replacement.turnId, operationId: typeof replacementParams?.clientUserMessageId === "string" ? replacementParams.clientUserMessageId : null };
+        if (!subscription.current || subscription.failure || subscription.owner !== owner || hasPendingInput(subscription.current)) break;
+        const turns = turnsFromState(subscription.current);
+        const replacement = turns.at(-1);
+        if (replacement && typeof replacement.turnId === "string" && replacement.turnId
+          && replacement.turnId !== request.expectedTurnId && !prefix.includes(replacement.turnId)) {
+          if (!sameHistory(turns)) break;
+          const params = isObject(replacement.params) ? replacement.params : null;
+          const operationId = params?.clientUserMessageId;
+          if (typeof operationId === "string" && operationId && params?.input) {
+            if (operationId === request.expectedOperationId || !standaloneInput(replacement, operationId, prepared.text)) break;
+            return { turnId: replacement.turnId, operationId };
+          }
         }
         await new Promise(resolve => setTimeout(resolve, 50));
       } while (Date.now() < deadline);

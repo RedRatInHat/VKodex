@@ -67,13 +67,14 @@ const words = new Set(["start", "success", "failure", "accepted", "rejected", "u
   "before-write", "write-attempt", "write-returned", "response", "late-response", "disconnect", "guard-refused",
   "pending", "adapter-returned", "receipt", "history-reconciled", "invalid-response", "abandoned", "dropped",
   "no-passive-route", "connection-not-ready", "route-changed", "cancelled", "model-not-supported-for-account",
-  "active-writer", "owner-busy", "task-not-open", "desktop-unavailable", "other",
+  "active-writer", "owner-busy", "task-not-open", "desktop-unavailable", "replacement-unconfirmed", "other",
   "native-observation-recovery", "passive-snapshot", "opened", "owner-present", "discovery-unavailable", "activation-unconfirmed", "unsupported",
   "execution-drain", "active-local", "unknown-local", "generation-mismatch", "family-pagination-incomplete",
   "child-active", "goal-active", "queue-pending", "receipt-unknown", "unload-retention-window", "read-failure",
   "checking", "blocked", "released", "waiting-unload", "predecessor-unverified"]);
 const methods = new Set(["initialize", "thread/read", "thread/fork", "thread/sample", "thread/archive", "thread/resume", "turn/start", "turn/steer", "turn/interrupt",
   "thread/queue/add", "thread/queue/list", "thread/settings/update", "thread-owner-discovery", "thread-stream-subscribe",
+  "thread-follower-edit-last-user-turn", "thread-follower-interrupt-turn",
   "thread-stream-unsubscribe", "thread-stream-state", "model/list", "thread/turns/list", "thread/goal/get", "account/rateLimits/read"]);
 const errors = new Set(["Error", "TypeError", "ActionRejectedError", "TaskNotOpenError", "TaskOwnedByClientError",
   "TaskConnectionLostError", "DesktopUnavailableError", "DesktopRequestRejectedError", "UncertainActionError",

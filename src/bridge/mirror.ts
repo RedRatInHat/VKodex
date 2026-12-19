@@ -15,6 +15,16 @@ interface MirrorEpoch { taskKey: string; generation: number; rolloutPath?: strin
 interface DeferredMirror extends MirrorEpoch { firstSeenAt: number; events: TaskEvent[]; }
 interface ReadyMirror extends MirrorEpoch { withoutInput: boolean; }
 
+function matchesEpoch(store: BridgeStore, binding: Binding, epoch: MirrorEpoch | null): boolean {
+  return !!epoch && epoch.taskKey === taskKey(binding) && epoch.generation === store.streamGeneration(binding.id)
+    && (epoch.rolloutPath ? comparablePath(epoch.rolloutPath) : undefined)
+      === (binding.rolloutPath ? comparablePath(binding.rolloutPath) : undefined);
+}
+
+export function observedTerminal(store: BridgeStore, binding: Binding, turnId: string): boolean {
+  return matchesEpoch(store, binding, store.getValue(`mirror-terminal:${binding.id}:${turnId}`));
+}
+
 export class TaskMirror {
   constructor(private readonly store: BridgeStore, private readonly chunkSize = 3_500,
     private readonly now: () => number = Date.now, private readonly suggestions = new TaskSuggestions(store)) {
@@ -27,7 +37,7 @@ export class TaskMirror {
    * The VK delivery journal owns any remaining send or retry independently. */
   hasObservedTerminal(bindingId: string, turnId: string): boolean {
     const binding = this.store.getBinding(bindingId);
-    return !!binding?.attached && this.matches(binding, this.store.getValue(`mirror-terminal:${bindingId}:${turnId}`));
+    return !!binding?.attached && observedTerminal(this.store, binding, turnId);
   }
 
   /** Reorder near-simultaneous input/output only. An input, goal, or recognized
@@ -60,6 +70,7 @@ export class TaskMirror {
       if (event.type === "user") knownInputs.add(event.turnId);
     }
     for (const [turnId, group] of byTurn) {
+      if (this.store.isReplacedTurn(binding, turnId)) continue;
       for (const event of group) if (event.type === "user") this.accept(bindingId, event);
       const terminal = group.some(event => event.type === "final" || event.type === "status"
         && ["completed", "failed", "interrupted"].includes(event.status));
@@ -72,7 +83,7 @@ export class TaskMirror {
       if (ready) this.flushDeferred(bindingId, turnId);
       for (const event of group) {
         if (event.type === "user") continue;
-        if (event.type === "progress" && this.matches(binding, this.store.getValue(`mirror-terminal:${bindingId}:${turnId}`))) continue;
+        if (event.type === "progress" && observedTerminal(this.store, binding, turnId)) continue;
         if ((event.type === "progress" || event.type === "final") && !ready) {
           this.defer(bindingId, event);
         } else this.accept(bindingId, event);
@@ -94,7 +105,7 @@ export class TaskMirror {
         const pending = this.store.getValue<DeferredMirror | TaskEvent[]>(key);
         if (!binding?.attached || binding.peerId === null) { this.store.setValue(key, null); continue; }
         if (!pending || Array.isArray(pending)) continue;
-        if (!this.matches(binding, pending) || this.matches(binding, this.store.getValue(`mirror-terminal:${bindingId}:${turnId}`))) {
+        if (!matchesEpoch(this.store, binding, pending) || observedTerminal(this.store, binding, turnId)) {
           this.store.setValue(key, null); continue;
         }
         if (this.now() - pending.firstSeenAt < MIRROR_ORDERING_GRACE_MS) continue;
@@ -109,15 +120,9 @@ export class TaskMirror {
       ...(binding.rolloutPath ? { rolloutPath: comparablePath(binding.rolloutPath) } : {}) };
   }
 
-  private matches(binding: Binding, epoch: MirrorEpoch | null): boolean {
-    return !!epoch && epoch.taskKey === taskKey(binding) && epoch.generation === this.store.streamGeneration(binding.id)
-      && (epoch.rolloutPath ? comparablePath(epoch.rolloutPath) : undefined)
-        === (binding.rolloutPath ? comparablePath(binding.rolloutPath) : undefined);
-  }
-
   private ready(binding: Binding, turnId: string): ReadyMirror | null {
     const ready = this.store.getValue<ReadyMirror>(`mirror-ready:${binding.id}:${turnId}`);
-    return this.matches(binding, ready) ? ready : null;
+    return matchesEpoch(this.store, binding, ready) ? ready : null;
   }
 
   private markReady(binding: Binding, turnId: string, withoutInput: boolean): void {
@@ -133,7 +138,7 @@ export class TaskMirror {
     const key = this.deferredKey(bindingId, event.turnId);
     const binding = this.store.getBinding(bindingId)!;
     const saved = this.store.getValue<DeferredMirror | TaskEvent[]>(key);
-    const batch: DeferredMirror = saved && !Array.isArray(saved) && this.matches(binding, saved) ? saved
+    const batch: DeferredMirror = saved && !Array.isArray(saved) && matchesEpoch(this.store, binding, saved) ? saved
       : { ...this.epoch(binding), firstSeenAt: this.now(), events: Array.isArray(saved) ? saved : [] };
     const pending = batch.events;
     const index = pending.findIndex(item => item.type === event.type && item.id === event.id);
@@ -152,19 +157,19 @@ export class TaskMirror {
     const key = this.deferredKey(bindingId, turnId);
     const binding = this.store.getBinding(bindingId);
     const saved = this.store.getValue<DeferredMirror | TaskEvent[]>(key);
-    const pending = Array.isArray(saved) ? saved : binding && this.matches(binding, saved) ? saved!.events : [];
+    const pending = Array.isArray(saved) ? saved : binding && matchesEpoch(this.store, binding, saved) ? saved!.events : [];
     if (!pending.length) return;
     for (const event of pending) this.accept(bindingId, event);
     this.store.setValue(key, null);
   }
 
   accept(bindingId: string, event: TaskEvent): void {
+    const binding = this.store.getBinding(bindingId);
+    if (!binding?.attached || binding.peerId === null || this.store.isReplacedTurn(binding, event.turnId)) return;
     if (event.type === "status") {
       if (event.status !== "running") this.store.retireTurnCommentary(bindingId, event.turnId);
       return;
     }
-    const binding = this.store.getBinding(bindingId);
-    if (!binding?.attached || binding.peerId === null) return;
     if (event.type === "progress" && this.store.bindingDisplayMode(bindingId) === "final-only") return;
     const peerId = binding.peerId;
     this.store.atomic(() => {
@@ -212,7 +217,7 @@ export class TaskMirror {
           event.turnId, event.operationId])}`;
         if (!this.store.rememberEvent(binding.id, clientKey)) return;
       }
-      if (event.type === "user" && this.store.consumeExpectedEditedUser(binding.id, event.text)) return;
+      if (event.type === "user" && this.store.consumeExpectedEditedUser(binding.id, event.text, event.turnId)) return;
       // A direct app input recovered from the rollout may later appear with a
       // different item ID in the owner's projected stream. This is scoped to
       // the verified turn; ordinary repeated user text is left untouched.

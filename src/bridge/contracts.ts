@@ -108,6 +108,8 @@ export interface BridgeInput {
   readonly attachmentError?: string;
   /** Present only for an incoming VK message_edit event. */
   readonly editOfMessageId?: number;
+  /** VK update_time, in whole seconds. A digest identifies a duplicate but cannot order two revisions. */
+  readonly vkEditedAt?: number;
   readonly replyToMessageId?: number;
   /** Present when the owner changed a linked VK conversation title natively. */
   readonly conversationTitle?: string;
