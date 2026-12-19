@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { CodexQuestions } from "../core/codex-questions.js";
+import { parseAsyncQuestionReply, type CodexQuestions } from "../core/codex-questions.js";
 import { TaskOwnedByClientError, taskKey, type TaskDetails, type TaskEvent, type TaskRef } from "../core/codex-tasks.js";
 import type { TaskObservation, TaskObservationCheckpoint, TaskObservationOptions, TaskObservedInput } from "../core/task-observation.js";
 import type { TaskState, TaskStateStream, TaskStateTransport } from "../core/task-state.js";
@@ -46,6 +46,14 @@ interface NativeSnapshot extends TaskState {
   readonly turns: readonly NativeTurn[];
 }
 
+/** Older interrupted turns may also be marked inProgress in a history page. */
+export function activeAppServerTurn(state: TaskState): NativeTurn | undefined {
+  if (state.kind !== "app-server" || !Array.isArray(state.turns)) return;
+  const latest = (state as NativeSnapshot).turns.at(-1);
+  if (latest?.status === "inProgress" && (state.runtimeStatus === "active"
+    || state.runtimeStatus === "idle" && state.startedTurnId === latest.id)) return latest;
+}
+
 function conversationItem(item: unknown, threadId: string, turnId: string, completedAtMs?: number): JsonObject | null {
   if (!isObject(item)) return null;
   // App Server can omit the item's timestamp. Only a live item/completed
@@ -53,6 +61,7 @@ function conversationItem(item: unknown, threadId: string, turnId: string, compl
   if (item.type === "agentMessage" && item.delivery === "async" && completedAtMs !== undefined)
     return { ...item, completedAtMs: item.completedAtMs ?? completedAtMs };
   if (item.type === "userMessage" || item.type === "agentMessage") return item;
+  if (item.type === "steeringUserMessage" && item.status === "accepted" && parseAsyncQuestionReply(item.input).length) return item;
   const mail = nativeAgentCommunication(item, turnId, threadId);
   return mail ? { ...mail, completedAtMs: item.completedAtMs ?? completedAtMs,
     ...(isNativeFunctionOutput(item) ? { delegation: true } : {}) } : null;
@@ -93,8 +102,8 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   // During an active turn the initial page can also mark interrupted history
   // inProgress. Once the live turn completes those older rows never become live.
   const latest = turns.at(-1);
-  const active = latest?.status === "inProgress" && (snapshot.runtimeStatus === "active"
-    || snapshot.runtimeStatus === "idle" && snapshot.startedTurnId === latest.id) ? [latest.id] : [];
+  const activeTurn = activeAppServerTurn(snapshot);
+  const active = activeTurn ? [activeTurn.id] : [];
   const activeAtAttach = previous?.activeAtAttach ?? active;
   const previousActive = new Set(previous?.active ?? []);
   const rebaseline = previous !== null && options.rebaseline === true;
@@ -136,7 +145,8 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
       const id = string(item.id); if (!id) continue;
       if (item.type === "userMessage") {
         const operationId = string(item.clientId); if (operationId) operationIds.push(operationId);
-        const text = textInput(item.content);
+        const answers = parseAsyncQuestionReply(item.content);
+        const text = answers.length ? answers.map(a => `Ответ на вопрос Codex «${a.question}»: ${a.answer}`).join("\n") : textInput(item.content);
         if (eligible && text && !isAutomationHeartbeatInput(text)) emit({ type: "user", id, turnId: turn.id, text, ...(operationId ? { operationId } : {}) }, false, startedWhileDisconnected);
       } else if (item.type === "agentCommunication" && (eligible || staleProgress && typeof item.completedAtMs === "number")
         && typeof item.text === "string" && options.agentMessagesSince !== undefined) {

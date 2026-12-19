@@ -9,11 +9,13 @@ import {
   type TaskRef,
 } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
+import { asyncQuestionReply, pendingAsyncQuestions, type CodexQuestions } from "../core/codex-questions.js";
+import { isObject } from "./ipc-client.js";
 import type { TaskStateStream, TaskStateTransport } from "../core/task-state.js";
 import { AppServerRejectedError, AppServerUnavailableError, type AppServerRpc } from "../codex/app-server-connection.js";
 import { createAppServerWebSocketConnection } from "../codex/app-server-websocket-connection.js";
 import { AppServerTaskExecutor } from "../codex/app-server-task-executor.js";
-import { AppServerStartGate, AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
+import { activeAppServerTurn, AppServerStartGate, AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
 
 import { readCompanionProfile, validateProfile, validThreadId, type CompanionProfile } from "./companion-profile.js";
 import { openBindingReader } from "./companion-bindings.js";
@@ -44,6 +46,7 @@ export function companionRpc(profile: CompanionProfile, threadId?: string): AppS
 }
 
 interface LoadedThread {
+  active: boolean;
   model?: string;
   reasoningEffort?: string;
   generation: number | undefined;
@@ -106,7 +109,7 @@ class Link {
       if (view?.id === task.threadId) {
         if (view.status?.type === "notLoaded") return null;
         if (view.status?.type === "idle" || view.status?.type === "active") {
-          return { ...view, generation: generation ?? this.rpc.currentInitializedSession?.()?.generation };
+          return { ...view, active: view.status.type === "active", generation: generation ?? this.rpc.currentInitializedSession?.()?.generation };
         }
       }
     } catch (error) {
@@ -114,6 +117,60 @@ class Link {
         && !error.reason && !error.requestMethod) return null;
     }
     throw new TaskNotOpenError(`Не удалось проверить задачу в ${this.client}. Проверь подключение VKodex-Codex. Команда не отправлена.`);
+  }
+
+  /** Read the owner's live turn only. Never open a cold thread to answer a card. */
+  private async questionState(task: TaskRef) {
+    const owner = await this.loaded(task, 5_000);
+    if (!owner) throw new TaskNotOpenError("Открой задачу в Codex, чтобы проверить вопросы.");
+    const { generation } = owner;
+    if (!owner.active) return { generation, questions: [] };
+    if (this.rpc.currentInitializedSession && generation === undefined)
+      throw new ActionRejectedError("Потеряно подключение к Codex. Обнови /questions.");
+    const result = await this.rpc.request("thread/turns/list", {
+      threadId: task.threadId, limit: 1, sortDirection: "desc", itemsView: "full",
+    }, { timeoutMs: 45_000, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
+    const turn: unknown = Array.isArray(result.data) ? result.data[0] : undefined;
+    if (!isObject(turn) || typeof turn.id !== "string" || !turn.id || !Array.isArray(turn.items))
+      throw new ActionRejectedError("Не удалось сверить текущий ход Codex. Обнови /questions.");
+    const questions = turn.status === "inProgress" ? pendingAsyncQuestions(turn.id, turn.items.filter(isObject)) : [];
+    return { generation, questions };
+  }
+
+  async pendingQuestions(task: TaskRef): Promise<readonly CodexQuestions[]> {
+    return (await this.questionState(task)).questions;
+  }
+
+  async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>,
+    operationId: string, beforeSend: () => Promise<void>, assertCurrent: () => void): Promise<void> {
+    if (question.kind !== "async") throw new ActionRejectedError("Подтверди действие в приложении Codex.");
+    const { generation, questions } = await this.questionState(task);
+    const current = questions.find(q => q.key === question.key && q.turnId === question.turnId && q.fingerprint === question.fingerprint);
+    if (!current) throw new ActionRejectedError("Вопрос уже закрыт или изменился в Codex. Обнови /questions.");
+    if (Object.keys(answers).length !== current.questions.length || current.questions.some(q =>
+      q.secret || typeof answers[q.id] !== "string" || !answers[q.id]!.trim() || answers[q.id]!.length > 16_000))
+      throw new ActionRejectedError("Нужен непустой ответ на каждый вопрос (до 16000 символов).");
+    const text = asyncQuestionReply(current.questions.map(q => ({ questionItemId: q.id, question: q.title, answer: answers[q.id]! })));
+    if (text.length > 64_000) throw new ActionRejectedError("Ответ слишком длинный. Сократи его или ответь в Codex.");
+    const guard = () => {
+      assertCurrent();
+      if (generation !== undefined && this.rpc.currentInitializedSession?.()?.generation !== generation)
+        throw new ActionRejectedError("Подключение к Codex изменилось. Обнови /questions.");
+    };
+    guard();
+    await beforeSend();
+    guard();
+    try {
+      const reply = await this.rpc.request("turn/steer", {
+        threadId: task.threadId, expectedTurnId: current.turnId, clientUserMessageId: operationId,
+        input: [{ type: "text", text, text_elements: [] }],
+      }, { mutating: true, assertBeforeWrite: guard, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
+      if (reply.turnId !== current.turnId) throw new UncertainActionError();
+    } catch (error) {
+      if (error instanceof ActionRejectedError) throw error;
+      if (error instanceof AppServerRejectedError) throw new ActionRejectedError("Codex отклонил ответ. Обнови /questions.");
+      throw new UncertainActionError();
+    }
   }
 
   async prepare(task: TaskRef, launch: () => Promise<void>, assertCurrent: () => void,
@@ -346,7 +403,11 @@ export class CompanionRoutes {
         if (!link) return base.subscribe(task, onState, onError);
         // The fork rejects cold resumes. The inner stream keeps its native
         // App Server event format for the existing observation projector.
-        const stream = link.states.subscribe(task, onState, onError);
+        const stream = link.states.subscribe(task, (state, initial) => {
+          const turn = activeAppServerTurn(state);
+          const questions = turn && state.threadId === task.threadId ? pendingAsyncQuestions(turn.id, turn.items) : [];
+          onState({ ...state, questions }, initial);
+        }, onError);
         return {
           task,
           readOnly: true,
