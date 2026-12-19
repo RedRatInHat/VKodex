@@ -6,7 +6,7 @@ import { modelGrant, permittedModel, type ModelGrant, type ModelProvider } from 
 import { z } from "zod";
 import {
   HistoryGap, OpenCodeSession, boundarySchema, inputProofSchema, recoveryChecks, renewalEvidence, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
-  type SessionClient, type SessionTarget,
+  SessionScopeChanged, type SessionClient, type SessionTarget,
 } from "./session.js";
 
 // Only the pinned project and inherited IPC child are visible to this module.
@@ -116,6 +116,11 @@ function concerns(raw: unknown, sessionID: string): boolean {
 // the harness must also pin the Desktop process and authorize only one load.
 const live = new Map<string, () => void>();
 
+function refuseChangedScope(error: unknown): false {
+  if (error instanceof SessionScopeChanged) return false;
+  throw error;
+}
+
 export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink) {
   const pin = pilotPin.parse(config);
   const { target } = pin;
@@ -197,14 +202,14 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       }
       if (op.kind === "compact") {
         if (!pin.ownerText?.compact) return dispose();
-        const attempted = await session.compact(op.after, authorized);
+        const attempted = await session.compact(op.after, authorized).catch(refuseChangedScope);
         if (!authorized()) return dispose();
         link.post({ ...id, kind: "compact-result", attempted });
         return;
       }
       if (!permitsInput(pin, op.input.parts[0].text) || (op.input.parts.length > 1 && !pin.ownerText?.files)) return dispose();
       if (op.after && !models) return dispose();
-      const result = await session.submit(op.input, authorized, op.after);
+      const result = await session.submit(op.input, authorized, op.after).catch(refuseChangedScope);
       if (!authorized()) return dispose();
       link.post({ ...id, kind: "submit-result", attempted: result === undefined,
         ...(typeof result === "string" ? { waiting: result } : {}) });

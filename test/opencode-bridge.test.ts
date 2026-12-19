@@ -445,6 +445,25 @@ test("read-only pilot inspection preserves unresolved inputs even when no delive
   assert.equal(s.inputs.length, 1);
 });
 
+test("an OpenCode change before dispatch cancels the VK input without replay on restart", async t => {
+  const s = await scenario(t, false, true);
+  const { sdk } = s.state;
+  const time = { updated: 10 };
+  sdk.get = async () => ({ data: { ...target, id: sessionID, time } });
+  sdk.status = async () => { time.updated++; return { data: {} }; };
+  await s.send(9, "first");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  assert.equal(traceOpenCode(s.file, peer, 9)?.state, "cancelled");
+  assert.match(s.vk.at(-1)!.view.text, /сессия изменилась.*запрос не отправлен/iu);
+  sdk.status = async () => ({ data: {} });
+  s.reboot();
+  await s.send(9, "first");
+  await s.send(10, "new");
+  assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["new"]);
+  assert.equal(traceOpenCode(s.file, peer, 10)?.state, "recorded");
+});
+
 test("near the V1 byte limit a refused VK input stays cancelled and a shorter encoding can still run", async t => {
   const s = await scenario(t, false, true);
   const prior = admitted(prepareText("desktop", selection));
