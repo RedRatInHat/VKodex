@@ -66,26 +66,29 @@ test("operator builds a separate project, waits for the exact control, pairs onc
     const sessionID = "ses_Check";
     const args = ["pair", root, "2000000019", sessionID, "build", "provider", "model"];
     await assert.rejects(invoke(...args));
-    let calls = 0;
+    const calls: string[] = [];
     const projectID = "global";
     const host: PluginHost = { project: { id: projectID }, directory: project, client: { session: {
       get: async () => {
-        calls++;
+        calls.push("get");
         return { data: { directory: project, id: sessionID, projectID, version: "1.18.21" } };
       },
-      messages: async () => ({ data: [
-        { info: { id: "msg_a", sessionID, role: "user", model: { providerID: "provider", modelID: "model" }, agent: "build" },
-          parts: [{ id: "prt_a", type: "text", messageID: "msg_a", sessionID, text: prompt }] },
-        { info: { id: "msg_b", sessionID, role: "assistant", parentID: "msg_a", finish: "stop", time: { completed: 1 } },
-          parts: [{ id: "prt_b", type: "text", messageID: "msg_b", sessionID, text: answer, time: { end: 1 } }] },
-      ] }),
-      status: async () => ({ data: {} }),
-      promptAsync: async () => { assert.fail("No write expected"); },
+      messages: async () => {
+        calls.push("messages");
+        return { data: [
+          { info: { id: "msg_a", sessionID, role: "user", model: { providerID: "provider", modelID: "model" }, agent: "build" },
+            parts: [{ id: "prt_a", type: "text", messageID: "msg_a", sessionID, text: prompt }] },
+          { info: { id: "msg_b", sessionID, role: "assistant", parentID: "msg_a", finish: "stop", time: { completed: 1 } },
+            parts: [{ id: "prt_b", type: "text", messageID: "msg_b", sessionID, text: answer, time: { end: 1 } }] },
+        ] };
+      },
+      status: async () => { calls.push("status"); return { data: {} }; },
+      promptAsync: async () => { calls.push("prompt"); assert.fail("No write expected"); },
     } } };
     assert.deepEqual(await mod.VKodexPilot({ ...host, directory: path.dirname(project) }), {});
     const plugin = await mod.VKodexPilot(host);
     t.after(async () => { await plugin.dispose(); });
-    assert.equal(calls, 0);
+    assert.deepEqual(calls, []);
     await assert.rejects(invoke(...args, "msg_1,msg_1"));
     const { pairing, inputs } = await invoke(...args);
     assert.ok(pathToFileURL(pairing).href.startsWith(pathToFileURL(root + path.sep).href));
@@ -94,9 +97,10 @@ test("operator builds a separate project, waits for the exact control, pairs onc
     for (let i = 0; i < 200 && !pipe.pilot.connection(); i++) await delay(100);
     const client = pipe.pilot.connection();
     assert.ok(client);
-    assert.equal(calls, 0);
+    assert.deepEqual(calls, []);
     assert.deepEqual((await client.attach()).ids, ["msg_a", "msg_b"]);
-    assert.equal(calls, 2);
+    const sample = ["get", "messages", "status", "get"];
+    assert.deepEqual(calls, [...sample, ...sample]);
     assert.equal(pipe.pilot.permitsInput!(inputs[0]), true);
     assert.equal(pipe.pilot.permitsInput!("anything else"), false);
     await assert.rejects(invoke(...args));
@@ -106,5 +110,5 @@ test("operator builds a separate project, waits for the exact control, pairs onc
     for (let i = 0; i < 50 && pipe.pilot.connection(); i++) await delay(100);
     assert.equal(pipe.pilot.connection(), undefined);
     await assert.rejects(invoke(...args));
-    assert.equal(calls, 2);
+    assert.deepEqual(calls, [...sample, ...sample]);
   });
