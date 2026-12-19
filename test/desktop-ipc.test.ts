@@ -235,6 +235,7 @@ class Server extends Duplex {
   disconnectOnStart = false;
   rejectStart = false;
   rejectDiscovery = false;
+  rejectVersionOf?: string;
   discoveryError = "no-client-found";
   startResult: IpcObject = { turn: { id: "next-turn", status: "inProgress", items: [] } };
   onFollow: (() => void) | null = null;
@@ -261,6 +262,10 @@ class Server extends Duplex {
   private respond(message: IpcObject): void {
     if (message.type === "request") {
       let result: IpcObject = {};
+      if (this.rejectVersionOf && message.method === this.rejectVersionOf) {
+        this.send({ type: "response", requestId: message.requestId, resultType: "error", error: "request-version-mismatch" });
+        return;
+      }
       if (message.method === "initialize") result = { clientId: "bridge-client" };
       if (message.method === "thread-owner-discovery") {
         this.onDiscovery?.();
@@ -6410,6 +6415,74 @@ test("editing cannot adopt a manual turn, appended duplicate or different histor
       expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" });
     assert.deepEqual(result, { turnId: null, operationId: null }, shape);
     assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, 1);
+  }
+});
+
+for (const stage of ["before-stop", "after-stop", "completed", "after-edit", "input-after-edit"] as const) {
+  test(`editing rechecks the live owner and history at the write boundary: ${stage}`, async () => {
+    const server = new Server();
+    const active = stage === "before-stop" || stage === "after-stop";
+    const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: active ? "inProgress" : "completed",
+      params: { clientUserMessageId: "vk-operation", input: [{ type: "text", text: "Old" }] }, items: [] };
+    server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed",
+      threadRuntimeStatus: { type: active ? "active" : "idle" }, turns: [target] };
+    const changeOwner = () => { server.ownerId = "other-renderer"; };
+    server.onFollow = () => {
+      server.snapshot();
+      if (stage === "before-stop") server.onDiscovery = changeOwner;
+      if (stage === "completed") server.rejectDiscovery = true;
+    };
+    server.interruptReply = () => {
+      server.dataState = { ...server.dataState, threadRuntimeStatus: { type: "idle" }, turns: [{ ...target, status: "interrupted" }] };
+      server.snapshot();
+      if (stage === "after-stop") server.onDiscovery = changeOwner;
+      return "success";
+    };
+    server.editSnapshot = (_, replacement) => {
+      if (stage === "after-edit") server.onDiscovery = changeOwner;
+      if (stage === "input-after-edit") server.onDiscovery = () => {
+        server.dataState = { ...replacement, turns: [{ ...target, turnId: "manual" }] };
+        server.snapshot();
+      };
+      return replacement;
+    };
+    const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+      () => new DesktopIpcClient(() => server, 100));
+    const result = adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
+      expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" });
+    const sent = stage === "after-edit" || stage === "input-after-edit";
+    if (sent) assert.deepEqual(await result, { turnId: null, operationId: null });
+    else await assert.rejects(result, ActionRejectedError);
+    assert.equal(server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, stage === "after-stop" ? 1 : 0);
+    assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, sent ? 1 : 0);
+  });
+}
+
+test("editing reports explicit stop and edit version refusals without falling back or replaying writes", async () => {
+  for (const stage of ["stop", "edit", "edit-after-stop"]) {
+    const server = new Server();
+    const active = stage !== "edit";
+    const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: active ? "inProgress" : "completed",
+      params: { clientUserMessageId: "vk-operation" }, items: [] };
+    server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed",
+      threadRuntimeStatus: { type: active ? "active" : "idle" }, turns: [target] };
+    const stop = "thread-follower-interrupt-turn", edit = "thread-follower-edit-last-user-turn";
+    server.rejectVersionOf = stage === "stop" ? stop : edit;
+    server.interruptReply = () => {
+      server.dataState = { ...server.dataState, threadRuntimeStatus: { type: "idle" }, turns: [{ ...target, status: "interrupted" }] };
+      server.snapshot();
+      return "success";
+    };
+    const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+      () => new DesktopIpcClient(() => server, 100));
+    const expected = stage === "stop" ? /остановку/ : stage === "edit" ? /замену запроса/ : /ход остановлен/;
+    await assert.rejects(adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
+      expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" }),
+      error => error instanceof ActionRejectedError && expected.test(error.message));
+    const writes = server.received.filter(m => m.type === "request" && String(m.method).startsWith("thread-follower-"));
+    assert.deepEqual(writes.map(m => m.method), stage === "stop" ? [stop] : active ? [stop, edit] : [edit]);
   }
 });
 

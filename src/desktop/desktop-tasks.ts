@@ -890,46 +890,87 @@ export class ConnectedDesktopTasks implements DesktopTasks {
           throw new ActionRejectedError("Состояние последнего хода не позволяет безопасно заменить запрос.");
         return latest;
       };
+      // The broker can keep the follow socket alive while the renderer that
+      // owns the task changes. Re-discover it before each write on this socket.
+      const verifyEditOwner = async (afterStop: boolean) => {
+        try { await subscription.verifyOwner(); }
+        catch {
+          throw new ActionRejectedError(afterStop
+            ? "После запроса остановки не удалось подтвердить владельца чата. Замена не отправлена."
+            : "Не удалось подтвердить владельца чата. Исходный ход не изменён.");
+        }
+      };
+      await verifyEditOwner(false);
       await request.beforeSend?.();
       const latest = currentTarget();
-      if (latest.status === "inProgress") {
+      const needsStop = latest.status === "inProgress";
+      if (needsStop) {
         const active = activeTurnsFromState(subscription.current!);
         if (active.length !== 1 || active[0]?.turnId !== request.expectedTurnId)
           throw new ActionRejectedError("Не удалось подтвердить единственный активный ход. Замена не отправлена.");
         // Keep the original subscription for both writes. A successful stop
         // acknowledgement alone does not mean the owner has settled the turn.
-        await this.interruptOwner(task, client, owner, request.expectedTurnId);
+        try { await this.interruptOwner(task, client, owner, request.expectedTurnId); }
+        catch (error) {
+          if (error instanceof DesktopRequestRejectedError && error.reason === "request-version-mismatch")
+            throw new ActionRejectedError("Эта версия Codex не поддерживает адресную остановку хода. Правка осталась только в VK.");
+          throw error;
+        }
         const stopDeadline = Date.now() + 3_000;
         while (currentTarget().status === "inProgress" && Date.now() < stopDeadline)
           await new Promise(resolve => setTimeout(resolve, 50));
+        await verifyEditOwner(true);
         await request.beforeSend?.();
       }
-      if (currentTarget().status === "inProgress" || summarizeTurnState(subscription.current!).progress !== "none"
+      const settled = currentTarget();
+      if (settled.status === "inProgress" || summarizeTurnState(subscription.current!).progress !== "none"
         || isObject(subscription.current!.threadRuntimeStatus) && subscription.current!.threadRuntimeStatus.type === "active")
         throw new ActionRejectedError("Остановка исходного хода не подтверждена. Замена не отправлена.");
-      const reply = await client.request("thread-follower-edit-last-user-turn", 1, {
-        conversationId: task.threadId,
-        turnId: request.expectedTurnId,
-        message: prepared.text,
-      }, { targetClientId: owner, timeoutMs: 30_000, mutating: true });
+      let reply: IpcObject;
+      try {
+        reply = await client.request("thread-follower-edit-last-user-turn", 1, {
+          conversationId: task.threadId,
+          turnId: request.expectedTurnId,
+          message: prepared.text,
+        }, { targetClientId: owner, timeoutMs: 30_000, mutating: true });
+      } catch (error) {
+        if (error instanceof DesktopRequestRejectedError && error.reason === "request-version-mismatch")
+          throw new ActionRejectedError(needsStop && settled.status === "interrupted"
+            ? "Исходный ход остановлен. Эта версия Codex не поддерживает замену запроса через VK. Измени запрос в приложении."
+            : "Эта версия Codex не поддерживает замену запроса через VK. Измени запрос в приложении.");
+        throw error;
+      }
       if (!isObject(reply.result) || reply.result.ok !== true) throw new UncertainActionError();
 
       // v1 returns only an ACK. A new last turn could be a manual Desktop
       // submission. Only accept the exact replacement in the same position.
-      const deadline = Date.now() + 3_000;
-      do {
-        if (!subscription.current || subscription.failure || subscription.owner !== owner || hasPendingInput(subscription.current)) break;
+      const readReplacement = () => {
+        if (!subscription.current || subscription.failure || subscription.owner !== owner || hasPendingInput(subscription.current)) return null;
         const turns = turnsFromState(subscription.current);
         const replacement = turns.at(-1);
         if (replacement && typeof replacement.turnId === "string" && replacement.turnId
           && replacement.turnId !== request.expectedTurnId && !prefix.includes(replacement.turnId)) {
-          if (!sameHistory(turns)) break;
+          if (!sameHistory(turns)) return null;
           const params = isObject(replacement.params) ? replacement.params : null;
           const operationId = params?.clientUserMessageId;
           if (typeof operationId === "string" && operationId && params?.input) {
-            if (operationId === request.expectedOperationId || !standaloneInput(replacement, operationId, prepared.text)) break;
+            if (operationId === request.expectedOperationId || !standaloneInput(replacement, operationId, prepared.text)) return null;
             return { turnId: replacement.turnId, operationId };
           }
+        }
+        return undefined; // Still waiting for the replacement snapshot.
+      };
+      const deadline = Date.now() + 3_000;
+      do {
+        const observed = readReplacement();
+        if (observed === null) break;
+        if (observed) {
+          // A lost owner after the edit means an unknown outcome, never a
+          // rejection that would make this VK request eligible for replay.
+          try { await subscription.verifyOwner(); } catch { break; }
+          const current = readReplacement();
+          if (current?.turnId === observed.turnId && current.operationId === observed.operationId) return current;
+          break;
         }
         await new Promise(resolve => setTimeout(resolve, 50));
       } while (Date.now() < deadline);
