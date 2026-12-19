@@ -4189,6 +4189,53 @@ test("a reconnect does not replay an unseen completed turn from desktop history"
   assert.equal(projectSnapshot(snapshot, recovered.checkpoint).events.length, 0);
 });
 
+test("turn completion finishes a throttled comment on the existing VK message", async t => {
+  for (const end of [
+    { type: "final", id: "answer", turnId: "turn", text: "Done" },
+    { type: "status", id: "completed", turnId: "turn", status: "completed" },
+  ] as const) {
+    const s = setup(t); const binding = s.attach();
+    const progress = { type: "progress", id: "comment", turnId: "turn", text: "x".repeat(64) } as const;
+    s.mirror.accept(binding.id, progress);
+    await s.worker.flush();
+    const complete = progress.text + "y".repeat(150);
+    s.mirror.accept(binding.id, { ...progress, text: complete });
+    await s.worker.flush();
+    assert.equal(s.chat.edits.length, 0);
+    s.mirror.accept(binding.id, { ...progress, id: "not-sent", text: "stale" });
+    s.mirror.accept(binding.id, end);
+    s.mirror.accept(binding.id, end);
+    await s.worker.flush();
+    assert.deepEqual(s.chat.edits, [{ handle: s.chat.sent[0]!.handle, view: { text: complete, silent: true } }]);
+    assert.equal(s.chat.sendAttempts.length, end.type === "final" ? 2 : 1);
+    assert.equal(s.chat.sent.some(row => row.view.text === "stale"), false);
+    assert.equal(s.store.pendingDeliveries().length, 0);
+  }
+});
+
+test("a terminal comment edit survives a failed edit but never replays an unconfirmed send", async t => {
+  const s = setup(t); const binding = s.attach();
+  const progress = { type: "progress", id: "visible", turnId: "turn", text: "Prefix" } as const;
+  s.mirror.accept(binding.id, progress);
+  await s.worker.flush();
+  s.chat.lostSendResponse = true;
+  s.mirror.accept(binding.id, { ...progress, id: "unconfirmed" });
+  await s.worker.flush();
+  for (const id of ["visible", "unconfirmed"]) s.mirror.accept(binding.id, { ...progress, id, text: "Prefix and end" });
+  const terminal = { type: "status", id: "end", turnId: "turn", status: "completed" } as const;
+  s.mirror.accept(binding.id, terminal);
+  s.chat.failEdits = true;
+  await s.worker.flush();
+  assert.deepEqual(s.store.pendingDeliveries().map(d => d.handle), [s.chat.sent[0]!.handle]);
+  s.chat.failEdits = false;
+  s.advance();
+  s.mirror.accept(binding.id, terminal);
+  await new DeliveryWorker(s.chat, s.store, s.gate, 3_000, s.now).flush();
+  assert.equal(s.chat.sendAttempts.length, 2);
+  assert.deepEqual(s.chat.edits, [{ handle: s.chat.sent[0]!.handle, view: { text: "Prefix and end", silent: true } }]);
+  assert.equal(s.store.pendingDeliveries().length, 0);
+});
+
 test("a final retires unsent commentary from the same turn before delivery", async t => {
   const s = setup(t); const binding = s.attach();
   for (let index = 0; index < 100; index++) s.mirror.accept(binding.id, { type: "progress", id: `old-${index}`, turnId: "turn", text: `Old ${index}` });
