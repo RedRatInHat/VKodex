@@ -138,6 +138,7 @@ class SessionRoute {
   private changes = 0;
   private checking = false;
   private membershipIssue: keyof typeof membershipIssues = "audience";
+  private heldDelivery?: { id: number; reason: keyof typeof membershipIssues };
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
@@ -199,12 +200,23 @@ class SessionRoute {
     return (!grant || grant.bindingId === b.id) && this.journal.window(b as OpenCodeBinding)?.tag === grant?.tag;
   }
 
-  async members() {
+  private async members() {
     let result: readonly number[];
     try { result = await this.chat.pilotMembers!(this.pilot.peerId); }
     catch { throw new MembershipUnavailable("lookup"); }
     if (!this.allowed() || result.length !== 2 || !result.includes(this.access.ownerId) || !result.includes(-this.access.groupId))
       throw new MembershipUnavailable("audience");
+  }
+
+  async checkDeliveryMembers(d: Delivery) {
+    // A successful session poll cannot confirm a different, pending VK write.
+    try { await this.members(); }
+    catch (error) {
+      if (d.bindingId !== null && error instanceof MembershipUnavailable)
+        this.heldDelivery = { id: d.id, reason: error.reason };
+      throw error;
+    }
+    if (this.heldDelivery?.id === d.id) delete this.heldDelivery;
   }
 
   private serial(job: () => Promise<void>): Promise<void> {
@@ -340,12 +352,13 @@ class SessionRoute {
     const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
     const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
     const unconfirmed = pending.some(d => d.firstView);
+    const hold = this.heldDelivery && pending[0]?.id === this.heldDelivery.id ? this.heldDelivery : undefined;
     const waiting = !unknown && last && !last.issue && fresh && !!link && link === this.attached && last.awaiting;
     // Count time only up to the latest successful read. A stale timer cannot
     // by itself promote an unobserved idle transition to a missing result.
     const missing = waiting && waiting.idleSince !== undefined && last.at - waiting.idleSince >= 30_000;
     const ok = (state === "idle" || state === "busy" || state === "question" || state === "permission") &&
-      !missing && !last?.issue && !compact && !unknown && !unconfirmed &&
+      !missing && !last?.issue && !compact && !unknown && !unconfirmed && !hold &&
       (!pending.length || (age !== undefined && age < 30_000));
     const issue = last?.issue === "history" ? "Историю нужно сверить. Ввод приостановлен. " :
       last?.issue === "ambiguous" ? "Результат требует сверки. Ввод приостановлен. " : "";
@@ -354,6 +367,7 @@ class SessionRoute {
     const detail = "OpenCode — " + text[state] + ". " + issue + recording +
       (compact ? "Жду подтверждения сжатия. Ввод приостановлен. Сверка в /opencode. " : "") +
       (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
+      (hold ? "Доставка приостановлена — " + membershipIssues[hold.reason] + ". " : "") +
       (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
       (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "") +
       (last?.confirmed !== undefined ? " Последнее подтверждение — " + new Date(last.confirmed).toLocaleString("ru-RU") + "." : "");
@@ -1316,7 +1330,7 @@ export class OpenCodeRouter {
     const active = () => this.accepts(d) && this.store.isPending(d) && (!route || route.ownsDelivery(d));
     if (!active() || this.readbackBlocked(d)) throw Error("Inactive OpenCode delivery");
     const check = async () => {
-      await route?.members();
+      await route?.checkDeliveryMembers(d);
       if (!active()) throw Error("Stale delivery");
     };
     const send = () => this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {

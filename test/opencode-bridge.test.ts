@@ -621,6 +621,42 @@ test("changed members, attachments and unsupported commands cannot leak into eit
   assert.equal(s.vk.slice(count).some(m => m.peerId === peer), false);
 });
 
+test("a VK delivery guard failure stays visible until this final can be sent or verified", async t => {
+  for (const accepted of [false, true]) {
+    const s = await scenario(t, false, true);
+    await s.send(8, "one");
+    const final = () => s.state.store.pendingDeliveries().find(d => d.view.text === "Ответ 1");
+    const sent = () => s.vk.filter(m => m.peerId === peer && m.view.text === "Ответ 1").length;
+    if (accepted) {
+      s.flags.loseVK = true;
+      await s.state.worker.flush();
+      s.flags.loseVK = false;
+      s.jump(11_000);
+    }
+    const id = final()!.id;
+    s.onMembers(() => { throw Error("private diagnostic detail"); });
+    await s.state.worker.flush();
+    assert.equal(final()?.id, id);
+    assert.equal(!!final()?.firstView, accepted);
+    assert.equal(sent(), Number(accepted));
+    assert.equal(s.flags.reads, 0);
+    s.onMembers(() => {});
+    await s.state.router.sync();
+    const health = s.state.router.health();
+    assert.equal(health.state, "degraded");
+    assert.match(health.detail, /агент свободен.*не удалось получить список участников из VK/iu);
+    assert.doesNotMatch(health.detail, /private diagnostic detail/iu);
+    if (accepted) assert.match(health.detail, /доставка в VK требует сверки/iu);
+    s.jump(11_000);
+    await s.state.worker.flush();
+    assert.equal(final(), undefined);
+    assert.equal(sent(), 1);
+    assert.equal(s.flags.reads, Number(accepted));
+    assert.equal(s.inputs.length, 1);
+    assert.equal(s.state.router.health().state, "ok");
+  }
+});
+
 test("VK accepted a final but lost its acknowledgment, restart checks the receipt instead of resending", async t => {
   const s = await scenario(t);
   await s.send(8, "test");
@@ -1060,6 +1096,25 @@ test("real VK event parser and history recovery share a single operation and ign
     assert.equal(original.attachments?.length ?? 0, 0);
   }
   assert.equal(s.inputs.length, 2);
+});
+
+test("a VK delivery guard failure is not a failed VK write", async t => {
+  const vk = new VK({ token: "test-only" });
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const gateway = new DesktopVkGateway(config, vk, 0);
+  const calls = t.mock.method(vk.api, "callWithRequest", async () => { throw Error("write failed"); });
+  const view = { text: "test" };
+  await assert.rejects(gateway.sendChecked(peer, view, 1, async () => { throw Error("not allowed"); }), /not allowed/);
+  assert.equal(calls.mock.callCount(), 0);
+  // Read health while the next write waits for its slot, without triggering API probes.
+  const writes = async () => (await gateway.health()).find(check => check.name === "vk_writes")?.state;
+  const first = assert.rejects(gateway.send(peer, view, 2), /write failed/);
+  assert.equal(await writes(), "ok");
+  await first;
+  const next = assert.rejects(gateway.send(peer, view, 3), /write failed/);
+  assert.equal(await writes(), "degraded");
+  await next;
+  assert.equal(calls.mock.callCount(), 2);
 });
 
 test("VK readback needs the exact sender, peer, text and random_id; permission checked in the write slot", async t => {
