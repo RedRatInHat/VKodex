@@ -163,7 +163,7 @@ export class DesktopVkGateway implements BridgeChat {
   private pollingStarted = false;
   private readonly senderNames = new Map<number, string>();
 
-  private async write<T>(operation: () => Promise<T>): Promise<T> {
+  private async write<T>(operation: () => Promise<T>, authorize?: () => Promise<void>): Promise<T> {
     let release!: () => void;
     const previous = this.writeTail;
     this.writeTail = new Promise<void>(resolve => { release = resolve; });
@@ -173,6 +173,8 @@ export class DesktopVkGateway implements BridgeChat {
     try {
       const delay = Math.max(0, this.nextWriteAt - Date.now());
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      // Check inside the write slot. A refusal here never attempted a VK write.
+      if (authorize) await authorize();
       try {
         const result = await operation();
         this.lastWriteSuccessAt = Date.now();
@@ -456,10 +458,7 @@ export class DesktopVkGateway implements BridgeChat {
   }
 
   async sendChecked(peerId: number, view: View, randomId: number, authorize?: () => Promise<void>): Promise<MessageHandle> {
-    const response: unknown = await this.write(async () => {
-      if (authorize) await authorize();
-      return this.vk.api.messages.send(vkSendParams(peerId, view, randomId));
-    });
+    const response: unknown = await this.write(() => this.vk.api.messages.send(vkSendParams(peerId, view, randomId)), authorize);
     const item: unknown = Array.isArray(response) ? response[0] : undefined;
     if (!isObject(item) || item.peer_id !== peerId || !Number.isSafeInteger(item.conversation_message_id) || (item.conversation_message_id as number) <= 0) throw new Error("Invalid VK message response");
     return { peerId, conversationMessageId: item.conversation_message_id as number };
