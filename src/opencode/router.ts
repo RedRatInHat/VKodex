@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures, projectLabel } from "./catalog.js";
+import { creationTitle } from "./creation.js";
+import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
@@ -15,7 +17,7 @@ import type { ConnectionControl } from "./connection-control.js";
 import { protectedText } from "./text.js";
 import { modelGrant } from "./models.js";
 
-type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact" | "connectedAt">>;
+type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact" | "connectedAt" | "createSession">>;
 export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
   readonly renewal?: Renewal;
@@ -59,8 +61,10 @@ function taskPage(input: BridgeInput, b: OpenCodeBinding, tag: string | undefine
     if (action.startsWith("oc:" + page + ":")) return action === taskAction(b, tag, page) ? page : "stale";
   }
 }
-type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release" | "disconnect" | "reconnect";
+type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release" | "disconnect" | "reconnect" |
+  "new-ask" | "new-confirm" | "new-check";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
+  creation?: { epoch: string; previous: string | null };
   generation?: number; operation?: string; revision?: number; controlRevision?: string };
 const membershipIssues = {
   lookup: "не удалось получить список участников из VK",
@@ -142,8 +146,9 @@ function buttonCommand(input: BridgeInput) {
   return input.action ?? /^\/button\s+(oc:(?:menu|(?:pick|project):[0-9a-f]{16}|[0-9a-f-]{36}))$/u.exec(input.text.trim())?.[1];
 }
 
+const newSessionCommand = /^\/(?:opencode new|new opencode)(?: ([0-9a-f]{16}))?$/iu;
 export function pilotCommand(input: BridgeInput): boolean {
-  return /^\/opencode(?:\s|$)/iu.test(input.text.trim()) || !!buttonCommand(input)?.startsWith("oc:");
+  return /^\/opencode(?:\s|$)/iu.test(input.text.trim()) || newSessionCommand.test(input.text.trim()) || !!buttonCommand(input)?.startsWith("oc:");
 }
 
 // One dedicated owner-only peer per pilot. All SDK operations (including
@@ -262,11 +267,11 @@ class SessionRoute {
   }
 
   private button(label: string, kind: Decision, op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">,
-    binding?: OpenCodeBinding): Button {
+    binding?: OpenCodeBinding, creation?: Action["creation"]): Button {
     const action = "oc:" + randomUUID();
     const value: Action = { kind, until: this.now() + 600_000, owner: this.access.ownerId, destination: this.destination,
       ...(this.pilot.control ? { controlRevision: this.pilot.control.state().revision } : {}),
-      ...(binding ? { bindingId: binding.id, generation: binding.revision } : {}),
+      ...(binding ? { bindingId: binding.id, generation: binding.revision } : {}), ...(creation ? { creation } : {}),
       ...(kind === "bind" && this.pilot.renewal ? { bindingId: this.pilot.renewal.bindingId, generation: 1 } : {}),
       ...(op ? { operation: op.id, revision: op.revision, bindingId: op.bindingId, generation: op.generation } : {}) };
     this.store.setValue(action, value);
@@ -538,6 +543,11 @@ class SessionRoute {
       return { action };
     }
     if (control && !control.enabled) throw Error("OpenCode disconnected");
+    if (action.kind === "new-ask" || action.kind === "new-confirm" || action.kind === "new-check") {
+      if (!b || !this.creationEnabled(b) || !action.creation || input.mergedEventIds || input.replyToMessageId !== undefined ||
+          action.creation.epoch !== this.pilot.connection()?.epoch) throw Error("Stale creation permission");
+      return { action };
+    }
     if (action.kind === "compact-warn" || action.kind === "compact-release") {
       const compact = b?.compact && this.journal.compaction(b.id);
       if (!compact || compact.id !== action.operation || this.now() < compact.at + 150_000) throw Error("Stale compaction");
@@ -556,10 +566,67 @@ class SessionRoute {
     catch { return false; }
   }
 
+  private creationEnabled(b: OpenCodeBinding) {
+    return !!(b.ownerText && this.pilot.ownerText?.createSession && this.pilot.control && this.active(b) &&
+      this.exchanging() && this.pilot.connection()?.createSession);
+  }
+
+  private creationButton(b: OpenCodeBinding, op: CreationRecord | null, preview = false) {
+    const creation = { epoch: this.pilot.connection()!.epoch, previous: op?.ticket.id ?? null };
+    if (op?.result.state === "unknown")
+      return this.button("Проверить создание", "new-check", undefined, b, creation);
+    return preview ? this.button("Создать", "new-confirm", undefined, b, creation) :
+      this.button("Новая сессия", "new-ask", undefined, b, creation);
+  }
+
+  private creationReport(op: CreationRecord) {
+    const { ticket, result } = op;
+    if (result.state === "refused")
+      return "Создание недоступно. Проверь поддержку плагина и настройку автопубликации в OpenCode. Запрос не отправлен.";
+    const name = creationTitle(ticket);
+    if (!("sessionID" in result))
+      return "Создание не подтверждено. Повторного запуска не будет. Проверь в OpenCode сессию «" + name + "».";
+    return (result.state === "created" ? "Создана сессия «" : "В OpenCode найдена сессия «") + name + "».\n" +
+      result.sessionID + "\nОткрой её в проекте OpenCode. Для связи с VK нужно отдельное подключение. Прежняя беседа сохранена.";
+  }
+
+  private async newSession(input: BridgeInput, key: string, b?: OpenCodeBinding, action?: Action) {
+    if (!b || !this.creationEnabled(b) || input.mergedEventIds || input.replyToMessageId !== undefined)
+      return this.manager(key, "Для этого проекта создание из VK недоступно. Открой /opencode.");
+    const journal = new CreationJournal(this.store, this.access, b.target);
+    const last = journal.current();
+    const project = "OpenCode · " + projectLabel(this.pilot) + " · #" + this.code + "\n";
+    if (!action || action.kind === "new-ask") {
+      const prior = last ? this.creationReport(last) + "\n\n" : "";
+      const question = last?.result.state === "unknown" ? "" :
+        "Создать пустую сессию в этом проекте? Модель не запустится. Привязка VK не изменится.";
+      return this.manager(key, project + prior + question, [this.creationButton(b, last, true)]);
+    }
+    const check = action.kind === "new-check";
+    if (!action.creation || (last?.ticket.id ?? null) !== action.creation.previous ||
+        check !== (last?.result.state === "unknown")) throw Error("Superseded confirmation");
+    const { client } = await this.observe(b);
+    this.requireLive(b, client);
+    this.decision(input, this.binding());
+    if (!client.createSession || !this.store.currentInput(input)) throw Error("Stale session");
+    // Reserve in a committed immediate transaction before the first IPC
+    // write. A timeout, process loss or inbox replay can only lead to a read.
+    const op = check ? last! : journal.reserve(action.creation.previous, this.journal.receipt(key)!.operationId, this.now());
+    let updated = op;
+    try {
+      const result = await client.createSession(op.ticket, check ? "check" : "create");
+      this.requireLive(b, client);
+      if (!check || result.state === "found") updated = journal.finish(op, result);
+    } catch { /* The durable unknown receipt remains available in /opencode. */ }
+    const buttons = this.creationEnabled(b) ? [this.creationButton(b, updated)] : undefined;
+    return this.manager(key, project + this.creationReport(updated), buttons);
+  }
+
   private async manage(input: BridgeInput, key: string) {
     if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
     const b = this.binding();
     const code = buttonCommand(input);
+    if (!code && newSessionCommand.test(input.text.trim())) return this.newSession(input, key, b);
     if (!code || code === "oc:menu") {
       if (!code && input.text.trim() !== "/opencode") return this.manager(key, "Для управления пилотом отправь /opencode.");
       const target = this.pilot.target;
@@ -574,6 +641,9 @@ class SessionRoute {
       if ((!b || !this.active(b)) && !this.readyToBind()) return this.manager(key, card + offlinePilot);
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
+          (this.pilot.ownerText.createSession ? (this.pilot.connection()?.createSession ?
+            " В личном менеджере можно создавать пустые сессии проекта через /opencode new " + this.code + "." :
+            " Сейчас плагин не подтвердил возможность создавать сессии.") : "") +
           (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "") +
           (this.pilot.ownerText.files ? " Прямые вложения с текстом (PNG, JPEG, WebP, PDF, до 10 файлов и 1 МБ суммарно) попадут в историю OpenCode и к провайдеру модели." : "") +
           (this.pilot.ownerText.models ? " Выбор модели через /model у провайдера " +
@@ -591,11 +661,14 @@ class SessionRoute {
         ? [this.button("Сверить сжатие", "compact-warn", { ...compact, revision: 1 })]
         : op ? this.options(op) : undefined;
       const buttons = options ?? [];
+      if (this.creationEnabled(b)) buttons.push(this.creationButton(b, new CreationJournal(this.store, this.access, b.target).current()));
       if (b.ownerText && this.pilot.control) buttons.push(this.button("Отключить", "disconnect", undefined, b));
       return this.manager(key, card + mode + "\n" + this.report(b), buttons.length ? buttons : undefined);
     }
     input = { ...input, action: code };
     const { action, op, compact } = this.decision(input, b);
+    if (action.kind === "new-ask" || action.kind === "new-check" || action.kind === "new-confirm")
+      return this.newSession(input, key, b, action);
     if (b && (action.kind === "disconnect" || action.kind === "reconnect")) {
       const enable = action.kind === "reconnect";
       if (enable) {
@@ -1038,6 +1111,8 @@ class SessionRoute {
     if (b.compact && ((!input.action && input.text.trim() === "/compact") || (button && /^oc:compact:[0-9a-f-]{36}$/u.test(button))))
       return this.compact(input, key, r, b, button);
     if (b.compact && !input.action && command === "/compact") return refuse("Пришли /compact отдельно, без параметров.");
+    if (!input.action && command === "/new" && this.creationEnabled(b))
+      return refuse("Чтобы создать сессию в этом проекте, отправь /opencode new " + this.code + " в личном менеджере.");
     if (!input.action && unsupported.has(command)) return refuse("OpenCode · " + command + "\n" + unsupported.get(command));
     if (input.action || command.startsWith("/") || !input.text.trim() || input.text.length > 8192 ||
       this.pilot.permitsInput?.(input.text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
@@ -1355,6 +1430,16 @@ export class OpenCodeRouter {
     }
     if (input.senderId !== this.access.ownerId) return this.finish(input, key);
     const action = buttonCommand(input);
+    const create = !action && newSessionCommand.exec(input.text.trim());
+    if (create) {
+      const entries = this.entries().filter(r => r.pilot.ownerText?.createSession);
+      const selected = create[1] ? entries.find(r => r.code === create[1]!.toLowerCase()) :
+        entries.length === 1 ? entries[0] : undefined;
+      if (selected) return selected.handle(input, key);
+      if (!create[1] && entries.length > 1)
+        return this.finish(input, key, { text: "Выбери проект в /opencode и нажми «Новая сессия»." });
+      return this.finish(input, key, { text: "Создание сессии OpenCode для этого проекта недоступно." });
+    }
     const verify = !action && /^\/opencode verify ([0-9a-f]{16})$/u.exec(input.text.trim())?.[1];
     if (verify && Number.isSafeInteger(messagePosition(input)) && messagePosition(input) > 0 &&
         !input.hasAttachments && !input.attachments?.length && !input.attachmentError && input.editOfMessageId === undefined &&

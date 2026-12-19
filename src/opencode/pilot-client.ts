@@ -1,5 +1,6 @@
 import { pilotFrame, pilotHello, pilotProtocol, type PilotFrame, type PilotRequest } from "./pilot.js";
 import type { SubmitResult } from "./interaction.js";
+import type { CreationMode, CreationResult, CreationTicket } from "./creation.js";
 import { HistoryGap, boundarySchema, type InputProof, type RecoveryChecks, type SessionBoundary, type SessionSnapshot, type TextInput } from "./session.js";
 
 type Command<T> = T extends PilotRequest ? Omit<T, "protocol" | "epoch" | "seq" | "until"> : never;
@@ -14,6 +15,7 @@ export class PilotClient {
   private closed = false;
   private pending?: Pending;
   readonly epoch: string;
+  readonly createSession?: (ticket: CreationTicket, mode: CreationMode) => Promise<CreationResult>;
   readonly connectedAt = Date.now();
   constructor(hello: unknown, private readonly post: (request: PilotRequest) => void,
     private readonly wake: () => void, private readonly timeout = 15_000,
@@ -21,6 +23,7 @@ export class PilotClient {
     const handshake = pilotHello.parse(hello);
     if (handshake.pid !== expectedParent) throw Error("unexpected pilot parent");
     this.epoch = handshake.epoch;
+    if (handshake.createSession) this.createSession = this.requestCreation.bind(this);
   }
 
   receive(raw: unknown) {
@@ -84,6 +87,12 @@ export class PilotClient {
 
   async compact(after: string): Promise<boolean> {
     return (await this.call({ kind: "compact", after }, "compact-result")).attempted;
+  }
+
+  private async requestCreation(ticket: CreationTicket, mode: CreationMode): Promise<CreationResult> {
+    const { result } = await this.call({ kind: "new-session", ticket, mode }, "new-session-result");
+    if (mode === "check" && result.state !== "found") return { state: "unknown" };
+    return result;
   }
 
   async submit(input: TextInput, after?: string): Promise<SubmitResult> {

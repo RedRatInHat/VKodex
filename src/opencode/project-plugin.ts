@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { desktopPilot, type DesktopLoader } from "./desktop-plugin.js";
+import { creationPolicy } from "./creation.js";
 import { readControl } from "./connection-control.js";
 import { pinCurrent, pilotPin, type PluginHost } from "./pilot.js";
 import { z } from "zod";
@@ -29,6 +30,7 @@ function matchesProject(stage: Stage, host: PluginHost) {
 export function nextStartPlugin(stage: Stage) {
   return async (host: PluginHost) => {
     if (!stage.existing || !matchesProject(stage, host)) return {};
+    const policy = creationPolicy();
     const registration = path.join(stage.root, "stage.json");
     const stopped = path.join(stage.root, "stopped");
     let active: Hooks | undefined;
@@ -51,19 +53,20 @@ export function nextStartPlugin(stage: Stage) {
       const identity = z.object({ pid: z.number().int().positive() });
       const pair = z.object({ host: identity, app: identity }).parse(JSON.parse(await readFile(registration, "utf8")));
       if (disposed) return;
-      active = await projectPlugin({ ...stage, pid: pair.host.pid, ppid: pair.app.pid })(host);
+      active = await projectPlugin({ ...stage, pid: pair.host.pid, ppid: pair.app.pid }, policy)(host);
       if (disposed) await active.dispose?.();
     };
     await load().catch(dispose);
-    return { event: async (raw: unknown) => { if (!disposed) await active?.event?.(raw); }, dispose };
+    return { config: policy.config, event: async (raw: unknown) => { if (!disposed) await active?.event?.(raw); }, dispose };
   };
 }
 
 // This module is bundled for one project. Previously existing sessions are
 // pinned before activation, including their history prefix. Until local pairing
 // the loader never calls the SDK, reads a session, or creates a child process.
-export function projectPlugin(stage: Stage) {
+export function projectPlugin(stage: Stage, initialPolicy?: ReturnType<typeof creationPolicy>) {
   return async (host: PluginHost) => {
+    const policy = initialPolicy ?? creationPolicy();
     const original = process.pid === stage.pid && process.ppid === stage.ppid;
     const current = () => matchesProject(stage, host);
     if (!current()) return {};
@@ -125,7 +128,8 @@ export function projectPlugin(stage: Stage) {
         }
         if (!active && enabled && approved && !stopped) {
           active = await desktopPilot({ pin: approved, pairing: stage.pairing, relay: stage.relay,
-            relaySha256: stage.relaySha256, executable: stage.executable })(host);
+            relaySha256: stage.relaySha256, executable: stage.executable })({ ...host,
+              privateCreation: () => !stopped && current() && policy.privateOnly() });
           if (stopped || await exists(revoke)) return await dispose();
         }
         if (!stopped) {
@@ -135,6 +139,6 @@ export function projectPlugin(stage: Stage) {
       } catch { await dispose(); }
     };
     void check();
-    return { event: async (raw: unknown) => { if (!stopped) await active?.event?.(raw); }, dispose };
+    return { config: policy.config, event: async (raw: unknown) => { if (!stopped) await active?.event?.(raw); }, dispose };
   };
 }

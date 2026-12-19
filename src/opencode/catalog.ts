@@ -30,7 +30,8 @@ export function checkCatalog(pilots: readonly CatalogEntry[]) {
 
 export function ownerFeatures({ ownerText }: Pick<OpenCodePilot, "ownerText">) {
   return [...(ownerText ? ["owner-text"] : []), ...(ownerText?.compact ? ["compact"] : []),
-    ...(ownerText?.models ? ["models", ownerText.models] : []), ...(ownerText?.files ? ["files"] : [])];
+    ...(ownerText?.models ? ["models", ownerText.models] : []), ...(ownerText?.files ? ["files"] : []),
+    ...(ownerText?.createSession ? ["new-session"] : [])];
 }
 
 export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText">, access: OwnerAccess) {

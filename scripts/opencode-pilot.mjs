@@ -280,7 +280,8 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const compact = resume ? !!resume.old.ownerText.compact : command === "pair-owner-compact";
   const models = resume ? !!resume.old.ownerText.models : command === "pair-owner-model";
   const files = resume ? !!resume.old.ownerText.files : command === "pair-owner-files";
-  const normal = compact || models || files || command === "pair-owner" || !!resume;
+  const createSession = resume ? !!resume.old.ownerText.createSession : command === "pair-owner-create";
+  const normal = compact || models || files || createSession || command === "pair-owner" || !!resume;
   if (normal && !resume) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
   const prefix = options[models ? 3 : normal ? 2 : 0];
   const existing = stage.existing;
@@ -305,6 +306,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
       ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}),
       ...(files ? { files: true } : {}),
+      ...(createSession ? { createSession: true } : {}),
       ...(models ? { models: { providerID, ids: options[2].split(",") } } : {}) } } : {}),
     target: { directory: existing?.directory ?? file("project"), sessionID, projectID: existing?.projectID ?? "global", version: "1.18.21" },
     witness: { prompt, answer, ...(prefixIds ? { prefixIds } : {}),
@@ -319,7 +321,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   check(await running());
   if (normal) await json(file("ready-" + token), { enabled: true, revision: randomUUID() });
   else await write(file("ready-" + token), "ready");
-  return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : "owner-text", expires: stage.expires } :
+  return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : createSession ? "owner-text-create" : "owner-text", expires: stage.expires } :
     { pairing, inputs, replies, manual, expires: pin.expires };
 }
 
@@ -330,7 +332,7 @@ try {
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
     (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
-    (["pair-owner", "pair-owner-compact", "pair-owner-files"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
+    (["pair-owner", "pair-owner-compact", "pair-owner-files", "pair-owner-create"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)

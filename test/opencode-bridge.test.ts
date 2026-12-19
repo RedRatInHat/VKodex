@@ -16,7 +16,7 @@ import { ChatHistoryDeniedError, type BridgeChat, type BridgeInput, type View } 
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
-import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
+import { OpenCodeRouter, pilotCommand, type OpenCodePilot } from "../src/opencode/router.js";
 import { OpenCodeSession, prepareText, textInputSchema, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
@@ -37,7 +37,8 @@ function admitted(body: TextInput) {
     parts: body.parts.map(p => ({ ...p, sessionID, messageID: id })) };
 }
 
-async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false, persistent = false) {
+async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false, persistent = false,
+  createSession?: NonNullable<ReturnType<OpenCodePilot["connection"]>>["createSession"]) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
@@ -105,12 +106,13 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     } }] } }) };
     const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact, undefined, grant, files ? provider : undefined);
     const link = { epoch: randomUUID(), connectedAt: clock, attach: session.attach.bind(session), read: session.read.bind(session),
+      ...(createSession ? { createSession } : {}),
       compact: (after: string) => session.compact(after, () => true),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
     const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer, ...(renewal ? { renewal } : {}),
       ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}),
-        ...(files ? { files: true as const } : {}) } } : {}),
+        ...(files ? { files: true as const } : {}), ...(createSession ? { createSession: true as const } : {}) } } : {}),
       ...(persistent ? { control } : {}),
       connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }, () => clock);
     const gate = new AccessGate(access, store);
@@ -150,6 +152,81 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     },
     reboot() { state.store.close(); state = boot(); } };
 }
+
+test("private OpenCode creation reserves before sending and checks a lost receipt after reboot without changing the route", async t => {
+  const calls: string[] = [];
+  const s = await scenario(t, false, true, false, false, true, async (ticket, mode) => {
+    calls.push(mode + ":" + ticket.id);
+    if (mode === "create") throw Error("simulated lost response");
+    return { state: "found", sessionID: "ses_New" };
+  });
+  const before = s.state.store.openCode!.bindings();
+  let pos = 20;
+  const dm = async (text: string, action?: string) => {
+    await s.send(++pos, text, { peerId: 42, ...(action ? { eventId: "callback:" + pos, action } : {}) });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  const menu = await dm("/opencode");
+  const entry = menu.buttons?.find(b => b.label === "Новая сессия");
+  assert.ok(entry);
+  const confirm = (await dm("", entry.action)).buttons!.find(b => b.label === "Создать")!;
+  const other = (await dm("/new opencode")).buttons!.find(b => b.label === "Создать")!;
+  assert.ok(confirm && other);
+  await s.send(++pos, "", { action: confirm.action, eventId: "callback:public" });
+  await s.send(++pos, "", { peerId: 42, senderId: 43, action: confirm.action, eventId: "callback:other" });
+  assert.equal(calls.length, 0);
+  assert.match((await dm("", confirm.action)).text, /не подтверждено/iu);
+  await dm("", other.action);
+  s.reboot();
+  await dm("", confirm.action);
+  assert.equal(calls.length, 1);
+  const check = (await dm("/opencode new")).buttons!.find(b => b.label === "Проверить создание")!;
+  assert.ok(check);
+  assert.match((await dm("", check.action)).text, /ses_New/u);
+  assert.deepEqual(calls, [calls[0], calls[0]!.replace("create:", "check:")]);
+  assert.deepEqual(s.state.store.openCode!.bindings(), before);
+  assert.equal(s.inputs.length, 0);
+});
+
+test("OpenCode creation stays private, requires the current plugin and cannot consume a Codex /new command", async t => {
+  const command = (text: string) => pilotCommand({ text, peerId: 42, senderId: 42, eventId: "message:13" });
+  assert.equal(command("/new"), false);
+  assert.equal(command("/new opencode none local qa high\nName\nhello"), false);
+  assert.equal(command("/new opencode"), true);
+  const old = await scenario(t, false, true, false, false, true);
+  await old.send(12, "/opencode new", { peerId: 42 });
+  await old.state.worker.flush();
+  assert.match(old.vk.at(-1)!.view.text, /недоступно/);
+  assert.equal(old.inputs.length, 0);
+
+  const ids: string[] = [];
+  const s = await scenario(t, false, true, false, false, true, async (ticket, mode) => {
+    assert.equal(mode, "create");
+    ids.push(ticket.id);
+    return { state: "created", sessionID: "ses_Test" };
+  });
+  const dm = async (id: number, text: string, changes: Partial<BridgeInput> = {}) => {
+    await s.send(id, text, { peerId: 42, ...changes });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  const preview = await dm(10, "/opencode new");
+  assert.ok(preview.text.includes(basename(target.directory)));
+  const stale = preview.buttons![0]!.action;
+  s.reboot();
+  await dm(11, "", { action: stale, eventId: "callback:old" });
+  const action = (await dm(12, "/opencode new")).buttons![0]!.action;
+  await dm(13, "", { action, hasAttachments: true });
+  await dm(14, "", { action, replyToMessageId: 20 });
+  assert.equal(ids.length, 0);
+  const result = await dm(15, "", { action, eventId: "callback:ok" });
+  assert.match(result.text, /Создана сессия.*\nses_Test/u);
+  assert.deepEqual(ids, [s.state.store.openCode!.receipt(JSON.stringify([42, "callback:ok"]))!.operationId]);
+  await dm(16, "", { action, eventId: "callback:duplicate" });
+  assert.equal(ids.length, 1);
+  assert.equal(s.inputs.length, 0);
+});
 
 test("persistent owner can disconnect one session offline, and only a new private command resumes it", async t => {
   const s = await scenario(t, false, true, false, false, true);
