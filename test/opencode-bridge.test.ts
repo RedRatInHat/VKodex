@@ -1310,6 +1310,7 @@ test("owner text OpenCode menu navigates the bound task without submitting to ei
   assert.deepEqual(await show("Меню"), menu);
   const detail = await show("", status!.action);
   assert.match(detail.text, /Последнее подтверждение/);
+  assert.deepEqual(detail.buttons?.map(b => b.label), ["Обновить", "Меню задачи"]);
   assert.deepEqual(detail, await show("/status"));
   const back = detail.buttons?.find(button => button.label === "Меню задачи");
   assert.ok(back);
@@ -2044,18 +2045,19 @@ test("compact button and command enforce the same owner, feature gate, history, 
     const s = await scenario(t, false, true, enabled);
     let calls = 0;
     s.state.sdk.summarize = async () => { calls++; return { data: true }; };
-    const menu = async (id: number) => {
-      await s.send(id, "/menu");
+    const menu = async (id: number, page = "/menu") => {
+      await s.send(id, page);
       await s.state.worker.flush();
       return s.vk.at(-1)?.view.buttons?.find(b => /Сжать/.test(b.label))?.action;
     };
-    const action = await menu(9);
+    assert.equal(!!(await menu(9, "/status")), enabled);
+    const action = await menu(10);
     assert.equal(!!action, enabled);
-    await s.send(10, "/compact unexpected");
-    await s.send(11, "/compact", { senderId: 77 });
-    await s.send(12, "/compact", { hasAttachments: true });
+    await s.send(11, "/compact unexpected");
+    await s.send(12, "/compact", { senderId: 77 });
+    await s.send(13, "/compact", { hasAttachments: true });
     if (!action) {
-      await s.send(13, "/compact");
+      await s.send(14, "/compact");
       assert.equal(calls, 0);
       continue;
     }

@@ -228,6 +228,10 @@ test("OpenCode model menu button uses the same command path and partial choices 
   const menu = await f.send("/menu");
   const show = menu.buttons?.find(b => b.label === "Модель");
   assert.ok(show);
+  const status = await f.send("/status");
+  assert.match(status.text, /Последнее подтверждение/);
+  assert.deepEqual(status.buttons?.find(b => b.label === "Модель"), show);
+  assert.equal(f.calls.length, 0);
   const picker = await f.send("", { action: show.action, eventId: "callback:catalog" });
   assert.match(picker.text, /\/model qa\/org\/v2/);
   const action = picker.buttons![1]!.action;

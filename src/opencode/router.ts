@@ -951,10 +951,26 @@ class SessionRoute {
     const current = await this.observe(b).catch(error => this.lost(b, error));
     if (current && (current.snap.status === "question" || current.snap.status === "permission"))
       return { text: this.report(b) + "\nПосле ответа обнови состояние.", buttons: [refresh] };
-    if (page === "status") return { text: this.report(b), buttons: [refresh, back] };
-
     const snap = current?.snap;
     const { state, text, last } = this.currentStatus(b);
+    const buttons: Button[] = [];
+    const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
+    const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
+    if (page !== "session") {
+      if (page === "status") buttons.push(refresh);
+      if (b.models && idle) buttons.push({ label: "Модель", action: modelMenuAction(b, tag) });
+      if (page === "home")
+        buttons.push(refresh, button("Статус", "status"), button("О сессии", "session"), button("Команды", "help"));
+      const after = current && !held && this.readyForCompact(b, current.client, current.snap);
+      if (current && after) {
+        const action = "oc:compact:" + randomUUID();
+        this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
+          until: this.now() + 120_000 } satisfies CompactButton);
+        buttons.push({ label: "Сжать контекст", action });
+      }
+      if (page === "status") return { text: this.report(b), buttons: [...buttons, back] };
+    }
+
     const project = projectLabel(this.pilot);
     const selection = snap?.selection;
     const model = selection?.model;
@@ -971,18 +987,6 @@ class SessionRoute {
       if (snap) lines.push("Сессия: …" + b.target.sessionID.slice(4).slice(-8));
       else lines.push(this.report(b));
       return { text: lines.join("\n"), buttons: [refresh, back] };
-    }
-    const buttons: Button[] = [];
-    const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
-    const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
-    if (b.models && idle) buttons.push({ label: "Модель", action: modelMenuAction(b, tag) });
-    buttons.push(refresh, button("Статус", "status"), button("О сессии", "session"), button("Команды", "help"));
-    const after = current && !held && this.readyForCompact(b, current.client, current.snap);
-    if (current && after) {
-      const action = "oc:compact:" + randomUUID();
-      this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
-        until: this.now() + 120_000 } satisfies CompactButton);
-      buttons.push({ label: "Сжать контекст", action });
     }
     lines.push("");
     if (held || !current || (state === "idle" && !idle)) lines.push(this.report(b));
