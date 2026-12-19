@@ -68,13 +68,18 @@ export function ownerEnvironment(source: NodeJS.ProcessEnv, home: string): NodeJ
   return { ...Object.fromEntries(Object.entries(source).filter(([key]) => !/^VK_/iu.test(key) && !/^VKODEX_/iu.test(key) && key !== "BOT_DATA_DIR")), CODEX_HOME: home };
 }
 
+export function parseCodexCliVersion(result: string): string {
+  // An IDE may ship a patch of an alpha. Never pair it with the base alpha or a stable release.
+  const version = /^codex-cli (\d+\.\d+\.\d+(?:-alpha\.\d+(?:\.\d+)?)?)$/u.exec(result.trim())?.[1];
+  if (!version) throw new Error("Unknown Codex version.");
+  return version;
+}
+
 function cliVersion(binary: string): string {
   const result = execFileSync(binary, ["--version"], {
     windowsHide: true, encoding: "utf8", timeout: 5000, maxBuffer: 4096, stdio: ["ignore", "pipe", "ignore"],
   });
-  const version = /^codex-cli (\d+\.\d+\.\d+)$/u.exec(result.trim())?.[1];
-  if (!version) throw new Error("Unknown Codex version.");
-  return version;
+  return parseCodexCliVersion(result);
 }
 
 /** Pair only the primary stdio server. Keep ordinary extension commands native.

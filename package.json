@@ -13,6 +13,11 @@
     "version": "0.177.4",
     "additionalReleases": [
       {
+        "ref": "vkodex/0.179.0-alpha.5.1",
+        "commit": "8ebe9a77c4ee7b4ee4c97a1f89ef03e77888f266",
+        "version": "0.179.0-alpha.5.1"
+      },
+      {
         "ref": "vkodex/0.177.3",
         "commit": "32cf26f68dc517a4f4a6475ab9572b7a964c0b37",
         "version": "0.177.3"

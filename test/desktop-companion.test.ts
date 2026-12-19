@@ -10,7 +10,7 @@ import type { AppServerRpc } from "../src/codex/app-server-connection.js";
 import { AppServerRejectedError, AppServerUnavailableError, AppServerUncertainError } from "../src/codex/app-server-connection.js";
 import { ActionRejectedError, UncertainActionError, taskKey, type TaskGoal } from "../src/core/codex-tasks.js";
 import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
-import { resolveOwnerServer } from "../src/desktop/owner-launcher.js";
+import { parseCodexCliVersion, resolveOwnerServer } from "../src/desktop/owner-launcher.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { AccessGate } from "../src/bridge/delivery.js";
 import { TaskPanels } from "../src/bridge/panels.js";
@@ -55,9 +55,18 @@ test("supported client versions resolve to distinct pinned installation director
     assert.equal(path.dirname(release.binary), path.join(release.base, "bin"));
     return release;
   };
-  const releases = ["0.177.1", "0.177.3", "0.177.4"].map(resolve);
+  const releases = ["0.177.1", "0.177.3", "0.177.4", "0.179.0-alpha.5.1"].map(resolve);
   assert.equal(new Set(releases.map(r => r.commit)).size, releases.length);
   assert.equal(new Set(releases.map(r => r.binary)).size, releases.length);
+});
+
+test("the owner keeps the entire CLI version and rejects ambiguous output", () => {
+  for (const version of ["0.177.1", "0.179.0-alpha.5", "0.179.0-alpha.5.1"]) {
+    assert.equal(parseCodexCliVersion("codex-cli " + version + "\r\n"), version);
+  }
+  for (const tail of ["-alpha", "-alpha.5.", "-alpha.5.1.1", "-alpha.5/1", " beta", "\ncodex-cli 0.177.1"]) {
+    assert.throws(() => parseCodexCliVersion("codex-cli 0.179.0" + tail), /Unknown/);
+  }
 });
 
 test("the extension uses its own home, client identity and exact CLI version", t => {
@@ -65,11 +74,14 @@ test("the extension uses its own home, client identity and exact CLI version", t
   t.after(() => rmSync(dir, { recursive: true }));
   const file = path.join(dir, "pair.json");
   const binary = path.join(dir, "companion");
-  const version = "0.177.4";
+  const version = "0.179.0-alpha.5.1";
+  const stable = { profile: file, releases: [{ version: "0.177.4", binary }] };
   const config = { profile: file, releases: [{ version, binary }] };
   const resolve = () => resolveOwnerServer("native", home, config, () => version);
   assert.deepEqual(resolveOwnerServer("native", home, undefined), { executable: "native" });
   writeFileSync(file, JSON.stringify({ ...ide, allowModelSelection: true }));
+  assert.equal(resolveOwnerServer("native", home, stable, () => "0.177.4").executable, binary);
+  assert.throws(() => resolveOwnerServer("native", home, stable, () => version), /version/);
   const server = resolve();
   assert.equal(server.executable, binary);
   assert.equal(JSON.parse(server.spec!).allowModelSelection, true);
@@ -77,6 +89,7 @@ test("the extension uses its own home, client identity and exact CLI version", t
   assert.throws(() => resolveOwnerServer("native", dir, config, () => version), /paired/);
   assert.throws(() => resolveOwnerServer("native", home, config, () => "0.200.0"), /version/);
   assert.throws(() => resolveOwnerServer("native", home, config, name => name === binary ? "0.177.3" : version), /version/);
+  assert.throws(() => resolveOwnerServer("native", home, config, name => name === binary ? "0.179.0-alpha.5" : version), /version/);
   config.releases.push({ version, binary });
   assert.throws(resolve, /version/);
   writeFileSync(file, JSON.stringify(profile));
@@ -84,7 +97,7 @@ test("the extension uses its own home, client identity and exact CLI version", t
 });
 
 test("unlisted and malformed versions cannot fall back to a nearby CLI", () => {
-  for (const version of ["0.177.2", "0.177.3-beta", "", "../0.177.3"]) {
+  for (const version of ["0.177.2", "0.177.3-beta", "0.179.0-alpha.5", "0.179.0-alpha.5.2", "", "../0.177.3"]) {
     const result = spawnSync(process.execPath, [companionScript, "install", "--version", version], {
       encoding: "utf8", windowsHide: true, timeout: 10000,
     });

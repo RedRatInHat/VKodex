@@ -24,10 +24,13 @@ const output = (cmd, argv, cwd) =>
     stdio: ["ignore", "pipe", "inherit"],
   }).trim();
 const run = (cmd, argv, cwd) => execFileSync(cmd, argv, { cwd, windowsHide: true, stdio: "inherit" });
+const versionPattern = /^\d+\.\d+\.\d+(?:-alpha\.\d+(?:\.\d+)?)?$/u;
 function cliVersion(file) {
-  const match = /^codex-cli (\d+\.\d+\.\d+)$/.exec(output(file, ["--version"]));
-  if (!match) throw new Error("Unrecognized Codex CLI version.");
-  return match[1];
+  const prefix = "codex-cli ";
+  const line = output(file, ["--version"]);
+  const version = line.slice(prefix.length);
+  if (!line.startsWith(prefix) || !versionPattern.test(version)) throw new Error("Unrecognized Codex CLI version.");
+  return version;
 }
 
 function releaseFor(version) {
@@ -43,7 +46,7 @@ function releaseFor(version) {
 function selectRelease(args) {
   if (args[0] === "--version") {
     const version = args[1];
-    if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Expected --version major.minor.patch");
+    if (!versionPattern.test(version)) throw new Error("Expected --version X.Y.Z or X.Y.Z-alpha.N[.N]");
     args.splice(0, 2);
     return releaseFor(version);
   }
