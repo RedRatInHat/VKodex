@@ -1747,7 +1747,11 @@ export class BridgeStore {
 
   retireTurnCommentary(bindingId: string, turnId: string): void {
     const prefix = `commentary:${bindingId}:${turnId}:`;
-    this.db.prepare(`UPDATE bridge_delivery SET delivered_revision = revision
+    // Drop late sends, but finish edits to visible comments on their original
+    // VK message. Only the delivery worker can acknowledge that revision.
+    this.db.prepare(`UPDATE bridge_delivery SET
+      delivered_revision = CASE WHEN handle IS NULL THEN revision ELSE delivered_revision END,
+      priority_revision = CASE WHEN handle IS NOT NULL THEN revision ELSE priority_revision END
       WHERE binding_id = ? AND kind = 'commentary' AND delivered_revision < revision
         AND substr(key, 1, ?) = ?`).run(bindingId, prefix.length, prefix);
   }
