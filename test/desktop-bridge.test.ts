@@ -31,7 +31,7 @@ import { collectVkFiles, DesktopVkGateway, hasVkAttachments, vkKeyboard, vkSendP
 import { projectSnapshot } from "../src/desktop/projector.js";
 import { taskInput as desktopTaskInput } from "../src/core/task-input.js";
 import { pendingCodexQuestions, type CodexQuestions } from "../src/desktop/questions.js";
-import { withDiagnosticSink, type DiagnosticRecord } from "../src/bridge/diagnostics.js";
+import { diagnosticId, readDiagnosticRecord, withDiagnosticSink, type DiagnosticRecord } from "../src/bridge/diagnostics.js";
 
 const repeaterTarget = { hostId: "durable" as const, threadId: "11111111-2222-4333-8444-555555555555" };
 function relayEnvelope(request: SubmitTaskRequest) {
@@ -3949,6 +3949,57 @@ async function editHistoryFixture(t: import("node:test").TestContext) {
   };
   return { ...s, binding, original, changed, requests, inputs, send, check, restart };
 }
+
+test("VK history edit diagnoses a failed read without logging the VK response or advancing the cursor", async t => {
+  const s = await editHistoryFixture(t);
+  await s.send("message_new", s.original);
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 53);
+  const records: DiagnosticRecord[] = [];
+  await withDiagnosticSink(record => { records.push(record); }, () => s.check([s.changed], () => {
+    throw new APIError({ error_code: 9, error_msg: "private response",
+      request_params: [{ key: "access_token", value: "private fixture" }] });
+  }));
+  const failures = records.filter(record => record.event === "vk.reconciliation");
+  assert.equal(failures.length, 1);
+  const failure = failures[0]!;
+  assert.deepEqual(readDiagnosticRecord(failure), failure);
+  assert.equal(failure.stage, "history-read");
+  assert.equal(failure.outcome, "failure");
+  assert.equal(failure.errorCode, 9);
+  assert.equal(failure.bindingId, diagnosticId(s.binding.id));
+  assert.equal(failure.peerId, undefined);
+  assert.doesNotMatch(JSON.stringify(failure), /private|access_token|Corrected|Original/);
+  assert.equal(s.store.getValue(`vk-inbound-cursor:${peerId}`), 53);
+  assert.equal(s.desktop.messageEdits.length, 0);
+  assert.equal(s.requests.length, 1);
+});
+
+test("VK history edit traces one recovery into the matching input without treating it as success", async t => {
+  const s = await editHistoryFixture(t);
+  await s.send("message_new", s.original);
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 53);
+  const previous = s.store.editableRequest(s.binding.id)!;
+  const records: DiagnosticRecord[] = [];
+  await withDiagnosticSink(record => { records.push(record); }, async () => {
+    await s.check([s.original]);
+    await s.check([s.changed]);
+    await s.check([s.changed]);
+  });
+  const found = records.filter(record => record.event === "vk.reconciliation");
+  assert.equal(found.length, 1);
+  const traced = found[0]!;
+  assert.deepEqual(readDiagnosticRecord(traced), traced);
+  assert.equal(traced.stage, "edit");
+  assert.equal(traced.outcome, "start");
+  assert.equal(traced.reason, "revision-recovery");
+  assert.equal(traced.operationId, diagnosticId(previous.operationId));
+  assert.equal(traced.turnId, diagnosticId(previous.turnId!));
+  assert.equal(traced.peerId, undefined);
+  assert.doesNotMatch(JSON.stringify(traced), /Corrected|Original|message-edit:/);
+  assert.ok(traced.eventId && records.some(record => record.event === "input.queued" && record.eventId === traced.eventId));
+  assert.equal(s.desktop.messageEdits.length, 1);
+  assert.equal(s.requests.length, 3);
+});
 
 test("VK history edit recovers a missing message_edit once behind the cursor, including across restart", async t => {
   const s = await editHistoryFixture(t);
