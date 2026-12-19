@@ -56,12 +56,20 @@ function programId(image: string) {
   return JSON.stringify([resolved.toLowerCase(), String(stat.dev), String(stat.ino)]);
 }
 
+export async function inspectPilotHost(pid: number) {
+  const { host, app } = await readWindowsProcessPair(pid);
+  return {
+    host: { pid: host.pid, birthTicks: host.birthTicks },
+    app: { pid: app.pid, birthTicks: app.birthTicks },
+    programs: { host: programId(host.image), app: programId(app.image) },
+  };
+}
+
 // At commissioning record both programs from the actual parent-child pair.
 // Later the application may be offline when the gateway starts. Authenticate
 // a new incarnation on both sides only when the local relay connects.
 async function verifyHost(pid: number, expected: z.infer<typeof programs> | Pair) {
-  const { host, app } = await readWindowsProcessPair(pid);
-  const observed = { host: programId(host.image), app: programId(app.image) };
+  const { host, app, programs: observed } = await inspectPilotHost(pid);
   if ("pin" in expected) {
     if (host.pid !== expected.host.pid || app.pid !== expected.app.pid ||
       host.birthTicks !== expected.host.birthTicks || app.birthTicks !== expected.app.birthTicks)

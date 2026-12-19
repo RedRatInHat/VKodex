@@ -392,29 +392,105 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     assert.equal(pipe.pilot.authorized!(), false);
   });
 
+function projectHost(t: import("node:test").TestContext) {
+  const child = fork(path.resolve("test/helpers/opencode-project-host.mjs"), [], {
+    execArgv: [], env: { SystemRoot: process.env.SystemRoot },
+    stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+  } as ForkOptions);
+  const exited = once(child, "exit");
+  const stop = async () => { if (child.connected) child.disconnect(); await exited; };
+  t.after(stop);
+  return { pid: child.pid!, stop, async load(stage: object) {
+    const message = once(child, "message");
+    child.send(stage);
+    return Promise.race([message.then(([value]) => value), exited.then(() => "host exited")]);
+  } };
+}
+async function ready(pipe: Awaited<ReturnType<typeof openPilot>>) {
+  for (let i = 0; i < 250 && !pipe.pilot.connection(); i++) await delay(100);
+  const connection = pipe.pilot.connection();
+  assert.ok(connection);
+  return connection;
+}
+
+test("a renewal loaded before the next Desktop is identified waits for its verified parent and host",
+  { skip: process.platform !== "win32", timeout: 100_000 }, async t => {
+    const parent = realpathSync.native(tmpdir());
+    const before = projectHost(t);
+    const prior = await invoke("prepare", parent, String(before.pid), String(process.pid));
+    const target = { sessionID: "ses_Restart", projectID: "global", directory: prior.project, version: "1.18.21" };
+    assert.equal(await before.load(prior), true);
+    const first = await invoke("pair-owner", prior.root, String(peerId), target.sessionID, "build", "qa", "v1", "42", "101");
+    const previous = await openPilot(first.pairing);
+    t.after(() => previous.close());
+    const boundary = await (await ready(previous)).attach();
+    assert.deepEqual(boundary.ids, ["msg_a", "msg_b"]);
+    await previous.close();
+    // Keep the checkpoint from the original host and simulate a legacy expiry.
+    const file = (name: string) => path.join(prior.root, name);
+    const old = JSON.parse(await readFile(file("stage.json"), "utf8"));
+    old.expires = Date.now() - 10_000;
+    old.protocol = "vkodex.opencode/8";
+    const tag = await readFile(file("detected"), "utf8");
+    const approval = file("approval-" + tag + ".json");
+    const pin = JSON.parse(await readFile(approval, "utf8"));
+    await writeFile(file("stage.json"), JSON.stringify(old));
+    await writeFile(approval, JSON.stringify({ ...pin, expires: old.expires }));
+    const prepare = async () => invoke("prepare-renewal", await mkdtemp(path.join(parent, "next-start-")),
+      String(before.pid), String(process.pid), prior.root, String(peerId), "--next-start");
+    const stage = await prepare();
+    const revoked = await prepare();
+    const candidate = (name: string) => path.join(stage.root, name);
+    await writeFile(path.join(prior.project, "opencode.json"), await readFile(stage.config));
+    assert.equal(stage.expires, null);
+    const arm = (pid: number, app = process.pid, root = stage.root) =>
+      invoke("arm-renewal", root, String(pid), String(app));
+    assert.equal((await readdir(stage.root)).includes("stage.json"), false);
+    await assert.rejects(arm(before.pid));
+    const replacement = projectHost(t);
+    assert.equal(await replacement.load(stage), true);
+    await assert.rejects(arm(replacement.pid));
+    await before.stop();
+    await assert.rejects(arm(replacement.pid, process.ppid));
+    const config = path.join(prior.project, "opencode.json");
+    await writeFile(config, await readFile(revoked.config));
+    await assert.rejects(arm(replacement.pid));
+    await invoke("stop", revoked.root);
+    await assert.rejects(arm(replacement.pid, process.pid, revoked.root));
+    await writeFile(config, await readFile(stage.config));
+    for (const name of ["detected", "stage.json", "private"]) assert.ok(!(await readdir(stage.root)).includes(name));
+    const result = await arm(replacement.pid);
+    assert.equal(result.host, replacement.pid);
+    assert.equal(result.app, process.pid);
+    await assert.rejects(arm(replacement.pid));
+    for (let i = 0; i < 50 && !(await readdir(stage.root)).includes("detected"); i++) await delay(100);
+    assert.match(await readFile(candidate("detected"), "utf8"), /^[a-f0-9-]{36}$/u);
+    assert.ok(!(await readdir(stage.root)).includes("private"));
+    const store = new BridgeStore(file("fixture.sqlite"), { openCode: true });
+    try {
+      store.openCode!.scopeToCatalog(() => true);
+      const binding = store.openCode!.bind({ source: old.source, target, peerId, ownerText: true,
+        owner: access.ownerId, group: access.groupId, floor: 1, boundary });
+      store.setValue("oc-state:" + binding.id, { state: "idle" });
+    } finally { store.close(); }
+    await writeFile(file("proof.json"), "[]", { flag: "wx" });
+    const { pairing } = await invoke("pair-renewal", stage.root, String(peerId), prior.root, file("fixture.sqlite"), file("proof.json"));
+    const pipe = await openPilot(pairing);
+    t.after(() => pipe.close());
+    const active = await ready(pipe);
+    assert.deepEqual(await active.attach(boundary), boundary);
+    await replacement.stop();
+    const reloaded = projectHost(t);
+    assert.equal(await reloaded.load(stage), true);
+    for (let i = 0; i < 60 && pipe.pilot.connection() === active; i++) await delay(100);
+    const resumed = await ready(pipe);
+    assert.notEqual(active.epoch, resumed.epoch);
+    assert.deepEqual(await resumed.attach(boundary), boundary);
+  });
+
 test("owner pairing survives a Desktop PID change and either startup order without reapproval",
   { skip: process.platform !== "win32", timeout: 110_000 }, async t => {
-    function desktop() {
-      const child = fork(path.resolve("test/helpers/opencode-project-host.mjs"), [], {
-        execArgv: [], env: { SystemRoot: process.env.SystemRoot },
-        stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
-      } as ForkOptions);
-      const exited = once(child, "exit");
-      const stop = async () => { if (child.connected) child.disconnect(); await exited; };
-      t.after(stop);
-      return { pid: child.pid!, stop, async load(stage: object) {
-        const message = once(child, "message");
-        child.send(stage);
-        return Promise.race([message.then(([value]) => value), exited.then(() => "host exited")]);
-      } };
-    }
-    async function ready(pipe: Awaited<ReturnType<typeof openPilot>>) {
-      for (let i = 0; i < 250 && !pipe.pilot.connection(); i++) await delay(100);
-      const connection = pipe.pilot.connection();
-      assert.ok(connection);
-      return connection;
-    }
-    const a = desktop();
+    const a = projectHost(t);
     const stage = await invoke("prepare", realpathSync.native(tmpdir()), String(a.pid), String(process.pid));
     assert.equal(await a.load(stage), true);
     const { pairing } = await invoke("pair-owner", stage.root, String(peerId), "ses_Restart", "build", "qa", "v1", "42", "101");
@@ -429,7 +505,7 @@ test("owner pairing survives a Desktop PID change and either startup order witho
     const second = await openPilot(pairing);
     t.after(() => second.close());
     assert.equal(second.pilot.connection(), undefined);
-    const b = desktop();
+    const b = projectHost(t);
     assert.notEqual(b.pid, a.pid);
     assert.equal(await b.load(stage), true);
     const next = await ready(second);
@@ -445,7 +521,7 @@ test("owner pairing survives a Desktop PID change and either startup order witho
     const control = third.pilot.control!;
     const live = control.state();
     assert.equal(live.enabled, true);
-    const competing = desktop();
+    const competing = projectHost(t);
     assert.equal(await competing.load(stage), true);
     for (let i = 0; i < 150 && !third.pilot.conflicting!(); i++) await delay(100);
     assert.equal(third.pilot.conflicting!(), true);
@@ -464,7 +540,7 @@ test("owner pairing survives a Desktop PID change and either startup order witho
     const suspended = await openPilot(pairing);
     t.after(() => suspended.close());
     assert.deepEqual(suspended.pilot.control!.state(), disabled);
-    const c = desktop();
+    const c = projectHost(t);
     assert.equal(await c.load(stage), true);
     await delay(2000);
     assert.equal(suspended.pilot.connection(), undefined);
@@ -476,7 +552,7 @@ test("owner pairing survives a Desktop PID change and either startup order witho
     assert.equal(suspended.pilot.authorized?.(), false);
     await c.stop();
     await assert.rejects(openPilot(pairing));
-    const d = desktop();
+    const d = projectHost(t);
     assert.equal(await d.load(stage), false);
   });
 
