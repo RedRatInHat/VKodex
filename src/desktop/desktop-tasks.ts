@@ -289,12 +289,16 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   }
 
   async pendingQuestions(task: TaskRef): Promise<readonly CodexQuestions[]> {
-    if (this.live?.companions?.forTask(task)) return [];
+    const link = this.live?.companions?.forTask(task);
+    if (link) return link.pendingQuestions(task);
     return this.follow(task, async subscription => pendingCodexQuestions(subscription.current!));
   }
 
   async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: () => Promise<void>): Promise<void> {
-    if (this.live?.companions?.forTask(task)) throw new ActionRejectedError("Подтверди действие в приложении Codex.");
+    const link = this.live?.companions?.forTask(task);
+    if (link) return link.answerQuestions(task, question, answers, operationId, beforeSend, () => {
+      if (this.live?.companions?.forTask(task) !== link) throw new ActionRejectedError("Подключение задачи изменилось. Обнови /questions.");
+    });
     await this.follow(task, async (subscription, client) => {
       await subscription.verifyOwner();
       await beforeSend();

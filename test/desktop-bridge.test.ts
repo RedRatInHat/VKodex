@@ -7708,6 +7708,19 @@ test("questions recover without duplicate cards, stay conversation scoped and cl
   assert.ok(s.chat.edits.some(m => m.view.buttons?.length === 0));
 });
 
+test("two simultaneous replies to one question cannot both pass the asynchronous owner check", async t => {
+  const s = setup(t); const binding = s.attach();
+  s.desktop.questions = pendingCodexQuestions(questionState());
+  s.manager.questions.observeQuestions(binding, s.desktop.questions);
+  await s.worker.flush();
+  const replyToMessageId = s.chat.sent[0]!.handle.conversationMessageId;
+  const results = await Promise.allSettled(["Alpha", "Beta"].map((text, i) =>
+    s.manager.questions.text({ ...s.input(text, peerId), senderId: 101 + i, replyToMessageId })));
+  assert.equal(s.desktop.questionAnswers.length, 1);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
 test("uncertain question answer is never replayed by another button or after restart", async t => {
   const s = setup(t); const binding = s.attach(); const state = questionState();
   s.desktop.questions = pendingCodexQuestions(state); s.desktop.questionError = new UncertainActionError();

@@ -168,6 +168,11 @@ export class TaskQuestions {
     if (!answer || answer.length > 16_000) throw new ActionRejectedError("Напиши ответ длиной от 1 до 16000 символов.");
     await this.check(binding, card);
     const index = this.index(card);
+    // Two participants can both start the slow live check before either has
+    // saved an answer. Claim the step synchronously from the latest card.
+    const live = this.cards(binding).find(c => c.id === card.id);
+    if (live?.status !== "open" || this.index(live) !== index)
+      throw new ActionRejectedError("На этот вопрос уже ответили или он закрылся. Обнови /questions.");
     const q = card.question.questions[index];
     if (!q) throw new ActionRejectedError("Все ответы уже переданы.");
     const next = { ...card, answers: { ...card.answers, [q.id]: answer } };
@@ -179,8 +184,11 @@ export class TaskQuestions {
     let attempted = false;
     try {
       await this.desktop.answerQuestions!(binding, card.question, next.answers, operationId, async () => {
+        if (!await this.gate.check(binding.peerId!, true)) throw new ActionRejectedError("Доступ к беседе не подтверждён. Ответ не отправлен.");
         const current = this.store.getBinding(binding.id);
-        if (!current?.attached || current.peerId !== binding.peerId || this.scope(current) !== card.scope || this.store.transferBlocksInput(binding.id) || !await this.gate.check(binding.peerId!, true)) throw new ActionRejectedError("Беседа отключена или задача переносится. Ответ не отправлен.");
+        if (!current?.attached || current.peerId !== binding.peerId || this.scope(current) !== card.scope || this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Беседа отключена или задача переносится. Ответ не отправлен.");
+        if (!this.cards(binding).some(c => c.id === card.id && c.operationId === operationId && c.status === "sending"))
+          throw new ActionRejectedError("Вопрос уже закрыт или изменился. Обнови /questions.");
         attempted = true;
       });
       this.store.finishOperation(operationId, "accepted");
@@ -189,7 +197,8 @@ export class TaskQuestions {
       // Never replay an ambiguous answer after restart or another button click.
       const safe = error instanceof ActionRejectedError || !attempted && !(error instanceof UncertainActionError);
       this.store.finishOperation(operationId, safe ? "rejected" : "uncertain");
-      this.save(binding, safe ? this.withButtons(binding, { ...card, status: "open" }) : { ...next, status: "uncertain", operationId });
+      if (this.cards(binding).some(c => c.id === card.id && c.status === "sending" && c.operationId === operationId))
+        this.save(binding, safe ? this.withButtons(binding, { ...card, status: "open" }) : { ...next, status: "uncertain", operationId });
       throw error;
     } finally { this.inFlight.delete(operationId); }
   }
