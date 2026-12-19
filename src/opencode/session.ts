@@ -138,6 +138,8 @@ function data(result: Result): unknown {
   return result.data;
 }
 
+export { data as sessionData, scope as sessionScope, sameDirectory };
+
 // V1 sorts equal timestamps by ID. A caller-provided ID is a correlation
 // key, never authority to replay an uncertain call.
 let lastPrefix = 0;

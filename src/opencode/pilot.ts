@@ -2,6 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
 import { ordinaryInput } from "./text.js";
 import { desktopWait } from "./interaction.js";
+import { createOrCheck, creationTicket, creationMode, creationResult, type CreationClient } from "./creation.js";
 import { modelGrant, permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
 import { z } from "zod";
 import {
@@ -10,9 +11,10 @@ import {
 } from "./session.js";
 
 // Only the pinned project and inherited IPC child are visible to this module.
-export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient; provider?: ModelProvider } };
+export type PluginHost = { directory: string; project: { id: string }; client: { session: SessionClient & CreationClient; provider?: ModelProvider };
+  privateCreation?: () => boolean };
 export type OwnerText = { source: string; peerId: number; ownerId: number; groupId: number; compact?: true | undefined;
-  models?: ModelGrant | undefined; files?: true | undefined };
+  models?: ModelGrant | undefined; files?: true | undefined; createSession?: true | undefined };
 export const renewalScope = renewalEvidence.extend({
   bindingId: z.string().uuid(), previous: z.string().regex(/^[0-9a-f]{64}$/u).nullable(),
 });
@@ -28,7 +30,7 @@ const markers = z.array(marker).max(32);
 export const existingProjectID = z.string().regex(/^[a-f0-9]{40}$/u);
 const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v => v > 2_000_000_000),
   ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive, compact: z.literal(true).optional(),
-  models: modelGrant.optional(), files: z.literal(true).optional() }).strict()
+  models: modelGrant.optional(), files: z.literal(true).optional(), createSession: z.literal(true).optional() }).strict()
   .refine(a => [a.models, a.compact, a.files].filter(Boolean).length <= 1);
 export const pilotPin = z.object({
   pid: positive, ppid: positive, expires: positive.nullable(), texts: markers, ownerText: audience.optional(),
@@ -41,6 +43,7 @@ export const pilotPin = z.object({
     selection: z.object({ agent: label,
     model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
 }).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0 && pin.expires !== null)
+  .refine(pin => !pin.ownerText?.createSession || pin.expires === null)
   .refine(pin => !pin.renewal || (pin.ownerText && (pin.target.projectID === "global" ||
     (pin.witness.prefixIds && existingProjectID.safeParse(pin.target.projectID).success))))
   .refine(pin => !pin.ownerText?.models || permittedModel(pin.ownerText.models, pin.witness.selection.model));
@@ -63,13 +66,15 @@ export function pinHash(pin: PilotPin) {
 // checkpoint contract in both directions before reading a session.
 export const pilotProtocol = "vkodex.opencode/12";
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
-export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive() }).strict();
+export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive(),
+  createSession: z.literal(true).optional() }).strict();
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
 const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("attach"), saved: boundarySchema.optional(),
     uncertain: inputProofSchema.optional() }).strict(),
   z.object({ ...header, kind: z.literal("read"), checks: recoveryChecks.optional(), models: z.literal(true).optional() }).strict(),
   z.object({ ...header, kind: z.literal("compact"), after: z.string().startsWith("msg_").max(128) }).strict(),
+  z.object({ ...header, kind: z.literal("new-session"), mode: creationMode, ticket: creationTicket }).strict(),
   z.object({ ...header, kind: z.literal("submit"), input: textInputSchema,
     after: z.string().startsWith("msg_").max(128).optional() }).strict(),
 ]);
@@ -79,6 +84,7 @@ export const pilotFrame = z.discriminatedUnion("kind", [
   z.object({ epoch: identity.epoch, kind: z.literal("changed") }).strict(),
   z.object({ ...reply, kind: z.literal("attached"), boundary: boundarySchema }).strict(),
   z.object({ ...reply, kind: z.literal("compact-result"), attempted: z.boolean() }).strict(),
+  z.object({ ...reply, kind: z.literal("new-session-result"), result: creationResult }).strict(),
   z.object({ ...reply, kind: z.literal("submit-result"), attempted: z.boolean(), waiting: desktopWait.optional() })
     .strict().refine(r => !r.attempted || !r.waiting),
   z.object({ ...reply, kind: z.literal("history-gap") }).strict(),
@@ -131,6 +137,10 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
     !/^ses_[a-zA-Z0-9]+$/.test(target.sessionID) || !pin.witness.prompt || !pin.witness.answer) {
     throw Error("unpaired host");
   }
+  // Do not change the hello of an existing /12 pairing. Seeing /12 alone
+  // says nothing about support for creating a root in a project.
+  const canCreate = !!pin.ownerText?.createSession && !!host.client.session.create &&
+    !!host.client.session.list && host.privateCreation?.() === true;
   const key = target.sessionID;
   const prev = live.get(key);
   if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
@@ -192,6 +202,15 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         return;
       }
       if (!attached) return dispose();
+      if (op.kind === "new-session") {
+        if (!canCreate) return dispose();
+        const result = await createOrCheck(host.client.session, target, op.ticket, op.mode, () =>
+          authorized() && host.project.id === target.projectID && path.isAbsolute(host.directory) &&
+          !path.relative(target.directory, host.directory) && (op.mode === "check" || host.privateCreation?.() === true));
+        if (!authorized()) return dispose();
+        link.post({ ...id, kind: "new-session-result", result });
+        return;
+      }
       if (op.kind === "read") {
         dirty = false;
         if ((op.models && !models) || (!pin.ownerText?.files && op.checks?.some(c => c.input.parts.length > 1))) return dispose();
@@ -223,5 +242,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
       catch { dispose(); }
     } finally { running = false; }
   }
-  return { epoch, receive, event, dispose };
+  const hello = { kind: "connected", protocol: pilotProtocol, epoch, pid: process.pid,
+    ...(canCreate ? { createSession: true } : {}) } as const;
+  return { epoch, hello, receive, event, dispose };
 }

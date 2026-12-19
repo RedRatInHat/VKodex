@@ -1,0 +1,94 @@
+import { z } from "zod";
+import { sameDirectory, sessionData, sessionScope, type SessionClient, type SessionTarget } from "./session.js";
+
+// V1 assigns the ID itself. Only the bridge can issue a ticket, and only the
+// selected plugin can supply a directory. No VK text enters the SDK payload.
+export const creationTicket = z.object({
+  id: z.string().uuid(), at: z.number().int().safe().positive(),
+}).strict();
+export type CreationTicket = z.infer<typeof creationTicket>;
+export const creationMode = z.enum(["create", "check"]);
+export type CreationMode = z.infer<typeof creationMode>;
+const sessionID = z.string().regex(/^ses_[a-zA-Z0-9]{1,124}$/u);
+export const creationResult = z.union([
+  z.object({ state: z.enum(["refused", "unknown"]) }).strict(),
+  z.object({ state: z.enum(["created", "found"]), sessionID }).strict(),
+]);
+export type CreationResult = z.infer<typeof creationResult>;
+export const creationTitle = (ticket: CreationTicket) => "VKodex · " + ticket.id;
+type Query = { query: { directory: string }; signal: AbortSignal };
+type Result = ReturnType<SessionClient["get"]>;
+export interface CreationClient {
+  list?(options: Query): Result;
+  create?(options: Query & { body: { title: string } }): Result;
+}
+
+// OpenCode can automatically publish new roots. Retain only the decision
+// from its config hook, including when Desktop loads before registration.
+export function creationPolicy() {
+  let allowed = false;
+  return {
+    config(input: unknown) {
+      allowed = false;
+      if (!input || typeof input !== "object" || Array.isArray(input)) return;
+      const { share, autoshare } = input as { share?: unknown; autoshare?: unknown };
+      allowed = (share === undefined || share === "manual" || share === "disabled") &&
+        (autoshare === undefined || autoshare === false);
+    },
+    privateOnly() {
+      const flag = process.env.OPENCODE_AUTO_SHARE;
+      return allowed && (flag === undefined || flag === "0" || flag === "false");
+    },
+  };
+}
+
+const root = sessionScope.extend({ id: sessionID, title: z.string(), share: z.never().optional(),
+  workspaceID: z.never().optional(), time: sessionScope.shape.time.unwrap().extend({ created: z.number().int().safe() }) });
+export async function createOrCheck(client: SessionClient & CreationClient, target: SessionTarget, ticket: CreationTicket,
+  mode: CreationMode, authorized: () => boolean): Promise<CreationResult> {
+  const { directory, projectID, version } = target;
+  const title = creationTitle(ticket);
+  const query = { directory };
+  const signal = AbortSignal.timeout(10_000);
+  const current = () => !signal.aborted && authorized();
+  const matches = (s: z.infer<typeof sessionScope>) => s.projectID === projectID &&
+    s.version === version && sameDirectory(s.directory, directory);
+  function candidate(row: unknown) {
+    const r = root.safeParse(row);
+    if (r.success && matches(r.data) && r.data.title === title && r.data.id !== target.sessionID &&
+        r.data.time.created >= ticket.at && r.data.time.created <= Date.now()) return r.data;
+  }
+  const unknown = { state: "unknown" } as const;
+  let sent = mode === "check";
+  try {
+    if (!current() || !client.list || ticket.at > Date.now() || (mode === "create" && !client.create))
+      return sent ? unknown : { state: "refused" };
+    const list = async () => {
+      const rows = sessionData(await client.list!({ query, signal }));
+      if (!Array.isArray(rows)) throw Error("OpenCode list unavailable");
+      return rows.filter(r => r?.title === title);
+    };
+    let rows = await list();
+    let acknowledged: ReturnType<typeof candidate>;
+    if (!sent) {
+      if (rows.length) return unknown;
+      if (!current()) return { state: "refused" };
+      const anchor = sessionScope.parse(sessionData(await client.get({ path: { id: target.sessionID }, signal })));
+      if (!matches(anchor) || anchor.id !== target.sessionID || !current()) return { state: "refused" };
+      sent = true;
+      const response = await client.create!({ query, signal, body: { title } });
+      acknowledged = candidate(sessionData(response));
+      if (!acknowledged || !current()) return unknown;
+      rows = await list();
+    }
+    const row = rows.length === 1 && candidate(rows[0]);
+    if (!row || !current() || (acknowledged && (row.id !== acknowledged.id || row.time.created !== acknowledged.time.created)))
+      return unknown;
+    const item = candidate(sessionData(await client.get({ path: { id: row.id }, signal })));
+    if (!item || item.id !== row.id || item.time.created !== row.time.created || !current()) return unknown;
+    // A matched title alone never authorizes switching the active session.
+    return { state: acknowledged ? "created" : "found", sessionID: item.id };
+  } catch {
+    return sent ? unknown : { state: "refused" };
+  }
+}

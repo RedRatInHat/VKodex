@@ -10,6 +10,7 @@ import { inputProof, inputProofSchema, textInputSchema, withFiles } from "../src
 import { encodeFile, fileBytes } from "../src/opencode/attachments.js";
 import { connectPilot, pilotProtocol, type PilotFrame } from "../src/opencode/pilot.js";
 import { PilotClient } from "../src/opencode/pilot-client.js";
+import { createOrCheck, creationPolicy, creationTitle, type CreationClient } from "../src/opencode/creation.js";
 import { bindPilotChild } from "../src/opencode/pilot-ipc.js";
 
 const directory = resolve("opencode-qa");
@@ -491,6 +492,94 @@ function pilot() {
     close: () => { connected = false; } };
   return { ...f, host, pin, frames, link };
 }
+
+test("only a granted private OpenCode plugin advertises root creation and rechecks publication on use", async t => {
+  const f = pilot();
+  const policy = creationPolicy();
+  const config = { share: "disabled" };
+  const disabled = new PilotClient({ protocol: pilotProtocol, epoch: crypto.randomUUID(), kind: "connected", pid: process.ppid },
+    () => assert.fail("no command for a legacy plugin"), () => {});
+  assert.equal(disabled.createSession, undefined);
+  const pin = { ...f.pin, texts: [], expires: null, ownerText: {
+    source: crypto.randomUUID(), peerId: 2_000_000_001, ownerId: 42, groupId: 101, createSession: true as const,
+  } };
+  const ticket = { id: crypto.randomUUID(), at: Date.now() };
+  const row = { ...f.origin, id: "ses_New", title: creationTitle(ticket), time: { created: ticket.at } };
+  let posts = 0;
+  const sdk: SessionClient & CreationClient = {
+    ...f.client,
+    list: async () => ({ data: posts ? [row] : [] }),
+    get: async ({ path }) => ({ data: path.id === row.id ? row : f.origin }),
+    create: async options => {
+      assert.deepEqual(options.query, { directory });
+      assert.deepEqual(options.body, { title: row.title });
+      posts++;
+      return { data: row };
+    },
+  };
+  const old = process.env.OPENCODE_AUTO_SHARE;
+  t.after(() => { if (old === undefined) delete process.env.OPENCODE_AUTO_SHARE; else process.env.OPENCODE_AUTO_SHARE = old; });
+  process.env.OPENCODE_AUTO_SHARE = "0";
+  assert.equal(policy.privateOnly(), false);
+  for (const bad of [{ share: "auto" }, { autoshare: true }, { share: "unknown" }, null, []]) {
+    policy.config(bad);
+    assert.equal(policy.privateOnly(), false);
+  }
+  policy.config(config);
+  const host = { ...f.host, privateCreation: policy.privateOnly, client: { session: sdk } };
+  const server = connectPilot(host, pin, f.link);
+  t.after(server.dispose);
+  const client = new PilotClient(server.hello, req => {
+    void server.receive(req).then(() => {
+      for (const frame of f.frames.splice(0)) client.receive(frame);
+      if (!f.link.available()) client.close();
+    });
+  }, () => {}, 2000, process.pid);
+  await client.attach();
+  assert.ok(client.createSession);
+  process.env.OPENCODE_AUTO_SHARE = "true";
+  assert.deepEqual(await client.createSession(ticket, "create"), { state: "refused" });
+  assert.equal(posts, 0);
+  process.env.OPENCODE_AUTO_SHARE = "false";
+  assert.deepEqual(await client.createSession(ticket, "create"), { state: "created", sessionID: row.id });
+  assert.deepEqual(await client.createSession(ticket, "check"), { state: "found", sessionID: row.id });
+  assert.equal(posts, 1);
+  assert.equal(f.sent(), 0);
+});
+
+test("OpenCode creation checks scope, never treats an ambiguous list or missing response as permission to retry", async () => {
+  const f = fixture();
+  const ticket = { id: crypto.randomUUID(), at: Date.now() };
+  const row = { ...f.origin, id: "ses_New", title: creationTitle(ticket), time: { created: ticket.at } };
+  let posts = 0;
+  let rows: unknown = [];
+  let found: unknown = row;
+  const sdk: SessionClient & CreationClient = {
+    ...f.client,
+    list: async () => ({ data: rows }),
+    create: async () => { posts++; rows = [row]; throw Error("lost"); },
+    get: async ({ path }) => ({ data: path.id === row.id ? found : f.origin }),
+  };
+  const run = (mode: "create" | "check") => createOrCheck(sdk, target, ticket, mode, () => true);
+  assert.deepEqual(await run("create"), { state: "unknown" });
+  assert.deepEqual(await run("check"), { state: "found", sessionID: row.id });
+  for (const change of [{ parentID: "ses_Old" }, { projectID: "foreign" }, { directory: directory + "-old" },
+    { share: {} }, { version: "2" }, { time: { created: ticket.at - 1 } }, { id: "ses_Other" }, { title: "other" }]) {
+    found = { ...row, ...change };
+    assert.deepEqual(await run("check"), { state: "unknown" });
+  }
+  found = row;
+  rows = [row, row];
+  assert.deepEqual(await run("check"), { state: "unknown" });
+  assert.deepEqual(await run("create"), { state: "unknown" });
+  rows = undefined;
+  assert.deepEqual(await run("check"), { state: "unknown" });
+  assert.deepEqual(await run("create"), { state: "refused" });
+  rows = [];
+  sdk.get = async () => ({ data: { ...f.origin, projectID: "different" } });
+  assert.deepEqual(await run("create"), { state: "refused" });
+  assert.equal(posts, 1);
+});
 
 test("owner pairing survives 59/60/61 minutes and a day, but old commands still expire", async t => {
   const start = Date.now();
