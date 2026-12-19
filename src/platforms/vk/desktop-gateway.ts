@@ -1,5 +1,6 @@
 import { APIError, VK, MessageContext, UpdateSource, DocumentAttachment, type MessageEventContext, type Objects } from "vk-io";
 import { BridgeStore } from "../../bridge/store.js";
+import { diagnosticError, diagnosticEvent } from "../../bridge/diagnostics.js";
 import { boundedInteractiveView } from "../../bridge/interactive-view.js";
 import { diagnosticOutput } from "../../lib/console-output.js";
 import type { Logger } from "pino";
@@ -134,14 +135,17 @@ export class DesktopVkGateway implements BridgeChat {
           // A newly linked chat has no trusted baseline. Never import its old history.
           if (!cursor && retryable === null) continue;
           store.setValue(key, cursor);
+          let stage = "prepare";
           try {
             // Share the existing VK read budget. A changed message keeps its
             // original ID, even after the cursor has moved past the bot reply.
             const target = store.reconcilableEdit(binding.id, peer, cursor);
             const ids = Array.from({ length: target ? 49 : 50 }, (_, index) => cursor + index + 1);
             if (target) ids.unshift(target.messageId);
+            stage = "history-read";
             const result = await this.vk.api.messages.getByConversationMessageId({ peer_id: peer, conversation_message_ids: ids });
             if (this.reconcileTimer !== timer) return;
+            stage = "dispatch";
             for (const message of result.items.sort((a, b) => a.conversation_message_id! - b.conversation_message_id!)) {
               const id = message.conversation_message_id;
               if (!id || id <= cursor || message.peer_id !== peer) continue;
@@ -162,6 +166,7 @@ export class DesktopVkGateway implements BridgeChat {
             }
             if (!target || this.reconcileTimer !== timer || result.items.some(m => m.peer_id === peer &&
               m.conversation_message_id > cursor && m.from_id > 0 && !m.out)) continue;
+            stage = "edit";
             const matches = result.items.filter(m => m.conversation_message_id === target.messageId);
             const message = matches[0];
             if (!message || matches.length !== 1 || message.peer_id !== peer || message.from_id !== target.senderId
@@ -176,16 +181,27 @@ export class DesktopVkGateway implements BridgeChat {
               || current.vkEditedAt !== target.vkEditedAt) continue;
             const context = this.historyContext(message, "message_edit");
             const eventId = editEventId(target.messageId, updated, context.text ?? "");
-            if (!store.hasInput(JSON.stringify([peer, eventId]))) await this.receiveMessage(context);
-          } catch { failed = true; }
+            if (!store.hasInput(JSON.stringify([peer, eventId]))) {
+              // Only the input handler can attest whether the edit was actually applied.
+              diagnosticEvent("vk.reconciliation", { stage, outcome: "start", reason: "revision-recovery",
+                bindingId: binding.id, eventId, operationId: target.operationId, turnId: target.turnId! });
+              await this.receiveMessage(context);
+            }
+          } catch (error) {
+            failed = true;
+            diagnosticEvent("vk.reconciliation", { stage, outcome: "failure", bindingId: binding.id, ...diagnosticError(error) });
+          }
         }
         this.reconcileCheckedAt = Date.now(); this.reconcileError = failed;
+      } catch (error) {
+        this.reconcileError = true;
+        diagnosticEvent("vk.reconciliation", { stage: "prepare", outcome: "failure", ...diagnosticError(error) });
       } finally { this.reconcileBusy = false; }
     };
-    const timer = setInterval(() => { void run().catch(() => { this.reconcileError = true; }); }, 15_000);
+    const timer = setInterval(() => { void run(); }, 15_000);
     this.reconcileTimer = timer;
     timer.unref();
-    void run().catch(() => { this.reconcileError = true; });
+    void run();
   }
   private writeTail: Promise<void> = Promise.resolve();
   private nextWriteAt = 0;

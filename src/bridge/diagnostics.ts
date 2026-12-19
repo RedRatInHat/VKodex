@@ -57,7 +57,7 @@ let entrySha256: string | undefined;
 const events = new Set(["input.received", "input.queued", "input.associated", "input.started", "input.watchdog", "input.prepare",
   "input.journal", "input.adapter", "input.result", "input.finished", "connection.start", "connection.join",
   "connection.skip", "connection.result", "connection.lifecycle", "route.selected", "route.fallback",
-  "rpc.stage", "subscription.stage"]);
+  "rpc.stage", "subscription.stage", "vk.reconciliation"]);
 const words = new Set(["start", "success", "failure", "accepted", "rejected", "unknown", "not-dispatched", "finished",
   "prepare", "dispatch", "edit", "queue", "steer", "command", "observe", "passive", "profile-owner", "exclusive-owner",
   "connected-desktop", "base", "owner-conflict", "runtime-stopped", "current", "stale", "matching", "not-attached",
@@ -65,7 +65,7 @@ const words = new Set(["start", "success", "failure", "accepted", "rejected", "u
   "unavailable", "source-missing", "source-mismatch", "protocol-mismatch", "revision-recovery", "source-validation",
   "connect", "discover-owner", "snapshot", "ready", "subscribe", "resume", "verify", "notification", "initialize",
   "before-write", "write-attempt", "write-returned", "response", "late-response", "disconnect", "guard-refused",
-  "pending", "adapter-returned", "receipt", "history-reconciled", "invalid-response", "abandoned", "dropped",
+  "pending", "adapter-returned", "receipt", "history-read", "history-reconciled", "invalid-response", "abandoned", "dropped",
   "no-passive-route", "connection-not-ready", "route-changed", "cancelled", "model-not-supported-for-account",
   "active-writer", "owner-busy", "task-not-open", "desktop-unavailable", "replacement-unconfirmed", "other",
   "native-observation-recovery", "passive-snapshot", "opened", "owner-present", "discovery-unavailable", "activation-unconfirmed", "unsupported",
@@ -76,7 +76,7 @@ const methods = new Set(["initialize", "thread/read", "thread/fork", "thread/sam
   "thread/queue/add", "thread/queue/list", "thread/settings/update", "thread-owner-discovery", "thread-stream-subscribe",
   "thread-follower-edit-last-user-turn", "thread-follower-interrupt-turn",
   "thread-stream-unsubscribe", "thread-stream-state", "model/list", "thread/turns/list", "thread/goal/get", "account/rateLimits/read"]);
-const errors = new Set(["Error", "TypeError", "ActionRejectedError", "TaskNotOpenError", "TaskOwnedByClientError",
+const errors = new Set(["Error", "TypeError", "APIError", "ActionRejectedError", "TaskNotOpenError", "TaskOwnedByClientError",
   "TaskConnectionLostError", "DesktopUnavailableError", "DesktopRequestRejectedError", "UncertainActionError",
   "AppServerUnavailableError", "AppServerRejectedError", "AppServerUncertainError", "ModelUnavailableForAccountError"]);
 const ids = new Set(["attemptId", "parentAttemptId", "connectionAttemptId", "connectionId", "bindingId", "threadId",
