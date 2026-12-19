@@ -182,6 +182,99 @@ test("catalog labels remain unique for colliding session suffixes within VK size
   assert.deepEqual(catalogView([...items].reverse()).buttons!.map(b => b.label).reverse(), labels);
 });
 
+test("OpenCode project picker separates same-named folders, keeps shortcuts and never reads session history", async t => {
+  const f = fixture(t);
+  const extra = endpoint("Third", 2000000043);
+  extra.target.directory = f.a.target.directory;
+  f.reboot([f.a, extra, f.b]);
+  const list = await f.menu();
+  assert.equal(list.buttons?.length, 2);
+  const [project, single] = list.buttons!;
+  assert.equal(project!.label, "same (2)");
+  assert.equal(single!.label, "same · Bravo");
+  const id = /^oc:project:([0-9a-f]{16})$/u.exec(project!.action)?.[1];
+  assert.ok(id);
+  assert.match(single!.action, /^oc:pick:/u);
+  assert.match((await f.menu("", single!.action)).text, /ses_Bravo/u);
+  const page = await f.menu("", project!.action);
+  assert.match(page.text, /ses_Alpha/u);
+  assert.match(page.text, /ses_Third/u);
+  assert.doesNotMatch(page.text, /ses_Bravo|[\\/]Alpha[\\/]/u);
+  assert.deepEqual(await f.menu("/opencode project " + id), page);
+  assert.deepEqual(await f.menu("/button " + project!.action), page);
+  assert.equal(page.buttons!.length, 3);
+  assert.deepEqual(await f.menu("", page.buttons!.at(-1)!.action), list);
+  const select = page.buttons![0]!.action;
+  const card = await f.menu("", select);
+  assert.match(card.text, /ses_Alpha/u);
+  assert.equal((await f.menu("/opencode " + select.slice(8))).text, card.text);
+  f.reboot([f.b, extra, f.a]);
+  assert.equal((await f.menu()).buttons![1]!.action, project!.action);
+  assert.match((await f.menu("", project!.action)).text, /ses_Third/u);
+  assert.equal(f.a.flags.reads + f.b.flags.reads + extra.flags.reads, 0);
+  assert.equal(f.state.store.openCode!.bindings().length, 0);
+});
+
+test("OpenCode project picker rejects stale or revoked membership even when the last route becomes a singleton", async t => {
+  const f = fixture(t);
+  const extra = endpoint("Third", 2000000043);
+  extra.target.directory = f.a.target.directory;
+  f.reboot([f.a, extra, f.b]);
+  const action = (await f.menu()).buttons![0]!.action;
+  const owner = { senderId: 42, peerId: 42, text: "", eventId: "message:100" };
+  assert.equal(f.state.router.availableAction(owner, action), true);
+  assert.equal(f.state.router.availableAction({ ...owner, senderId: 43 }, action), false);
+  assert.equal(f.state.router.availableAction({ ...owner, peerId: f.a.peerId }, action), false);
+  extra.flags.revokeOnStatus = true;
+  const revoked = await f.menu("", action);
+  assert.match(revoked.text, /список подключений изменился/iu);
+  assert.doesNotMatch(JSON.stringify(revoked), /ses_|oc:pick:/u);
+  assert.equal(f.state.router.availableAction(owner, action), false);
+  const stale = await f.menu("/button " + action);
+  assert.match(stale.text, /недоступен/iu);
+  assert.equal(stale.buttons, undefined);
+  f.reboot([f.b]);
+  assert.match((await f.menu("", action)).text, /недоступен/iu);
+  assert.doesNotMatch((await f.menu("/opencode project " + action.slice(11))).text, /ses_Bravo/u);
+  assert.equal(f.state.store.openCode!.bindings().length, 0);
+});
+
+test("OpenCode project picker distinguishes project IDs and fits nine sessions plus back on one keyboard", async t => {
+  const f = fixture(t);
+  const entries = Array.from({ length: 10 }, (_, n) => endpoint("Z".repeat(90) + n + "SAMEENDING", 2000000080 + n));
+  for (const entry of entries) entry.target.directory = join(process.cwd(), "private-folder", "🥺".repeat(45));
+  entries[9]!.target.projectID = "another";
+  f.reboot(entries);
+  const list = await f.menu();
+  assert.equal(list.buttons?.length, 2);
+  const page = await f.menu("", list.buttons![0]!.action);
+  assert.equal(page.buttons?.length, 10);
+  assert.equal(page.buttons!.at(-1)!.action, "oc:menu");
+  for (const view of [list, page]) {
+    assert.ok(view.text.length < 3700);
+    assert.doesNotMatch(view.text, /private-folder/u);
+    assert.equal(new Set(view.buttons!.map(b => b.label)).size, view.buttons!.length);
+    assert.ok(view.buttons!.every(b => b.label.length <= 40 && !/[\uD800-\uDFFF]/u.test(b.label)));
+  }
+});
+
+test("OpenCode project picker disambiguates equal visible names without showing the parent path or sensitive labels", () => {
+  const rows = Array.from({ length: 5 }, (_, i) => {
+    const pilot = endpoint("Test" + i, 2000000061 + i).connect();
+    const directory = join(process.cwd(), "hidden-" + Math.floor(i / 2), i === 4 ? "password=fixture" : "App");
+    return { pilot: { ...pilot, target: { ...pilot.target, directory } }, code: String(i).padStart(16, "0"), status: "готово" };
+  });
+  const menu = catalogView(rows);
+  assert.equal(menu.buttons?.length, 3);
+  assert.doesNotMatch(JSON.stringify(menu), /hidden-|password|fixture/u);
+  assert.equal(new Set(menu.buttons!.map(b => b.label)).size, 3);
+  assert.deepEqual([...catalogView([...rows].reverse()).buttons!].reverse(), menu.buttons);
+  const page = catalogView(rows, menu.buttons![0]!.action.slice(11));
+  assert.match(page.text, /ses_Test0/u);
+  assert.doesNotMatch(page.text, /ses_Test[234]/u);
+  assert.equal(catalogView(rows.slice(0, 2)).buttons!.every(b => b.action.startsWith("oc:pick:")), true);
+});
+
 test("catalog status distinguishes Codex occupancy and pending OpenCode work from a healthy idle peer", async t => {
   const f = fixture(t);
   await f.link();

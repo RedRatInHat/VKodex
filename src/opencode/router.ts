@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { catalogView, checkCatalog, entryCode, ownerFeatures, projectLabel } from "./catalog.js";
+import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures, projectLabel } from "./catalog.js";
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
@@ -139,7 +139,7 @@ function publicParts(text: string): string[] {
 }
 
 function buttonCommand(input: BridgeInput) {
-  return input.action ?? /^\/button\s+(oc:(?:menu|pick:[0-9a-f]{16}|[0-9a-f-]{36}))$/u.exec(input.text.trim())?.[1];
+  return input.action ?? /^\/button\s+(oc:(?:menu|(?:pick|project):[0-9a-f]{16}|[0-9a-f-]{36}))$/u.exec(input.text.trim())?.[1];
 }
 
 export function pilotCommand(input: BridgeInput): boolean {
@@ -1286,6 +1286,7 @@ export class OpenCodeRouter {
     if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId) return false;
     if (action === "oc:menu") return true;
     if (action.startsWith("oc:pick:")) return !!this.codes.get(action.slice(8))?.allowed();
+    if (action.startsWith("oc:project:")) return hasCatalogProject(this.entries(), action.slice(11));
     return this.control(action)?.availableAction(input, action) ?? false;
   }
 
@@ -1360,21 +1361,23 @@ export class OpenCodeRouter {
       return this.finish(input, key, { text: "Сверка недоступна. Открой /opencode." }, { verify });
     const code = action?.startsWith("oc:pick:") ? action.slice(8) :
       !action ? /^\/opencode\s+([0-9a-f]{16})$/iu.exec(input.text.trim())?.[1]?.toLowerCase() : undefined;
+    const project = action ? /^oc:project:([0-9a-f]{16})$/u.exec(action)?.[1] :
+      /^\/opencode\s+project\s+([0-9a-f]{16})$/iu.exec(input.text.trim())?.[1]?.toLowerCase();
     if (code) {
       const selected = this.codes.get(code);
       if (selected?.allowed()) return selected.handle({ ...input, action: "oc:menu" }, key);
-    } else if (action && action !== "oc:menu") {
+    } else if (action && action !== "oc:menu" && !project) {
       const selected = this.control(action);
       if (selected) return selected.handle(input, key);
-    } else if (this.routes.length === 1 && this.routes[0]!.allowed()) {
+    } else if (!project && this.routes.length === 1 && this.routes[0]!.allowed()) {
       return this.routes[0]!.handle(input, key);
-    } else if (action === "oc:menu" || input.text.trim() === "/opencode") {
+    } else if (project || action === "oc:menu" || input.text.trim() === "/opencode") {
       if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
         return this.finish(input, key, { text: "Отправь /opencode отдельным сообщением." });
       const entries = this.entries();
       const view = catalogView(entries.map(route => ({
         pilot: route.pilot, code: route.code, status: route.catalogStatus(),
-      })));
+      })), project);
       return this.finish(input, key, { ...view, text: this.readbackNotice() + view.text }, { renderedFor: this.listKey(entries) });
     }
     return this.finish(input, key, { text: "Выбор недоступен. Открой /opencode." });
