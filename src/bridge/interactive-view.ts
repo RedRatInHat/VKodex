@@ -1,5 +1,10 @@
 import type { View } from "./contracts.js";
 
+/** Only presentation is shared. Each provider supplies its own verified data and actions. */
+export function taskCardLines(title: string, status: string, model: string | null | undefined, catalog?: string): string[] {
+  return [title, ...(catalog ? [`Каталог: ${catalog}`] : []), `Статус: ${status}`, `Модель: ${model ?? "нет данных"}`];
+}
+
 /** Bound only the read-only manager dashboard, never prompts or confirmations. */
 export const VK_INTERACTIVE_TEXT_BUDGET = 4_000;
 const shortened = "\n\n… Карточка сокращена из-за ограничения VK; кнопки доступны.";

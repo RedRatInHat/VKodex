@@ -10,7 +10,7 @@ import { MENU_BUTTON, taskChatTitle } from "./contracts.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore } from "./store.js";
 import { formatHealthSummary } from "./health.js";
-import { boundedInteractiveView } from "./interactive-view.js";
+import { boundedInteractiveView, taskCardLines } from "./interactive-view.js";
 import { TaskTransfers, transferStatus, type TransferredGoalUsage } from "./transfers.js";
 import { commandModel, commandPage, commandProject, commandSource, modelAlias } from "./command-selectors.js";
 
@@ -180,10 +180,10 @@ export function accountUsageText(usages: readonly AccountUsage[]): string {
 
 export function taskCardText(binding: Binding, details: TaskDetails): string {
   const context = details.context ? `${details.context.percent.toFixed(1)}% · ${number(details.context.used)} / ${number(details.context.window)} токенов` : "нет данных";
-  const lines = [short(binding.title), `Статус: ${statuses[details.status]}`, `Модель: ${details.model ?? "нет данных"}`, `Рассуждение: ${details.effort ?? "нет данных"}`];
+  const lines = taskCardLines(short(binding.title), statuses[details.status], details.model, binding.sourceLabel);
+  lines.push(`Рассуждение: ${details.effort ?? "нет данных"}`);
   const failure = taskFailureText(details.failure);
   if (failure && details.status === "failed") lines.push(failure);
-  if (binding.sourceLabel) lines.splice(1, 0, `Каталог: ${binding.sourceLabel}`);
   if (details.nextModel && (details.nextModel !== details.model || details.nextEffort !== details.effort)) lines.push(`Следующий ход: ${details.nextModel} · ${details.nextEffort ?? "по умолчанию"}`);
   lines.push(`Контекст: ${context}`, "Контекст — по последним данным Codex, не суммарный расход за задачу.", "", "Сообщение в беседе продолжает эту задачу. /menu — открыть меню снова.");
   return lines.join("\n");
