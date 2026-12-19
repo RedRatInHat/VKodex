@@ -1,4 +1,4 @@
-import { APIError, VK, MessageContext, UpdateSource, DocumentAttachment, type MessageEventContext } from "vk-io";
+import { APIError, VK, MessageContext, UpdateSource, DocumentAttachment, type MessageEventContext, type Objects } from "vk-io";
 import { BridgeStore } from "../../bridge/store.js";
 import { boundedInteractiveView } from "../../bridge/interactive-view.js";
 import { diagnosticOutput } from "../../lib/console-output.js";
@@ -35,6 +35,11 @@ export function vkSendParams(peerId: number, view: View, randomId: number) {
     ...(view.attachments?.length ? { attachment: view.attachments.join(",") } : {}),
     dont_parse_links: 1 as const, disable_mentions: 1 as const,
   };
+}
+
+function editEventId(id: number, updated: number, text: string): string {
+  const digest = createHash("sha256").update(JSON.stringify([id, updated, text])).digest("hex").slice(0, 16);
+  return `message-edit:${id}:${digest}`;
 }
 
 export function hasVkAttachments(message: unknown): boolean {
@@ -105,6 +110,12 @@ export class DesktopVkGateway implements BridgeChat {
   private reconcileError = false;
   private recoveredAt = 0;
 
+  private historyContext(message: Objects.MessagesMessage, updateType: "message_new" | "message_edit"): MessageContext {
+    const payload = { client_info: {}, message: { ...message, out: 0, important: Boolean(message.important) } } as unknown as ConstructorParameters<typeof MessageContext>[0]["payload"];
+    return new MessageContext({ api: this.vk.api, upload: this.vk.upload, source: UpdateSource.WEBHOOK,
+      updateType, groupId: this.config.access.groupId, payload });
+  }
+
   startReconciliation(store: BridgeStore): void {
     if (this.reconcileTimer) return;
     const run = async () => {
@@ -113,6 +124,7 @@ export class DesktopVkGateway implements BridgeChat {
       let failed = false;
       try {
         for (const binding of store.gatewayPeers()) {
+          if (this.reconcileTimer !== timer) return;
           if (!binding.attached || binding.peerId === null) continue;
           const peer = binding.peerId;
           const key = `vk-inbound-cursor:${peer}`;
@@ -123,7 +135,13 @@ export class DesktopVkGateway implements BridgeChat {
           if (!cursor && retryable === null) continue;
           store.setValue(key, cursor);
           try {
-            const result = await this.vk.api.messages.getByConversationMessageId({ peer_id: peer, conversation_message_ids: Array.from({ length: 50 }, (_, index) => cursor + index + 1) });
+            // Share the existing VK read budget. A changed message keeps its
+            // original ID, even after the cursor has moved past the bot reply.
+            const target = store.reconcilableEdit(binding.id, peer, cursor);
+            const ids = Array.from({ length: target ? 49 : 50 }, (_, index) => cursor + index + 1);
+            if (target) ids.unshift(target.messageId);
+            const result = await this.vk.api.messages.getByConversationMessageId({ peer_id: peer, conversation_message_ids: ids });
+            if (this.reconcileTimer !== timer) return;
             for (const message of result.items.sort((a, b) => a.conversation_message_id! - b.conversation_message_id!)) {
               const id = message.conversation_message_id;
               if (!id || id <= cursor || message.peer_id !== peer) continue;
@@ -132,9 +150,7 @@ export class DesktopVkGateway implements BridgeChat {
               if (!store.gatewayPeerCurrent(binding.id, peer)) break;
               const inboxKey = JSON.stringify([peer, `message:${id}`]);
               if (message.from_id > 0 && !message.action && !message.out && !store.hasInput(inboxKey)) {
-                const payload = { client_info: {}, message: { ...message, out: 0, important: Boolean(message.important) } } as unknown as ConstructorParameters<typeof MessageContext>[0]["payload"];
-                const context = new MessageContext({ api: this.vk.api, upload: this.vk.upload, source: UpdateSource.WEBHOOK, updateType: "message_new", groupId: this.config.access.groupId, payload });
-                await this.receiveMessage(context);
+                await this.receiveMessage(this.historyContext(message, "message_new"));
                 if (!store.inputSettled(inboxKey)) break;
                 this.recoveredAt = Date.now();
                 this.logger?.warn({ peerId: peer, messageId: id }, "Recovered missing VK incoming message");
@@ -144,13 +160,31 @@ export class DesktopVkGateway implements BridgeChat {
               if (message.from_id > 0 && !message.action && !message.out && !store.inputSettled(inboxKey)) break;
               store.setValue(key, id);
             }
+            if (!target || this.reconcileTimer !== timer || result.items.some(m => m.peer_id === peer &&
+              m.conversation_message_id > cursor && m.from_id > 0 && !m.out)) continue;
+            const matches = result.items.filter(m => m.conversation_message_id === target.messageId);
+            const message = matches[0];
+            if (!message || matches.length !== 1 || message.peer_id !== peer || message.from_id !== target.senderId
+              || message.date * 1_000 !== target.vkSentAtMs || message.out || message.deleted || message.action
+              || typeof message.text !== "string" || !message.text.trim() || message.payload || message.fwd_messages?.length
+              || message.reply_message || hasVkAttachments(message)) continue;
+            const updated = message.update_time;
+            if (!updated || !Number.isSafeInteger(updated) || updated <= Math.max(message.date, target.vkEditedAt ?? 0)
+              || updated * 1_000 > Date.now() - 5_000) continue;
+            const current = store.reconcilableEdit(binding.id, peer, cursor);
+            if (current?.operationId !== target.operationId || current.turnId !== target.turnId
+              || current.vkEditedAt !== target.vkEditedAt) continue;
+            const context = this.historyContext(message, "message_edit");
+            const eventId = editEventId(target.messageId, updated, context.text ?? "");
+            if (!store.hasInput(JSON.stringify([peer, eventId]))) await this.receiveMessage(context);
           } catch { failed = true; }
         }
         this.reconcileCheckedAt = Date.now(); this.reconcileError = failed;
       } finally { this.reconcileBusy = false; }
     };
-    this.reconcileTimer = setInterval(() => { void run().catch(() => { this.reconcileError = true; }); }, 15_000);
-    this.reconcileTimer.unref();
+    const timer = setInterval(() => { void run().catch(() => { this.reconcileError = true; }); }, 15_000);
+    this.reconcileTimer = timer;
+    timer.unref();
     void run().catch(() => { this.reconcileError = true; });
   }
   private writeTail: Promise<void> = Promise.resolve();
@@ -295,8 +329,7 @@ export class DesktopVkGateway implements BridgeChat {
       if (edited) {
         const text = context.text ?? "";
         const updated = context.updatedAt ?? 0;
-        const digest = createHash("sha256").update(JSON.stringify([id, updated, text])).digest("hex").slice(0, 16);
-        await onInput({ eventId: `message-edit:${id}:${digest}`, peerId: context.peerId, senderId: context.senderId, senderName, text,
+        await onInput({ eventId: editEventId(id, updated, text), peerId: context.peerId, senderId: context.senderId, senderName, text,
           ...(Number.isSafeInteger(updated) && updated > 0 ? { vkEditedAt: updated } : {}),
           ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
           editOfMessageId: id, ...(hasVkAttachments(context) ? { hasAttachments: true } : {}) });
@@ -305,7 +338,12 @@ export class DesktopVkGateway implements BridgeChat {
       let attachments: RemoteAttachment[] = []; let attachmentError: string | undefined;
       try { attachments = await collectVkFiles(context); }
       catch (error) { attachmentError = error instanceof ActionRejectedError ? error.message : "Не удалось получить вложения из VK. Сообщение не отправлено."; }
-      await onInput({ ...timing, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
+      const version = !timing && context.senderId > 0 && !context.replyMessage && !context.forwards.length
+        && !attachments.length && !attachmentError && completeVkParts(context, context.attachments.length)
+        && Number.isSafeInteger(context.createdAt) && context.createdAt > 0
+        ? { vkSentAtMs: context.createdAt * 1_000, ...(context.updatedAt ? { vkEditedAt: context.updatedAt } : {}) }
+        : undefined;
+      await onInput({ ...timing, ...version, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
         ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
         ...(attachmentError ? { hasAttachments: true, attachmentError } : {}) });
       this.logger?.info({ peerId: context.peerId, messageId: id }, "VK ingress handler completed");

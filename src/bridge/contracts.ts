@@ -92,7 +92,7 @@ export interface OwnerAccess { readonly ownerId: number; readonly groupId: numbe
 
 export interface BridgeInput {
   readonly mergedEventIds?: readonly string[];
-  /** Original VK message time in milliseconds for OpenCode. Zero means the transport supplied no valid date. */
+  /** Original VK message time in milliseconds. OpenCode uses zero when no valid date was supplied. */
   readonly vkSentAtMs?: number;
   /** One-use lookup for a live VK event. Never put a signed URL in an OpenCode inbox record. */
   readonly pilotFileBatch?: string;
@@ -108,7 +108,7 @@ export interface BridgeInput {
   readonly attachmentError?: string;
   /** Present only for an incoming VK message_edit event. */
   readonly editOfMessageId?: number;
-  /** VK update_time, in whole seconds. A digest identifies a duplicate but cannot order two revisions. */
+  /** VK update_time, in seconds, including an already updated original. */
   readonly vkEditedAt?: number;
   readonly replyToMessageId?: number;
   /** Present when the owner changed a linked VK conversation title natively. */
