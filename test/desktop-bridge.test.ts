@@ -3907,6 +3907,140 @@ test("VK reconciliation recovers an unseen message once using the shared inbox g
   assert.equal(inputs.length, 1);
 });
 
+async function editHistoryFixture(t: import("node:test").TestContext) {
+  const s = setup(t); const binding = s.attach();
+  const vk = new VK({ token: "fixture-token" });
+  t.mock.method(vk.updates, "startPolling", async () => {});
+  t.mock.method(vk.updates, "stop", async () => {});
+  const gateway = new DesktopVkGateway(loadDesktopBridgeConfig({
+    VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101",
+  }), vk, undefined, undefined, async () => "Owner");
+  const original = { id: 0, conversation_message_id: 41, peer_id: peerId, from_id: access.ownerId,
+    date: 100, out: 0, text: "Original", attachments: [] };
+  const changed = { ...original, update_time: 108, text: "Corrected" };
+  const requests: number[][] = [];
+  let page: Record<string, unknown>[] = [];
+  let onQuery: (() => void | Promise<void>) | undefined;
+  t.mock.method(vk.api, "callWithRequest", async ({ method, params }: { method: string; params: Record<string, unknown> }) => {
+    assert.equal(method, "messages.getByConversationMessageId");
+    const ids = params.conversation_message_ids as number[];
+    requests.push([...ids]);
+    await onQuery?.();
+    const items = page.filter(row => ids.includes(row.conversation_message_id as number));
+    return { count: items.length, items } as never;
+  });
+  const inputs: BridgeInput[] = [];
+  let manager = s.manager;
+  await gateway.start(async input => { inputs.push(input); await manager.handle(input); }, s.store);
+  const send = async (type: "message_new" | "message_edit", message: Record<string, unknown>) => {
+    await vk.updates.handleWebhookUpdate({ type, group_id: access.groupId, event_id: "fixture-" + type, v: "5.199",
+      object: { message, client_info: {} } });
+  };
+  const check = async (messages: Record<string, unknown>[], hook?: () => void | Promise<void>) => {
+    page = messages;
+    onQuery = hook;
+    gateway.startReconciliation(s.store);
+    try { await new Promise<void>(resolve => setImmediate(resolve)); await manager.idle(); }
+    finally { await gateway.stop(); }
+  };
+  const restart = () => {
+    s.store.recover();
+    manager = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
+  };
+  return { ...s, binding, original, changed, requests, inputs, send, check, restart };
+}
+
+test("VK history edit recovers a missing message_edit once behind the cursor, including across restart", async t => {
+  const s = await editHistoryFixture(t);
+  await s.send("message_new", s.original);
+  await s.send("message_new", s.original);
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 53);
+  s.restart();
+  await s.check([s.changed, { ...s.original, conversation_message_id: 54, out: 1, from_id: -access.groupId }]);
+  assert.equal(s.requests.length, 1);
+  assert.equal(s.requests[0]!.length, 50);
+  assert.ok(s.requests[0]!.includes(41));
+  assert.ok(s.requests[0]!.includes(54));
+  assert.equal(s.store.getValue(`vk-inbound-cursor:${peerId}`), 54);
+  assert.equal(s.desktop.messageEdits.length, 1);
+  assert.equal(s.desktop.messageEdits[0]!.expectedTurnId, "submitted-turn");
+  assert.equal(s.desktop.messageEdits[0]!.text, "Corrected");
+  assert.equal(s.store.editableRequest(s.binding.id)?.vkEditedAt, 108);
+  s.restart();
+  await s.send("message_edit", s.changed);
+  await s.check([s.changed]);
+  const edits = s.inputs.filter(input => input.editOfMessageId === 41);
+  assert.equal(edits.length, 2);
+  assert.equal(edits[0]!.eventId, edits[1]!.eventId);
+  assert.equal(s.desktop.messageEdits.length, 1);
+  assert.equal(s.desktop.submissions.length, 1);
+});
+
+test("VK history edit discards a stale VK response when a newer live edit arrives during the read", async t => {
+  const s = await editHistoryFixture(t);
+  await s.send("message_new", s.original);
+  const live = { ...s.changed, update_time: 120, text: "Newest" };
+  await s.check([s.changed], () => s.send("message_edit", live));
+  assert.ok(s.requests[0]!.includes(41));
+  assert.deepEqual(s.inputs.map(input => input.text), ["Original", "Newest"]);
+  assert.deepEqual(s.desktop.messageEdits.map(edit => edit.text), ["Newest"]);
+  assert.equal(s.store.editableRequest(s.binding.id)?.vkEditedAt, 120);
+});
+
+test("VK history edit never retries a replacement with a lost acknowledgement, even after restart", async t => {
+  const s = await editHistoryFixture(t);
+  s.desktop.editLastUserTurn = async request => {
+    s.desktop.messageEdits.push(request);
+    return { turnId: null, operationId: null };
+  };
+  await s.send("message_new", s.original);
+  await s.check([s.changed]);
+  const key = JSON.stringify([peerId, s.inputs[1]!.eventId]);
+  assert.equal(s.store.inputState(key), "uncertain");
+  s.restart();
+  await s.check([s.changed]);
+  await s.send("message_edit", s.changed);
+  assert.equal(s.store.inputState(key), "uncertain");
+  assert.equal(s.store.editableRequest(s.binding.id)?.mode, "unconfirmed");
+  assert.deepEqual(s.requests[1], Array.from({ length: 50 }, (_, i) => 42 + i));
+  assert.equal(s.desktop.messageEdits.length, 1);
+  assert.equal(s.desktop.submissions.length, 1);
+});
+
+test("VK history edit excludes unsupported or unproven versions and a changed binding", async t => {
+  const s = await editHistoryFixture(t);
+  await s.send("message_new", { ...s.original, update_time: 104 });
+  const ambiguous = [s.changed, { ...s.changed, text: "Conflicting" }];
+  for (const patch of [{ from_id: 999 }, { date: 99 }, { peer_id: peerId + 1 }, { out: 1 }, { deleted: 1 },
+    { update_time: 103 }, { update_time: 104 }, { update_time: 0 }, { action: { type: "chat_title_update", text: "Title" } },
+    { attachments: [{ type: "unknown" }] }, { fwd_messages: [s.original] }, { reply_message: s.original },
+    { text: "  " }, { text: null }, { payload: "button" }])
+    await s.check([{ ...s.changed, ...patch }]);
+  await s.check(ambiguous);
+  assert.ok(s.requests.every(ids => ids.includes(41)));
+  assert.equal(s.inputs.length, 1);
+  await s.check([s.changed], () => { s.store.stopStreaming(s.binding.id); s.store.setAttached(s.binding.id, true); });
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.desktop.messageEdits.length, 0);
+  assert.equal(s.desktop.renames.length, 0);
+  assert.equal(s.desktop.submissions.length, 1);
+});
+
+test("VK history edit never adopts an older unversioned record or preempts a newer incoming prompt", async t => {
+  const s = await editHistoryFixture(t);
+  await s.manager.handle({ peerId, senderId: access.ownerId, eventId: "message:40", text: "Pre-upgrade" });
+  await s.check([{ ...s.changed, conversation_message_id: 40 }]);
+  assert.deepEqual(s.requests[0], Array.from({ length: 50 }, (_, i) => 41 + i));
+  await s.send("message_new", s.original);
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 41);
+  await s.check([s.changed, { ...s.original, conversation_message_id: 42, text: "Newer" }]);
+  assert.ok(s.requests[1]!.includes(41));
+  assert.equal(s.desktop.messageEdits.length, 0);
+  assert.equal(s.desktop.submissions.length, 3);
+  assert.equal(s.store.editableRequest(s.binding.id)?.messageId, 42);
+  assert.equal(s.store.getValue(`vk-inbound-cursor:${peerId}`), 42);
+});
+
 test("VK service events do not detach a task and message edits keep their original conversation id", async t => {
   const s = setup(t); const binding = s.attach(); const inputs: BridgeInput[] = [];
   const vk = new VK({ token: "fixture-token" }); t.mock.method(vk.updates, "startPolling", async () => {});

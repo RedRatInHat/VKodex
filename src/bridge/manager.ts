@@ -1145,6 +1145,8 @@ export class TaskManager {
         this.store.saveEditableRequest(binding.id, {
           messageId: Number(messageId), senderId: input.senderId, operationId,
           turnId: receipt.turnId, mode: receipt.mode, text,
+          ...(input.vkSentAtMs ? { vkSentAtMs: input.vkSentAtMs } : {}),
+          ...(input.vkEditedAt ? { vkEditedAt: input.vkEditedAt } : {}),
           ...(request.author ? { author: request.author } : {}), ...prepared,
         });
       }

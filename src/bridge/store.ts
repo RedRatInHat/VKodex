@@ -137,6 +137,8 @@ export interface DeliveryHealthStats {
 
 export interface EditableVkRequest {
   readonly messageId: number;
+  /** Absent on legacy requests and inputs unsuitable for history reconciliation. */
+  readonly vkSentAtMs?: number;
   readonly vkEditedAt?: number;
   readonly senderId: number;
   readonly operationId: string;
@@ -1661,6 +1663,22 @@ export class BridgeStore {
     this.clearExpectedEditedUser(bindingId);
   }
   editableRequest(bindingId: string): EditableVkRequest | null { return this.getValue<EditableVkRequest>(`editable-request:${bindingId}`); }
+  /** A previously accepted standalone VK prompt is the only safe baseline.
+   * Never adopt history on first attachment or infer an edit from duplicate delivery. */
+  reconcilableEdit(bindingId: string, peerId: number, cursor: number): EditableVkRequest | null {
+    const saved = this.editableRequest(bindingId);
+    if (!saved || saved.mode !== "start" || !saved.turnId || saved.inputFiles?.length
+      || !saved.vkSentAtMs || !Number.isSafeInteger(saved.vkSentAtMs) || saved.vkSentAtMs < 0
+      || (saved.vkEditedAt !== undefined && (!Number.isSafeInteger(saved.vkEditedAt) || saved.vkEditedAt <= 0))
+      || !Number.isSafeInteger(saved.senderId) || saved.senderId <= 0
+      || !Number.isSafeInteger(saved.messageId) || saved.messageId <= 0 || saved.messageId > cursor) return null;
+    const binding = this.getBinding(bindingId);
+    if (!binding?.attached || binding.paused || binding.peerId !== peerId || this.bindingRepeaterRoute(bindingId)
+      || !this.isOwnOperation(saved.operationId, binding) || this.operationState(saved.operationId) !== "accepted"
+      || this.transferBlocksInput(bindingId) || this.queuedInputs(bindingId).length
+      || this.unresolvedPromptOperations(bindingId).length) return null;
+    return saved;
+  }
   expectEditedUser(bindingId: string, text: string, now = Date.now()): void {
     this.setValue(`expected-edited-user:${bindingId}`, { digest: createHash("sha256").update(text).digest("hex"), expiresAt: now + 60_000 });
   }
