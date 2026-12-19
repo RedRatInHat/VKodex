@@ -1397,6 +1397,7 @@ test("owner text OpenCode menu navigates the bound task without submitting to ei
   };
   const menu = await show("/menu");
   assert.match(menu.text, /OpenCode.*\nКаталог: .*\nСтатус: агент свободен\nМодель: qa\/small/u);
+  assert.match(menu.text, /OpenCode Desktop подключён.*\nК отправке в VK — 0/u);
   assert.match(menu.text, /смена модели.*не включена/iu);
   assert.doesNotMatch(menu.text, /Последнее подтверждение|Доступны \/menu/);
   assert.equal(menu.text.includes(target.directory), false);
@@ -1451,6 +1452,7 @@ test("OpenCode menu hides actions without a fresh session and never reveals unsa
   await s.state.worker.flush();
   const offline = s.vk.at(-1)!.view;
   assert.match(offline.text, /связь.*потеряна/iu);
+  assert.doesNotMatch(offline.text, /Desktop подключён/);
   assert.doesNotMatch(JSON.stringify(offline), /Сжать контекст|oc:models|private|qa\/small/);
   assert.equal(s.inputs.length, 0);
 });
