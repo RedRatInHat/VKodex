@@ -1288,6 +1288,76 @@ test("a configured but unavailable OpenCode catalog still has a private status, 
   }
 });
 
+test("owner text OpenCode menu navigates the bound task without submitting to either provider", async t => {
+  const s = await scenario(t, false, true, false, false, true);
+  let id = 11;
+  const show = async (text: string, action?: string) => {
+    const n = s.vk.length;
+    await s.send(++id, text, action ? { action, eventId: "callback:" + id } : {});
+    await s.state.worker.flush();
+    assert.equal(s.vk.length, n + 1);
+    assert.equal(s.vk[n]!.peerId, peer);
+    return s.vk[n]!.view;
+  };
+  const menu = await show("/menu");
+  assert.match(menu.text, /OpenCode.*\nКаталог: .*\nСтатус: агент свободен\nМодель: qa\/small/u);
+  assert.match(menu.text, /смена модели.*не включена/iu);
+  assert.doesNotMatch(menu.text, /Последнее подтверждение|Доступны \/menu/);
+  assert.equal(menu.text.includes(target.directory), false);
+  assert.deepEqual(menu.buttons?.map(b => b.label), ["Обновить", "Статус", "О сессии", "Команды"]);
+  const [refresh, status, session, help] = menu.buttons!;
+  for (const action of ["menu", refresh!.action]) assert.deepEqual(await show("", action), menu);
+  assert.deepEqual(await show("Меню"), menu);
+  const detail = await show("", status!.action);
+  assert.match(detail.text, /Последнее подтверждение/);
+  assert.deepEqual(detail, await show("/status"));
+  const back = detail.buttons?.find(button => button.label === "Меню задачи");
+  assert.ok(back);
+  assert.deepEqual(await show("", back.action), menu);
+  const info = await show("/button " + session!.action);
+  assert.match(info.text, /OpenCode.*1\.18\.21[\s\S]*Агент: plan/u);
+  assert.equal(info.text.includes(target.directory), false);
+  assert.deepEqual(info, await show("/session"));
+  const commands = await show("", help!.action);
+  assert.match(commands.text, /\/menu[\s\S]*\/status[\s\S]*\/session/);
+  assert.doesNotMatch(commands.text, /\/model|\/compact|\/goal|\/stop/);
+  assert.deepEqual(commands, await show("/help"));
+  s.reboot();
+  assert.deepEqual(await show("", refresh!.action), menu);
+  assert.match((await show("", session!.action + "0")).text, /недоступна/);
+  assert.equal(s.inputs.length, 0);
+  await s.send(++id, "hello");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  const reply = s.vk.at(-1)!.view;
+  assert.equal(reply.text, "Ответ 1");
+  const open = reply.buttons?.find(button => button.label === "Меню");
+  assert.ok(open);
+  assert.deepEqual(await show("", open.action), menu);
+  assert.equal(s.inputs.length, 1);
+});
+
+test("OpenCode menu hides actions without a fresh session and never reveals unsafe selection metadata", async t => {
+  const s = await scenario(t, false, true, true);
+  const last = initial();
+  last.info.agent = "private\nagent";
+  last.info.model = { providerID: "password=private", modelID: "private-name" };
+  s.messages.push({ ...last, info: { ...last.info, id: "msg_unsafe" } });
+  for (const [i, text] of ["/menu", "/session"].entries()) {
+    await s.send(10 + i, text);
+    await s.state.worker.flush();
+    assert.match(s.vk.at(-1)!.view.text, /Модель: нет данных/);
+    assert.doesNotMatch(s.vk.at(-1)!.view.text, /private/);
+  }
+  s.flags.offline = true;
+  await s.send(12, "/menu");
+  await s.state.worker.flush();
+  const offline = s.vk.at(-1)!.view;
+  assert.match(offline.text, /связь.*потеряна/iu);
+  assert.doesNotMatch(JSON.stringify(offline), /Сжать контекст|oc:models|private|qa\/small/);
+  assert.equal(s.inputs.length, 0);
+});
+
 test("status refresh stays local and a stale control or edited message never becomes a prompt", async t => {
   const s = await scenario(t);
   await s.send(9, "/menu");
@@ -2081,6 +2151,6 @@ test("a reply to a VK command requires proof after that command, also on readbac
   s.jump();
   await s.state.worker.flush();
   assert.equal(s.state.store.pendingDeliveries().length, 0);
-  assert.equal(s.vk.filter(d => d.peerId === peer && d.view.text.includes("Доступны /menu, /status")).length, 1);
+  assert.equal(s.vk.filter(d => d.peerId === peer && d.view.text.includes("Последнее подтверждение")).length, 1);
   assert.equal(s.inputs.length, 0);
 });

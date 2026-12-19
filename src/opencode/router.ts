@@ -3,6 +3,7 @@ import { catalogView, checkCatalog, entryCode, ownerFeatures, projectLabel } fro
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
+import { taskCardLines } from "../bridge/interactive-view.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt, Renewal } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
@@ -12,6 +13,7 @@ import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
 import type { ConnectionControl } from "./connection-control.js";
 import { protectedText } from "./text.js";
+import { modelGrant } from "./models.js";
 
 type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact" | "connectedAt">>;
 export interface OpenCodePilot {
@@ -36,6 +38,26 @@ function deliveryKey(b: OpenCodeBinding, key: string) {
 
 function messagePosition(input: BridgeInput) {
   return Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
+}
+const taskPages = ["home", "status", "session", "help"] as const;
+type TaskPage = typeof taskPages[number];
+function modelMenuAction(b: OpenCodeBinding, tag?: string) {
+  return "oc:models:" + (tag?.slice(0, 36) ?? b.id);
+}
+function taskAction(b: OpenCodeBinding, tag: string | undefined, page: TaskPage) {
+  // Keep the existing status button format, including its grant boundary.
+  return "oc:" + page + ":" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
+}
+
+function taskPage(input: BridgeInput, b: OpenCodeBinding, tag: string | undefined): TaskPage | "stale" | undefined {
+  const text = input.text.trim();
+  if (isTaskMenuRequest(input)) return !input.action && text === "/status" ? "status" : "home";
+  if (!input.action && (text === "/session" || text === "/help")) return text === "/session" ? "session" : "help";
+  const action = input.action ?? /^\/button\s+(\S+)$/u.exec(text)?.[1];
+  if (!action) return;
+  for (const page of taskPages) {
+    if (action.startsWith("oc:" + page + ":")) return action === taskAction(b, tag, page) ? page : "stale";
+  }
 }
 type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release" | "disconnect" | "reconnect";
 type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
@@ -743,7 +765,10 @@ class SessionRoute {
           "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
         const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(text);
         if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." }, parent);
-        parts.forEach((text, i) => this.queue(b, id + ":final:" + i, { text }, parent));
+        parts.forEach((text, i) => this.queue(b, id + ":final:" + i, {
+          text, ...(b.ownerText && i === parts.length - 1
+            ? { buttons: [{ label: "Меню", action: taskAction(b, window?.tag, "home") }] } : {}),
+        }, parent));
       } else if (state) this.queue(b, id + ":" + state, { text: outcomeText[state] }, parent);
       this.store.setValue(key, fact);
     }
@@ -907,8 +932,70 @@ class SessionRoute {
     return files;
   }
 
+  private async taskMenu(b: OpenCodeBinding, tag: string | undefined, page: TaskPage, blocked: boolean): Promise<View> {
+    const button = (label: string, target: TaskPage): Button => ({ label, action: taskAction(b, tag, target) });
+    const back = button("Меню задачи", "home");
+    const refresh = button("Обновить", page);
+    if (page === "help") {
+      const commands = ["OpenCode · Команды", "/menu — меню задачи", "/status — состояние связи и доставки",
+        "/session — сведения о сессии"];
+      if (b.models) commands.push("/model — выбрать модель для следующего сообщения");
+      if (b.compact) commands.push("/compact — сжать контекст свободной сессии");
+      if (b.files) commands.push("К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ.");
+      commands.push(b.ownerText ? "Обычное сообщение продолжает сессию. Во время работы оно передаётся как уточнение."
+        : "В этой беседе принимаются только контрольные сообщения.");
+      commands.push("Управление подключением — /opencode в личном чате с ботом.");
+      return { text: commands.join("\n"), buttons: [back] };
+    }
+
+    const current = await this.observe(b).catch(error => this.lost(b, error));
+    if (current && (current.snap.status === "question" || current.snap.status === "permission"))
+      return { text: this.report(b) + "\nПосле ответа обнови состояние.", buttons: [refresh] };
+    if (page === "status") return { text: this.report(b), buttons: [refresh, back] };
+
+    const snap = current?.snap;
+    const { state, text, last } = this.currentStatus(b);
+    const project = projectLabel(this.pilot);
+    const selection = snap?.selection;
+    const model = selection?.model;
+    // A session without model selection can still report its last request.
+    // Apply the same public ID limits even when no catalog was granted.
+    const name = model && modelGrant.safeParse({ providerID: model.providerID, ids: [model.modelID] }).success
+      ? model.providerID + "/" + model.modelID : undefined;
+    const agent = selection?.agent;
+    const title = page === "session" ? "OpenCode " + b.target.version + " · Сессия" : "OpenCode · Меню задачи";
+    const lines = taskCardLines(title, text[state], name, current && !protectedText(project) ? project : undefined);
+    if (agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent)) lines.push("Агент: " + agent);
+    if (page === "session") {
+      if (snap) lines.push("Сообщений в истории: " + snap.count, "Модель и агент указаны по последнему запросу.");
+      if (snap) lines.push("Сессия: …" + b.target.sessionID.slice(4).slice(-8));
+      else lines.push(this.report(b));
+      return { text: lines.join("\n"), buttons: [refresh, back] };
+    }
+    const buttons: Button[] = [];
+    const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
+    const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
+    if (b.models && idle) buttons.push({ label: "Модель", action: modelMenuAction(b, tag) });
+    buttons.push(refresh, button("Статус", "status"), button("О сессии", "session"), button("Команды", "help"));
+    const after = current && !held && this.readyForCompact(b, current.client, current.snap);
+    if (current && after) {
+      const action = "oc:compact:" + randomUUID();
+      this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
+        until: this.now() + 120_000 } satisfies CompactButton);
+      buttons.push({ label: "Сжать контекст", action });
+    }
+    lines.push("");
+    if (held || !current || (state === "idle" && !idle)) lines.push(this.report(b));
+    else if (current.snap.count + 2 > sessionHistoryLimit || current.snap.selection.model.variant)
+      lines.push("Продолжи в OpenCode Desktop. Ввод из VK для этой сессии сейчас недоступен.");
+    else if (state === "busy" && b.ownerText) lines.push("Отправь уточнение сообщением в эту беседу.");
+    else if (idle) lines.push(b.ownerText ? "Сообщение в беседе продолжает эту задачу." : "Принимаются только контрольные сообщения.");
+    if (b.ownerText && !b.models) lines.push("Смена модели из VK для этой сессии не включена.");
+    return { text: lines.join("\n").trimEnd(), buttons };
+  }
+
   private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {
-    const refuse = (text: string, buttons?: Button[]) => {
+    const refuse = (text: string, buttons?: readonly Button[]) => {
       const pending = this.journal.operation(r.operationId);
       if (pending?.state === "prepared") this.journal.move(pending, "cancelled");
       this.commandReply(b, input, key, r, { text, ...(buttons ? { buttons } : {}) });
@@ -927,28 +1014,13 @@ class SessionRoute {
       return refuse(b.files ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." :
         "Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
-    const refresh = "oc:status:" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
-    const models = "oc:models:" + (tag?.slice(0, 36) ?? b.id);
-    if ((input.action?.startsWith("oc:status:") && input.action !== refresh) ||
-        (!input.action && input.text.trim().startsWith("/button oc:status:") && input.text.trim() !== "/button " + refresh))
-      return refuse("Кнопка недоступна. Открой /status в этой беседе.");
-    if (isTaskMenuRequest(input) || input.action === refresh || (!input.action && input.text.trim() === "/button " + refresh)) {
-      const current = await this.observe(b).catch(error => this.lost(b, error));
-      const buttons: Button[] = [{ label: "Обновить", action: refresh }];
-      if (current && (current.snap.status === "question" || current.snap.status === "permission"))
-        return refuse(this.report(b) + "\nПосле ответа обнови состояние.", buttons);
-      if (b.models) buttons.push({ label: "Модель", action: models });
-      const after = current && this.readyForCompact(b, current.client, current.snap);
-      if (current && after) {
-        const action = "oc:compact:" + randomUUID();
-        this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
-          until: this.now() + 120_000 } satisfies CompactButton);
-        buttons.push({ label: "Сжать контекст", action });
-      }
-      return refuse(this.report(b) + "\nДоступны /menu, /status" +
-        (b.models ? ", /model" : "") + (b.files ? " и текст с вложениями (PNG, JPEG, WebP, PDF, всего до 1 МБ)" :
-          b.ownerText ? " и обычный текст" : " и контрольные сообщения") + (after ? ". Сжатие — /compact." : "."), buttons);
+    const page = taskPage(input, b, tag);
+    if (page === "stale") return refuse("Кнопка недоступна. Открой /menu в этой беседе.");
+    if (page) {
+      const view = await this.taskMenu(b, tag, page, !!r.blocked);
+      return refuse(view.text, view.buttons);
     }
+    const models = modelMenuAction(b, tag);
     if (this.pilot.control) {
       const current = this.pilot.connection();
       if (!current || r.connection !== current.epoch || (input.vkSentAtMs !== undefined &&
