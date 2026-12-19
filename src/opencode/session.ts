@@ -46,7 +46,8 @@ export type DesktopWitness = {
 };
 const scope = z.object({ id: z.string(), projectID: z.string(), directory: z.string(), version: z.string(),
   parentID: z.never().optional(), revert: z.never().optional(),
-  time: z.object({ archived: z.never().optional(), compacting: z.number().optional() }).optional() });
+  time: z.object({ created: z.number().optional(), updated: z.number().optional(),
+    archived: z.never().optional(), compacting: z.number().optional() }).optional() });
 const message = z.object({
   info: z.object({ id: z.string().startsWith("msg_"), sessionID: z.string(), role: z.enum(["user", "assistant"]),
     agent: z.string().optional(), model: model.optional(), parentID: z.string().optional(),
@@ -71,6 +72,8 @@ type Message = Omit<Parsed, "parts"> & { parts: (Parsed["parts"][number] & { fil
 export class HistoryGap extends Error {
   override readonly name = "HistoryGap";
 }
+// Only raised while reading the target, before a mutating SDK call is possible.
+export class SessionScopeChanged extends HistoryGap {}
 
 // Four bounded pages in the qualified V1 profile. Cap bytes across pages,
 // including private parts stripped before IPC. Keep time.created out of the
@@ -412,6 +415,7 @@ function manualSummary(marker: Message | undefined, summary: Message, selection:
 export class OpenCodeSession {
   private readonly requests = new DesktopRequests();
   private boundary?: SessionBoundary;
+  private created: number | undefined;
   private pending?: InputProof;
   private readonly attempted = new Set<string>();
   private inFlight = false;
@@ -425,13 +429,21 @@ export class OpenCodeSession {
     return this.shareProgress && this.requests.event(raw, this.target.sessionID);
   }
 
-  private async history() {
+  private async sessionTime(query: Query) {
     const { sessionID, projectID, version, directory } = this.target;
+    const actual = scope.safeParse(data(await this.client.get(query)));
+    query.signal.throwIfAborted();
+    if (!actual.success || actual.data.id !== sessionID || actual.data.projectID !== projectID ||
+      actual.data.version !== version || !sameDirectory(actual.data.directory, directory))
+      throw new SessionScopeChanged("scope mismatch");
+    return actual.data.time;
+  }
+
+  private async history() {
+    const { sessionID } = this.target;
     const signal = AbortSignal.timeout(5000);
     const query = { path: { id: sessionID }, signal };
-    const actual = scope.parse(data(await this.client.get(query)));
-    if (actual.id !== sessionID || actual.projectID !== projectID || actual.version !== version ||
-      !sameDirectory(actual.directory, directory)) throw Error("scope mismatch");
+    const before = await this.sessionTime(query);
     const { messages, bytes, silent, running } = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
     const ids = new Set<string>();
     for (const m of messages) {
@@ -443,7 +455,13 @@ export class OpenCodeSession {
       }
     }
     const states = z.record(z.string(), z.unknown()).parse(data(await this.client.status({ signal })));
-    const state = compacting(messages) || actual.time?.compacting ? "compacting" as const :
+    // V1 pages and status are not a transaction. Recheck the target after
+    // the last await, without fetching the potentially large pages again.
+    const after = await this.sessionTime(query);
+    if (before?.created !== after?.created || (this.created !== undefined && this.created !== after?.created))
+      throw new SessionScopeChanged("session replaced");
+    const changed = before?.updated !== after?.updated || before?.compacting !== after?.compacting;
+    const state = compacting(messages) || before?.compacting || after?.compacting ? "compacting" as const :
       states[sessionID] === undefined ? "idle" as const :
       z.object({ type: z.enum(["busy", "idle", "retry"]) }).parse(states[sessionID]).type;
     let status: SessionSnapshot["status"] = state;
@@ -477,7 +495,10 @@ export class OpenCodeSession {
             !permittedModel(this.models.grant, selection.model)
           : digest(selection) !== digest(context.parse(this.witness.selection)))) throw new HistoryGap("witness mismatch");
     }
-    return { messages, bytes, silent, selection, status };
+    // Keep creation identity on this link only. Existing persisted anchors
+    // are still verified against the witness and exact message history.
+    this.created ??= after?.created;
+    return { messages, bytes, silent, selection, status, changed };
   }
 
   async attach(saved?: SessionBoundary, uncertain?: InputProof): Promise<SessionBoundary> {
@@ -500,7 +521,7 @@ export class OpenCodeSession {
       if (uncertain) throw Error("missing boundary");
       const a = await this.history();
       const b = await this.history();
-      if ((expected !== undefined && b.messages.length !== expected) || a.status !== "idle" || b.status !== "idle" ||
+      if ((expected !== undefined && b.messages.length !== expected) || a.changed || b.changed || a.status !== "idle" || b.status !== "idle" ||
         digest(a.messages) !== digest(b.messages) ||
         b.messages.some(m => m.info.role === "assistant" && !m.info.time?.completed)) throw Error("unstable baseline");
       this.boundary = { ids: b.messages.map(m => m.info.id), fingerprint: this.fingerprint(b.messages), observed: [] };
@@ -652,7 +673,7 @@ export class OpenCodeSession {
     const last = b.messages.at(-1);
     let models: SessionSnapshot["models"];
     if ((compact || choices.length) && !this.pending && !this.inFlight && !unresolved && !b.selection.model.variant &&
-        hasTurnSpace(a) && hasTurnSpace(b) && a.status === "idle" && b.status === "idle" &&
+        !a.changed && !b.changed && hasTurnSpace(a) && hasTurnSpace(b) && a.status === "idle" && b.status === "idle" &&
         last && finalText(last) && last.info.agent !== "compaction" &&
         last.info.parentID === b.messages.findLast(m => m.info.role === "user")?.info.id &&
         !this.attempted.has("compact:" + last.info.id) && digest(a.messages) === digest(b.messages)) {
@@ -677,7 +698,7 @@ export class OpenCodeSession {
     try {
       const current = await this.history();
       this.validate(current);
-      if (!hasTurnSpace(current) || current.status !== "idle" ||
+      if (current.changed || !hasTurnSpace(current) || current.status !== "idle" ||
           this.fingerprint(current.messages) !== ready.fingerprint || !authorized()) return false;
       const { providerID, modelID } = current.selection.model;
       this.attempted.add("compact:" + after);
@@ -713,8 +734,8 @@ export class OpenCodeSession {
       if (current.status === "question" || current.status === "permission") return current.status;
       if (after !== undefined && (current.status !== "idle" || current.selection.agent !== input.agent ||
           this.fingerprint(current.messages) !== ready?.fingerprint)) return false;
-      // Capacity is checked against the last raw SDK read before dispatch.
-      if (!hasTurnSpace(current, input)) return false;
+      // Check both revision and capacity against the final SDK read.
+      if (current.changed || !hasTurnSpace(current, input)) return false;
       if ((after === undefined && !matches(input, current.selection)) || current.status === "retry" || current.status === "compacting" ||
         conflicts(current.messages, input))
         throw Error("stale selection or duplicate");

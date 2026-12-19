@@ -552,6 +552,27 @@ test("OpenCode pilot: exact pairing, serialized operations and bounded wakeups f
   assert.doesNotMatch(JSON.stringify(f.frames), /never serialize|"control"|prt_base/);
 });
 
+test("OpenCode V1 guard: a changed session at the end of dispatch checks is a definite non-attempt", async () => {
+  for (const change of [{ id: "ses_B" }, { projectID: "other" }, { directory: directory + "2" },
+    { version: "2.0" }, { parentID: "ses_parent" }, { revert: {} }, { time: { archived: 12 } },
+    { time: { created: 3, updated: 2 } }, { time: { created: 1, updated: 3 } }, { time: { compacting: 11 } }]) {
+    const f = pilot();
+    Object.assign(f.origin, { time: { created: 1, updated: 2 } });
+    const peer = connectPilot(f.host, f.pin, f.link);
+    try {
+      const common = { epoch: peer.epoch, until: Date.now() + 5000, protocol: pilotProtocol };
+      await peer.receive({ ...common, seq: 1, kind: "attach" });
+      f.client.status = async () => {
+        Object.assign(f.origin, change);
+        return { data: {} };
+      };
+      await peer.receive({ ...common, seq: 2, kind: "submit", input });
+      assert.equal(f.sent(), 0, JSON.stringify(change));
+      assert.deepEqual(f.frames.at(-1), { kind: "submit-result", epoch: peer.epoch, seq: 2, attempted: false });
+    } finally { peer.dispose(); }
+  }
+});
+
 test("OpenCode pilot: a capacity refusal leaves the same channel readable", async () => {
   const f = pilot();
   const peer = connectPilot(f.host, f.pin, f.link);
@@ -973,6 +994,49 @@ test("paged V1 history excludes an approved long prefix and recovers replies aft
   assert.equal(f.sent(), 0);
 });
 
+test("OpenCode V1 guard: a rollback during the last page cannot publish or seal a stale reply", async () => {
+  const f = pagedHistory(130);
+  const base = await f.session.attach();
+  f.messages.push(user(), assistant("msg_latest"));
+  let samples = 0;
+  f.client.messages = async q => {
+    const page = await f.read(q);
+    if (!page.response?.headers?.has("x-next-cursor") && ++samples === 2)
+      Object.assign(f.origin, { revert: { messageID: input.messageID } });
+    return page;
+  };
+  await assert.rejects(f.session.read(), HistoryGap);
+  assert.equal(samples, 2);
+  f.client.get = async () => ({ data: { ...f.origin, revert: undefined } });
+  f.messages.splice(base.ids.length);
+  const current = await f.session.read();
+  assert.deepEqual(current.checkpoint, base);
+  assert.deepEqual(current.finals, []);
+});
+
+test("OpenCode V1 guard: a session recreated under the same ID cannot inherit a live link", async () => {
+  const f = fixture();
+  const time = { created: 1, updated: 2 };
+  Object.assign(f.origin, { time });
+  await f.session.attach();
+  time.created = 2;
+  await assert.rejects(f.session.read(), HistoryGap);
+  await assert.rejects(f.session.submit(input, () => true), HistoryGap);
+  assert.equal(f.sent(), 0);
+});
+
+test("OpenCode V1 guard: restoring a checkpoint refuses an archive during status lookup", async () => {
+  const f = fixture();
+  const saved = await f.session.attach();
+  const resumed = new OpenCodeSession(f.client, target);
+  f.client.status = async () => {
+    Object.assign(f.origin, { time: { archived: 5 } });
+    return { data: {} };
+  };
+  await assert.rejects(resumed.attach(saved), HistoryGap);
+  await assert.rejects(resumed.read(), /missing boundary/);
+});
+
 test("paged V1 history refuses a missing, forged, ignored or short cursor and a cumulative oversize response", async () => {
   for (const fault of ["missing", "forged", "ignored", "short", "oversize", "wrong time"]) {
     const f = pagedHistory(130);
@@ -1130,6 +1194,38 @@ function compactFixture(enabled = true) {
   return { ...f, session, calls: () => calls, marker, summary: { ...summary,
     info: { ...summary.info, ...model, agent: "compaction", summary: true, parentID: marker.info.id } } };
 }
+
+test("OpenCode V1 guard: a manual change while reading the last page invalidates compact", async () => {
+  const f = compactFixture();
+  const time = { created: 1, updated: 2 };
+  Object.assign(f.origin, { time });
+  await f.session.attach();
+  assert.equal((await f.session.read()).compact?.after, "msg_last");
+  f.client.messages = async () => {
+    time.updated++;
+    return { data: f.messages };
+  };
+  assert.equal(await f.session.compact("msg_last", () => true), false);
+  assert.equal(f.calls(), 0);
+  assert.equal((await f.session.read()).compact?.after, undefined);
+});
+
+test("OpenCode V1 guard: busy updates remain readable and stable steering needs only one page", async () => {
+  const f = fixture();
+  const time = { created: 1, updated: 2 };
+  Object.assign(f.origin, { time });
+  await f.session.attach();
+  f.client.status = async () => ({ data: { ses_A: { type: "busy" } } });
+  let pages = 0;
+  f.client.messages = async () => {
+    if (++pages <= 2) time.updated++;
+    return { data: f.messages };
+  };
+  assert.equal((await f.session.read()).status, "busy");
+  await f.session.submit(input, () => true);
+  assert.equal(f.sent(), 1);
+  assert.equal(pages, 3);
+});
 
 test("manual compact requires a fresh stable finished answer and confirms a private summary by ID only", async () => {
   const f = compactFixture();
