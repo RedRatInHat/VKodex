@@ -16,15 +16,56 @@ async function exists(target: string) {
   catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; }
 }
 
+type Hooks = { dispose?: () => Promise<void>; event?: (raw: unknown) => Promise<void> };
+
+function matchesProject(stage: Stage, host: PluginHost) {
+  return process.platform === "win32" && host.project.id === (stage.existing?.projectID ?? "global") &&
+    path.isAbsolute(host.directory) && !path.relative(stage.project, host.directory);
+}
+
+// Desktop can restore the project before the operator knows the new host PID.
+// Only the two process IDs come from the local registration. The module,
+// project, session, relay and pairing path stay fixed in the installed bundle.
+export function nextStartPlugin(stage: Stage) {
+  return async (host: PluginHost) => {
+    if (!stage.existing || !matchesProject(stage, host)) return {};
+    const registration = path.join(stage.root, "stage.json");
+    const stopped = path.join(stage.root, "stopped");
+    let active: Hooks | undefined;
+    let disposed = false;
+    let timer: NodeJS.Timeout | undefined;
+    const dispose = async () => {
+      disposed = true;
+      clearTimeout(timer);
+      await active?.dispose?.();
+    };
+    const load = async () => {
+      if (disposed || !matchesProject(stage, host) || await exists(stopped)) return;
+      // The writer flushes stage.json before publishing this marker.
+      if (!await exists(path.join(stage.root, "stage-ready"))) {
+        if (!disposed) timer = setTimeout(() => { void load().catch(dispose); }, 500).unref();
+        return;
+      }
+      const meta = await lstat(registration);
+      if (!meta.isFile() || meta.nlink !== 1 || meta.size > 64_000) return;
+      const identity = z.object({ pid: z.number().int().positive() });
+      const pair = z.object({ host: identity, app: identity }).parse(JSON.parse(await readFile(registration, "utf8")));
+      if (disposed) return;
+      active = await projectPlugin({ ...stage, pid: pair.host.pid, ppid: pair.app.pid })(host);
+      if (disposed) await active.dispose?.();
+    };
+    await load().catch(dispose);
+    return { event: async (raw: unknown) => { if (!disposed) await active?.event?.(raw); }, dispose };
+  };
+}
+
 // This module is bundled for one project. Previously existing sessions are
 // pinned before activation, including their history prefix. Until local pairing
 // the loader never calls the SDK, reads a session, or creates a child process.
 export function projectPlugin(stage: Stage) {
   return async (host: PluginHost) => {
     const original = process.pid === stage.pid && process.ppid === stage.ppid;
-    const current = () => process.platform === "win32" &&
-      host.project.id === (stage.existing?.projectID ?? "global") && path.isAbsolute(host.directory) &&
-      !path.relative(stage.project, host.directory);
+    const current = () => matchesProject(stage, host);
     if (!current()) return {};
     const file = (name: string) => path.join(stage.root, name);
     let token: string;
@@ -46,7 +87,6 @@ export function projectPlugin(stage: Stage) {
     } catch { return {}; }
     let stopped = false;
     let timer: NodeJS.Timeout | undefined;
-    type Hooks = { dispose?: () => Promise<void>; event?: (raw: unknown) => Promise<void> };
     let active: Hooks | undefined;
     let approved: ReturnType<typeof pilotPin.parse> | undefined;
     const ready = file("ready-" + token);

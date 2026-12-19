@@ -109,6 +109,22 @@ node scripts/opencode-pilot.mjs inspect $db $stage.root $peerId
 $next = node scripts/opencode-pilot.mjs prepare-renewal $parent $hostPid $appPid $stage.root $peerId | ConvertFrom-Json
 ```
 
+Если Desktop автоматически открывает проект при старте, выберите другой вариант шага 2. Пока текущая пара процессов ещё работает, подготовьте модуль один раз в новом каталоге вне проекта.
+
+```powershell
+$next = node scripts/opencode-pilot.mjs prepare-renewal $parent $hostPid $appPid $stage.root $peerId --next-start | ConvertFrom-Json
+```
+
+Сохраните копию `opencode.json` проекта. До следующего старта замените в нём только прежний модуль VKodex на модуль из `$next.config`. Не меняйте остальные настройки. В новом каталоге пока есть только заявка `next-start.json`. Отсутствие `stage.json` и `detected` на этом шаге штатно. Модуль ждёт локального подтверждения без чтения сессии и запуска транспорта.
+
+После штатного закрытия старого процесса и запуска того же приложения проверьте новую пару процессов и исходный проект. Укажите PID нового хоста плагина и его родителя. Оператор подтверждает их однократно.
+
+```powershell
+node scripts/opencode-pilot.mjs arm-renewal $next.root $newHostPid $newAppPid
+```
+
+Дождитесь `detected` в `$next.root` и продолжите с шага 3. Этот шаг сохраняет обычное подтверждение владельцем в VK. После успешного подключения повторять `arm-renewal` при следующих запусках не нужно. Если процесс сменился, результат неизвестен или создана лишь часть файлов, проверьте состояние перед дальнейшими действиями. Отозвать подготовку можно командой `stop` для `$next.root` даже до появления `stage.json`.
+
 3. После подтверждения экземпляра, истории и аудитории выполните один раз
 
 ```powershell

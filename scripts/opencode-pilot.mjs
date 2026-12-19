@@ -11,7 +11,7 @@ import { z } from "zod";
 import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-state.js";
 import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
-import { commission, directoryId } from "../dist/src/opencode/pipe.js";
+import { commission, directoryId, inspectPilotHost } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
 
@@ -36,6 +36,10 @@ const write = (p, content) => fs.writeExclusive(p, Buffer.from(content));
 const json = (p, obj) => write(p, JSON.stringify(obj, null, 2));
 const safeName = source => "opencode-pilot-" + source;
 const entryName = code => "opencode-" + code + ".mjs";
+async function exists(file) {
+  try { await lstat(file); return true; }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
+}
 
 function markers(source) {
   const suffix = source.replaceAll("-", "").toUpperCase();
@@ -128,8 +132,7 @@ async function expired(directory, peer) {
   const { pin, root, stage } = await priorApproval(directory, peer);
   const { target } = pin;
   check(pin.expires !== null && pin.expires <= Date.now() && await external(target.directory) === target.directory);
-  try { await lstat(path.join(root, "stopped")); throw Error("Revoked"); }
-  catch (error) { if (error.code !== "ENOENT") throw error; }
+  check(!await exists(path.join(root, "stopped")));
   if (stage.existing) check(directoryId(target.directory) === stage.existing.directoryId);
   return pin;
 }
@@ -161,7 +164,7 @@ async function pairRenewal(directory, peer, previous, file, evidence) {
     old.witness.selection.model.providerID, old.witness.selection.model.modelID, { old, renewal });
 }
 
-async function prepare(parent, hostId, appId, previous, existingProject, projectID, sessionID, prefix) {
+async function prepare(parent, hostId, appId, { previous, nextStart } = {}, existingProject, projectID, sessionID, prefix) {
   const dir = await external(parent);
   let existing;
   if (previous) {
@@ -182,13 +185,15 @@ async function prepare(parent, hostId, appId, previous, existingProject, project
     return readWindowsProcessIdentityAsync(Number(id));
   }));
   check(host && app && host.pid !== app.pid);
+  const expected = nextStart ? await inspectPilotHost(host.pid) : undefined;
+  if (expected) check(previous && expected.app.pid === app.pid && expected.app.birthTicks === app.birthTicks &&
+    expected.host.birthTicks === host.birthTicks);
   const source = previous?.ownerText.source ?? randomUUID();
   const root = path.join(dir, safeName(source));
   if (previous) {
     const rel = path.relative(previous.target.directory, root);
     check(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
-    try { await lstat(root); throw Error("Already staged"); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
+    check(!await exists(root));
   }
   await fs.ensureProtectedDirectory(root);
   if (previous) await write(path.join(root, "renewal"), "pending");
@@ -196,20 +201,55 @@ async function prepare(parent, hostId, appId, previous, existingProject, project
   if (!existing) await mkdir(project);
   const stage = { root, project, existing, pid: host.pid, ppid: app.pid, expires: null,
     pairing: path.join(root, "private"), executable: process.execPath, ...await stageRelay(root) };
+  const entry = nextStart ? "nextStartPlugin" : "projectPlugin";
   const data = await bundle({
-    stdin: { resolveDir: base, contents: 'import { projectPlugin } from "./dist/src/opencode/project-plugin.js";' +
-      "export const VKodexPilot = projectPlugin(" + JSON.stringify(stage) + ");" },
+    stdin: { resolveDir: base, contents: 'import { ' + entry + ' } from "./dist/src/opencode/project-plugin.js";' +
+      "export const VKodexPilot = " + entry + "(" + JSON.stringify(stage) + ");" },
   });
   const pluginSha256 = sha(data);
   const module = path.join(root, entryName(pluginSha256));
   await fs.writeExclusive(module, data);
-  await json(path.join(root, "stage.json"), header.parse({ existing, source, host, app, expires: stage.expires,
+  const record = header.parse({ existing, source, host, app, expires: stage.expires,
     ...(previous ? { renewalOf: pinHash(previous) } : {}),
-    protocol: pilotProtocol, relaySha256: stage.relaySha256, pluginSha256 }));
+    protocol: pilotProtocol, relaySha256: stage.relaySha256, pluginSha256 });
+  if (expected) await json(path.join(root, "next-start.json"), { ...record, programs: expected.programs });
+  else await json(path.join(root, "stage.json"), record);
   const config = existing ? path.join(root, "plugin-fragment.json") : path.join(project, "opencode.json");
   await json(config, { $schema: "https://opencode.ai/config.json", plugin: [pathToFileURL(module).href] });
   const { prompt, answer } = markers(source);
   return { root, project, ...(existing ? { config } : {}), prompt, answer, expires: stage.expires, pluginSha256 };
+}
+
+// Only the local operator can designate the next Desktop. The plugin cannot
+// select itself. A process observation grants no rights to use the session.
+async function armRenewal(directory, hostId, appId) {
+  const root = await external(directory);
+  check(/^opencode-pilot-[a-f0-9-]{36}$/.test(path.basename(root)) &&
+    [hostId, appId].every(v => /^[1-9]\d{0,8}$/.test(v)));
+  await fs.ensureProtectedDirectory(root);
+  const file = name => path.join(root, name);
+  const pending = header.extend({ programs: z.object({ host: z.string(), app: z.string() }).strict() })
+    .parse(JSON.parse(Buffer.from(await fs.readProtectedFile(file("next-start.json"))).toString("utf8")));
+  const { programs, ...prior } = pending;
+  check(prior.renewalOf && prior.existing && path.basename(root) === safeName(prior.source) &&
+    directoryId(prior.existing.directory) === prior.existing.directoryId &&
+    sha(await readFile(file(entryName(prior.pluginSha256)))) === prior.pluginSha256 &&
+    await relayDigest(file("runtime/relay.mjs")) === prior.relaySha256);
+  const original = await readWindowsProcessIdentityAsync(prior.host.pid);
+  check(!original || original.birthTicks !== prior.host.birthTicks);
+  const config = path.join(prior.existing.directory, "opencode.json");
+  const stat = await lstat(config);
+  check(stat.isFile() && stat.nlink === 1 && stat.size <= 1_048_576);
+  const expected = pathToFileURL(file(entryName(prior.pluginSha256))).href;
+  const { plugin } = JSON.parse(await readFile(config, "utf8"));
+  check(Array.isArray(plugin) && plugin.filter(item => item === expected).length === 1);
+  const fresh = await inspectPilotHost(Number(hostId));
+  check(fresh.app.pid === Number(appId) && BigInt(fresh.host.birthTicks) > BigInt(prior.host.birthTicks) &&
+    fresh.programs.host === programs.host && fresh.programs.app === programs.app);
+  for (const name of ["stopped", "detected", "private", "stage-ready", "stage.json"]) check(!await exists(file(name)));
+  await json(file("stage.json"), header.parse({ ...prior, host: fresh.host, app: fresh.app }));
+  await write(file("stage-ready"), "ready");
+  return { host: fresh.host.pid, app: fresh.app.pid };
 }
 
 async function activate(command, directory, peer, sessionID, agent, providerID, modelID, ...options) {
@@ -218,7 +258,8 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   await fs.ensureProtectedDirectory(root);
   const file = name => path.join(root, name);
   const read = async name => Buffer.from(await fs.readProtectedFile(file(name))).toString("utf8");
-  const raw = JSON.parse(await read("stage.json"));
+  const pending = command === "stop" && await exists(file("next-start.json"));
+  const raw = JSON.parse(await read(pending ? "next-start.json" : "stage.json"));
   // An upgrade must not disable revocation of an older pairing. A stop
   // marker never loads a plugin, opens a channel or grants a capability.
   if (command === "stop") {
@@ -229,10 +270,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   }
   const stage = header.parse(raw);
   check(path.basename(root) === safeName(stage.source));
-  const running = async () => {
-    try { await lstat(file("stopped")); return false; }
-    catch (error) { return error.code === "ENOENT"; }
-  };
+  const running = async () => !await exists(file("stopped"));
   check(await running() && /^[1-9]\d{9}$/.test(peer));
   const token = z.string().uuid().parse(await read("detected"));
   check(await relayDigest(file("runtime/relay.mjs")) === stage.relaySha256 &&
@@ -289,13 +327,15 @@ try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare-project" && args.length === 7) ||
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
-    (["prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
+    (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
+    (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact", "pair-owner-files"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)
-    : command === "prepare-renewal" ? await prepare(...args.slice(0, 3), await expired(args[3], args[4]))
+    : command === "prepare-renewal" ? await prepare(...args.slice(0, 3), { previous: await expired(args[3], args[4]), nextStart: args[5] === "--next-start" })
+    : command === "arm-renewal" ? await armRenewal(...args)
     : command === "pair-renewal" ? await pairRenewal(...args)
     : ["prepare", "prepare-project"].includes(command) ? await prepare(...args.slice(0, 3), undefined, ...args.slice(3)) : await activate(command, ...args);
   console.log(JSON.stringify(result));
