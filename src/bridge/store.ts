@@ -137,6 +137,7 @@ export interface DeliveryHealthStats {
 
 export interface EditableVkRequest {
   readonly messageId: number;
+  readonly vkEditedAt?: number;
   readonly senderId: number;
   readonly operationId: string;
   readonly turnId: string | null;
@@ -609,12 +610,19 @@ export class BridgeStore {
   setChatState(id: string, state: Binding["chatState"]): void { this.db.prepare("UPDATE bridge_bindings SET chat_state = ? WHERE id = ?").run(state, id); }
   claimChat(id: string): boolean { return this.db.prepare("UPDATE bridge_bindings SET chat_state = 'creating' WHERE id = ? AND chat_state = 'planned'").run(id).changes === 1; }
   setChat(id: string, peerId: number, chatId: number): void {
-    this.db.prepare("UPDATE bridge_bindings SET peer_id = ?, chat_id = ?, chat_state = 'ready' WHERE id = ?").run(peerId, chatId, id);
+    this.atomic(() => {
+      const current = this.getBinding(id);
+      if (current?.peerId != null && current.peerId !== peerId) this.clearEditableRequest(id);
+      this.db.prepare("UPDATE bridge_bindings SET peer_id = ?, chat_id = ?, chat_state = 'ready' WHERE id = ?").run(peerId, chatId, id);
+    });
   }
   setAttached(id: string, attached: boolean): void {
     this.atomic(() => {
       this.db.prepare("UPDATE bridge_bindings SET attached = ? WHERE id = ?").run(Number(attached), id);
-      if (!attached) this.setValue(`observation-handoff:${id}`, null);
+      if (!attached) {
+        this.setValue(`observation-handoff:${id}`, null);
+        this.clearEditableRequest(id);
+      }
     });
   }
   setPaused(id: string, paused: boolean): void { this.db.prepare("UPDATE bridge_bindings SET paused = ? WHERE id = ?").run(Number(paused), id); }
@@ -772,6 +780,7 @@ export class BridgeStore {
       const binding = this.getBinding(id);
       if (!binding) return;
       this.db.prepare("UPDATE bridge_bindings SET attached = 0, paused = 0 WHERE id = ?").run(id);
+      this.clearEditableRequest(id);
       this.setValue("agent-mail-cursor:" + id, null);
       this.setValue(`observation-handoff:${id}`, null);
       // Retain delivery IDs and handles, but never retry a cancelled send or edit.
@@ -1647,15 +1656,24 @@ export class BridgeStore {
     this.setValue(`queued-inputs:${bindingId}`, this.queuedInputs(bindingId).filter(item => item.operationId !== operationId));
   }
   saveEditableRequest(bindingId: string, request: EditableVkRequest): void { this.setValue(`editable-request:${bindingId}`, request); }
-  clearEditableRequest(bindingId: string): void { this.setValue(`editable-request:${bindingId}`, null); }
+  clearEditableRequest(bindingId: string): void {
+    this.setValue(`editable-request:${bindingId}`, null);
+    this.clearExpectedEditedUser(bindingId);
+  }
   editableRequest(bindingId: string): EditableVkRequest | null { return this.getValue<EditableVkRequest>(`editable-request:${bindingId}`); }
   expectEditedUser(bindingId: string, text: string, now = Date.now()): void {
     this.setValue(`expected-edited-user:${bindingId}`, { digest: createHash("sha256").update(text).digest("hex"), expiresAt: now + 60_000 });
   }
   clearExpectedEditedUser(bindingId: string): void { this.setValue(`expected-edited-user:${bindingId}`, null); }
-  consumeExpectedEditedUser(bindingId: string, text: string, now = Date.now()): boolean {
-    const expected = this.getValue<{ digest: string; expiresAt: number }>(`expected-edited-user:${bindingId}`);
-    if (!expected || expected.expiresAt < now || expected.digest !== createHash("sha256").update(text).digest("hex")) return false;
+  confirmEditedUser(bindingId: string, turnId: string): void {
+    const key = `expected-edited-user:${bindingId}`;
+    const pending = this.getValue<{ digest: string; expiresAt: number }>(key);
+    if (pending) this.setValue(key, { ...pending, turnId });
+  }
+  consumeExpectedEditedUser(bindingId: string, text: string, turnId: string, now = Date.now()): boolean {
+    const expected = this.getValue<{ digest: string; expiresAt: number; turnId?: string }>(`expected-edited-user:${bindingId}`);
+    if (!expected || expected.expiresAt < now || expected.turnId && expected.turnId !== turnId
+      || expected.digest !== createHash("sha256").update(text).digest("hex")) return false;
     this.clearExpectedEditedUser(bindingId); return true;
   }
   rememberEvent(bindingId: string, eventId: string): boolean { return this.db.prepare("INSERT OR IGNORE INTO bridge_events(binding_id, event_id) VALUES (?, ?)").run(bindingId, eventId).changes === 1; }
@@ -1730,7 +1748,13 @@ export class BridgeStore {
     } else this.db.prepare("INSERT OR IGNORE INTO bridge_delivery(key, binding_id, peer_id, kind, view, turn_id) VALUES (?, ?, ?, 'send', ?, ?)").run(key, bindingId, peerId, serialized, turnId);
   }
 
-  deleteTurnDeliveries(bindingId: string, turnId: string): void {
+  isReplacedTurn(binding: Binding, turnId: string): boolean {
+    return this.hasEvent(binding.id, `edit-replaced:${taskKey(binding)}:${turnId}`);
+  }
+  deleteTurnDeliveries(binding: Binding, turnId: string): void {
+    const bindingId = binding.id;
+    this.rememberEvent(bindingId, `edit-replaced:${taskKey(binding)}:${turnId}`);
+    this.setValue(`deferred-mirror:${bindingId}:${turnId}`, null);
     this.db.prepare(`UPDATE bridge_delivery SET kind = 'delete', revision = revision + 1,
       delivered_revision = CASE WHEN first_view IS NULL AND handle IS NULL THEN revision + 1 ELSE delivered_revision END
       WHERE binding_id = ? AND turn_id = ? AND kind IN ('send', 'commentary', 'activity')`).run(bindingId, turnId);

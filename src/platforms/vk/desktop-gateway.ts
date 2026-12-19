@@ -294,8 +294,10 @@ export class DesktopVkGateway implements BridgeChat {
       const senderName = await this.senderName(context.senderId);
       if (edited) {
         const text = context.text ?? "";
-        const digest = createHash("sha256").update(JSON.stringify([id, context.updatedAt ?? 0, text])).digest("hex").slice(0, 16);
+        const updated = context.updatedAt ?? 0;
+        const digest = createHash("sha256").update(JSON.stringify([id, updated, text])).digest("hex").slice(0, 16);
         await onInput({ eventId: `message-edit:${id}:${digest}`, peerId: context.peerId, senderId: context.senderId, senderName, text,
+          ...(Number.isSafeInteger(updated) && updated > 0 ? { vkEditedAt: updated } : {}),
           ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
           editOfMessageId: id, ...(hasVkAttachments(context) ? { hasAttachments: true } : {}) });
         return;

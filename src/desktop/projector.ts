@@ -9,16 +9,30 @@ import { isNativeFunctionOutput, nativeAgentCommunication } from "./agent-commun
 
 export type { ProjectionCheckpoint, ProjectionOptions };
 
-export function turnsFromState(state: IpcObject): IpcObject[] {
-  const turns = new Map<string, IpcObject>();
-  const add = (value: unknown): void => {
-    if (isObject(value) && typeof value.turnId === "string" && Array.isArray(value.items)) turns.set(value.turnId, value);
-  };
-  if (Array.isArray(state.turns)) state.turns.forEach(add);
+function forEachTurn(state: IpcObject, visit: (turn: unknown) => void): void {
+  if (Array.isArray(state.turns)) for (const turn of state.turns) visit(turn);
   const history = isObject(state.turnHistory) ? state.turnHistory.history : undefined;
   const entities = isObject(history) ? history.entitiesByKey : undefined;
-  if (isObject(entities)) Object.values(entities).forEach(add);
+  if (isObject(entities)) {
+    for (const key in entities) if (Object.hasOwn(entities, key)) visit(entities[key]);
+  }
+}
+
+export function turnsFromState(state: IpcObject): IpcObject[] {
+  const turns = new Map<string, IpcObject>();
+  forEachTurn(state, value => {
+    if (isObject(value) && typeof value.turnId === "string" && Array.isArray(value.items)) turns.set(value.turnId, value);
+  });
   return [...turns.values()].sort((a, b) => Number(a.turnStartedAtMs ?? 0) - Number(b.turnStartedAtMs ?? 0));
+}
+
+/** Optimistic inputs have no usable ID yet, but already preclude an edit. */
+export function hasPendingInput(state: IpcObject): boolean {
+  let pending = false;
+  forEachTurn(state, turn => {
+    if (isObject(turn) && turn.status === "inProgress" && (!turn.turnId || !Array.isArray(turn.items))) pending = true;
+  });
+  return pending;
 }
 
 export function summarizeTurnState(state: IpcObject): {
@@ -33,14 +47,6 @@ export function summarizeTurnState(state: IpcObject): {
   let latestStarted = -Infinity;
   let latestTerminal = -Infinity;
   const runtimeStatus = isObject(state.threadRuntimeStatus) ? state.threadRuntimeStatus.type : undefined;
-  const forEachTurn = (visit: (turn: unknown) => void): void => {
-    if (Array.isArray(state.turns)) for (const turn of state.turns) visit(turn);
-    const history = isObject(state.turnHistory) ? state.turnHistory.history : undefined;
-    const entities = isObject(history) ? history.entitiesByKey : undefined;
-    if (isObject(entities)) {
-      for (const key in entities) if (Object.hasOwn(entities, key)) visit(entities[key]);
-    }
-  };
   const countInProgress = (turn: IpcObject): void => {
     inProgressCount++;
     const started = Number(turn.turnStartedAtMs);
@@ -73,12 +79,12 @@ export function summarizeTurnState(state: IpcObject): {
       if (Number.isFinite(started)) latestTerminal = Math.max(latestTerminal, started);
     }
   };
-  forEachTurn(visit);
+  forEachTurn(state, visit);
   if (optimistic) {
     // An owner can leave an optimistic start in history after its input was
     // incorporated into a real turn. Its local timestamp may even be later.
     const received = new Set<string>();
-    if (hasTerminalTurn) forEachTurn(turn => {
+    if (hasTerminalTurn) forEachTurn(state, turn => {
       if (!isObject(turn) || !terminal(turn) || typeof turn.turnId !== "string" || !turn.turnId
         || !Array.isArray(turn.items) || (isObject(turn.params) && turn.params.threadId !== undefined && turn.params.threadId !== state.id)) return;
       for (const item of turn.items) {

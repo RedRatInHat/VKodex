@@ -471,7 +471,9 @@ class Desktop implements DesktopTasks {
   }
   async submit(request: SubmitTaskRequest): Promise<void> { await this.submitWithReceipt(request); }
   async submitWithReceipt(request: SubmitTaskRequest): Promise<SubmitTaskReceipt> { this.submissions.push(request); if (this.submitHook) await this.submitHook(); if (this.submitError) throw this.submitError; return this.submitReceipt; }
-  async editLastUserTurn(request: EditLastUserTurnRequest) { this.messageEdits.push(request); return { turnId: "replacement-turn", operationId: "replacement-operation" }; }
+  async editLastUserTurn(request: EditLastUserTurnRequest): Promise<{ turnId: string | null; operationId: string | null }> {
+    this.messageEdits.push(request); return { turnId: "replacement-turn", operationId: "replacement-operation" };
+  }
   async interrupt(ref: TaskRef): Promise<void> { this.stops.push(ref); }
   async moveTask(ref: TaskRef, projectId: string | null): Promise<void> {
     this.moves.push({ task: ref, projectId });
@@ -641,6 +643,132 @@ test("editing the latest standalone VK request replaces its Codex turn and delet
   await s.worker.flush();
   assert.equal(s.chat.sent.some(item => item.view.text.includes("## user request")), false);
   assert.equal(s.store.editableRequest(binding.id)?.turnId, "replacement-turn");
+});
+
+test("VK edit reaches its own turn even during rename and never runs a command", async t => {
+  const s = setup(t); const binding = s.attach();
+  const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Old request" };
+  await s.manager.handle(original);
+  await s.handle("/menu", peerId); await clickPanel(s, "Переименовать");
+  const edit = { ...original, eventId: "message-edit:41:updated", text: "Corrected request", editOfMessageId: 41 };
+  await s.manager.handle(edit); await s.manager.handle(edit);
+  assert.equal(s.desktop.messageEdits.length, 1);
+  assert.equal(s.store.editableRequest(binding.id)?.turnId, "replacement-turn");
+  await s.manager.handle({ ...edit, eventId: "message-edit:41:command", text: "/open" });
+  await s.worker.flush();
+  assert.match(s.chat.sent.at(-1)!.view.text, /команду.*отдельн/iu);
+  assert.equal(s.desktop.messageEdits.length, 1);
+  assert.equal(s.desktop.submissions.length, 1);
+  assert.equal(s.desktop.renames.length, 0);
+});
+
+test("VK edit without a distinct confirmed replacement keeps the old answer and blocks a second write", async t => {
+  for (const result of [null, { turnId: null, operationId: null },
+    { turnId: "replacement-turn", operationId: null }, { turnId: "submitted-turn", operationId: "new" }]) {
+    const s = setup(t); const binding = s.attach();
+    const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Old request" };
+    await s.manager.handle(original);
+    s.mirror.accept(binding.id, { type: "final", id: "original", turnId: "submitted-turn", text: "Old answer" });
+    await s.worker.flush();
+    s.desktop.editLastUserTurn = async request => {
+      s.desktop.messageEdits.push(request);
+      if (!result) throw new UncertainActionError();
+      return result;
+    };
+    const edit = { ...original, eventId: "message-edit:41:updated", text: "Corrected request", editOfMessageId: 41 };
+    await s.manager.handle(edit); await s.worker.flush();
+    assert.equal(s.chat.deletes.length, 0);
+    assert.equal(s.store.editableRequest(binding.id)?.mode, "unconfirmed");
+    assert.equal(s.store.inputState(JSON.stringify([peerId, edit.eventId])), "uncertain");
+    assert.doesNotMatch(s.chat.sent.at(-1)!.view.text, /Запрос обновлён|запущен заново/u);
+    const restarted = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
+    await restarted.handle(edit);
+    await restarted.handle({ ...edit, eventId: "message-edit:41:again", text: "Further correction" });
+    assert.equal(s.desktop.messageEdits.length, 1);
+  }
+});
+
+test("VK edit may not cross a detach or overwrite the next binding generation", async t => {
+  for (const during of [false, true]) {
+    const s = setup(t); const binding = s.attach();
+    const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Old request" };
+    await s.manager.handle(original);
+    const reconnect = () => { s.store.stopStreaming(binding.id); s.store.setAttached(binding.id, true); };
+    if (!during) reconnect();
+    s.desktop.editLastUserTurn = async request => {
+      s.desktop.messageEdits.push(request);
+      reconnect();
+      return { turnId: "other-turn", operationId: "other-operation" };
+    };
+    await s.manager.handle({ ...original, eventId: "message-edit:41:updated", text: "Correction", editOfMessageId: 41 });
+    await s.worker.flush();
+    assert.equal(s.desktop.messageEdits.length, during ? 1 : 0);
+    assert.equal(s.store.editableRequest(binding.id), null);
+    assert.ok(!s.chat.sent.some(row => /Запрос обновлён/u.test(row.view.text)));
+  }
+});
+
+test("VK edit after confirmation ignores late commentary and answers for the discarded turn", async t => {
+  const s = setup(t); const binding = s.attach();
+  const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Old request" };
+  await s.manager.handle(original);
+  await s.manager.handle({ ...original, eventId: "message-edit:41:updated", text: "Correction", editOfMessageId: 41 });
+  s.mirror.accept(binding.id, { type: "progress", id: "old-p", turnId: "submitted-turn", text: "Stale progress" });
+  s.mirror.accept(binding.id, { type: "final", id: "old-f", turnId: "submitted-turn", text: "Stale answer" });
+  s.mirror.accept(binding.id, { type: "final", id: "new-f", turnId: "replacement-turn", text: "Fresh answer" });
+  await s.worker.flush();
+  assert.ok(!s.chat.sent.some(row => row.view.text.includes("Stale")));
+  assert.ok(s.chat.sent.some(row => row.view.text.includes("Fresh answer")));
+});
+
+test("VK edit with a completed replacement before the ACK does not keep a pending turn", async t => {
+  const s = setup(t); const binding = s.attach();
+  const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Original" };
+  await s.manager.handle(original);
+  s.desktop.editLastUserTurn = async request => {
+    await request.beforeSend?.();
+    s.mirror.acceptObservation(binding.id, [{ type: "final", id: "new-f", turnId: "new-turn", text: "Done" }], ["new-turn"]);
+    return { operationId: "new-op", turnId: "new-turn" };
+  };
+  await s.manager.handle({ ...original, eventId: "message-edit:41:test", text: "New", editOfMessageId: 41 });
+  assert.equal(s.store.operationState("new-op"), "accepted");
+  assert.deepEqual(s.store.acceptedTurns(binding.id), []);
+  assert.equal(s.store.editableRequest(binding.id)?.turnId, "new-turn");
+});
+
+test("VK edit preserves attribution and replaces only the latest confirmed revision across restart", async t => {
+  const s = setup(t); const binding = s.attach();
+  const original = { eventId: "message:41", peerId, senderId: 999, senderName: "Original user", text: "Old request" };
+  await s.manager.handle(original);
+  const edit = { ...original, senderName: "Changed name", editOfMessageId: 41 };
+  let prepares = 0;
+  const manager = () => new TaskManager(access, s.desktop, s.chat, s.store, s.gate, undefined, undefined,
+    undefined, undefined, undefined, undefined, async (_, mode) => {
+      assert.equal(mode, "edit"); prepares++;
+      return { assertReady() {}, close() {} };
+    });
+  const first = manager();
+  s.desktop.editLastUserTurn = async request => {
+    await request.beforeSend?.();
+    s.desktop.messageEdits.push(request);
+    return { operationId: "op-" + s.desktop.messageEdits.length, turnId: "turn-" + s.desktop.messageEdits.length };
+  };
+  await first.handle({ ...edit, eventId: "message-edit:41:other", text: "Other", senderId: 123 });
+  await first.handle({ ...edit, eventId: "message-edit:41:file", text: "File", hasAttachments: true });
+  await first.handle({ ...edit, eventId: "message-edit:41:first", text: "First", vkEditedAt: 105 });
+  const second = manager();
+  await second.handle({ ...edit, eventId: "message-edit:41:delayed", text: "Older", vkEditedAt: 104 });
+  await second.handle({ ...edit, eventId: "message-edit:41:ambiguous", text: "Same second", vkEditedAt: 105 });
+  await second.handle({ ...edit, eventId: "message-edit:41:second", text: "Second", vkEditedAt: 106 });
+  assert.equal(prepares, 2);
+  assert.deepEqual(s.desktop.messageEdits.map(e => e.expectedTurnId), ["submitted-turn", "turn-1"]);
+  assert.equal(s.desktop.messageEdits[1]?.expectedOperationId, "op-1");
+  assert.deepEqual(s.desktop.messageEdits[1]?.author, { id: 999, name: "Original user" });
+  assert.equal(s.store.editableRequest(binding.id)?.turnId, "turn-2");
+  assert.deepEqual(s.store.acceptedTurns(binding.id).map(item => item.turnId), ["turn-2"]);
+  s.mirror.accept(binding.id, { type: "user", id: "manual", turnId: "manual-turn", operationId: "manual-op",
+    text: desktopTaskInput(s.desktop.messageEdits[1]!).text });
+  assert.ok(s.store.pendingDeliveries().some(row => row.key.includes(":manual:")));
 });
 
 test("editing a VK steering message never rewrites the containing Codex turn", async t => {
@@ -3799,6 +3927,7 @@ test("VK service events do not detach a task and message edits keep their origin
   assert.equal(inputs.length, 2); assert.equal(inputs[0]!.senderId, 999);
   assert.equal(inputs[0]!.senderName, "Second User"); assert.equal(inputs[1]!.senderName, "Second User");
   assert.equal(inputs[1]!.editOfMessageId, 2); assert.match(inputs[1]!.eventId, /^message-edit:2:/u);
+  assert.equal(inputs[1]!.vkEditedAt, 101);
   assert.equal(s.desktop.submissions.length, 1); assert.equal(s.desktop.submissions[0]!.text, "Fixture text");
   assert.deepEqual(s.desktop.submissions[0]!.author, { id: 999, name: "Second User" });
   assert.equal(s.desktop.messageEdits.length, 1); assert.equal(s.desktop.messageEdits[0]!.text, "Corrected text");

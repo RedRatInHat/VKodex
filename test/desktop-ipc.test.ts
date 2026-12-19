@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Duplex, PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
@@ -11,6 +12,7 @@ import { parseTaskTitles, readTaskCatalog } from "../src/desktop/catalog.js";
 import { MultiDesktopCatalog } from "../src/desktop/multi-catalog.js";
 import { ActionRejectedError, DesktopRequestRejectedError, DesktopUnavailableError, TransferPageTooLargeError, TaskNotOpenError, UncertainActionError, TransferConflictError, ProjectAssignmentUnconfirmedError, type DesktopTask, type DesktopTaskCreator, type TransferTaskRequest } from "../src/desktop/contracts.js";
 import { ConnectedDesktopTasks, submissionMode } from "../src/desktop/desktop-tasks.js";
+import { CompanionRoutes } from "../src/desktop/companion.js";
 
 test("transfer project assignment uses the native source namespace, not display inference", async () => {
   const sourceTask = { hostId: "local", threadId: "scoped-project-task", sourceId: "work" };
@@ -242,6 +244,7 @@ class Server extends Duplex {
   settingsVersionError = "request-version-mismatch";
   readonly interruptReplies: ("success" | "error" | "malformed-stopped")[] = [];
   interruptReply: (() => "success" | "error" | "malformed-stopped") | null = null;
+  editSnapshot?: (previous: IpcObject, replacement: IpcObject) => IpcObject;
   override _read(): void {}
   override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
     for (const message of this.decoder.push(chunk)) {
@@ -305,10 +308,11 @@ class Server extends Duplex {
       }
       if (message.method === "thread-follower-edit-last-user-turn") {
         result = { ok: true };
-        this.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed", threadRuntimeStatus: { type: "active" }, turns: [{
+        const replacement = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed", threadRuntimeStatus: { type: "active" }, turns: [{
           turnId: "replacement-turn", turnStartedAtMs: 200, status: "inProgress",
           params: { clientUserMessageId: "replacement-operation", input: [{ type: "text", text: (message.params as IpcObject).message }] }, items: [],
         }] };
+        this.dataState = this.editSnapshot?.(this.dataState, replacement) ?? replacement;
         this.snapshot();
       }
       this.send({ type: "response", requestId: message.requestId, resultType: "success", result, handledByClientId: this.ownerId });
@@ -520,7 +524,14 @@ test("missing Desktop IPC preserves explicit queueing without queuing a plain pr
   await s.runtime.handle(plain);
   assert.equal(inputs.length, 1);
   assert.match(s.sent.at(-1)?.view.text ?? "", /нет активного подключения/u);
-  await s.runtime.handle({ ...prompt, eventId: "message:3", text: "Правка", editOfMessageId: 2 });
+  // There is no accepted original for the failed plain message. Refuse it
+  // without reconnecting. A real separate turn still needs a live owner.
+  await s.runtime.handle({ ...prompt, eventId: "message-edit:2:missing", text: "Правка", editOfMessageId: 2 });
+  assert.equal(inputs.length, 1);
+  assert.match(s.sent.at(-1)?.view.text ?? "", /осталось только в VK/u);
+  s.store.saveEditableRequest(s.binding.id, { messageId: 3, senderId: s.access.ownerId, mode: "start",
+    operationId: "original-op", turnId: "original-turn", text: "Оригинал" });
+  await s.runtime.handle({ ...prompt, eventId: "message-edit:3:valid", text: "Правка", editOfMessageId: 3 });
   assert.equal(inputs.length, 1);
   assert.match(s.sent.at(-1)?.view.text ?? "", /нет активного подключения/u);
 });
@@ -6328,6 +6339,35 @@ test("pre-send retries are bounded and protocol failures retain their cause", as
   }
 });
 
+test("editing with Companion v1 and no Desktop owner never emulates an edit with another start", async () => {
+  const task = { ...ref, threadId: randomUUID(), title: "Test", workspace: os.tmpdir(), updatedAt: 1 };
+  const methods: string[] = [];
+  const routes = new CompanionRoutes([{ protocol: 1, home: os.tmpdir(), client: "Codex Desktop",
+    port: 18889, token: randomBytes(32).toString("base64url"), threads: [task.threadId] }], [{ id: "", home: os.tmpdir() }], () => ({
+    async start() { assert.fail("unexpected connection"); },
+    async request(method) {
+      methods.push(method);
+      if (method === "thread/resume")
+        return { thread: { id: task.threadId, status: { type: "idle" } }, initialTurnsPage: { data: [] } };
+      assert.equal(method, "turn/start");
+      return { turn: { id: "original" } };
+    },
+    onNotification: () => () => {}, onServerRequest() {}, async close() {},
+  }));
+  try {
+    let lookups = 0;
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+      () => { lookups++; throw new TaskNotOpenError(); }, undefined, undefined, undefined, { companions: routes });
+    const initial = { task, operationId: "vk-operation", text: "Old" };
+    assert.deepEqual(await adapter.submitWithReceipt(initial), { mode: "start", turnId: "original" });
+    assert.equal(lookups, 0);
+    await assert.rejects(adapter.editLastUserTurn({ ...initial, expectedOperationId: initial.operationId,
+      expectedTurnId: "original", text: "New" }), TaskNotOpenError);
+    assert.equal(lookups, 1);
+    assert.deepEqual(methods, ["thread/resume", "turn/start"]);
+  } finally { await routes.close(); }
+});
+
 test("editing the last standalone VK turn uses the desktop owner and returns the replacement identity", async () => {
   const server = new Server();
   server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed", threadRuntimeStatus: { type: "idle" }, turns: [{
@@ -6342,6 +6382,82 @@ test("editing the last standalone VK turn uses the desktop owner and returns the
   assert.equal(request.version, 1); assert.equal(request.targetClientId, "owner");
   assert.deepEqual(request.params, { conversationId: ref.threadId, turnId: "fixture-turn", message: withVkResponseFormat("Corrected request") });
   assert.deepEqual(result, { turnId: "replacement-turn", operationId: "replacement-operation" });
+});
+
+test("editing cannot adopt a manual turn, appended duplicate or different history as a replacement", async () => {
+  for (const shape of ["manual", "append", "history", "steered", "no-id", "old-id", "mismatched-item"]) {
+    const server = new Server();
+    const prefix = { turnId: "before", turnStartedAtMs: 1, status: "completed", items: [] };
+    const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: "completed",
+      params: { clientUserMessageId: "vk-operation", input: [{ type: "text", text: "Old" }] }, items: [] };
+    server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed",
+      threadRuntimeStatus: { type: "idle" }, turns: [prefix, target] };
+    server.editSnapshot = (_, updated) => {
+      const last = (updated.turns as IpcObject[])[0]!;
+      const params = last.params as IpcObject;
+      if (shape === "manual") params.input = [{ type: "text", text: "Typed in Desktop" }];
+      if (shape === "steered") last.items = [{ type: "steeringUserMessage" }];
+      if (shape === "mismatched-item") last.items = [{ type: "userMessage", clientId: "manual", content: params.input }];
+      if (shape === "no-id") delete params.clientUserMessageId;
+      if (shape === "old-id") params.clientUserMessageId = "vk-operation";
+      return { ...updated, turns: [shape === "history" ? { ...prefix, turnId: "elsewhere" } : prefix,
+        ...(shape === "append" ? [target] : []), last] };
+    };
+    const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+      () => new DesktopIpcClient(() => server, 100));
+    const result = await adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
+      expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" });
+    assert.deepEqual(result, { turnId: null, operationId: null }, shape);
+    assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, 1);
+  }
+});
+
+test("editing an active turn requires observed termination and renewed authority before replacing it", async () => {
+  for (const shape of ["still-running", "revoked", "stopped"]) {
+    const server = new Server();
+    const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: "inProgress",
+      params: { clientUserMessageId: "vk-operation", input: [{ type: "text", text: "Old" }] }, items: [] };
+    server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed",
+      threadRuntimeStatus: { type: "active" }, turns: [target] };
+    let interrupted = false;
+    server.interruptReply = () => {
+      interrupted = true;
+      if (shape !== "still-running") {
+        server.dataState = { ...server.dataState, threadRuntimeStatus: { type: "idle" }, turns: [{ ...target, status: "interrupted" }] };
+        server.snapshot();
+      }
+      return "success";
+    };
+    const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+      () => new DesktopIpcClient(() => server, 100));
+    const result = adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
+      expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected",
+      beforeSend: async () => { if (interrupted && shape === "revoked") throw new ActionRejectedError("Revoked"); } });
+    if (shape === "stopped") assert.equal((await result).turnId, "replacement-turn");
+    else await assert.rejects(result, ActionRejectedError);
+    assert.equal(server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, 1);
+    assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, shape === "stopped" ? 1 : 0);
+  }
+});
+
+test("editing never stops a task with another live input or an outstanding question", async () => {
+  for (const shape of ["pending", "question", "disconnected"]) {
+    const server = new Server();
+    const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: "inProgress",
+      params: { clientUserMessageId: "vk-operation" }, items: [] };
+    server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: shape === "disconnected" ? "resuming" : "resumed",
+      threadRuntimeStatus: { type: "active" }, requests: shape === "question" ? [{ id: "request" }] : [],
+      turns: [target, ...(shape === "pending" ? [{ turnId: null, status: "inProgress", items: [] }] : [])] };
+    const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+      () => new DesktopIpcClient(() => server, 100));
+    await assert.rejects(adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
+      expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" }), ActionRejectedError);
+    assert.ok(!server.received.some(message => message.method === "thread-follower-edit-last-user-turn"
+      || message.method === "thread-follower-interrupt-turn"), shape);
+  }
 });
 
 test("editing never rewrites an older or already-steered turn", async () => {

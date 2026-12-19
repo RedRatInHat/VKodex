@@ -6,7 +6,8 @@ import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, Ma
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle } from "./contracts.js";
 import { TaskSuggestions } from "./suggestions.js";
 import { AccessGate } from "./delivery.js";
-import { BridgeStore } from "./store.js";
+import { BridgeStore, type EditableVkRequest } from "./store.js";
+import { observedTerminal } from "./mirror.js";
 import { TaskPanels } from "./panels.js";
 import { TaskFiles } from "./files.js";
 import { systemLoadText } from "./system-load.js";
@@ -109,7 +110,7 @@ export interface TaskInputScope {
   assertReady(): void;
   close(): void;
 }
-export type TaskInputMode = "prompt" | "queue";
+export type TaskInputMode = "prompt" | "queue" | "edit";
 type PromptDeliveryMode = "send" | "queue" | "native-queue";
 
 export class TaskManager {
@@ -298,6 +299,7 @@ export class TaskManager {
       // A saved callback may expire while queued or during a restart. Settle
       // the inbox entry even when it no longer authorizes a shared action.
       if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input, this.store)) { finish(); return; }
+      if (managerPeer && input.editOfMessageId !== undefined) { finish(); return; }
       if (!managerPeer) {
         let binding = this.store.byPeer(input.peerId);
         if (!binding) { this.inactiveInput(input, null); finish(); return; }
@@ -309,6 +311,10 @@ export class TaskManager {
         }
         if (!await this.gate.check(input.peerId)) { finish(); return; }
         this.assertRepeaterTextInput(binding, input);
+        // An edit belongs only to its original prompt. Never feed an edited
+        // message to a pending panel, question, callback or slash command.
+        const edit = input.editOfMessageId !== undefined ? this.editTarget(input, binding, text) : undefined;
+        if (input.editOfMessageId !== undefined && !edit) { finish(); return; }
         const buttonCode = input.senderId === this.access.ownerId ? /^\/button (\S+)$/u.exec(text)?.[1] : undefined;
         const suggestion = suggestionCallback(input.action ?? buttonCode);
         const suggestionInput = input.conversationTitle === undefined && input.editOfMessageId === undefined
@@ -338,7 +344,7 @@ export class TaskManager {
           const started = performance.now();
           try {
             const explicitQueue = !confirmSuggestion && queuePrefix !== undefined && input.editOfMessageId === undefined;
-            taskInputScope = await this.beforeTaskInput(binding, explicitQueue ? "queue" : "prompt");
+            taskInputScope = await this.beforeTaskInput(binding, edit ? "edit" : explicitQueue ? "queue" : "prompt");
             diagnosticEvent("input.prepare", { stage: "prepare", outcome: "success", elapsedMs: performance.now() - started });
           } catch (error) {
             preparationRefused = true;
@@ -346,6 +352,11 @@ export class TaskManager {
               ...diagnosticError(error) });
             throw error;
           }
+        }
+        if (edit) {
+          assertInputReady();
+          const confirmed = await this.handleTaskEdit(input, binding, text, edit, assertInputReady);
+          finish(!confirmed); return;
         }
         if (confirmSuggestion) {
           assertInputReady();
@@ -442,7 +453,9 @@ export class TaskManager {
       // health reconciliation to search for an input that was never sent.
       finish(!(error instanceof ActionRejectedError || error instanceof TaskNotOpenError));
       if (panelAction) this.panels.failure(input.peerId, error);
-      const view = { text: error instanceof ActionRejectedError || error instanceof DesktopUnavailableError || error instanceof UncertainActionError
+      const view = { text: input.editOfMessageId !== undefined && error instanceof TaskNotOpenError
+        ? "Для замены запроса нет активного подключения к открытому чату Desktop. Правка осталась только в VK."
+        : error instanceof ActionRejectedError || error instanceof DesktopUnavailableError || error instanceof UncertainActionError
         ? error.message : "Операция не завершена. Проверь подключение к Codex; автоматического повтора команды не будет.",
         ...(error instanceof TaskNotOpenError ? { buttons: [MENU_BUTTON] } : {}) };
       if (managerPeer) this.reply(input, view);
@@ -963,11 +976,6 @@ export class TaskManager {
     if (this.store.transferBlocksInput(binding.id) && !["/help", "/detach", "/stop", "/files"].includes(text)) {
       throw new ActionRejectedError("Сообщение не отправлено: задача переносится между каталогами. /menu покажет текущий этап. Повтори запрос после завершения переноса.");
     }
-    if (input.editOfMessageId !== undefined) {
-      if (queued) throw new ActionRejectedError("Правку запроса в очереди выполняй в Codex. Новый запрос из VK добавляется отдельным сообщением /queue.");
-      await this.handleTaskEdit(input, binding, text);
-      return;
-    }
     if (!queued && ownerCommand && text === "/help") {
       this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: taskHelp, buttons: [MENU_BUTTON] }, binding.id);
       return;
@@ -1132,11 +1140,14 @@ export class TaskManager {
       diagnosticEvent("input.result", { outcome: receipt?.turnId ? "accepted" : "adapter-returned", stage: "receipt",
         ...(receipt?.turnId ? { turnId: receipt.turnId } : {}) });
       const messageId = /^message:(\d+)$/u.exec(input.eventId)?.[1];
-      if (messageId && receipt) this.store.saveEditableRequest(binding.id, {
-        messageId: Number(messageId), senderId: input.senderId, operationId,
-        turnId: receipt.turnId, mode: receipt.mode, text,
-        ...(request.author ? { author: request.author } : {}), ...prepared,
-      });
+      if (messageId && receipt && !input.mergedEventIds && !suggestionId && !repeaterRoute &&
+        generation === this.store.streamGeneration(binding.id) && this.store.byPeer(input.peerId)?.id === binding.id) {
+        this.store.saveEditableRequest(binding.id, {
+          messageId: Number(messageId), senderId: input.senderId, operationId,
+          turnId: receipt.turnId, mode: receipt.mode, text,
+          ...(request.author ? { author: request.author } : {}), ...prepared,
+        });
+      }
     } catch (error) {
       diagnosticEvent("input.adapter", { outcome: "failure", ...diagnosticError(error) });
       let reported = error;
@@ -1217,42 +1228,104 @@ export class TaskManager {
     }
   }
 
-  private async handleTaskEdit(input: BridgeInput, binding: Binding, text: string): Promise<void> {
+  private editTarget(input: BridgeInput, binding: Binding, text: string): (EditableVkRequest & { turnId: string }) | undefined {
+    if (input.action || input.conversationTitle !== undefined || input.mergedEventIds || text.startsWith("/") || text === "Меню")
+      throw new ActionRejectedError("Чтобы выполнить команду, отправь её отдельным сообщением. Правка осталась только в VK.");
+    if (this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Задача переносится. Правка осталась только в VK.");
     if (!text) throw new ActionRejectedError("Пустой запрос нельзя передать в Codex. Изменение осталось только в VK.");
     if (text.length > 16_000) throw new ActionRejectedError("Допустим текст до 16000 символов. Изменение осталось только в VK.");
-    if (input.hasAttachments || input.attachments?.length) throw new ActionRejectedError("VKodex пока синхронизирует только правку текста. Вложения и контекст Codex не изменены.");
+    if (input.hasAttachments || input.attachmentError || input.attachments?.length) throw new ActionRejectedError("VKodex пока синхронизирует только правку текста. Вложения и контекст Codex не изменены.");
     const previous = this.store.editableRequest(binding.id);
-    if (!previous || previous.messageId !== input.editOfMessageId || previous.senderId !== input.senderId) {
+    if (!previous) throw new ActionRejectedError("Нет подтверждённого запроса VK для замены. Изменение осталось только в VK.");
+    if (previous.messageId !== input.editOfMessageId || previous.senderId !== input.senderId) {
       throw new ActionRejectedError("Отредактировано не последнее отправленное через VK сообщение. Изменение осталось только в VK; контекст Codex не затронут.");
     }
-    if (previous.text === text) return;
+    if (previous.mode === "unconfirmed") throw new ActionRejectedError("Предыдущая правка ещё не подтверждена. Проверь историю в Codex. Новая правка не отправлена.");
+    if (previous.vkEditedAt !== undefined && (!input.vkEditedAt || input.vkEditedAt <= previous.vkEditedAt)) {
+      if (previous.text === text) return;
+      throw new ActionRejectedError("Получена запоздалая правка или несколько версий за одну секунду. Замена в Codex не отправлена.");
+    }
+    if (previous.text === text) {
+      if (input.vkEditedAt) this.store.saveEditableRequest(binding.id, { ...previous, vkEditedAt: input.vkEditedAt });
+      return;
+    }
+    if (previous.inputFiles?.length) throw new ActionRejectedError("У исходного запроса были вложения. Правка осталась только в VK.");
     if (previous.mode === "steer") {
       throw new ActionRejectedError("Это сообщение было добавлено как уточнение внутри уже идущего хода. Codex не умеет безопасно заменить только такое уточнение; изменение осталось только в VK.");
     }
-    if (previous.mode !== "start" || !previous.turnId || !this.desktop.capabilities.editLastUserTurn || !this.desktop.editLastUserTurn) {
+    if (previous.mode !== "start" || !previous.turnId || !previous.operationId) {
       throw new ActionRejectedError("Для этого сообщения нет подтверждённого отдельного хода Codex. Изменение осталось только в VK.");
     }
+    if (!this.desktop.capabilities.editLastUserTurn || !this.desktop.editLastUserTurn)
+      throw new ActionRejectedError("Этот клиент Codex не поддерживает замену хода. Правка осталась только в VK.");
+    return { ...previous, turnId: previous.turnId, ...(input.vkEditedAt ? { vkEditedAt: input.vkEditedAt } : {}) };
+  }
+
+  private async handleTaskEdit(input: BridgeInput, binding: Binding, text: string,
+    previous: EditableVkRequest & { turnId: string }, assertReady: () => void): Promise<boolean> {
+    const generation = this.store.streamGeneration(binding.id);
+    const matches = (mode: EditableVkRequest["mode"]) => {
+      const current = this.store.byPeer(input.peerId);
+      const saved = this.store.editableRequest(binding.id);
+      return current?.attached && current.id === binding.id && sameTask(current, binding)
+        && current.rolloutPath === binding.rolloutPath && this.store.streamGeneration(binding.id) === generation
+        && saved?.mode === mode && saved.messageId === previous.messageId && saved.senderId === previous.senderId
+        && saved.operationId === previous.operationId && saved.turnId === previous.turnId;
+    };
+    if (!matches("start")) throw new ActionRejectedError("Исходный запрос или привязка изменились. Правка осталась только в VK.");
     const request = {
       task: binding, operationId: previous.operationId, expectedOperationId: previous.operationId,
-      expectedTurnId: previous.turnId, text, ...(previous.author ? { author: this.author(input) } : {}),
-      ...(previous.inputFiles ? { inputFiles: previous.inputFiles } : {}),
+      expectedTurnId: previous.turnId, text, ...(previous.author ? { author: previous.author } : {}),
       ...(previous.outboxDir ? { outboxDir: previous.outboxDir } : {}),
+      beforeSend: async () => {
+        if (!await this.gate.check(input.peerId, true) || !matches("unconfirmed") || this.store.transferBlocksInput(binding.id)
+          || this.store.bindingRepeaterRoute(binding.id))
+          throw new ActionRejectedError("Доступ к задаче изменился. Замена запроса остановлена.");
+        assertReady();
+      },
     };
-    this.store.expectEditedUser(binding.id, taskInput(request).text);
-    let result;
-    try { result = await this.desktop.editLastUserTurn(request); }
-    catch (error) { this.store.clearExpectedEditedUser(binding.id); throw error; }
-    this.store.deleteTurnDeliveries(binding.id, previous.turnId);
-    this.store.saveEditableRequest(binding.id, {
-      ...previous, text, ...(request.author ? { author: request.author } : {}),
-      operationId: result.operationId ?? previous.operationId,
-      turnId: result.turnId,
-      mode: result.turnId && result.operationId ? "start" : "unconfirmed",
+    // Reserve the original before any interrupt or edit. A crash or lost ACK
+    // must not let a different VK revision repeat the same mutation.
+    this.store.atomic(() => {
+      this.store.expectEditedUser(binding.id, taskInput(request).text);
+      this.store.saveEditableRequest(binding.id, { ...previous, mode: "unconfirmed" });
     });
-    this.store.enqueue(`edit-confirmed:${binding.id}:${input.eventId}`, input.peerId, {
-      text: result.turnId ? "Запрос обновлён в Codex. Предыдущая ветка отброшена; исправленный ход запущен заново. Изменения файлов, уже сделанные старым ходом, автоматически не отменяются."
-        : "Запрос обновлён в Codex и запущен заново. Состояние нового хода ещё не пришло в мост, поэтому повторное редактирование пока недоступно.",
-      silent: true,
-    }, binding.id);
+    diagnosticEvent("input.adapter", { stage: "edit", outcome: "start", turnId: previous.turnId, operationId: previous.operationId });
+    let result;
+    try { result = await this.desktop.editLastUserTurn!(request); }
+    catch (error) {
+      if (matches("unconfirmed")) {
+        this.store.clearExpectedEditedUser(binding.id);
+        if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError)
+          this.store.saveEditableRequest(binding.id, previous);
+      }
+      throw error;
+    }
+    const { turnId, operationId } = result;
+    return this.store.atomic(() => {
+      if (!matches("unconfirmed")) throw new UncertainActionError();
+      if (!turnId || !operationId || turnId === previous.turnId || operationId === previous.operationId
+        || this.store.operationState(operationId) || this.store.isReplacedTurn(binding, turnId)) {
+        this.store.clearExpectedEditedUser(binding.id);
+        diagnosticEvent("input.result", { stage: "edit", outcome: "unknown", reason: "replacement-unconfirmed" });
+        this.store.enqueue(`edit-unconfirmed:${binding.id}:${input.eventId}`, input.peerId, {
+          text: "Не удалось подтвердить замену хода. Проверь историю в Codex. Прежний ответ сохранён, повторного запуска из VK не будет.",
+        }, binding.id);
+        return false;
+      }
+      this.store.recordOperation(operationId, binding, JSON.stringify([input.peerId, input.eventId]), binding.id);
+      this.store.settlePromptDispatch(operationId, "accepted");
+      this.store.settleAcceptedTurn(binding.id, previous.turnId);
+      if (!observedTerminal(this.store, binding, turnId)) this.store.rememberAcceptedTurn(binding.id, turnId, operationId);
+      this.store.confirmEditedUser(binding.id, turnId);
+      this.store.deleteTurnDeliveries(binding, previous.turnId);
+      this.store.saveEditableRequest(binding.id, { ...previous, text, operationId, turnId, mode: "start" });
+      this.store.enqueue(`edit-confirmed:${binding.id}:${input.eventId}`, input.peerId, {
+        text: "Запрос обновлён в Codex. Исправленный ход запущен заново. Изменения файлов, уже сделанные старым ходом, автоматически не отменяются.",
+        silent: true,
+      }, binding.id);
+      diagnosticEvent("input.result", { stage: "edit", outcome: "accepted", turnId, operationId });
+      return true;
+    });
   }
 }
