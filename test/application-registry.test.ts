@@ -9,6 +9,7 @@ import { BridgeStore } from "../src/bridge/store.js";
 import { applicationStore, type ApplicationStore } from "../src/bridge/application-store.js";
 import { TaskPanels } from "../src/bridge/panels.js";
 import { TaskManager } from "../src/bridge/manager.js";
+import { BridgeInbox } from "../src/bridge/inbox.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { vkKeyboard } from "../src/platforms/vk/desktop-gateway.js";
 
@@ -321,6 +322,87 @@ test("the core addresses immutable application replies, isolates receipts and re
   assert.throws(() => red.outbox.owner("late", { text: "stale" }));
   assert.throws(() => red.outbox.session("late", a.id, { text: "stale" }));
   assert.ok(blue.outbox.owner("late", { text: "fresh" }));
+  await registry.stop();
+});
+
+test("registered sessions do not inherit Codex preview bypass while other peers keep running", async t => {
+  const peerId = 2_000_000_063;
+  const received: string[] = [];
+  let scoped!: ApplicationStore;
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const { registration } = fixture("one", {
+    inputState: () => ({ revision: 1 }),
+    async handle(event, id) {
+      assert.ok(scoped.claimInput(id));
+      received.push(event.text);
+      if (event.text === "first") await hold;
+      scoped.finishInput(id);
+    },
+  });
+  const app: ApplicationRegistration = {
+    ...registration, start(ctx) { scoped = ctx.store; return registration.start(ctx); },
+  };
+  const store = new BridgeStore(":memory:", { applications: [app] });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications: [app] });
+  scoped.bind({ peerId, threadId: "first", sourceId: "local" }, "One", 1);
+  scoped.bind({ peerId: peerId + 1, threadId: "second", sourceId: "local" }, "Two", 1);
+  const manager = new TaskManager(access, {} as CodexTasks, context.chat, store, new AccessGate(access, store),
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, registry);
+  const first = { ...input, peerId, text: "first" };
+  const next = { ...input, peerId, text: "/suggest", eventId: "message:23" };
+  const other = { ...input, peerId: peerId + 1, text: "other" };
+  const work = [manager.handle(first), manager.handle(next), manager.handle(next), manager.handle(other)];
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const before = [...received];
+  release();
+  await Promise.all(work);
+  await manager.handle(next);
+  await manager.idle();
+  await registry.stop();
+  assert.deepEqual(before, ["first", "other"]);
+  assert.deepEqual(received, ["first", "other", "/suggest"]);
+});
+
+test("the common inbox replays the original authorized input without loading a native controller", async t => {
+  let scoped!: ApplicationStore;
+  let revision = 1;
+  const peerId = 2_000_000_065;
+  const received: string[] = [];
+  const { registration } = fixture("one", {
+    inputState: () => ({ revision }),
+    async handle(event, id) {
+      assert.ok(scoped.claimInput(id));
+      received.push(event.text);
+      scoped.finishInput(id);
+    },
+  });
+  const app: ApplicationRegistration = {
+    ...registration, start(ctx) { scoped = ctx.store; return registration.start(ctx); },
+  };
+  const store = new BridgeStore(":memory:", { applications: [app] });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications: [app] });
+  const inbox = new BridgeInbox(access, store, registry, {
+    handle: unreachable, canBatch: unreachable, parallelRead: unreachable,
+  });
+  scoped.bind({ peerId, threadId: "session", sourceId: "local" }, "One", 1);
+  const now = Date.now() - 20_000;
+  const old = { ...input, peerId, text: "old" };
+  inbox.buffer(old, now);
+  revision++;
+  const fresh = { ...old, text: "fresh", eventId: "message:23" };
+  inbox.buffer(fresh, now);
+  inbox.buffer({ ...fresh, text: "changed" }, now);
+  inbox.buffer({ ...input, senderId: 100 }, now);
+  inbox.buffer({ ...fresh, eventId: "message:24", senderId: -access.groupId }, now);
+  assert.equal(store.replayableInputStats().count, 2);
+  assert.deepEqual(received, []);
+  inbox.recoverInputs();
+  await inbox.idle();
+  assert.equal(store.replayableInputStats().count, 0);
+  assert.deepEqual(received, ["fresh"]);
   await registry.stop();
 });
 

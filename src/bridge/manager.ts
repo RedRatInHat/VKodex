@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { InputBatcher } from "./input-batcher.js";
-import type { IngressReceipt } from "./input-route.js";
+import { acceptsSender, BridgeInbox, replyToManager, type NativeInputHandler } from "./inbox.js";
 import { ApplicationRegistry } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type SubmitTaskReceipt, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
@@ -19,7 +18,7 @@ import path from "node:path";
 import os from "node:os";
 import { comparablePath } from "../core/paths.js";
 import { TaskQuestions } from "./questions.js";
-import { diagnosticEvent, diagnosticError, diagnosticScope, diagnosticOperation, diagnosticHasOperation, diagnosticUpdate } from "./diagnostics.js";
+import { diagnosticEvent, diagnosticError, diagnosticOperation, diagnosticHasOperation, diagnosticUpdate } from "./diagnostics.js";
 import { repeaterInput } from "./repeater-input.js";
 import { commandModel, commandPage, commandProject, commandSource } from "./command-selectors.js";
 
@@ -70,18 +69,28 @@ type PromptDeliveryMode = "send" | "queue" | "native-queue";
 
 class ChangedInputRoute extends ActionRejectedError {}
 
-export class TaskManager {
-  private readonly inputBatcher: InputBatcher;
-  private readonly activeInputs = new Set<string>();
-  private readonly tails = new Map<string, Promise<void>>();
+/** Keep the existing assembly API for runtime and embedded callers. */
+export class TaskManager extends BridgeInbox {
+  readonly panels: TaskPanels;
+  readonly questions: TaskQuestions;
+
+  constructor(...args: ConstructorParameters<typeof CodexInput>) {
+    const codex = new CodexInput(...args);
+    super(codex.access, codex.store, codex.applications, codex);
+    this.panels = codex.panels;
+    this.questions = codex.questions;
+  }
+}
+
+class CodexInput implements NativeInputHandler {
   readonly panels: TaskPanels;
   readonly questions: TaskQuestions;
 
   constructor(
-    private readonly access: OwnerAccess,
+    readonly access: OwnerAccess,
     private readonly desktop: CodexTasks,
     private readonly chat: BridgeChat,
-    private readonly store: BridgeStore,
+    readonly store: BridgeStore,
     private readonly gate: AccessGate,
     private readonly files?: TaskFiles,
     healthCheck?: () => Promise<BridgeHealthSnapshot>,
@@ -91,108 +100,26 @@ export class TaskManager {
     private readonly watchdogMs = 45_000,
     private readonly beforeTaskInput?: (binding: Binding, mode: TaskInputMode) => Promise<TaskInputScope>,
     private readonly suggestions = new TaskSuggestions(store),
-    private readonly applications = new ApplicationRegistry(),
+    readonly applications = new ApplicationRegistry(),
   ) {
-    this.inputBatcher = new InputBatcher(input => this.enqueueInput(input), input => {
-      if (input.peerId === access.ownerId || [access.groupId, -access.groupId].includes(input.senderId)) return false;
-      const binding = store.byPeer(input.peerId);
-      return !!binding?.attached && !store.bindingRepeaterRoute(binding.id);
-    }, 1500, 3000, store);
     this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions, this.applications);
     this.questions = new TaskQuestions(desktop, store, gate, access.ownerId);
   }
 
-  handle(input: BridgeInput, ingress?: IngressReceipt): Promise<void> {
-    const managerPeer = input.peerId === this.access.ownerId;
-    if (managerPeer && input.senderId !== this.access.ownerId) return Promise.resolve();
-    if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return Promise.resolve();
-    const key = JSON.stringify([input.peerId, input.eventId]);
-    if (this.activeInputs.has(key) || !this.store.receiveInput(input, Date.now(), ingress)) return Promise.resolve();
-    input = this.store.originalInput(input);
-    diagnosticEvent("input.received", { peerId: input.peerId, eventId: input.eventId });
-    this.activeInputs.add(key);
-    try {
-      const direct = this.applications.route(input, managerPeer, this.store.inputReceipt(key)?.provider).kind !== "native";
-      const work = direct ? this.enqueueInput(input) : this.inputBatcher.handle(input);
-      return work.finally(() => this.activeInputs.delete(key));
-    }
-    catch (error) { this.activeInputs.delete(key); throw error; }
+  canBatch(input: BridgeInput): boolean {
+    const binding = this.store.byPeer(input.peerId);
+    return !!binding?.attached && !this.store.bindingRepeaterRoute(binding.id);
   }
 
-  recoverInputs(): void { this.inputBatcher.restore(); this.replaySavedInputs(); }
-  replaySavedInputs(): void {
-    let inputs: readonly BridgeInput[];
-    try {
-      inputs = this.store.reserveReplayableInputs();
-      if (this.store.getValue("inbound-recovery-error") !== null) this.store.setValue("inbound-recovery-error", null);
-    } catch {
-      this.store.setValue("inbound-recovery-error", { at: Date.now() });
-      throw new Error("Durable VK input journal could not be replayed");
-    }
-    for (const input of inputs) void this.handle(input).catch(() => {});
-  }
-
-  private enqueueInput(input: BridgeInput): Promise<void> {
-    let binding: Binding | null = null;
-    let generation: number | undefined;
-    try { binding = this.store.byPeer(input.peerId); generation = binding ? this.store.streamGeneration(binding.id) : undefined; }
-    catch { /* Metadata for a trace must not alter durable input processing. */ }
-    return diagnosticScope({ attemptId: randomUUID(), operationId: undefined,
-      bindingId: binding?.id, threadId: binding?.threadId, sourceId: binding?.sourceId ?? "",
-      streamGeneration: generation,
-      peerId: input.peerId, eventId: input.eventId }, () => this.enqueueTracedInput(input));
-  }
-
-  private enqueueTracedInput(input: BridgeInput): Promise<void> {
-    // Each VK conversation is ordered independently. A disconnected Codex task
-    // must never hold the manager or another linked conversation behind it.
+  parallelRead(input: BridgeInput): boolean {
     // Model sampling is read-only. A slow preview must not hold up a real prompt or a stop.
     const previewAction = input.action ?? (input.senderId === this.access.ownerId ? typedButton(input.text) : undefined);
-    const preview = input.conversationTitle === undefined && input.editOfMessageId === undefined
+    return input.conversationTitle === undefined && input.editOfMessageId === undefined
       && !input.hasAttachments && !input.attachments?.length
       && (!input.action && input.text.trim() === sessionVerb("suggest") || suggestionCallback(previewAction)?.kind === "show");
-    const lane = `${input.peerId}:${preview ? "preview" : "input"}`;
-    const previous = this.tails.get(lane) ?? Promise.resolve();
-    const queuedAt = performance.now();
-    diagnosticEvent("input.queued", { mergedCount: input.mergedEventIds?.length ?? 0 });
-    for (const eventId of input.mergedEventIds ?? []) diagnosticEvent("input.associated", { eventId });
-    const work = previous.then(() => {
-      diagnosticEvent("input.started", { queueWaitMs: performance.now() - queuedAt });
-      const key = JSON.stringify([input.peerId, input.eventId]);
-      const route = this.applications.route(input, input.peerId === this.access.ownerId, this.store.inputReceipt(key)?.provider);
-      if (route.kind === "denied") {
-        // Only this event belongs to the rejected author. Its part IDs are
-        // not authority to settle other messages in the same conversation.
-        this.store.atomic(() => {
-          if (this.store.claimInput(key)) this.store.finishInput(key);
-        });
-        return;
-      }
-      const current = this.store.currentInput(input);
-      if (!current || route.kind === "declined") {
-        const ids = [key, ...(input.mergedEventIds ?? []).map(event => JSON.stringify([input.peerId, event]))];
-        this.store.atomic(() => {
-          if (!this.store.claimInput(key)) return;
-          this.store.finishInputs(ids);
-          if (this.store.reportInactive(input, key, this.access)) {
-            const reason = current && route.kind === "declined" ? route.reason : undefined;
-            this.reply(input, { text: reason ?? "Назначение недоступно или изменилось. Сообщение не отправлено." });
-          }
-        });
-        return;
-      }
-      if (route.kind === "connected") return this.applications.dispatch(route, input, key);
-      return this.watch(input);
-    });
-    const settled = work.catch(() => {});
-    this.tails.set(lane, settled);
-    void settled.finally(() => { if (this.tails.get(lane) === settled) this.tails.delete(lane); });
-    return work;
   }
 
-  async idle(): Promise<void> { await this.inputBatcher.idle(); await Promise.all([...this.tails.values()]); }
-
-  private async watch(input: BridgeInput): Promise<void> {
+  async handle(input: BridgeInput): Promise<void> {
     const timer = setTimeout(() => {
       const inboxKey = JSON.stringify([input.peerId, input.eventId]);
       if (this.store.inputSettled(inboxKey)) return;
@@ -210,7 +137,7 @@ export class TaskManager {
   }
 
   private reply(input: BridgeInput, view: View): void {
-    this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, this.access.ownerId, view.buttons ? view : { ...view, buttons: [MENU_BUTTON] });
+    replyToManager(this.store, this.access, input, view);
   }
 
   private inactiveInput(input: BridgeInput, binding: Binding | null): void {
@@ -232,11 +159,7 @@ export class TaskManager {
     const managerPeer = input.peerId === this.access.ownerId;
     const text = input.text.trim();
     const queuedText = !input.action && !managerPeer ? queuedPrompt(text) : undefined;
-    // The private manager remains owner-only. A linked task conversation is a
-    // shared prompt surface: every inbound message not sent by the community
-    // itself is accepted, regardless of its VK user ID.
-    if (managerPeer && input.senderId !== this.access.ownerId) return;
-    if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return;
+    if (!acceptsSender(input, this.access)) return;
     const inboxKey = JSON.stringify([input.peerId, input.eventId]);
     if (!this.store.claimInput(inboxKey)) return;
     const mergedKeys = (input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]));

@@ -17,7 +17,7 @@ import { BridgeHealthMonitor, HISTORICAL_QUEUE_ACK_AGE_MS, QUEUE_OBSERVATION_INT
 import { predecessorExitObservationSummary } from "../desktop/predecessor-exit-observation.js";
 import { predecessorMaintenanceRestorationSummary } from "../desktop/predecessor-maintenance.js";
 import type { BridgeHealthSnapshot } from "./contracts.js";
-import { isSharedTaskCallback, MENU_BUTTON } from "./contracts.js";
+import { MENU_BUTTON } from "./contracts.js";
 import { taskFailureText } from "./panels.js";
 import { systemLoadText } from "./system-load.js";
 import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type RestartIntent, type RestartTaskSnapshot } from "../desktop/restart-intent.js";
@@ -705,12 +705,7 @@ export class BridgeRuntime {
   async handle(input: BridgeInput, ingress?: IngressReceipt): Promise<void> {
     if (this.stopped) return;
     if (this.startupAdmission) {
-      // Match TaskManager's authorization but never claim/finish an input.
-      // A duplicate retains the original durable payload and event identity.
-      if (input.peerId === this.access.ownerId && input.senderId !== this.access.ownerId
-        || input.peerId !== this.access.ownerId && [this.access.groupId, -this.access.groupId].includes(input.senderId)
-        || input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input, this.store)) return;
-      this.store.receiveInput(input, this.now(), ingress);
+      this.manager.buffer(input, this.now(), ingress);
       return;
     }
     await this.manager.handle(input, ingress);
