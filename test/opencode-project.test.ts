@@ -9,6 +9,10 @@ import { tmpdir } from "node:os";
 import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { openPilot } from "../src/opencode/pipe.js";
+import { BridgeStore } from "../src/bridge/store.js";
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
+import { CreationJournal } from "../src/opencode/creation-journal.js";
+import { prepareText } from "../src/opencode/session.js";
 import { desktopPilot, relayDigest } from "../src/opencode/desktop-plugin.js";
 import type { PluginHost } from "../src/opencode/pilot.js";
 
@@ -50,6 +54,82 @@ test("the Desktop loader keeps trying past ten offline relays with a bounded del
     t.mock.timers.tick(86_400_000);
     await next();
     assert.equal(await count(), 17);
+  });
+
+test("one installed project relay connects an independently approved created chat without replacing the parent",
+  { skip: process.platform !== "win32", timeout: 90_000 }, async t => {
+    const temp = realpathSync.native(tmpdir());
+    const pid = String(process.pid);
+    const { root, project, prompt, answer } = await invoke("prepare", temp, pid, String(process.ppid));
+    const config = JSON.parse(await readFile(path.join(project, "opencode.json"), "utf8"));
+    const mod = await import(config.plugin[0]);
+    const sessionID = "ses_Old", second = "ses_Fresh", projectID = "global";
+    const selection = { model: { providerID: "qa", modelID: "small" }, agent: "build" };
+    const scope = { directory: project, projectID, version: "1.18.21" };
+    const sent: string[] = [];
+    let created: { id: string; title: string; time: { created: number } } | undefined;
+    const host: PluginHost = { directory: project, project: { id: projectID }, client: { session: {
+      get: async ({ path }) => ({ data: path.id === sessionID ? { ...scope, id: sessionID } : created }),
+      list: async () => ({ data: created ? [created] : [] }),
+      create: async ({ body }) => {
+        assert.equal(created, undefined);
+        created = { ...scope, id: second, title: body.title, time: { created: Date.now() } };
+        return { data: created };
+      },
+      messages: async ({ path }) => ({ data: path.id === second ? [] : [
+        { info: { id: "msg_a", sessionID, role: "user", ...selection },
+          parts: [{ id: "prt_a", type: "text", messageID: "msg_a", sessionID, text: prompt }] },
+        { info: { id: "msg_b", sessionID, role: "assistant", parentID: "msg_a", finish: "stop", time: { completed: 1 } },
+          parts: [{ id: "prt_b", type: "text", messageID: "msg_b", sessionID, text: answer, time: { end: 1 } }] },
+      ] }),
+      status: async () => ({ data: {} }),
+      promptAsync: async ({ path }) => { sent.push(path.id); return { response: { status: 204 } }; },
+    } } };
+    const plugin = await mod.VKodexPilot(host);
+    t.after(async () => plugin.dispose());
+    plugin.config({ share: "disabled" });
+    const peer = "2000000018";
+    const parent = await invoke("pair-owner-create", root, peer, sessionID, "build", "qa", "small", "42", "101");
+    const connect = async (pairing: string) => {
+      const handle = await openPilot(pairing);
+      t.after(() => handle.close());
+      for (let i = 0; i < 100 && !handle.pilot.connection(); i++) await delay(100);
+      const link = handle.pilot.connection();
+      assert.ok(link);
+      return { pilot: handle.pilot, link };
+    };
+    const old = await connect(parent.pairing);
+    const boundary = await old.link.attach();
+    const file = path.join(root, "test.sqlite");
+    const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
+    t.after(() => store.close());
+    const journal = openCodeJournal(store)!;
+    journal.scopeToCatalog(() => true);
+    const b = journal.bind({ owner: 42, group: 101, peerId: Number(peer), source: old.pilot.source,
+      target: old.pilot.target, ownerText: true, floor: 1, boundary });
+    store.setValue("oc-state:" + b.id, { state: "idle", confirmed: Date.now() });
+    const creation = new CreationJournal(store, { ownerId: 42, groupId: 101 }, b.target);
+    const op = creation.reserve(null, crypto.randomUUID(), Date.now());
+    const command = ["pair-created", root, peer, file, op.ticket.id, "2000000019", pid];
+    await assert.rejects(invoke(...command));
+    const result = await old.link.createSession!(op.ticket, "create");
+    assert.deepEqual(result, { state: "created", sessionID: second });
+    creation.finish(op, result);
+    const next = await invoke(...command);
+    assert.equal(next.bound, false);
+    await assert.rejects(invoke(...command));
+    const fresh = await connect(next.pairing);
+    assert.equal((await fresh.link.attach()).created, true);
+    assert.equal((await fresh.link.read()).count, 0);
+    assert.deepEqual(sent, []);
+    await fresh.link.submit(prepareText("new", selection));
+    assert.deepEqual(sent, [second]);
+    assert.equal((await old.link.read()).count, 2);
+    await invoke("stop", path.dirname(next.pairing));
+    assert.equal(fresh.pilot.authorized?.(), false);
+    assert.equal((await old.link.read()).count, 2);
+    assert.deepEqual(journal.bindings(), [b]);
+    assert.deepEqual(await readdir(project), ["opencode.json"]);
   });
 
 test("operator builds a separate project, waits for the exact control, pairs once and can stop without a turn",

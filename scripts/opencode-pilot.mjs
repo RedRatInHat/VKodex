@@ -11,7 +11,7 @@ import { z } from "zod";
 import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-state.js";
 import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
-import { commission, directoryId, inspectPilotHost, verifyModelSource } from "../dist/src/opencode/pipe.js";
+import { commission, directoryId, inspectPilotHost, verifyCreationSource, verifyModelSource } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { desktopWitness, existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
 
@@ -28,6 +28,7 @@ const projectScope = z.object({
 const renewedProject = projectScope.extend({ projectID: z.literal("global"),
   prefixIds: z.union([z.tuple([]), projectScope.shape.prefixIds]) });
 const header = z.object({ existing: z.union([projectScope, renewedProject]).optional(), source: z.string().uuid(), app: shape, host: shape,
+  createdLinks: z.literal(true).optional(),
   renewalOf: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   protocol: z.literal(pilotProtocol), expires: z.null(),
   relaySha256: z.string().regex(/^[0-9a-f]{64}$/), pluginSha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
@@ -139,7 +140,7 @@ async function verifyStageFiles(root, stage) {
 
 async function verifyProjectEntry(root, stage, replaced) {
   const expected = await verifyStageFiles(root, stage);
-  const config = path.join(stage.existing.directory, "opencode.json");
+  const config = path.join(stage.existing?.directory ?? path.join(root, "project"), "opencode.json");
   const stat = await lstat(config);
   check(stat.isFile() && stat.nlink === 1 && stat.size <= 1_048_576);
   const { plugin } = JSON.parse(await readFile(config, "utf8"));
@@ -295,7 +296,7 @@ async function prepare(parent, hostId, appId, { previous, nextStart } = {}, exis
   const pluginSha256 = sha(data);
   const module = path.join(root, entryName(pluginSha256));
   await fs.writeExclusive(module, data);
-  const record = header.parse({ existing, source, host, app, expires: stage.expires,
+  const record = header.parse({ existing, source, host, app, expires: stage.expires, createdLinks: true,
     ...(previous ? { renewalOf: pinHash(previous) } : {}),
     protocol: pilotProtocol, relaySha256: stage.relaySha256, pluginSha256 });
   if (expected) await json(path.join(root, "next-start.json"), { ...record, programs: expected.programs });
@@ -406,9 +407,44 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
     { pairing, inputs, replies, manual, expires: pin.expires };
 }
 
+// Install only an independent, protected address. The plugin and relay are
+// already installed in the source project. Binding still belongs to VK.
+async function pairCreated(directory, originalPeer, file, ticket, peer, hostId) {
+  check(path.isAbsolute(file) && /^[1-9]\d{9}$/.test(peer) && /^[1-9]\d{0,8}$/.test(hostId));
+  const id = z.string().uuid().parse(ticket);
+  const { pin, root, stage, token } = await priorApproval(directory, originalPeer);
+  check(stage.createdLinks && stage.protocol === pilotProtocol && pin.ownerText?.createSession);
+  const approval = pinHash(pin);
+  const verify = async () => {
+    await verifyProjectEntry(root, stage);
+    await verifyCreationSource(path.join(root, "private"), approval, token, Number(hostId));
+  };
+  await verify();
+  const { planCreatedAccess } = await import("../dist/src/opencode/created-access.js");
+  const { default: Database } = await import("better-sqlite3");
+  const child = path.join(root, safeName(id));
+  check(!await exists(child));
+  const { host, app } = await inspectPilotHost(Number(hostId));
+  const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
+  try {
+    const plan = () => pilotPin.parse({ ...planCreatedAccess(db, pin, id, Number(peer)), pid: host.pid, ppid: app.pid });
+    const candidate = plan();
+    const pairing = path.join(child, "private");
+    await fs.ensureProtectedDirectory(child);
+    await commission(pairing, { pin: candidate, staged: true, directoryId: directoryId(pin.target.directory),
+      source: id, peerId: Number(peer), activation: id, host, app, replies: [] });
+    await json(path.join(child, "stage.json"), { source: id, protocol: pilotProtocol });
+    await json(path.join(child, "approval-" + id + ".json"), { approval, pin: candidate });
+    await verify();
+    check(pinHash(plan()) === pinHash(candidate) && !await exists(path.join(child, "stopped")));
+    await json(path.join(child, "ready-" + id), { enabled: true, revision: randomUUID() });
+    return { pairing, mode: "created", enabled: true, bound: false };
+  } finally { db.close(); }
+}
+
 try {
   const [command, ...args] = process.argv.slice(2);
-  check((command === "prepare-project" && args.length === 7) ||
+  check((command === "prepare-project" && args.length === 7) || (command === "pair-created" && args.length === 6) ||
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (command === "inspect-models" && [5, 6].includes(args.length)) ||
     (command === "prepare-models" && args.length === 8) ||
@@ -420,6 +456,7 @@ try {
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)
+    : command === "pair-created" ? await pairCreated(...args)
     : command === "inspect-models" ? await inspectModels(...args)
     : command === "prepare-models" ? await prepareModels(...args)
     : command === "pair-models" ? await pairModels(...args)

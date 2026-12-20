@@ -9,7 +9,7 @@ import { DefaultFilesystem, WindowsDpapiProtector } from "../desktop/managed-wor
 import { readWindowsProcessIdentityAsync, readWindowsProcessPair } from "../desktop/windows-process-identity.js";
 import { PilotClient } from "./pilot-client.js";
 import { readControl, type ConnectionControl } from "./connection-control.js";
-import { permitsInput, pilotHello, pilotPin, pinCurrent, pinHash, renewalForPin } from "./pilot.js";
+import { MAX_PILOT_CONNECTIONS, permitsInput, pilotHello, pilotPin, pinCurrent, pinHash, renewalForPin } from "./pilot.js";
 import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
 import { catalogConflicts } from "./catalog.js";
@@ -164,10 +164,19 @@ async function readPair(directory: string, signal?: AbortSignal) {
 // protected registration agree. A later Desktop may use a different PID.
 // Only the program identities are checked here, not a live SDK session.
 export async function verifyModelSource(directory: string, approval: string, activation: string, hostPid: number) {
+  return verifySource(directory, approval, activation, hostPid, "model");
+}
+
+export async function verifyCreationSource(directory: string, approval: string, activation: string, hostPid: number) {
+  return verifySource(directory, approval, activation, hostPid, "creation");
+}
+
+async function verifySource(directory: string, approval: string, activation: string, hostPid: number, use: "model" | "creation") {
   const pair = await readPair(directory);
   try {
     const { settings, approved, ready } = pair;
-    if (!approved || !ready || !settings.pin.renewal || !settings.directoryId || settings.pin.ownerText?.models ||
+    const granted = use === "model" ? settings.pin.renewal && !settings.pin.ownerText?.models : settings.pin.ownerText?.createSession;
+    if (!approved || !ready || !settings.directoryId || !granted ||
         settings.activation !== activation || pinHash(settings.pin) !== approval)
       throw Error("Changed OpenCode registration");
     const control = readControl(ready);
@@ -211,7 +220,7 @@ function transport(socket: TLSSocket, receive: (value: unknown) => void) {
 
 // Each loaded pair reserves a listener and holds a key. Bound only the
 // local listener pool, independently of catalog size and VK keyboards.
-export const MAX_PILOT_CONNECTIONS = 64;
+export { MAX_PILOT_CONNECTIONS };
 
 export function pilotDirectories(single?: string, list?: string): string[] {
   if (single && list) throw Error("Conflicting OpenCode configuration");

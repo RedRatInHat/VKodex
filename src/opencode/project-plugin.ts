@@ -3,6 +3,7 @@ import { lstat, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { desktopPilot, type DesktopLoader } from "./desktop-plugin.js";
 import { creationPolicy } from "./creation.js";
+import { createdLinks } from "./created-links.js";
 import { readControl } from "./connection-control.js";
 import { pinCurrent, pilotPin, type PluginHost } from "./pilot.js";
 import { z } from "zod";
@@ -92,10 +93,16 @@ export function projectPlugin(stage: Stage, initialPolicy?: ReturnType<typeof cr
     let timer: NodeJS.Timeout | undefined;
     let active: Hooks | undefined;
     let approved: ReturnType<typeof pilotPin.parse> | undefined;
+    let links: ReturnType<typeof createdLinks> | undefined;
+    const connect = (pin: DesktopLoader["pin"], pairing: string) =>
+      desktopPilot({ pin, pairing, relay: stage.relay, relaySha256: stage.relaySha256, executable: stage.executable })({
+        ...host, privateCreation: () => !stopped && current() && policy.privateOnly(),
+      });
     const ready = file("ready-" + token);
     const dispose = async () => {
       stopped = true;
       clearTimeout(timer);
+      await links?.dispose();
       await active?.dispose?.();
     };
     const check = async () => {
@@ -126,11 +133,17 @@ export function projectPlugin(stage: Stage, initialPolicy?: ReturnType<typeof cr
           await active.dispose?.();
           active = undefined;
         }
+        if (links && (!enabled || !policy.privateOnly())) {
+          await links.dispose();
+          links = undefined;
+        }
         if (!active && enabled && approved && !stopped) {
-          active = await desktopPilot({ pin: approved, pairing: stage.pairing, relay: stage.relay,
-            relaySha256: stage.relaySha256, executable: stage.executable })({ ...host,
-              privateCreation: () => !stopped && current() && policy.privateOnly() });
+          active = await connect(approved, stage.pairing);
           if (stopped || await exists(revoke)) return await dispose();
+        }
+        if (!stopped && enabled && approved?.ownerText?.createSession && policy.privateOnly()) {
+          links ??= createdLinks(stage.root, approved, connect);
+          await links.refresh();
         }
         if (!stopped) {
           timer = setTimeout(() => { void check(); }, 500);
@@ -139,6 +152,8 @@ export function projectPlugin(stage: Stage, initialPolicy?: ReturnType<typeof cr
       } catch { await dispose(); }
     };
     void check();
-    return { config: policy.config, event: async (raw: unknown) => { if (!stopped) await active?.event?.(raw); }, dispose };
+    return { config: policy.config, event: async (raw: unknown) => {
+      if (!stopped) await Promise.all([active?.event?.(raw), links?.event(raw)]);
+    }, dispose };
   };
 }
