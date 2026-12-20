@@ -1202,6 +1202,26 @@ export class BridgeStore {
       this.setValue(this.readbackKey(d, access), randomUUID().replaceAll("-", "").slice(0, 16));
   }
 
+  /** VK refused the lookup, and the indicator was already superseded.
+   * Retire only this cosmetic cleanup. Keep first_view and the denial so
+   * neither a send nor a guessed delete can be issued on recovery. */
+  skipDeniedIndicatorCleanup(d: Delivery, access: OwnerAccess): void {
+    const frame = (view: View | null) => view?.activityStatus === "running" && view.silent === true &&
+      !view.buttons && !view.attachments;
+    if (!d.bindingId || !d.key.startsWith(`activity:${d.bindingId}:`) || d.kind !== "delete" ||
+        d.handle || !frame(d.firstView) || !frame(d.view)) return;
+    this.atomic(() => {
+      if (!this.readbackDenial(d, access) || this.deliveryProvider(d.key) !== undefined) return;
+      const skipped = this.db.prepare(`UPDATE bridge_delivery SET delivered_revision=revision
+        WHERE id=? AND key=? AND binding_id=? AND peer_id=? AND revision=? AND delivered_revision<revision
+          AND kind='delete' AND first_view=? AND view=? AND handle IS NULL`)
+        .run(d.id, d.key, d.bindingId, d.peerId, d.revision, JSON.stringify(d.firstView), JSON.stringify(d.view));
+      if (skipped.changes) this.setValue(`display-skipped:${d.id}:${d.revision}`, {
+        state: "skipped", kind: "delete", reason: "indicator-receipt-denied", mayHaveBeenAttempted: true,
+      });
+    });
+  }
+
   originalInput(input: BridgeInput): BridgeInput {
     const id = JSON.stringify([input.peerId, input.eventId]);
     const row = this.db.prepare("SELECT payload FROM bridge_inbox WHERE id=?").get(id) as { payload: string | null } | undefined;
@@ -2206,6 +2226,18 @@ export class BridgeStore {
         WHERE peer_id=? AND handle IS NOT NULL
         AND CASE WHEN json_valid(handle) THEN json_extract(handle, '$.conversationMessageId') END = ?
         AND id<>? LIMIT 1`).get(d.peerId, handle.conversationMessageId, d.id);
+  }
+
+  /** The first VK write belongs to the indicator, even if a newer frame or
+   * cleanup won the race. Save only the handle, never settle the new revision. */
+  retainActivityHandle(d: Delivery, handle: MessageHandle): boolean {
+    if (d.kind !== "activity" || !d.bindingId || d.handle || !this.validReceipt(d, handle)) return false;
+    return this.db.prepare(`UPDATE bridge_delivery SET handle=? WHERE id=? AND key=? AND binding_id=? AND peer_id=?
+      AND kind IN ('activity','delete') AND revision>? AND delivered_revision<? AND handle IS NULL AND first_view=?
+      AND EXISTS (SELECT 1 FROM bridge_bindings b WHERE b.id=bridge_delivery.binding_id
+        AND b.attached=1 AND b.peer_id=bridge_delivery.peer_id)`)
+      .run(JSON.stringify(handle), d.id, d.key, d.bindingId, d.peerId, d.revision, d.revision,
+        JSON.stringify(d.firstView ?? d.view)).changes === 1;
   }
 
   currentMutation(d: Delivery, handle: MessageHandle): boolean {

@@ -4869,6 +4869,71 @@ test("VK native chat title updates reach the linked task as metadata instead of 
   assert.equal(s.store.getBinding(binding.id)!.title, "Renamed from VK");
 });
 
+test("a delayed activity receipt follows the newer indicator or cleanup without a history lookup", async t => {
+  for (const next of ["update", "delete", "detach", "rebind"] as const) {
+    const s = setup(t);
+    const b = s.attach();
+    const key = "activity:" + b.id;
+    s.store.enqueue(key, peerId, { text: "Working" }, b.id, "activity");
+    const send = s.chat.send.bind(s.chat);
+    let reads = 0;
+    s.chat.findSent = async () => { reads++; throw Error("History unavailable"); };
+    s.chat.send = async (...args) => {
+      const result = await send(...args);
+      if (next === "update") s.store.enqueue(key, peerId, { text: "Still working" }, b.id, "activity");
+      if (next === "delete") s.store.deleteActivity(key);
+      if (next === "detach") s.store.stopStreaming(b.id);
+      if (next === "rebind") s.store.setChat(b.id, peerId + 1, 18);
+      return result;
+    };
+    await s.worker.flush();
+    const handle = s.chat.sent[0]!.handle;
+    const retained = next === "update" || next === "delete";
+    assert.deepEqual(s.store.deliveryHandle(key), retained ? handle : null, next);
+    assert.equal(s.chat.edits.length + s.chat.deletes.length, 0, "never mutate from a stale snapshot");
+    s.advance(); await s.worker.flush();
+    assert.equal(s.chat.sendAttempts.length, 1);
+    assert.equal(reads, 0, next);
+    assert.deepEqual(s.chat.edits, next === "update" ? [{ handle, view: { text: "Still working" } }] : []);
+    assert.deepEqual(s.chat.deletes, next === "delete" ? [handle] : []);
+    assert.equal(s.store.pendingDeliveries().length, 0);
+  }
+});
+
+test("only obsolete silent indicator cleanup expires after a VK readback denial", async t => {
+  const s = setup(t); const b = s.attach();
+  const key = "activity:" + b.id + ":obsolete";
+  const frame = { text: "Working", activityStatus: "running", silent: true } as const;
+  s.store.enqueue(key, peerId, frame, b.id, "activity");
+  const first = s.store.pendingDeliveries()[0]!;
+  assert.ok(s.store.sending(first));
+  let reads = 0;
+  s.chat.findSent = async () => { reads++; throw Error("no further lookup"); };
+  const live = s.store.pendingDeliveries()[0]!;
+  s.store.denyReadback(live, access);
+  await s.worker.flush();
+  assert.equal(s.store.pendingDeliveries().length, 1, "a live indicator is still unresolved");
+  s.store.deleteActivity(key);
+  const cleanup = s.store.pendingDeliveries()[0]!;
+  s.store.recover();
+  await s.worker.flush();
+  assert.equal(s.store.pendingDeliveries().length, 0);
+  assert.equal(s.store.deliveryHandle(key), null);
+  assert.ok(s.store.readbackDenial(cleanup, access), "preserve original denial evidence");
+  assert.deepEqual(s.store.getValue(`display-skipped:${cleanup.id}:${cleanup.revision}`),
+    { state: "skipped", kind: "delete", reason: "indicator-receipt-denied", mayHaveBeenAttempted: true });
+  for (const status of ["approval", "failed"] as const) {
+    const alert = key + status;
+    s.store.enqueue(alert, peerId, { ...frame, activityStatus: status }, b.id, "activity");
+    assert.ok(s.store.sending(s.store.pendingDeliveries().find(d => d.key === alert)!));
+    s.store.deleteActivity(alert);
+    s.store.denyReadback(s.store.pendingDeliveries().find(d => d.key === alert)!, access);
+  }
+  await s.worker.flush();
+  assert.equal(s.store.pendingDeliveries().length, 2);
+  assert.equal(reads + s.chat.sendAttempts.length + s.chat.edits.length + s.chat.deletes.length, 0);
+});
+
 test("explicit detach during an ambiguous send recovery prevents follow-up edits and stale retries", async t => {
   const s = setup(t); const binding = s.attach();
   const event = { type: "progress", id: "comment", turnId: "turn", text: "First version" } as const;

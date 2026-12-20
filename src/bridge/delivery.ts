@@ -100,8 +100,12 @@ export class DeliveryWorker {
       }
       if (!claimed) throw Error("VK gateway skipped authorization");
     }
-    if (!this.store.validReceipt(d, receipt) || !current(receipt.conversationMessageId))
+    if (!this.store.validReceipt(d, receipt)) throw Error("Unconfirmed VK delivery");
+    if (!current(receipt.conversationMessageId)) {
+      if (provider === undefined && d.kind === "activity" && this.applications.allowsDefaultDelivery(d) &&
+          !this.suppressed(d) && this.store.retainActivityHandle(d, receipt)) throw new SupersededDelivery();
       throw Error("Unconfirmed VK delivery");
+    }
     return receipt;
   }
 
@@ -179,7 +183,10 @@ export class DeliveryWorker {
         continue;
       }
       if (this.suppressed(delivery)) { this.store.skipPresentation(delivery); continue; }
-      if (this.store.readbackDenial(delivery, this.gate.access)) continue;
+      if (this.store.readbackDenial(delivery, this.gate.access)) {
+        this.store.skipDeniedIndicatorCleanup(delivery, this.gate.access);
+        continue;
+      }
       const streamed = delivery.kind === "commentary" || delivery.kind === "activity";
       if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) continue;
       if (!this.active(delivery)) continue;
