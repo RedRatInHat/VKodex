@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
+import { sessionModelPage } from "../bridge/session-models.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
 import { modelMenuAction, taskAction, taskControl, taskControls, type TaskPage } from "./task-controls.js";
@@ -921,8 +922,7 @@ class SessionRoute {
     const grant = b.models!;
     const cardKey = "oc-model-card:" + b.id;
     const back = { label: "Меню задачи", action: taskAction(b, this.journal.window(b)?.tag, "home") };
-    const reply = (text: string, buttons: Button[] = []) =>
-      this.commandReply(b, input, key, r, { text, buttons: [...buttons, back] });
+    const reply = (text: string) => this.commandReply(b, input, key, r, { text, buttons: [back] });
     const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
     const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в OpenCode.");
     const deadline = this.journal.dispatchDeadline(r);
@@ -965,13 +965,16 @@ class SessionRoute {
         return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
           ". Отправь его в течение двух минут. Сверю модель по ответу OpenCode.");
       }
-      const actions = list.ids.map(() => "oc:model:" + randomUUID());
+      const actions: string[] = [];
+      const { view } = sessionModelPage("OpenCode", {
+        kind: "nextMessage", provider: grant.providerID, current: snap.selection.model.modelID, models: list.ids,
+      }, label => {
+        const action = "oc:model:" + randomUUID();
+        actions.push(action);
+        return { label, action };
+      }, back);
       this.store.setValue(cardKey, { ...stamp, delivery: deliveryKey(b, r.operationId), ids: list.ids, actions } satisfies ModelCard);
-      const commands = list.ids.map(value => "/model " + grant.providerID + "/" + value);
-      reply("OpenCode · стандартный режим\nМодель последнего запроса — " +
-        grant.providerID + "/" + snap.selection.model.modelID +
-        "\nВыбери модель для следующего сообщения из VK.\n" + commands.join("\n"),
-        actions.map((action, i) => ({ action, label: (i + 1) + ". " + list.ids[i]!.slice(0, 32) })));
+      this.commandReply(b, input, key, r, view);
     });
   }
 

@@ -1877,6 +1877,30 @@ test("a VK model command selects the account's model once, without a menu or cha
   assert.match(s.chat.sent.at(-1)!.view.text, /доступны уровни: medium, high/u);
 });
 
+test("a VK model list cannot publish stale choices after access changes during discovery", async t => {
+  for (const change of ["revoke", "rebind"]) {
+    const s = setup(t); const binding = s.attach();
+    await s.handle("/menu", peerId);
+    const token = panelView(s).buttons!.find(b => b.label === "Модель / рассуждение")!.action;
+    const list = s.desktop.listModels.bind(s.desktop);
+    s.desktop.listModels = async ref => {
+      const result = await list(ref);
+      if (change === "revoke") s.desktop.capabilities.selectModel = false;
+      else {
+        s.store.stopStreaming(binding.id);
+        s.store.setAttached(binding.id, true);
+      }
+      return result;
+    };
+    if (change === "revoke") await s.handle("", peerId, token);
+    else await s.handle("/models", peerId);
+    assert.notEqual(s.store.getValue<{ view: string }>("panel:" + peerId)?.view, "models");
+    assert.match(s.chat.sent.at(-1)!.view.text,
+      change === "revoke" ? /Выбор модели недоступен/u : /Привязка задачи изменилась/u);
+    assert.equal(s.desktop.selections.length, 0);
+  }
+});
+
 test("a VK model shortcut refuses a rebinding during model discovery", async t => {
   const s = setup(t); const binding = s.attach();
   const list = s.desktop.listModels.bind(s.desktop);

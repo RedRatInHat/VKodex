@@ -1,4 +1,5 @@
 import { ApplicationRegistry } from "./applications.js";
+import { sessionModelPage } from "./session-models.js";
 import { sessionControls, type SessionControl } from "./session-controls.js";
 import { createHash, randomUUID } from "node:crypto";
 import { TaskSuggestions } from "./suggestions.js";
@@ -798,9 +799,13 @@ export class TaskPanels {
         await this.home(input.peerId, "Конфликт закрыт без удаления данных. VK продолжает целевую задачу; исходная копия сохранена в прежнем каталоге и не архивирована.");
         break;
       }
-      case "models": await this.models(binding, action.page ?? 0, state.modelOptions); break;
-      case "efforts": {
+      case "models": case "efforts": {
         const models = state.modelOptions ?? await this.desktop.listModels(binding);
+        assertReady();
+        if (action.command === "models") {
+          this.models(binding, action.page ?? 0, models);
+          break;
+        }
         const model = models.find(model => model.id === action.model);
         if (!model) throw new ActionRejectedError("Модель больше не доступна. Обнови список.");
         const next = this.newState(input.peerId, binding.id, "efforts"); next.model = model.id; next.modelOptions = models;
@@ -1327,20 +1332,16 @@ export class TaskPanels {
     }
   }
 
-  private async models(binding: Binding, requestedPage: number, snapshot?: readonly DesktopModel[]): Promise<void> {
-    if (!this.desktop.capabilities.selectModel) throw new ActionRejectedError("Выбор модели недоступен в текущем подключении.");
-    const models = snapshot ?? await this.desktop.listModels(binding);
-    const page = Math.max(0, Math.min(Math.floor(requestedPage), Math.ceil(models.length / 6) - 1));
-    const next = this.newState(binding.peerId!, binding.id, "models"); next.page = page; next.modelOptions = models;
-    const visible = models.slice(page * 6, page * 6 + 6);
-    const buttons = visible.map(model => this.button(binding.peerId!, next, model.title, "efforts", { model: model.id }));
-    if (page > 0) buttons.push(this.button(binding.peerId!, next, "Предыдущие", "models", { page: page - 1 }));
-    if ((page + 1) * 6 < models.length) buttons.push(this.button(binding.peerId!, next, "Следующие", "models", { page: page + 1 }));
-    buttons.push(this.button(binding.peerId!, next, "Отмена", "home"));
-    this.show(binding.peerId!, next, { text: `Модели Codex · ${page + 1}/${Math.max(1, Math.ceil(models.length / 6))}\n\n${visible.map(model => {
-      const alias = modelAlias(model.id);
-      return `${model.title}\n${model.id}${alias ? ` · ${alias}` : ""}\n${model.efforts.join(", ")}`;
-    }).join("\n\n")}\n\n/model <модель> [уровень] — выбрать настройки следующего хода одной командой.`, buttons });
+  private models(binding: Binding, requestedPage: number, models: readonly DesktopModel[]): void {
+    const next = this.newState(binding.peerId!, binding.id, "models");
+    const { page, view } = sessionModelPage("Codex", {
+      kind: "levels", models, requestedPage, alias: modelAlias,
+      navigate: (label, target) => this.button(binding.peerId!, next, label, "models", { page: target }),
+    }, (label, model) => this.button(binding.peerId!, next, label, "efforts", { model }),
+    this.button(binding.peerId!, next, "Отмена", "home"));
+    next.page = page;
+    next.modelOptions = models;
+    this.show(binding.peerId!, next, view);
   }
 
   private async refresh(binding: Binding): Promise<void> {

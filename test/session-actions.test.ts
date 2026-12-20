@@ -3,8 +3,42 @@ import { test } from "node:test";
 import { sessionActions } from "../src/bridge/session-actions.js";
 import { inlineMenu } from "../src/bridge/interactive-view.js";
 import { sessionControls } from "../src/bridge/session-controls.js";
+import { sessionModelPage } from "../src/bridge/session-models.js";
 
 const button = (label: string, action: string) => ({ label, action });
+
+test("model pages issue only visible choices, keep stable IDs and reserve navigation", () => {
+  const models = Array.from({ length: 13 }, (_, i) => ({
+    id: "id" + i, title: "Title " + i, efforts: ["low", "high"], options: { secret: "hidden" },
+  }));
+  const issued: string[] = [];
+  const show = (requestedPage: number) => sessionModelPage("Example", {
+    kind: "levels", requestedPage, models,
+    alias: id => id === "id6" ? "short" : undefined,
+    navigate: (label, page) => button(label, "page" + page),
+  }, (label, id) => { issued.push(id); return button(label, id); }, button("Отмена", "back"));
+  const middle = show(1);
+  assert.deepEqual(issued, ["id6", "id7", "id8", "id9", "id10", "id11"]);
+  assert.deepEqual(middle.view.buttons.map(b => b.action), [...issued, "page0", "page2", "back"]);
+  assert.match(middle.view.text, /Модели Example · 2\/3\n\nTitle 6\nid6 · short\nlow, high/u);
+  assert.doesNotMatch(JSON.stringify(middle.view), /id12|id5|hidden/u);
+  assert.equal(show(-1).page, 0);
+  assert.deepEqual(show(50).view.buttons.map(b => b.action), ["id12", "page1", "back"]);
+});
+
+test("the one-message model list keeps exact command case and never silently drops choices", () => {
+  const issued: string[] = [];
+  const show = (models: string[]) => sessionModelPage("Example", {
+    kind: "nextMessage", provider: "P", current: "V1", models,
+  }, (label, id) => { issued.push(id); return button(label, id); }, button("Меню задачи", "back"));
+  assert.throws(() => show([]), /single-message/u);
+  assert.throws(() => show(["1", "2", "3", "4", "5", "6", "7"]), /single-message/u);
+  assert.deepEqual(issued, []);
+  const { view } = show(["V1", "org/V2"]);
+  assert.deepEqual(view.buttons, [button("1. V1", "V1"), button("2. org/V2", "org/V2"), button("Меню задачи", "back")]);
+  assert.deepEqual(issued, ["V1", "org/V2"]);
+  assert.match(view.text, /\/model P\/V1\n\/model P\/org\/V2$/u);
+});
 
 test("a fully capable application fits a VK keyboard without issuing invisible button tokens", () => {
   const yes = () => true;
