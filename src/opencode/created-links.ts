@@ -11,30 +11,27 @@ const prefix = "opencode-pilot-";
 
 // Only the local operator can add an approval beneath the protected stage.
 // A child cannot provide a project, executable, relay, or another child.
-export function createdLinks(root: string, parent: PilotPin, connect: Connect) {
+export function approvedChildren(root: string, parent: PilotPin) {
   const owner = parent.ownerText;
   if (!owner?.createSession || parent.expires !== null || "receipt" in parent.witness)
     throw Error("Missing project grant");
   const digest = pinHash(parent);
   const { peerId, ownerId, groupId } = owner;
-  const active = new Map<string, { generation: string; hooks: Hooks }>();
-  let stopped = false;
-
-  async function detach(id: string) {
-    const previous = active.get(id);
-    active.delete(id);
-    await previous?.hooks.dispose?.().catch(() => {});
+  async function ids() {
+    const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+    return new Set(entries.filter(e => e.isDirectory() && !e.isSymbolicLink() && e.name.startsWith(prefix))
+      .map(e => e.name.slice(prefix.length)).filter(id => z.string().uuid().safeParse(id).success).sort());
   }
-  async function load(id: string) {
-    const dir = path.join(root, prefix + id);
+  async function read(id: string) {
+    const dir = path.join(root, prefix + z.string().uuid().parse(id));
+    if (!(await lstat(dir)).isDirectory()) return;
     const revoked = await lstat(path.join(dir, "stopped")).then(() => true,
       (e: NodeJS.ErrnoException) => e.code !== "ENOENT");
-    if (revoked) return detach(id);
+    if (revoked) return;
     const control = readControl(path.join(dir, "ready-" + id));
-    if (!control.enabled) return detach(id);
     const file = path.join(dir, "approval-" + id + ".json");
     const st = await lstat(file);
-    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.size > 64_000) return detach(id);
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.size > 64_000) return;
     const record = approval.parse(JSON.parse(await readFile(file, "utf8")));
     const { pin } = record;
     const { target, witness, ownerText } = pin;
@@ -45,21 +42,37 @@ export function createdLinks(root: string, parent: PilotPin, connect: Connect) {
         witness.selection.model.providerID !== parent.witness.selection.model.providerID ||
         witness.selection.model.modelID !== parent.witness.selection.model.modelID ||
         target.directory !== parent.target.directory || target.projectID !== parent.target.projectID ||
-        target.version !== parent.target.version) return detach(id);
+        target.version !== parent.target.version) return;
+    return { control, pin, pairing: path.join(dir, "private") };
+  }
+  return { ids, read };
+}
+
+export function createdLinks(root: string, parent: PilotPin, connect: Connect) {
+  const children = approvedChildren(root, parent);
+  const active = new Map<string, { generation: string; hooks: Hooks }>();
+  let stopped = false;
+  async function detach(id: string) {
+    const previous = active.get(id);
+    active.delete(id);
+    await previous?.hooks.dispose?.().catch(() => {});
+  }
+  async function load(id: string) {
+    const child = await children.read(id);
+    if (!child?.control.enabled) return detach(id);
+    const { control, pin, pairing } = child;
     const generation = control.revision + ":" + pinHash(pin);
     if (active.get(id)?.generation === generation) return;
     await detach(id);
     if (stopped) return;
-    const hooks = await connect(pin, path.join(dir, "private"));
+    const hooks = await connect(pin, pairing);
     if (stopped) await hooks.dispose?.();
     else active.set(id, { generation, hooks });
   }
   return {
     async refresh() {
       if (stopped) return;
-      const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
-      const ids = new Set(entries.filter(e => e.isDirectory() && !e.isSymbolicLink() && e.name.startsWith(prefix))
-        .map(e => e.name.slice(prefix.length)).filter(id => z.string().uuid().safeParse(id).success));
+      const ids = await children.ids();
       for (const id of active.keys()) if (!ids.has(id)) await detach(id);
       for (const id of ids) {
         if (stopped) break;

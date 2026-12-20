@@ -13,6 +13,7 @@ import { MAX_PILOT_CONNECTIONS, permitsInput, pilotHello, pilotPin, pinCurrent, 
 import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
 import { catalogConflicts } from "./catalog.js";
+import { approvedChildren } from "./created-links.js";
 
 // One Windows commissioning, separate from both providers' credentials.
 // The inherited child and the bridge read the same user-protected local pin.
@@ -229,6 +230,8 @@ export function pilotDirectories(single?: string, list?: string): string[] {
 }
 
 type LoadedPair = Awaited<ReturnType<typeof readPair>>;
+type Origin = { index: number; pin: string };
+type PilotPath = { directory: string; origin?: Origin };
 
 export async function openPilotSet(directories: readonly string[], deadline = AbortSignal.timeout(10_000)) {
   if (!directories.length || directories.length > MAX_PILOT_CONNECTIONS) throw Error("Invalid OpenCode pilot paths");
@@ -238,16 +241,40 @@ export async function openPilotSet(directories: readonly string[], deadline = Ab
   // The gateway also serves Codex. Give all optional Windows checks one
   // startup window, with at most two outstanding checks. Only this function
   // opens listeners, after validating the complete set of ready slots.
-  const slots: { index: number; directory: string; pair: LoadedPair }[] = [];
-  const queue = directories.entries();
+  const slots: (PilotPath & { index: number; pair: LoadedPair })[] = [];
+  const candidates: PilotPath[] = directories.map(directory => ({ directory }));
+  // The other reader can reach the end before discovery appends children.
+  // An exhausted array iterator would permanently lose those registrations.
+  let next = 0;
+  // Append only to the existing bounded startup queue. An approval is a
+  // locator, never a substitute for opening the independent protected pair.
+  const discover = async (index: number, directory: string, parent: Pair) => {
+    if (!parent.pin.ownerText?.createSession || !parent.activation || !parent.directoryId ||
+        collisions.has(index) || candidates.length >= MAX_PILOT_CONNECTIONS) return;
+    const children = approvedChildren(path.dirname(directory), parent.pin);
+    for (const id of await children.ids()) {
+      if (deadline.aborted || candidates.length >= MAX_PILOT_CONNECTIONS) return;
+      const child = await children.read(id).catch(() => undefined);
+      if (!child || deadline.aborted || candidates.length >= MAX_PILOT_CONNECTIONS) continue;
+      const normalized = path.resolve(child.pairing).toLowerCase();
+      if (paths.includes(normalized)) continue;
+      paths.push(normalized);
+      candidates.push({ directory: child.pairing, origin: { index, pin: pinHash(child.pin) } });
+    }
+  };
   const load = async () => {
-    for (const [index, directory] of queue) {
+    while (next < candidates.length) {
+      const index = next++;
+      const { directory, origin } = candidates[index]!;
       if (deadline.aborted) return;
       if (paths.indexOf(paths[index]!) !== index) continue;
       try {
         const pair = await readPair(directory, deadline);
         if (deadline.aborted) { pair.key.fill(0); return; }
-        slots[index] = { index, directory, pair };
+        if (origin && (pair.settings.activation !== pair.settings.source ||
+            pinHash(pair.settings.pin) !== origin.pin)) { pair.key.fill(0); continue; }
+        slots[index] = { index, directory, pair, ...(origin && { origin }) };
+        if (!origin) await discover(index, directory, pair.settings);
       } catch { /* Missing/revoked slots do not grant access. */ }
     }
   };
@@ -269,16 +296,20 @@ export async function openPilotSet(directories: readonly string[], deadline = Ab
     throw error;
   }
   const handles: Awaited<ReturnType<typeof listen>>[] = [];
-  for (const { index, directory, pair } of prepared) {
+  const opened = new Map<number, OpenCodePilot>();
+  for (const { index, directory, pair, origin } of prepared) {
     if (collisions.has(index)) { pair.key.fill(0); continue; }
     try {
-      if (!permitted(directory, pair.settings)) throw Error("Expired pilot");
-      handles.push(await listen(directory, pair));
+      const parent = origin && opened.get(origin.index);
+      if (!permitted(directory, pair.settings) || (origin && !parent?.authorized?.())) throw Error("Expired pilot");
+      const handle = await listen(directory, pair, parent);
+      handles.push(handle);
+      opened.set(index, handle.pilot);
     } catch { pair.key.fill(0); }
   }
   return {
     pilots: handles.map(handle => handle.pilot),
-    unavailable: directories.length - handles.length,
+    unavailable: candidates.length - handles.length,
     conflicts: collisions.size,
     onChange(wake: (source: string) => void) {
       for (const handle of handles) handle.onChange(() => wake(handle.pilot.source));
@@ -291,12 +322,13 @@ export async function openPilot(directory: string) {
   return listen(directory, await readPair(directory));
 }
 
-async function listen(directory: string, { settings, approved, textProcess, ready, key, pipe }: LoadedPair) {
+async function listen(directory: string, { settings, approved, textProcess, ready, key, pipe }: LoadedPair,
+  parent?: OpenCodePilot) {
   const { source, peerId, pin } = settings;
   const sockets = new Set<TLSSocket>();
   let current: PilotClient | undefined;
   let closed = false, conflict = false;
-  const authorized = () => !closed && permitted(directory, settings);
+  const authorized = () => !closed && permitted(directory, settings) && (!parent || !!parent.authorized?.());
   let wake = () => {};
   const control: ConnectionControl | undefined = ready ? {
     state: () => readControl(ready),
@@ -316,7 +348,8 @@ async function listen(directory: string, { settings, approved, textProcess, read
     },
   } : undefined;
   const enabled = () => {
-    try { return authorized() && !conflict && (!control || control.state().enabled); }
+    try { return authorized() && !conflict && (!control || control.state().enabled) &&
+      (!parent || !!parent.control?.state().enabled); }
     catch { return false; }
   };
   const server = createServer({ ...tls, dhparam: "auto", handshakeTimeout: 5000,
