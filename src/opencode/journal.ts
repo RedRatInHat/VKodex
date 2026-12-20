@@ -4,6 +4,7 @@ import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput, HistoryAddress, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
+import { inputRoute, matchesInputRoute, pendingRoutePrefix, type InputReceipt, type InputRoute } from "../bridge/input-route.js";
 import { hasProvider, installProviderColumn } from "../bridge/application-schema.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { inspectBinding, requireIdle } from "./inspection.js";
@@ -17,11 +18,6 @@ export type Renewal = { bindingId: string; checkpoint: string; previous: string 
   prefixIds?: readonly string[] | undefined };
 const admission = z.object({ tag: z.string().regex(/^[a-f0-9]{64}$/u), floor: z.number().int().safe().positive(),
   observed: z.number().int().nonnegative() }).strict();
-type InputRoute = {
-  provider: "codex" | "opencode" | "unbound";
-  bindingId: string | null; revision: number; address: string;
-  window?: string;
-};
 export type Operation = {
   id: string; key: string; bindingId: string; generation: number; revision: number;
   state: "prepared" | "dispatching" | "still_unknown" | "recorded" | "abandoned_unresolved" | "cancelled";
@@ -33,7 +29,7 @@ const compactAttempt = z.object({
   at: z.number().int().positive(),
 }).strict();
 export type CompactAttempt = z.infer<typeof compactAttempt>;
-export type Receipt = InputRoute & { inactive?: true; connection?: string | null; blocked: boolean; operationId: string; at: number; peerId: number; senderId: number };
+export type Receipt = InputReceipt;
 
 // No schema changes on the default path. A disabled installation that has
 // previously opted in still needs to recognise its peers and reject replay.
@@ -52,10 +48,11 @@ export class OpenCodeJournal {
         if (!enabled) throw Error("Missing provider schema");
         install(db);
         this.installOperations();
-        // Pin legacy pending events while only their original Codex routes exist.
-        const rows = db.prepare("SELECT id, payload, received_at FROM bridge_inbox WHERE payload IS NOT NULL AND state IN ('received','retryable','preparing')")
-          .all() as { id: string; payload: string; received_at: number | null }[];
-        for (const row of rows) this.capture(row.id, JSON.parse(row.payload) as BridgeInput, row.received_at ?? 0);
+        // Never recalculate a saved destination from the peer at upgrade time.
+        db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) " +
+          "SELECT i.id,v.value FROM bridge_values v JOIN bridge_inbox i ON i.id=substr(v.key, ?) WHERE v.key GLOB ?")
+          .run(pendingRoutePrefix.length + 1, pendingRoutePrefix + "*");
+        db.prepare("DELETE FROM bridge_values WHERE key GLOB ?").run(pendingRoutePrefix + "*");
       }
       else if (enabled) this.installOperations();
     });
@@ -190,18 +187,14 @@ export class OpenCodeJournal {
   }
 
   private route(peer: number): InputRoute {
-    const row = this.db.prepare("SELECT id,provider,host_id,source_id,thread_id FROM bridge_bindings WHERE peer_id=?")
-      .get(peer) as { id: string; provider: "opencode" | "codex"; host_id: string; source_id: string; thread_id: string } | undefined;
-    if (!row) return { provider: "unbound", bindingId: null, revision: 0, address: "" };
-    if (row.provider === "opencode") {
+    return inputRoute(this.db, this.store, peer, (provider, id) => {
+      if (provider !== "opencode") return undefined;
       const b = this.byPeer(peer);
-      if (!b || b.id !== row.id) throw Error("Pilot destination missing");
+      if (!b || b.id !== id) throw Error("Pilot destination missing");
       const window = this.window(b)?.tag;
-      return { provider: row.provider, bindingId: row.id, revision: b.revision, address: JSON.stringify(b),
+      return { provider, bindingId: id, revision: b.revision, address: JSON.stringify(b),
         ...(window ? { window } : {}) };
-    }
-    return { provider: row.provider, bindingId: row.id, revision: this.store.streamGeneration(row.id),
-      address: JSON.stringify([row.host_id, row.source_id, row.thread_id, this.store.bindingRepeaterRoute(row.id)]) };
+    });
   }
 
   capture(id: string, input: BridgeInput, receivedAt: number) {
@@ -426,13 +419,7 @@ export class OpenCodeJournal {
   }
 
   current(input: BridgeInput): boolean {
-    const current = this.route(input.peerId);
-    return (input.mergedEventIds ?? [input.eventId]).every(event => {
-      const r = this.receipt(JSON.stringify([input.peerId, event]));
-      return !!r && r.peerId === input.peerId && r.senderId === input.senderId && r.provider === current.provider &&
-        r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address &&
-        r.window === current.window;
-    });
+    return matchesInputRoute(input, this.route(input.peerId), key => this.receipt(key));
   }
 }
 

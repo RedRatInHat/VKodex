@@ -113,6 +113,8 @@ export interface TaskInputScope {
 export type TaskInputMode = "prompt" | "queue" | "edit";
 type PromptDeliveryMode = "send" | "queue" | "native-queue";
 
+class ChangedInputRoute extends ActionRejectedError {}
+
 export class TaskManager {
   private readonly inputBatcher: InputBatcher;
   private readonly activeInputs = new Set<string>();
@@ -258,6 +260,11 @@ export class TaskManager {
     this.store.enqueue(`inactive-input:${input.peerId}:${input.eventId}`, this.access.ownerId, { text, buttons });
   }
 
+  private assertInputRoute(input: BridgeInput): void {
+    if (input.peerId !== this.access.ownerId && !this.store.currentInput(input))
+      throw new ChangedInputRoute("Привязка задачи изменилась. Действие отменено. Проверь /menu.");
+  }
+
   private async dispatch(input: BridgeInput): Promise<void> {
     const managerPeer = input.peerId === this.access.ownerId;
     const text = input.text.trim();
@@ -277,6 +284,7 @@ export class TaskManager {
     let preparedTask: { binding: Binding; generation: number } | undefined;
     let preparationRefused = false;
     const assertInputReady = (): void => {
+      this.assertInputRoute(input);
       if (preparedTask) {
         const current = this.store.byPeer(input.peerId);
         if (!current?.attached || current.id !== preparedTask.binding.id || !sameTask(current, preparedTask.binding)
@@ -301,11 +309,13 @@ export class TaskManager {
         if (!binding) { this.inactiveInput(input, null); finish(); return; }
         if (binding.paused) {
           await this.gate.clearLegacyPause(input.peerId, binding.id);
+          this.assertInputRoute(input);
           binding = this.store.byPeer(input.peerId)!;
         } else if (!binding.attached) {
           this.inactiveInput(input, binding); finish(); return;
         }
         if (!await this.gate.check(input.peerId)) { finish(); return; }
+        this.assertInputRoute(input);
         this.assertRepeaterTextInput(binding, input);
         // An edit belongs only to its original prompt. Never feed an edited
         // message to a pending panel, question, callback or slash command.
@@ -325,6 +335,7 @@ export class TaskManager {
           }
           if (this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Задача переносится. Дождись завершения переноса.");
           await this.suggestions.verifyGeneratedTurn(binding, suggestion.id);
+          this.assertInputRoute(input);
         }
         try { diagnosticUpdate({ bindingId: binding.id, threadId: binding.threadId, sourceId: binding.sourceId ?? "",
           streamGeneration: this.store.streamGeneration(binding.id) }); } catch { /* trace metadata only */ }
@@ -348,6 +359,7 @@ export class TaskManager {
               ...diagnosticError(error) });
             throw error;
           }
+          this.assertInputRoute(input);
         }
         if (edit) {
           assertInputReady();
@@ -408,6 +420,7 @@ export class TaskManager {
         finish(); return;
       }
       if (!managerPeer && !input.action && queuePrefix === undefined && await this.questions.text(input)) { finish(); return; }
+      this.assertInputRoute(input);
       if (input.attachments?.length) {
         if (managerPeer) throw new ActionRejectedError("Менеджер VKodex не принимает вложения. Если у задачи нет VK-беседы, сначала подключи её через список задач.");
         if (input.action || (text.startsWith("/") && queuePrefix === undefined)) throw new ActionRejectedError("Команду или кнопку нельзя отправить вместе с вложением. Для запроса с файлом используй /queue или пришли файл без команды.");
@@ -447,7 +460,7 @@ export class TaskManager {
         : error instanceof ActionRejectedError || error instanceof DesktopUnavailableError || error instanceof UncertainActionError
         ? error.message : "Операция не завершена. Проверь подключение к Codex; автоматического повтора команды не будет.",
         ...(error instanceof TaskNotOpenError ? { buttons: [MENU_BUTTON] } : {}) };
-      if (managerPeer) this.reply(input, view);
+      if (managerPeer || error instanceof ChangedInputRoute) this.reply(input, view);
       else {
         const binding = this.store.byPeer(input.peerId);
         if (binding?.attached) this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, view, binding.id);
@@ -1074,10 +1087,17 @@ export class TaskManager {
     try { prepared = await this.files?.prepare(binding, operationId, input.attachments ?? []); }
     catch (error) { diagnosticEvent("input.result", { outcome: "not-dispatched", dispatched: false,
       ...diagnosticError(error) }); throw error; }
-    this.store.atomic(() => {
-      if (suggestionId) this.suggestions.claim(binding, suggestionId, operationId);
-      this.store.beginPromptDispatch(operationId, binding, inboxKeys, binding.id, Date.now(), nativeQueue);
-    });
+    try {
+      this.store.atomic(() => {
+        this.assertInputRoute(input);
+        if (suggestionId) this.suggestions.claim(binding, suggestionId, operationId);
+        this.store.beginPromptDispatch(operationId, binding, inboxKeys, binding.id, Date.now(), nativeQueue);
+      });
+    } catch (error) {
+      if (prepared) this.files?.finish(binding.id, operationId, "rejected");
+      diagnosticEvent("input.result", { outcome: "not-dispatched", dispatched: false, ...diagnosticError(error) });
+      throw error;
+    }
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
     try {
       const author = this.sharedAuthor(binding, input);
@@ -1089,7 +1109,10 @@ export class TaskManager {
         assertReady();
         if (JSON.stringify(this.store.bindingRepeaterRoute(binding.id)) !== JSON.stringify(repeaterRoute))
           throw new ActionRejectedError("Маршрут ретранслятора изменился во время подготовки. Сообщение не отправлено.");
-        if (suggestionId) await this.suggestions.verifyGeneratedTurn(binding, suggestionId, operationId);
+        if (suggestionId) {
+          await this.suggestions.verifyGeneratedTurn(binding, suggestionId, operationId);
+          this.assertInputRoute(input);
+        }
       } };
       // A single edited VK fragment must never replace the complete merged turn.
       if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);

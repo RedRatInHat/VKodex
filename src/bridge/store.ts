@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { OpenCodeJournal } from "../opencode/journal.js";
 import { bindingColumns, hasProvider } from "./application-schema.js";
+import { inputRoute, matchesInputRoute, pendingRoutePrefix, type InputReceipt } from "./input-route.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
@@ -468,6 +469,9 @@ export class BridgeStore {
       // have reached Codex. All other in-flight handlers may have mutated state.
       this.db.prepare("UPDATE bridge_inbox SET state = 'retryable' WHERE state = 'preparing'").run();
       this.db.prepare("UPDATE bridge_inbox SET state = 'uncertain', payload = NULL WHERE state IN ('processing', 'sending')").run();
+      if (!this.openCode) this.db.prepare("DELETE FROM bridge_values WHERE key GLOB ? AND NOT EXISTS (" +
+        "SELECT 1 FROM bridge_inbox WHERE id=substr(bridge_values.key, ?) AND state IN ('received','retryable'))")
+        .run(pendingRoutePrefix + "*", pendingRoutePrefix.length + 1);
       this.db.prepare("UPDATE bridge_inbox SET replay_after = 0 WHERE state IN ('received', 'retryable')").run();
       this.db.prepare("UPDATE bridge_operations SET state = 'uncertain' WHERE state = 'sending'").run();
       const draft = this.getDraft();
@@ -976,10 +980,13 @@ export class BridgeStore {
   }
 
   receiveInput(input: BridgeInput, now = Date.now()): boolean {
-    if (!this.openCode) return this.insertInput(input, now);
     return this.atomic(() => this.insertInput(input, now));
   }
-  currentInput(input: BridgeInput): boolean { return this.openCode?.current(input) ?? true; }
+  currentInput(input: BridgeInput): boolean {
+    if (this.openCode) return this.openCode.current(input);
+    return matchesInputRoute(input, inputRoute(this.db, this, input.peerId),
+      key => this.getValue<InputReceipt>(pendingRoutePrefix + key));
+  }
   inputProvider(key: string): string | undefined { return this.openCode?.receipt(key)?.provider; }
   reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {
     const receipt = this.openCode?.receipt(key);
@@ -993,7 +1000,6 @@ export class BridgeStore {
     return undefined;
   }
   originalInput(input: BridgeInput): BridgeInput {
-    if (!this.openCode) return input;
     const id = JSON.stringify([input.peerId, input.eventId]);
     const row = this.db.prepare("SELECT payload FROM bridge_inbox WHERE id=?").get(id) as { payload: string | null } | undefined;
     if (!row?.payload) throw Error("Missing VK input");
@@ -1006,7 +1012,11 @@ export class BridgeStore {
     if (Buffer.byteLength(payload) > 256 * 1024) throw new Error("VK input exceeds the durable journal limit");
     if (this.db.prepare(`INSERT OR IGNORE INTO bridge_inbox(id, state, payload, received_at, replay_after)
       VALUES (?, 'received', ?, ?, ?)`).run(id, payload, now, now + 10_000).changes === 1) {
-      this.openCode?.capture(id, input, now);
+      if (this.openCode) this.openCode.capture(id, input, now);
+      else this.setValue(pendingRoutePrefix + id, {
+        ...inputRoute(this.db, this, input.peerId), peerId: input.peerId, senderId: input.senderId,
+        at: now, operationId: randomUUID(), blocked: false,
+      } satisfies InputReceipt);
       return true;
     }
     const state = this.inputState(id);
@@ -1105,6 +1115,7 @@ export class BridgeStore {
   }
   finishInput(id: string, uncertain = false): void {
     this.db.prepare("UPDATE bridge_inbox SET state = ?, payload = NULL WHERE id = ?").run(uncertain ? "uncertain" : "done", id);
+    if (!this.openCode) this.db.prepare("DELETE FROM bridge_values WHERE key=?").run(pendingRoutePrefix + id);
   }
   finishInputs(ids: readonly string[], uncertain = false): void {
     this.atomic(() => { for (const id of ids) this.finishInput(id, uncertain); });

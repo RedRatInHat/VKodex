@@ -158,9 +158,16 @@ test("repeater dispatch rejects prepared inputFiles but keeps standard input and
   await s.manager.handle(s.input("/queue standard request", peerId));
   assert.equal(s.desktop.queued[0]!.text, "standard request");
   const text = 'я"\n'.repeat(21_333);
-  await s.manager.handle({ ...s.input(text, peerId), mergedEventIds: ["part-a", "part-b"], replyToMessageId: 123 });
+  // Go through the real batcher so each part has its own durable receipt.
+  const split = text.indexOf("\n", Math.floor(text.length / 2));
+  const parts = [text.slice(0, split), text.slice(split + 1)].map(part => s.manager.handle(s.input(part, peerId)));
+  await s.manager.idle();
+  await Promise.all(parts);
   assert.equal(s.desktop.submissions[0]!.text, text.trim());
   assert.equal(s.desktop.submissions[0]!.repeaterTransport, undefined);
+  await s.manager.handle({ ...s.input("standard reply", peerId), replyToMessageId: 123 });
+  assert.equal(s.desktop.submissions[1]!.text, "standard reply");
+  assert.equal(s.desktop.submissions[1]!.repeaterTransport, undefined);
 });
 
 test("repeater dispatch refuses edits before native edit or dispatch", async t => {
@@ -7044,9 +7051,12 @@ test("prompt result settles every merged VK fragment in the same durable commit"
 });
 
 test("a detached chat settles every merged VK fragment atomically", async t => {
-  const s = setup(t); const binding = s.attach(); s.store.setAttached(binding.id, false);
-  await s.manager.handle({ ...s.input("part one\npart two", peerId), eventId: "merged:message:20,message:21",
-    mergedEventIds: ["message:20", "message:21"] });
+  const s = setup(t); const binding = s.attach();
+  const parts = ["x".repeat(3100), "part two"].map((text, index) =>
+    s.manager.handle({ ...s.input(text, peerId), eventId: "message:" + (20 + index) }));
+  s.store.setAttached(binding.id, false);
+  await s.manager.idle();
+  await Promise.all(parts);
   assert.equal(s.store.inputSettled(JSON.stringify([peerId, "message:20"])), true);
   assert.equal(s.store.inputSettled(JSON.stringify([peerId, "message:21"])), true);
   assert.equal(s.desktop.submissions.length, 0);
