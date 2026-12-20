@@ -32,8 +32,10 @@ const config = z.object({ pin: pilotPin, host: identity, app: identity, source: 
     pair.pin.ownerText.source === pair.source && pair.pin.ownerText.peerId === pair.peerId : pair.replies.length > 0);
 type Pair = z.infer<typeof config>;
 const programs = z.object({ host: z.string().min(1), app: z.string().min(1) }).strict();
-const sealed = z.object({ config, programs: programs.optional(), secret: z.string().regex(/^[a-f0-9]{64}$/) })
-  .strict().refine(pair => (pair.config.pin.expires === null) === !!pair.programs);
+const sealed = z.object({ config, programs: programs.optional(), secret: z.string().regex(/^[a-f0-9]{64}$/),
+  textProcess: z.object({ pid: positive, ppid: positive }).strict().optional() })
+  .strict().refine(pair => (pair.config.pin.expires === null) === !!pair.programs &&
+    (!pair.textProcess || (pair.programs && pair.config.pin.renewal && pair.config.pin.ownerText?.models)));
 const file = "opencode-pilot.v1.dpapi";
 
 
@@ -94,14 +96,24 @@ function checkPath(directory: string) {
 }
 
 // Deliberately not exposed to VK. Never rotate/replace a live operator pin.
-export async function commission(directory: string, value: unknown): Promise<void> {
+export async function commission(directory: string, value: unknown,
+  original?: { directory: string; activation: string; approval: string }): Promise<void> {
   checkPath(directory);
   const pair = config.parse(value);
   await validate(pair);
   const approved = pair.pin.expires === null ? await verifyHost(pair.host.pid, pair) : undefined;
+  // Only a verified predecessor can supply the historical process IDs.
+  // Recompute the complete old pin from the candidate before sealing it.
+  let textProcess;
+  if (original) {
+    textProcess = await verifyModelSource(original.directory, original.approval, original.activation, pair.host.pid);
+    if (!approved || renewalForPin(pair.pin, textProcess)?.textWindow !== original.approval)
+      throw Error("Changed model upgrade scope");
+  }
   const fs = new DefaultFilesystem();
   await fs.ensureProtectedDirectory(directory);
-  const raw = Buffer.from(JSON.stringify({ config: pair, programs: approved, secret: randomBytes(32).toString("hex") }));
+  const raw = Buffer.from(JSON.stringify({ config: pair, programs: approved, textProcess,
+    secret: randomBytes(32).toString("hex") }));
   try {
     const blob = await new WindowsDpapiProtector().protect(raw);
     await fs.writeExclusive(path.join(directory, file), blob);
@@ -143,7 +155,7 @@ async function readPair(directory: string, signal?: AbortSignal) {
     if (!permitted(directory, pair.config)) throw Error("Revoked pilot");
     const ready = pair.config.activation && path.join(path.dirname(directory), "ready-" + pair.config.activation);
     if (ready) readControl(ready);
-    return { settings: pair.config, approved: pair.programs, ready, key: Buffer.from(pair.secret, "hex"),
+    return { settings: pair.config, approved: pair.programs, textProcess: pair.textProcess, ready, key: Buffer.from(pair.secret, "hex"),
       pipe: "\\\\.\\pipe\\vkodex-opencode-" + pair.config.source };
   } finally { raw.fill(0); }
 }
@@ -155,7 +167,7 @@ export async function verifyModelSource(directory: string, approval: string, act
   const pair = await readPair(directory);
   try {
     const { settings, approved, ready } = pair;
-    if (!approved || !ready || !settings.pin.renewal || !settings.directoryId ||
+    if (!approved || !ready || !settings.pin.renewal || !settings.directoryId || settings.pin.ownerText?.models ||
         settings.activation !== activation || pinHash(settings.pin) !== approval)
       throw Error("Changed OpenCode registration");
     const control = readControl(ready);
@@ -164,6 +176,7 @@ export async function verifyModelSource(directory: string, approval: string, act
     const current = readControl(ready);
     if (!permitted(directory, settings) || !current.enabled || current.revision !== control.revision)
       throw Error("Changed OpenCode registration");
+    return { pid: settings.pin.pid, ppid: settings.pin.ppid };
   } finally { pair.key.fill(0); }
 }
 
@@ -269,7 +282,7 @@ export async function openPilot(directory: string) {
   return listen(directory, await readPair(directory));
 }
 
-async function listen(directory: string, { settings, approved, ready, key, pipe }: LoadedPair) {
+async function listen(directory: string, { settings, approved, textProcess, ready, key, pipe }: LoadedPair) {
   const { source, peerId, pin } = settings;
   const sockets = new Set<TLSSocket>();
   let current: PilotClient | undefined;
@@ -358,7 +371,7 @@ async function listen(directory: string, { settings, approved, ready, key, pipe 
   const pilot: OpenCodePilot = {
     peerId, source, target: pin.target, authorized, conflicting: () => conflict, connection: () => enabled() ? current : undefined,
     ...(control ? { control } : {}),
-    ...(pin.renewal ? { renewal: renewalForPin(pin)! } : {}),
+    ...(pin.renewal ? { renewal: renewalForPin(pin, textProcess)! } : {}),
     ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
     permitsInput: text => permitsInput(pin, text),
     permitsOutput: text => pin.ownerText ? !protectedText(text) : settings.replies.includes(text),

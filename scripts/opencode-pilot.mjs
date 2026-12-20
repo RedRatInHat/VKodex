@@ -148,12 +148,13 @@ async function verifyProjectEntry(root, stage) {
 
 // An optional host ID adds a protected registration check. Neither mode starts
 // a listener, grants permissions or asserts live provider availability.
-async function inspectModels(file, directory, peer, providerID, ids, hostId) {
+async function modelPlan(file, directory, peer, providerID, ids, hostId, replaced = false) {
   check(path.isAbsolute(file));
   const { pin, root, stage, token } = await priorApproval(directory, peer);
   check(stage.protocol === pilotProtocol && !await exists(path.join(root, "stopped")));
   check(stage.existing && directoryId(pin.target.directory) === stage.existing.directoryId);
-  await verifyProjectEntry(root, stage);
+  if (replaced) await verifyStageFiles(root, stage);
+  else await verifyProjectEntry(root, stage);
   if (hostId !== undefined) {
     check(/^[1-9]\d{0,8}$/u.test(hostId));
     await verifyModelSource(path.join(root, "private"), pinHash(pin), token, Number(hostId));
@@ -163,11 +164,39 @@ async function inspectModels(file, directory, peer, providerID, ids, hostId) {
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
   try {
     const plan = planRenewedModelAccess(db, pin, { providerID, ids: ids.split(",") });
-    return { scope: hostId ? "journal-and-registration" : "journal-only",
-      checkpoint: plan.change.checkpoint, previous: plan.change.window,
+    const receipt = { checkpoint: plan.change.checkpoint, previous: plan.change.window,
       candidate: pinHash(plan.pin), revision: plan.change.expected.permissionRevision ?? 0,
       modelCount: plan.change.models.ids.length };
+    return { receipt, pin, token, root, stage, plan };
   } finally { db.close(); }
+}
+
+async function inspectModels(file, directory, peer, providerID, ids, hostId) {
+  const { receipt } = await modelPlan(file, directory, peer, providerID, ids, hostId);
+  return { scope: hostId ? "journal-and-registration" : "journal-only", ...receipt };
+}
+
+// Keep the current registration intact. The new Desktop will report its
+// own activation through the existing next-start handshake.
+async function prepareModels(parent, hostId, appId, previous, peer, file, providerID, ids) {
+  const { pin, receipt } = await modelPlan(file, previous, peer, providerID, ids, hostId);
+  const stage = await prepare(parent, hostId, appId, { previous: pin, nextStart: true });
+  await json(path.join(stage.root, "model-plan.json"), receipt);
+  return stage;
+}
+
+async function pairModels(directory, previous, peer, file, providerID, ids) {
+  const root = await external(directory);
+  const read = async name => JSON.parse(Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8"));
+  const stage = header.parse(await read("stage.json"));
+  const old = await modelPlan(file, previous, peer, providerID, ids, undefined, true);
+  check(stage.existing && stage.existing.directoryId === old.stage.existing.directoryId &&
+    stage.renewalOf === old.receipt.previous && JSON.stringify(await read("model-plan.json")) === JSON.stringify(old.receipt));
+  await verifyProjectEntry(root, stage);
+  const source = { directory: path.join(old.root, "private"), activation: old.token, approval: old.receipt.previous };
+  const { pin } = old.plan;
+  return activate("pair-renewal", root, peer, pin.target.sessionID, pin.witness.selection.agent,
+    providerID, pin.witness.selection.model.modelID, { old: old.pin, renewal: pin.renewal, upgrade: { pin, source } });
 }
 
 async function expired(directory, peer) {
@@ -310,8 +339,10 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   await verifyStageFiles(root, stage);
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
   const resume = command === "pair-renewal" ? options[0] : undefined;
+  const upgrade = resume?.upgrade;
+  check(!!upgrade === await exists(file("model-plan.json")));
   const compact = resume ? !!resume.old.ownerText.compact : command === "pair-owner-compact";
-  const models = resume ? !!resume.old.ownerText.models : command === "pair-owner-model";
+  const models = resume ? !!(upgrade || resume.old.ownerText.models) : command === "pair-owner-model";
   const files = resume ? !!resume.old.ownerText.files : command === "pair-owner-files";
   const createSession = resume ? !!resume.old.ownerText.createSession : command === "pair-owner-create";
   const normal = compact || models || files || createSession || command === "pair-owner" || !!resume;
@@ -333,7 +364,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
     directoryId(existing.directory) === existing.directoryId);
   const prefixIds = existing?.prefixIds ?? prefix?.split(",");
   const pin = pilotPin.parse(resume ? {
-    ...resume.old, renewal: resume.renewal, pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires,
+    ...(upgrade?.pin ?? resume.old), renewal: resume.renewal, pid: stage.host.pid, ppid: stage.app.pid, expires: stage.expires,
   } : {
     pid: stage.host.pid, ppid: stage.app.pid, expires: normal ? null : Date.now() + 3_600_000, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
@@ -349,11 +380,12 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const folder = existing?.directoryId ?? (normal ? directoryId(pin.target.directory) : undefined);
   await commission(pairing, { pin, staged: true, directoryId: folder, source: stage.source, peerId: Number(peer),
     ...(normal ? { activation: token } : {}),
-    host: stage.host, app: stage.app, replies: normal ? [] : replies });
+    host: stage.host, app: stage.app, replies: normal ? [] : replies }, upgrade?.source);
   await json(file("approval-" + token + ".json"), pin);
   check(await running());
-  if (normal) await json(file("ready-" + token), { enabled: true, revision: randomUUID() });
+  if (normal) await json(file("ready-" + token), { enabled: !upgrade, revision: randomUUID() });
   else await write(file("ready-" + token), "ready");
+  if (upgrade) return { pairing, mode: "owner-text-model", enabled: false, expires: null };
   return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : createSession ? "owner-text-create" : "owner-text", expires: stage.expires } :
     { pairing, inputs, replies, manual, expires: pin.expires };
 }
@@ -363,6 +395,8 @@ try {
   check((command === "prepare-project" && args.length === 7) ||
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (command === "inspect-models" && [5, 6].includes(args.length)) ||
+    (command === "prepare-models" && args.length === 8) ||
+    (command === "pair-models" && args.length === 6) ||
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
     (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
@@ -371,6 +405,8 @@ try {
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)
     : command === "inspect-models" ? await inspectModels(...args)
+    : command === "prepare-models" ? await prepareModels(...args)
+    : command === "pair-models" ? await pairModels(...args)
     : command === "prepare-renewal" ? await prepare(...args.slice(0, 3), { previous: await expired(args[3], args[4]), nextStart: args[5] === "--next-start" })
     : command === "arm-renewal" ? await armRenewal(...args)
     : command === "pair-renewal" ? await pairRenewal(...args)

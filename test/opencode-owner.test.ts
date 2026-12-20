@@ -420,8 +420,8 @@ async function ready(pipe: Awaited<ReturnType<typeof openPilot>>) {
   return connection;
 }
 
-test("a renewal loaded before the next Desktop is identified waits for its verified parent and host",
-  { skip: process.platform !== "win32", timeout: 100_000 }, async t => {
+test("a renewal loaded before the next Desktop is identified keeps its history across a model upgrade",
+  { skip: process.platform !== "win32", timeout: 150_000 }, async t => {
     const parent = realpathSync.native(tmpdir());
     const before = projectHost(t);
     const prior = await invoke("prepare", parent, String(before.pid), String(process.pid));
@@ -500,6 +500,45 @@ test("a renewal loaded before the next Desktop is identified waits for its verif
     assert.notEqual(active.epoch, resumed.epoch);
     await verifyModelSource(pairing, digest, activation, reloaded.pid);
     assert.deepEqual(await resumed.attach(boundary), boundary);
+    const db = file("fixture.sqlite");
+    const renewed = new BridgeStore(db, { applications: [openCodeStorage(true)] });
+    try {
+      const journal = openCodeJournal(renewed)!;
+      journal.scopeToCatalog(() => true);
+      journal.renew(journal.byPeer(peerId)!, pipe.pilot.renewal!, 10);
+    } finally { renewed.close(); }
+    const parent2 = await mkdtemp(path.join(parent, "models-"));
+    const args = [stage.root, String(peerId), db, "qa", "v1,v2"];
+    const upgraded = await invoke("prepare-models", parent2, String(reloaded.pid), String(process.pid), ...args);
+    assert.equal(await readFile(config, "utf8"), await readFile(stage.config, "utf8"));
+    assert.equal(pipe.pilot.connection(), resumed);
+    assert.equal(pipe.pilot.control!.state().enabled, true);
+    await reloaded.stop();
+    pipe.close();
+    await writeFile(config, await readFile(upgraded.config));
+    const newHost = projectHost(t);
+    assert.equal(await newHost.load(upgraded), true);
+    await arm(newHost.pid, process.pid, upgraded.root);
+    for (let i = 0; i < 50 && !(await readdir(upgraded.root)).includes("detected"); i++) await delay(100);
+    await assert.rejects(invoke("pair-models", upgraded.root, ...args.slice(0, -1), "v1,other"));
+    assert.ok(!(await readdir(upgraded.root)).includes("private"));
+    const upgrade = await invoke("pair-models", upgraded.root, ...args);
+    assert.equal(upgrade.enabled, false);
+    const nextPipe = await openPilot(upgrade.pairing);
+    t.after(() => nextPipe.close());
+    assert.equal(nextPipe.pilot.renewal?.textWindow, digest);
+    assert.equal(nextPipe.pilot.renewal?.bindingId, approved.renewal!.bindingId);
+    assert.equal(nextPipe.pilot.connection(), undefined);
+    const control = nextPipe.pilot.control!;
+    const decision = control.state();
+    assert.equal(decision.enabled, false);
+    control.set(decision.revision, true);
+    const modelClient = await ready(nextPipe);
+    assert.deepEqual(await modelClient.attach(boundary), boundary);
+    assert.deepEqual((await modelClient.read(undefined, true)).models?.ids, ["v1", "v2"]);
+    assert.equal(await readFile(candidate("detected"), "utf8"), activation);
+    await assert.rejects(invoke("pair-models", upgraded.root, ...args));
+    assert.equal(nextPipe.pilot.connection(), modelClient);
   });
 
 test("owner pairing survives a Desktop PID change and either startup order without reapproval",

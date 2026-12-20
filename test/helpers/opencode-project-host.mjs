@@ -7,7 +7,10 @@ const [{ project, prompt, answer }] = await once(process, "message");
 const { plugin } = JSON.parse(await readFile(path.join(project, "opencode.json"), "utf8"));
 const { VKodexPilot } = await import(plugin[0]);
 const sessionID = "ses_Restart";
-const hooks = await VKodexPilot({ directory: project, project: { id: "global" }, client: { session: {
+const hooks = await VKodexPilot({ directory: project, project: { id: "global" }, client: {
+  provider: { list: async () => ({ data: { connected: ["qa"],
+    all: [{ id: "qa", models: { v1: { id: "v1" }, v2: { id: "v2" }, other: { id: "other" } } }] } }) },
+  session: {
   get: async () => ({ data: { id: sessionID, projectID: "global", directory: project, version: "1.18.21" } }),
   status: async () => ({ data: {} }),
   messages: async () => ({ data: [
