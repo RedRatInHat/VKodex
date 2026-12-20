@@ -1,4 +1,4 @@
-import { isTaskMenuRequest, type BridgeInput } from "../bridge/contracts.js";
+import type { BridgeInput } from "../bridge/contracts.js";
 import { sessionControls } from "../bridge/session-controls.js";
 import { permissionTag } from "../bridge/application-access.js";
 import type { OpenCodeBinding } from "./journal.js";
@@ -37,19 +37,11 @@ export function taskControls(b: OpenCodeBinding, live?: LiveMenu) {
 // Native selection and compaction proofs are checked again by their handlers
 // against an observed, current session just before the operation is reserved.
 export function taskControl(input: BridgeInput, b: OpenCodeBinding, tag?: string) {
-  const actions = taskControls(b);
-  const text = input.text.trim();
-  if (isTaskMenuRequest(input)) return actions.command(!input.action && text === "/status" ? "/status" : "/menu");
-  const token = input.action ?? /^\/button\s+(\S+)$/u.exec(text)?.[1];
-  if (token === undefined) {
-    // Preserve case-insensitive /model without normalizing a model ID.
-    return actions.command(text.replace(/^\/models?(?=\s|$)/iu, verb => verb.toLowerCase()));
-  }
-  for (const page of pages) {
-    if (token === taskAction(b, tag, page)) return actions.callback(page);
-  }
-  if (token === modelMenuAction(b, tag)) return { ...actions.callback("models")!, token };
-  if (/^oc:model:[0-9a-f-]{36}$/u.test(token)) return { ...actions.callback("select")!, token };
-  if (/^oc:compact:[0-9a-f-]{36}$/u.test(token)) return { ...actions.callback("compact")!, token };
-  return { status: "stale" as const };
+  return taskControls(b).resolve(input, token => {
+    for (const page of pages) if (token === taskAction(b, tag, page)) return page;
+    if (token === modelMenuAction(b, tag)) return "models";
+    if (/^oc:model:[0-9a-f-]{36}$/u.test(token)) return "select";
+    if (/^oc:compact:[0-9a-f-]{36}$/u.test(token)) return "compact";
+    return undefined;
+  });
 }

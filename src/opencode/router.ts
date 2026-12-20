@@ -10,7 +10,7 @@ import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ApplicationChat, DeliveryScope } from "../bridge/applications.js";
 import type { BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "../bridge/contracts.js";
-import { isTaskMenuRequest } from "../bridge/contracts.js";
+import { isTaskMenuRequest, typedButton } from "../bridge/contracts.js";
 import { taskCardLines } from "../bridge/interactive-view.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt, Renewal } from "./journal.js";
@@ -131,7 +131,7 @@ function publicParts(text: string): string[] {
 
 function buttonCommand(input: BridgeInput) {
   if (input.action !== undefined) return input.action;
-  const action = /^\/button\s+(oc:\S+)$/u.exec(input.text.trim())?.[1];
+  const action = typedButton(input.text);
   return action && (picker.selection("", action) || /^oc:[0-9a-f-]{36}$/u.test(action)) ? action : undefined;
 }
 
@@ -1095,7 +1095,7 @@ class SessionRoute {
         "Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
     const control = taskControl(input, b, tag);
-    if (control?.status === "stale" || (control?.status === "unavailable" && input.action))
+    if (control?.status === "stale" || (control?.status === "unavailable" && "token" in control))
       return refuse("Кнопка недоступна. Открой /menu в этой беседе.");
     if (control?.status === "invalid" && control.key === "models") return refuse("Пришли /models без параметров. Для выбора используй /model <модель>.");
     if (control?.status === "ready" && control.key !== "models" && control.key !== "select" && control.key !== "compact") {

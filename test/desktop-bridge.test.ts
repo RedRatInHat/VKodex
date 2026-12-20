@@ -1681,6 +1681,67 @@ test("revoking model access rejects a displayed button and /models before readin
   assert.ok(!panelView(s).buttons!.some(b => b.label === "Модель / рассуждение"));
 });
 
+test("session dispatch rejects a stale archive confirmation after revoke, rebind or revoke during inspection", async t => {
+  for (const cause of ["revoke", "rebind", "during"]) {
+    const s = setup(t); const binding = s.attach();
+    await s.handle("/archive", peerId);
+    const token = panelView(s).buttons!.find(button => button.label === "Архивировать")!.action;
+    if (cause === "revoke") s.desktop.capabilities.archiveTask = false;
+    if (cause === "during") s.desktop.inspectTask = async () => {
+      s.desktop.capabilities.archiveTask = false;
+      return s.desktop.details;
+    };
+    if (cause === "rebind") {
+      s.store.stopStreaming(binding.id);
+      s.store.setAttached(binding.id, true);
+    }
+    if (cause === "revoke") await s.handle("/button " + token, peerId);
+    else await s.handle("", peerId, token);
+    assert.equal(s.desktop.archives.length, 0, cause);
+    assert.equal(s.store.getBinding(binding.id)?.attached, true);
+    assert.equal(s.desktop.submissions.length, 0);
+    assert.match(s.chat.sent.at(-1)!.view.text, /недоступ|устарел|изменилась/u);
+  }
+});
+
+test("session dispatch lets the owner refresh a goal after rebinding but refuses the old resume token", async t => {
+  const s = setup(t); const binding = s.attach();
+  s.desktop.capabilities.goals = true;
+  s.desktop.goal = { threadId: task.threadId, objective: "Continue work", status: "paused",
+    tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 };
+  await s.handle("/goal", peerId);
+  const old = panelView(s).buttons!.find(b => b.label === "Возобновить")!.action;
+  s.store.stopStreaming(binding.id);
+  s.store.setAttached(binding.id, true);
+  await s.handle("/button " + old, peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Привязка задачи изменилась/u);
+  assert.deepEqual(s.desktop.goalUpdates, []);
+  await clickPanel(s, "Обновить");
+  const fresh = panelView(s).buttons!.find(b => b.label === "Возобновить")!.action;
+  assert.notEqual(fresh, old);
+  assert.deepEqual(s.desktop.goalUpdates, []);
+  await s.handle("", peerId, old);
+  assert.deepEqual(s.desktop.goalUpdates, []);
+  await s.handle("", peerId, fresh);
+  assert.deepEqual(s.desktop.goalUpdates, [{ status: "active" }]);
+});
+
+test("session dispatch checks rename access on confirmation and its direct command", async t => {
+  const s = setup(t); s.attach();
+  await s.handle("/rename", peerId);
+  await s.handle("Next name", peerId);
+  const token = panelView(s).buttons!.find(button => button.label === "Переименовать")!.action;
+  s.desktop.capabilities.renameTask = false;
+  await s.handle("", peerId, token);
+  assert.equal(s.desktop.renames.length, 0);
+  assert.match(s.chat.sent.at(-1)!.view.text, /недоступ/u);
+  await s.handle("/rename Different", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /недоступ/u);
+  assert.equal(s.desktop.renames.length, 0);
+  assert.equal(s.chat.renames.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
 test("menu remains usable offline and invalidates a former mutation confirmation", async t => {
   const s = setup(t); s.attach();
   await s.handle("/menu", peerId); await clickPanel(s, "Архивировать");

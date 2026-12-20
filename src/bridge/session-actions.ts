@@ -28,6 +28,10 @@ export function sessionActions<const Key extends string>(definitions: readonly S
     keys.set(item.key, item);
     verbs.set(item.command, item);
   }
+  function permitted(key: string, button: boolean): boolean {
+    const access = keys.get(key)?.available();
+    return access === true || (!button && access === "command");
+  }
   function command(text: string): Resolution<Key> | undefined {
     const value = text.trim();
     const verb = value.split(/\s+/u, 1)[0]!;
@@ -35,19 +39,19 @@ export function sessionActions<const Key extends string>(definitions: readonly S
     if (!item) return;
     const argument = value.slice(verb.length).trimStart();
     const valid = argument ? !!item.arguments : item.arguments !== "required";
-    return { key: item.key, argument, status: !item.available() ? "unavailable" : valid ? "ready" : "invalid" };
+    return { key: item.key, argument, status: !permitted(item.key, false) ? "unavailable" : valid ? "ready" : "invalid" };
   }
   function callback(key: string): Resolution<Key> | undefined {
     const item = keys.get(key);
     if (!item) return;
-    return { key: item.key, argument: "", status: item.available() === true ? "ready" : "unavailable" };
+    return { key: item.key, argument: "", status: permitted(item.key, true) ? "ready" : "unavailable" };
   }
   function buttons(issue: (label: string, key: Key) => Button, order?: readonly Key[]): Button[] {
     const items = order ? order.map(key => keys.get(key)!) : definitions;
-    return items.flatMap(item => item.available() === true ? [issue(item.label, item.key)] : []);
+    return items.flatMap(item => permitted(item.key, true) ? [issue(item.label, item.key)] : []);
   }
   function help(): string[] {
-    return definitions.flatMap(item => item.available() && item.description ? [item.command + " — " + item.description] : []);
+    return definitions.flatMap(item => item.description && permitted(item.key, false) ? [item.command + " — " + item.description] : []);
   }
-  return { buttons, command, callback, help };
+  return { buttons, command, callback, permitted, help };
 }

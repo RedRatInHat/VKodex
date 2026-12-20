@@ -10,30 +10,46 @@ test("session controls share model access across a direct choice, a list, help a
   const controls = sessionControls({ status: () => true, home: () => true, models: () => approved },
     { application: "Example", modelListAlias: true });
   assert.deepEqual(controls.buttons(button).map(b => b.action), ["models", "home", "status"]);
-  assert.deepEqual(controls.command("/models"), controls.command("/model"));
-  assert.deepEqual(controls.callback("models"), controls.command("/models"));
-  assert.equal(controls.command("/models Vendor/CaseSensitive")?.status, "invalid");
-  assert.deepEqual(controls.command("/model Vendor/CaseSensitive"), { key: "select", argument: "Vendor/CaseSensitive", status: "ready" });
+  const command = (text: string) => controls.resolve({ text });
+  const click = (action: string) => controls.resolve({ text: "/help", action }, token => token === "choice" ? "select" : "models");
+  assert.deepEqual(command("/models"), command("/model"));
+  assert.deepEqual(click("list"), { ...command("/models"), token: "list" });
+  assert.equal(command("/models Vendor/CaseSensitive")?.status, "invalid");
+  assert.deepEqual(command("/MODEL Vendor/CaseSensitive"), { key: "select", argument: "Vendor/CaseSensitive", status: "ready" });
   assert.equal(controls.help().filter(line => line.startsWith("/model")).length, 2);
   approved = false;
   assert.deepEqual(controls.buttons(button).map(b => b.action), ["home", "status"]);
   assert.equal(controls.help().some(line => line.startsWith("/model")), false);
-  for (const choice of [controls.callback("select"), controls.callback("models"), controls.command("/model"),
-      controls.command("/models"), controls.command("/model Vendor/CaseSensitive")])
+  for (const choice of [click("choice"), click("list"), command("/model"), command("/models"), command("/model Vendor/CaseSensitive")])
     assert.equal(choice?.status, "unavailable");
+});
+
+test("controls use the same verified action for a button and its typed token, never interpreting an unknown token as text", () => {
+  const controls = sessionControls({ home: () => true, status: () => true, archive: () => false }, { application: "Example" });
+  const decode = (token: string) => token === "s1" ? "status" : token === "old" ? "archive" : undefined;
+  for (const token of ["menu", "s1", "old", "foreign"]) {
+    const click = controls.resolve({ action: token, text: "/menu" }, decode);
+    const typed = controls.resolve({ text: " /button   " + token }, decode);
+    assert.deepEqual(typed, click);
+    assert.equal(typed?.status, token === "foreign" ? "stale" : token === "old" ? "unavailable" : "ready");
+  }
+  assert.deepEqual(controls.resolve({ text: "Меню" }), controls.resolve({ text: "/menu" }));
+  assert.deepEqual(controls.resolve({ text: "/button s1" }, decode), { ...controls.resolve({ text: "/status" }), token: "s1" });
+  assert.equal(controls.resolve({ text: "/button s1 trailing" }, decode), undefined);
+  assert.equal(controls.resolve({ text: "/button archive" }, decode)?.status, "stale");
 });
 
 test("common controls do not invent capabilities and preserve the paged and share layouts", () => {
   const only = sessionControls({ home: () => true }, { application: "Minimal" });
   assert.deepEqual(only.buttons(button), [button("Обновить", "home")]);
-  assert.equal(only.command("/model x"), undefined);
-  assert.equal(only.callback("select"), undefined);
+  assert.equal(only.resolve({ text: "/model x" }), undefined);
+  assert.equal(only.resolve({ text: "/button x" }, () => "select")?.status, "stale");
   const controls = sessionControls({ home: () => true, models: () => true, openDesktop: () => "command" },
     { application: "Example", modelEffort: true, modelPages: true });
-  assert.equal(controls.command("/model")?.status, "invalid");
-  assert.equal(controls.command("/models 2")?.status, "ready");
-  assert.equal(controls.command("/open")?.status, "ready");
-  assert.equal(controls.callback("openDesktop")?.status, "unavailable");
+  assert.equal(controls.resolve({ text: "/model" })?.status, "invalid");
+  assert.equal(controls.resolve({ text: "/models 2" })?.status, "ready");
+  assert.equal(controls.resolve({ text: "/open" })?.status, "ready");
+  assert.equal(controls.resolve({ text: "/button a" }, () => "openDesktop")?.status, "unavailable");
   assert.deepEqual(controls.buttons(button).map(b => b.label), ["Модель / рассуждение", "Обновить"]);
   const share = sessionControls({ home: () => true, models: () => true, link: () => true, openDesktop: () => true },
     { application: "Example", page: "share" });

@@ -1,5 +1,5 @@
 import { ApplicationRegistry } from "./applications.js";
-import { sessionControls } from "./session-controls.js";
+import { sessionControls, type SessionControl } from "./session-controls.js";
 import { createHash, randomUUID } from "node:crypto";
 import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
@@ -20,6 +20,7 @@ interface PanelState {
   id: string;
   messageKey: string;
   bindingId: string | null;
+  generation?: number;
   view: "home" | "applications" | "projects" | "limitsReset" | "move" | "moveProject" | "moveSource" | "moveSourceProject" | "moveSourceConfirm" | "moveSourceConflict" | "models" | "efforts" | "goal" | "goalObjective" | "goalBudget" | "goalBudgetInput" | "goalClear" | "rename" | "renameConfirm" | "archive" | "share";
   page: number;
   applicationIndex?: string;
@@ -46,6 +47,26 @@ interface PanelState {
   note?: string;
   expiresAt: number;
   tokens: Record<string, { id: string; expiresAt: number }>;
+}
+
+// Follow-up screens inherit the permission of their entry point. Manager
+// and recovery operations have separate checks and must remain reachable
+// even if starting another operation is no longer possible.
+function panelControl(command: PanelAction["command"]): SessionControl | undefined {
+  switch (command) {
+    case "applications": case "health": case "projects": case "renameVk":
+    case "moveSourceResume": case "moveSourceCancel": case "moveSourceConflict": case "moveSourceConflictApply":
+      return undefined;
+    case "limitsReset": case "limitsResetApply": return "limits";
+    case "moveProject": case "moveProjectApply": case "moveSource": case "moveSourceSelect":
+    case "moveSourceProject": case "moveSourceConfirm": case "moveSourceApply": return "move";
+    case "efforts": return "models";
+    case "goalObjective": case "goalBudget": case "goalBudgetInput": case "goalApply": case "goalPause":
+    case "goalResume": case "goalClear": case "goalClearApply": return "goal";
+    case "renameApply": return "rename";
+    case "archiveApply": return "archive";
+    default: return command;
+  }
 }
 
 interface RenameState {
@@ -317,6 +338,9 @@ export class TaskPanels {
     if (text === "/cancel") { await this.home(input.peerId); return true; }
     if (state.expiresAt <= Date.now()) { await this.home(input.peerId); throw new ActionRejectedError("Время ввода истекло. Текст не отправлен агенту; открой действие заново."); }
     const binding = this.bound(input.peerId, state.bindingId);
+    this.checkScreen(binding, state);
+    const required = state.view === "rename" || state.view === "renameConfirm" ? "rename" : "goal";
+    if (!this.taskControls(binding, state.view).permitted(required, false)) this.unavailableAction(required);
     if (state.view === "goalObjective") {
       if (!text || text.length > 8_000 || /\x00/u.test(text)) throw new ActionRejectedError("Цель должна содержать от 1 до 8000 символов. /cancel — отмена.");
       const current = await this.goal(binding);
@@ -350,8 +374,15 @@ export class TaskPanels {
     if ((action.bindingId ?? null) !== state.bindingId) throw new ActionRejectedError("Кнопка относится к другой задаче.");
     if (state.bindingId) {
       const task = this.bound(input.peerId, state.bindingId);
-      const control = this.taskControls(task, state.view).callback(action.command);
-      if (control?.status === "unavailable") this.unavailableAction(control.key);
+      // These two refreshes discard all old choices and read a fresh
+      // snapshot. In particular the owner must be able to inspect a goal
+      // whose previous continuation became uncertain across a reconnect.
+      if (action.command !== "home" && action.command !== "goal") this.checkScreen(task, state);
+      const key = panelControl(action.command);
+      if (key) {
+        const control = this.taskControls(task, state.view).resolve(input, () => key);
+        if (control?.status !== "ready" || control.key !== key) this.unavailableAction(key);
+      }
     }
     await this.runAction(input, action, state);
   }
@@ -394,7 +425,8 @@ export class TaskPanels {
       this.assertShortcutBinding(input, binding, generation);
       return this.runAction(input, { ...action, command, ...args }, state, projectSelector);
     };
-    const control = this.taskControls(binding).command(text);
+    const control = this.taskControls(binding).resolve(input);
+    if (control?.status === "stale") throw new ActionRejectedError("Кнопка устарела. Открой /menu заново.");
     if (control?.status === "invalid" && control.key !== "select") throw new ActionRejectedError("У команды " + verb + " нет параметров.");
     if (control?.status === "unavailable") this.unavailableAction(control.key);
     const intent = control?.key ?? verb;
@@ -484,6 +516,11 @@ export class TaskPanels {
     }
   }
 
+  private checkScreen(binding: Binding, state: PanelState): void {
+    if ((state.generation ?? 0) !== this.store.streamGeneration(binding.id))
+      throw new ActionRejectedError("Привязка задачи изменилась. Открой /menu заново.");
+  }
+
   private assertShortcutBinding(input: BridgeInput, binding: Binding, generation: number): void {
     const current = this.bound(input.peerId, binding.id);
     if (!sameTask(current, binding) || this.store.streamGeneration(current.id) !== generation) {
@@ -564,8 +601,11 @@ export class TaskPanels {
     const binding = this.bound(input.peerId, state.bindingId);
     const generation = this.store.streamGeneration(binding.id);
     const changesTask = ["moveProjectApply", "select", "renameApply", "archiveApply", "goalApply", "goalPause", "goalResume", "goalClearApply"].includes(action.command);
+    const required = panelControl(action.command);
+    const controls = this.taskControls(binding, state.view);
     const assertReady = (): void => {
       this.assertShortcutBinding(input, binding, generation);
+      if (required && !controls.permitted(required, !!input.action)) this.unavailableAction(required);
       if (changesTask && this.store.transferBlocksInput(binding.id)) {
         throw new ActionRejectedError("Перенос ещё выполняется. Изменения задачи доступны после его завершения; /menu показывает этап.");
       }
@@ -1368,6 +1408,7 @@ export class TaskPanels {
   private state(peerId: number): PanelState | null { return this.store.getValue<PanelState>(`panel:${peerId}`); }
   private newState(peerId: number, bindingId: string | null, view: PanelState["view"], fresh = false): PanelState {
     const state: PanelState = { id: randomUUID(), messageKey: (!fresh && this.state(peerId)?.messageKey) || `panel:${peerId}:${randomUUID()}`, bindingId, view, page: 0, expiresAt: Date.now() + 30 * 60_000, tokens: {} };
+    if (bindingId) state.generation = this.store.streamGeneration(bindingId);
     this.store.setValue(`panel:${peerId}`, state); return state;
   }
   private token(peerId: number, state: PanelState, label: string, action: ManagerAction): Button {

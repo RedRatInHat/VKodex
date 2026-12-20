@@ -1,5 +1,6 @@
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
+import { typedButton } from "./contracts.js";
 
 // Give factories the reads needed for admission and input preparation.
 // Only the gateway can issue a write or decide how to recover its receipt.
@@ -132,7 +133,7 @@ export class ApplicationRegistry {
     if (!manager) return { kind: "native" };
     if (this.ownerId !== undefined && (input.peerId !== this.ownerId || input.senderId !== this.ownerId))
       return { kind: "declined" };
-    const typed = input.action === undefined ? /^\/button\s+(\S+)$/u.exec(input.text.trim())?.[1] : undefined;
+    const typed = input.action === undefined ? typedButton(input.text) : undefined;
     const token = input.action ?? typed;
     if (!token && /^\/apps(?:\s|$)/u.test(input.text.trim())) return { kind: "native" };
     let matches: ApplicationRegistration[];

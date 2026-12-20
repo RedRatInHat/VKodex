@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Button, View } from "./contracts.js";
+import { typedButton } from "./contracts.js";
 import { pageSize } from "./interactive-view.js";
 
 export interface CatalogEntry {
@@ -70,7 +71,7 @@ export function sessionCatalog({ name, command, prefix }: CatalogControls) {
 
   /** Parsing a code does not imply that the target is still visible. */
   function selection(text: string, action?: string): CatalogSelection | undefined {
-    action ??= /^\/button\s+(\S+)$/u.exec(text.trim())?.[1];
+    action ??= typedButton(text);
     if (action !== undefined) {
       const nav = pageAction.exec(action);
       if (nav) return { kind: "page", page: Number(nav[3]), version: nav[2]!,

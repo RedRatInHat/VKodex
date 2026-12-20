@@ -29,6 +29,11 @@ export interface View {
 
 export const VK_MAX_INLINE_BUTTONS = 10;
 export const MENU_BUTTON: Button = { label: "Меню", action: "menu" };
+/** Parse one token only. Its owner, peer and lifetime are checked by the issuer. */
+export function typedButton(text: string): string | undefined {
+  return /^\/button\s+(\S+)$/u.exec(text.trim())?.[1];
+}
+
 export function suggestionCallback(action: string | undefined): { kind: "show" | "send"; id: string } | null {
   const match = action && /^suggest-(show|send):([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/u.exec(action);
   return match ? { kind: match[1] as "show" | "send", id: match[2]! } : null;

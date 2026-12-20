@@ -4,7 +4,7 @@ import type { IngressReceipt } from "./input-route.js";
 import { ApplicationRegistry } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
-import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle } from "./contracts.js";
+import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
 import { TaskSuggestions } from "./suggestions.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
@@ -194,7 +194,7 @@ export class TaskManager {
     // Each VK conversation is ordered independently. A disconnected Codex task
     // must never hold the manager or another linked conversation behind it.
     // Model sampling is read-only. A slow preview must not hold up a real prompt or a stop.
-    const previewAction = input.action ?? (input.senderId === this.access.ownerId ? /^\/button (\S+)$/u.exec(input.text.trim())?.[1] : undefined);
+    const previewAction = input.action ?? (input.senderId === this.access.ownerId ? typedButton(input.text) : undefined);
     const preview = input.conversationTitle === undefined && input.editOfMessageId === undefined
       && !input.hasAttachments && !input.attachments?.length
       && (!input.action && input.text.trim() === "/suggest" || suggestionCallback(previewAction)?.kind === "show");
@@ -324,7 +324,7 @@ export class TaskManager {
         // message to a pending panel, question, callback or slash command.
         const edit = input.editOfMessageId !== undefined ? this.editTarget(input, binding, text) : undefined;
         if (input.editOfMessageId !== undefined && !edit) { finish(); return; }
-        const buttonCode = input.senderId === this.access.ownerId ? /^\/button (\S+)$/u.exec(text)?.[1] : undefined;
+        const buttonCode = input.senderId === this.access.ownerId ? typedButton(text) : undefined;
         const suggestion = suggestionCallback(input.action ?? buttonCode);
         const suggestionInput = input.conversationTitle === undefined && input.editOfMessageId === undefined
           && (suggestion || !input.action && text === "/suggest");
@@ -413,8 +413,9 @@ export class TaskManager {
             this.describeButtons(input);
             finish(); return;
           }
-          const token = /^\/button\s+(menu|[a-f0-9-]{36})$/u.exec(text)?.[1];
-          if (!token) throw new ActionRejectedError("Формат: /button <код>. Ответь /buttons на сообщение с кнопками, чтобы получить коды.");
+          const token = typedButton(text);
+          if (!token || (token !== MENU_BUTTON.action && !/^[a-f0-9-]{36}$/u.test(token)))
+            throw new ActionRejectedError("Формат: /button <код>. Ответь /buttons на сообщение с кнопками, чтобы получить коды.");
           input = { ...input, action: token };
         }
       }

@@ -1,4 +1,4 @@
-import type { Button } from "./contracts.js";
+import { MENU_BUTTON, typedButton, type BridgeInput, type Button } from "./contracts.js";
 import { sessionActions, type SessionAction } from "./session-actions.js";
 
 type ControlDefinition = Omit<SessionAction<string>, "key" | "available">;
@@ -37,6 +37,7 @@ function controls(view: Presentation) {
 }
 
 type Control = keyof ReturnType<typeof controls>;
+export type SessionControl = Control | "select";
 type Access = SessionAction<string>["available"];
 
 export function sessionControls<const K extends Control>(grants: Record<K, Access>, view: Presentation) {
@@ -55,13 +56,33 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
     key: "select", command: "/model", arguments: "required", label: "Выбрать модель",
     description: "выбрать модель для следующего сообщения", available: grants[modelKey],
   }]) : undefined;
+  const byKey = (key: string) => key === "select" ? select : menu;
+  function command(text: string) {
+    const value = text.trim();
+    if (value === MENU_BUTTON.label) return menu.command("/menu");
+    if (view.modelListAlias) {
+      // Only the verb is case insensitive. Model IDs keep their original case.
+      const normalized = value.replace(/^\/models?(?=\s|$)/iu, verb => verb.toLowerCase());
+      if (normalized === "/model") return menu.command("/models");
+      return menu.command(normalized) ?? select?.command(normalized);
+    }
+    return menu.command(value) ?? select?.command(value);
+  }
+
   return {
     buttons: (issue: (label: string, key: K) => Button) => menu.buttons(issue, layout.filter(supports)),
     help: () => [...menu.help(), ...(select?.help() ?? [])],
-    callback: (key: string) => key === "select" ? select?.callback(key) : menu.callback(key),
-    command(text: string) {
-      if (view.modelListAlias && text.trim() === "/model") return menu.command("/models");
-      return menu.command(text) ?? select?.command(text);
+    // A callback is an opaque token, never a verb. A /button shortcut has
+    // exactly the same authority as its VK counterpart.
+    resolve(input: Pick<BridgeInput, "text" | "action">, decode?: (token: string) => string | undefined) {
+      const token = input.action ?? typedButton(input.text);
+      if (token === undefined) return command(input.text);
+      const key = token === MENU_BUTTON.action ? "home" : decode?.(token);
+      const action = key ? byKey(key)?.callback(key) : undefined;
+      return action ? { ...action, token } : { status: "stale" as const };
     },
+    // Recheck a multi-step action at its execution boundary. The original
+    // caller is still a button or a direct command, even on a child screen.
+    permitted: (key: string, button: boolean) => byKey(key)?.permitted(key, button) === true,
   };
 }
