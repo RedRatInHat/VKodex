@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { managerButtons } from "../src/bridge/manager-buttons.js";
+import { managerButtons, managerControl } from "../src/bridge/manager-buttons.js";
 import { sessionCatalog, type CatalogEntry } from "../src/bridge/session-catalog.js";
 
 const picker = sessionCatalog({ name: "One", command: "/one", prefix: "a" });
@@ -20,20 +20,22 @@ test("private controls keep flat receipts and require the current owner, applica
   assert.match(action, /^a:[0-9a-f-]{36}$/u);
   const receipt = { ...scope, kind: "check", owner: 42, until: 600_100, revision: 2 };
   assert.deepEqual(values.get(action), receipt);
-  assert.deepEqual(build().resolve(input, scope), receipt);
+  const control = managerControl(input, { ownerId: 42, groupId: 1 });
+  assert.deepEqual(build().resolve(control, scope), receipt);
+  assert.throws(() => build().resolve(managerControl(input, { ownerId: 42, groupId: 2 }), scope));
   assert.equal(build(second).destination(action), undefined);
   assert.equal(build(picker, 43).destination(action), undefined);
   for (const fields of [{ destination: "other" }, { bindingId: "B" }, { generation: 6 }, { controlRevision: "d" }])
-    assert.throws(() => build().resolve(input, { ...scope, ...fields }));
+    assert.throws(() => build().resolve(control, { ...scope, ...fields }));
   for (const fields of [{ senderId: 43 }, { peerId: 43 }, { hasAttachments: true }, { editOfMessageId: 1 }])
-    assert.throws(() => build().resolve({ ...input, ...fields }, scope));
+    assert.throws(() => managerControl({ ...input, ...fields }, { ownerId: 42, groupId: 1 }));
   for (const fields of [{ kind: "toString" }, { until: "600100" }, { until: NaN }]) {
     values.set(action, { ...receipt, ...fields });
     assert.equal(build().destination(action), undefined);
   }
   values.set(action, receipt);
   now = receipt.until;
-  assert.throws(() => build().resolve(input, scope));
+  assert.throws(() => build().resolve(control, scope));
 });
 
 test("the creation shortcut selects only the declared catalog with an optional current session code", () => {

@@ -1,6 +1,7 @@
 import type { ApplicationStore } from "./application-store.js";
 import type { BridgeInput, Delivery, HealthCheckResult, OwnerAccess, View } from "./contracts.js";
 import { typedButton } from "./contracts.js";
+import { managerControl, standaloneManagerInput, type ManagerControl, type ManagerRequest } from "./manager-buttons.js";
 import type { CatalogEntry, sessionCatalog } from "./session-catalog.js";
 
 export interface CatalogSession {
@@ -9,7 +10,7 @@ export interface CatalogSession {
   readonly offersCreation: boolean;
   allowed(): boolean;
   card(includeStatus: boolean): CatalogEntry;
-  availableAction(input: BridgeInput, action: string): boolean;
+  availableAction(action: ManagerControl): boolean;
 }
 
 type Picker = ReturnType<typeof sessionCatalog>;
@@ -17,7 +18,7 @@ type Picker = ReturnType<typeof sessionCatalog>;
 interface Directory<Route extends CatalogSession> {
   readonly picker: Picker;
   readonly sessions: readonly Route[];
-  dispatch(route: Route, input: BridgeInput, key: string): Promise<void>;
+  dispatch(route: Route, input: BridgeInput, key: string, request: ManagerRequest): Promise<void>;
   destination(token: string): string | undefined;
   accepts(delivery: Delivery): boolean;
 }
@@ -60,13 +61,13 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
   }
 
   availableAction(input: BridgeInput, action: string) {
-    if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId) return false;
+    if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId || !standaloneManagerInput(input)) return false;
     const { picker } = this.directory;
     const target = picker.selection("", action);
     if (target?.kind === "home") return true;
     if (target?.kind === "session") return this.currentSession(target.code);
     if (target) return !!picker.navigate(this.visible().map(s => s.card(false)), target).buttons?.length;
-    return this.control(action)?.availableAction(input, action) ?? false;
+    return this.control(action)?.availableAction(managerControl({ ...input, action }, this.access)) ?? false;
   }
 
   private denials() {
@@ -123,13 +124,13 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     const { picker, sessions } = this.directory;
     const { name, command } = picker.controls;
     const action = input.action ?? typedButton(input.text);
-    if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
+    if (!standaloneManagerInput(input))
       return this.finish(input, key, { text: "Отправь " + command + " отдельным сообщением." });
     const create = picker.creation(input.text, action);
     if (create) {
       const entries = this.visible().filter(s => s.offersCreation);
       const selected = create.code ? entries.find(s => s.code === create.code) : entries.length === 1 ? entries[0] : undefined;
-      if (selected) return this.directory.dispatch(selected, input, key);
+      if (selected) return this.directory.dispatch(selected, input, key, { kind: "create" });
       return this.finish(input, key, { text: !create.code && entries.length > 1
         ? "Выбери проект в " + command + " и нажми «Новая сессия»."
         : "Создание сессии " + name + " для этого проекта недоступно." });
@@ -139,12 +140,12 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     const target = picker.selection(input.text, action);
     if (target?.kind === "session") {
       const selected = this.codes.get(target.code);
-      if (selected?.allowed()) return this.directory.dispatch(selected, { ...input, action: picker.home }, key);
+      if (selected?.allowed()) return this.directory.dispatch(selected, input, key, { kind: "home" });
     } else if (action && !target) {
       const selected = this.control(action);
-      if (selected) return this.directory.dispatch(selected, input, key);
+      if (selected) return this.directory.dispatch(selected, input, key, managerControl({ ...input, action }, this.access));
     } else if (target?.kind === "home" && sessions.length === 1 && sessions[0]!.allowed()) {
-      return this.directory.dispatch(sessions[0]!, input, key);
+      return this.directory.dispatch(sessions[0]!, input, key, { kind: "home" });
     } else if (target) {
       const entries = this.visible();
       const view = picker.navigate(entries.map(s => s.card(true)), target);

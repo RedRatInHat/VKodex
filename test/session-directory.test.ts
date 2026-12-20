@@ -11,7 +11,7 @@ import { SessionDirectory, SessionLane, type ManagerNotices, type SessionEndpoin
 
 const access = { ownerId: 42, groupId: 83 };
 const peerId = 2_000_000_010;
-const picker = sessionCatalog({ prefix: "ui", name: "Lab", command: "/lab" });
+const picker = sessionCatalog({ prefix: "ui", name: "Lab", command: "/lab", newSession: true });
 const drain = () => new Promise(resolve => setImmediate(resolve));
 const key = (peer: number, id: string) => JSON.stringify([peer, id]);
 
@@ -36,7 +36,7 @@ function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revisio
     availableAction: () => true, card() { throw Error("not expected"); },
     ownsDelivery: d => d.peerId === peer,
     async sync() { calls.push("read " + source); },
-    async manage(input) { calls.push(source + " " + input.eventId); },
+    async manage(context) { calls.push(source + " message:" + context.position); },
     session(context) {
       return {
         floor: 1, client: "Lab Desktop",
@@ -63,7 +63,8 @@ function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revisio
   let notices!: ManagerNotices;
   function directory(...routes: SessionEndpoint[]) {
     return new SessionDirectory(access, scoped, {
-      picker, sessions(manager) { notices = manager; return routes; }, inactive: ["unavailable"], destination: () => undefined,
+      picker, sessions(manager) { notices = manager; return routes; }, inactive: ["unavailable"],
+      destination: token => token === "ui:confirm" ? "a" : undefined,
     }, () => now);
   }
   const a = session(peerId, "a"), b = session(peerId + 1, "b");
@@ -121,6 +122,51 @@ test("manager and conversation share a session writer and claim an event only on
   assert.deepEqual(f.calls, ["a message:4", "a message:5"]);
   assert.equal(f.store.inputState(chat[1]), "done");
   assert.equal(f.store.inputState(privateCommand[1]), "done");
+  await d.stop();
+});
+
+test("private actions reject ambiguous VK messages before invoking the registered session", async t => {
+  const f = fixture(t);
+  const d = f.directory({ ...f.a, offersCreation: true });
+  let n = 30;
+  for (const extra of [{ replyToMessageId: 5 }, { editOfMessageId: 6 }, { hasAttachments: true },
+    { pilotFileBatch: "private" }, { conversationTitle: "private" }]) {
+    for (const text of ["/lab new", "/button ui:confirm"]) {
+      const input = { eventId: "message:" + n++, peerId: access.ownerId, senderId: access.ownerId, text, ...extra };
+      f.store.receiveInput(input);
+      const id = key(input.peerId, input.eventId);
+      await d.handle(input, id);
+      assert.equal(f.store.inputState(id), "done");
+    }
+  }
+  assert.deepEqual(f.calls, []);
+  await d.stop();
+});
+
+test("the private manager passes only the selected operation for a button and its command", async t => {
+  const f = fixture(t);
+  const seen: unknown[] = [];
+  const d = f.directory({ ...f.a, offersCreation: true, exchanging: () => false,
+    async manage(context, request) {
+      assert.ok(context.current());
+      assert.equal("senderId" in context.receipt, false);
+      assert.equal("text" in context, false);
+      seen.push(JSON.parse(JSON.stringify(request)));
+    },
+  });
+  let n = 40;
+  for (const fields of [
+    { text: "/lab" }, { text: "/lab " + f.a.code }, { text: "/lab new" }, { text: "/new lab" },
+    { text: "private", action: "ui:confirm" }, { text: "/button ui:confirm" },
+  ]) {
+    const event = { ...fields, eventId: "message:" + n++, senderId: access.ownerId, peerId: access.ownerId };
+    f.store.receiveInput(event);
+    await d.handle(event, key(event.peerId, event.eventId));
+  }
+  assert.deepEqual(seen, [
+    { kind: "home" }, { kind: "home" }, { kind: "create" }, { kind: "create" },
+    { kind: "control", token: "ui:confirm" }, { kind: "control", token: "ui:confirm" },
+  ]);
   await d.stop();
 });
 

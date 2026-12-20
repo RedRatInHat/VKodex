@@ -5,6 +5,7 @@ import type { InputReceipt } from "./input-route.js";
 import { isTaskMenuRequest } from "./contracts.js";
 import { dispatchSessionInput, sessionContext, type SessionContext, type SessionTask } from "./session-input.js";
 import type { sessionFileReader } from "./session-files.js";
+import type { ManagerRequest } from "./manager-buttons.js";
 import { ManagerCatalog, type CatalogSession } from "./manager-catalog.js";
 import { membershipIssues, type MembershipIssue } from "./session-audience.js";
 import type { sessionCatalog } from "./session-catalog.js";
@@ -40,7 +41,7 @@ export interface SessionEndpoint extends CatalogSession {
   readonly peerId: number;
   readonly source: string;
   readonly lane: SessionLane;
-  manage(input: BridgeInput, key: string): Promise<void>;
+  manage(context: SessionContext, request: ManagerRequest): Promise<void>;
   session(context: SessionContext): SessionTask | undefined;
   failed?(context: SessionContext, error: unknown): void;
   exchanging(): boolean;
@@ -103,7 +104,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     }
     this.manager = new ManagerCatalog(access, store, {
       picker: options.picker, sessions: this.routes, destination: options.destination, accepts: d => this.accepts(d),
-      dispatch: (route, input, key) => this.dispatch(route, input, key),
+      dispatch: (route, input, key, request) => this.dispatch(route, input, key, request),
     });
   }
 
@@ -133,10 +134,11 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     });
   }
 
-  private dispatch(route: Route, input: BridgeInput, key: string) {
+  private dispatch(route: Route, input: BridgeInput, key: string, manager?: ManagerRequest) {
     return route.lane.run(async () => {
       const receipt = this.store.inputReceipt(key);
-      if (this.stopped || !receipt || !this.store.atomic(() => {
+      if (this.stopped || !receipt || !!manager !== (receipt.provider === "unbound")) return;
+      if (!this.store.atomic(() => {
         if (!this.store.claimInput(key)) return false;
         if (receipt.provider === this.store.provider) this.store.markInputPreparing([key]);
         return true;
@@ -151,9 +153,9 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
         }
         if (!allowed) return;
         const context = sessionContext(input, key, receipt, () =>
-          !this.stopped && this.store.currentInput(input) && route.exchanging());
+          !this.stopped && this.store.currentInput(input) && (manager ? route.allowed() : route.exchanging()));
         try {
-          if (receipt.provider === "unbound") return await route.manage(input, key);
+          if (manager) return await route.manage(context, manager);
           const task = route.session(context);
           if (!task) return this.notices.inactive(input, receipt);
           await dispatchSessionInput(input, context, task, this.options.files);
