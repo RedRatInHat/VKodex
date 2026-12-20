@@ -4,7 +4,8 @@ import { acceptsSender, BridgeInbox, replyToManager } from "./inbox.js";
 import { ApplicationRegistry, type ApplicationInput, type InputScheduling } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, DraftAction, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
-import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
+import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, typedButton } from "./contracts.js";
+import { ensureConversation } from "./conversation.js";
 import { TaskSuggestions } from "./suggestions.js";
 import { readbackCode, resumeNativeReadback } from "./delivery-readback.js";
 import { AccessGate } from "./delivery.js";
@@ -973,21 +974,25 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
   private async open(input: BridgeInput, task: DesktopTask): Promise<void> {
     this.applications.requireCodex();
     let binding = this.store.ensureBinding(task);
-    if (binding.chatState === "planned" && this.store.claimChat(binding.id)) {
-      try {
-        const created = await this.chat.createConversation(taskChatTitle(task.title));
-        if (!Number.isSafeInteger(created.peerId) || !Number.isSafeInteger(created.chatId) || created.chatId <= 0 || created.peerId !== 2_000_000_000 + created.chatId) throw new Error("Invalid VK conversation");
-        this.store.setChat(binding.id, created.peerId, created.chatId);
-      } catch (error) {
-        this.store.setChatState(binding.id, error instanceof ActionRejectedError ? "planned" : "uncertain");
-        throw error instanceof ActionRejectedError ? error : new UncertainActionError();
-      }
-      binding = this.store.getBinding(binding.id)!;
-    }
+    const opening = binding.chatState !== "ready";
+    if (opening) binding = await ensureConversation(this.store, this.chat, this.access, binding);
     if (binding.chatState !== "ready" || binding.peerId === null) throw new UncertainActionError();
     this.store.setPaused(binding.id, false);
     this.store.setAttached(binding.id, true);
-    const url = await this.chat.inviteLink(binding.peerId);
+    if (opening && this.chat.matchesCreatedConversation) await this.panels.restoreCreatedTitle(binding);
+    const checkInvitation = () => {
+      const current = this.store.getBinding(binding.id);
+      if (!current?.attached || current.chatState !== "ready" || current.peerId !== binding.peerId || !sameTask(current, task))
+        throw new ActionRejectedError("Привязка изменилась. Открой список задач заново.");
+    };
+    checkInvitation();
+    let url: string;
+    try { url = await this.chat.inviteLink(binding.peerId); }
+    catch (error) {
+      diagnosticEvent("vk.conversation", { bindingId: binding.id, stage: "observe", outcome: "failure", ...diagnosticError(error) });
+      throw new ActionRejectedError("Беседа подключена, но VK не вернул ссылку. Выбери задачу ещё раз, чтобы получить приглашение.");
+    }
+    checkInvitation();
     let handoffNote = "";
     if (!this.applications.codexDisconnected && this.desktop.ensureOpen && this.store.claimInitialHandoff(binding.id, task)) {
       try {
@@ -999,6 +1004,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         handoffNote = `\n\nVK-беседа создана, но приложение Codex не открылось: ${error instanceof Error ? error.message : "неизвестная ошибка"}\nОткрой /menu и нажми «Открыть в Codex».`;
       }
     }
+    checkInvitation();
     this.reply(input, { text: `${task.title}\n${url}${handoffNote}`, buttons: [this.button("Отключить трансляцию", { type: "detach", bindingId: binding.id })] });
   }
 

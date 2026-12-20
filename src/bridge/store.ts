@@ -720,7 +720,11 @@ export class BridgeStore {
     return revision !== undefined && (expected === undefined || revision === expected);
   }
   setChatState(id: string, state: Binding["chatState"]): void { this.db.prepare("UPDATE bridge_bindings SET chat_state = ? WHERE id = ?").run(state, id); }
-  claimChat(id: string): boolean { return this.db.prepare("UPDATE bridge_bindings SET chat_state = 'creating' WHERE id = ? AND chat_state = 'planned'").run(id).changes === 1; }
+  claimChat(id: string): boolean { return this.db.prepare("UPDATE bridge_bindings SET chat_state = 'creating' WHERE id = ? AND chat_state = 'planned' AND peer_id IS NULL AND chat_id IS NULL").run(id).changes === 1; }
+  // This is a lookup hint across all applications, never proof of ownership.
+  nextChatPeer(): number {
+    return this.db.prepare("SELECT COALESCE(MAX(peer_id),2000000000)+1 FROM bridge_bindings WHERE peer_id>2000000000").pluck().get() as number;
+  }
   setChat(id: string, peerId: number, chatId: number): void {
     this.atomic(() => {
       const current = this.getBinding(id);

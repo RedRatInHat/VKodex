@@ -462,6 +462,26 @@ export class DesktopVkGateway implements BridgeChat {
     return { chatId: chatId as number, peerId: 2_000_000_000 + (chatId as number) };
   }
 
+  async matchesCreatedConversation(peerId: number, markedTitle: string, startedAt: number): Promise<boolean> {
+    if (!Number.isSafeInteger(peerId) || peerId <= 2_000_000_000 || peerId > 2_100_000_000 ||
+        !Number.isSafeInteger(startedAt) || startedAt <= 0 || !/ \[[a-f0-9]{24}\]$/u.test(markedTitle)) return false;
+    const { groupId, ownerId } = this.config.access;
+    const response = await this.vk.api.messages.getConversationsById({ peer_ids: [peerId], group_id: groupId });
+    const c = response.items[0], settings = c?.chat_settings;
+    if (response.items.length !== 1 || c?.peer.id !== peerId || c.peer.type !== "chat" ||
+        c.can_write?.allowed !== true || settings?.state !== "in" || settings.owner_id !== -groupId ||
+        settings.title !== markedTitle) return false;
+    const { count, items } = await this.vk.api.messages.getConversationMembers({ peer_id: peerId, group_id: groupId });
+    // VK can return just the creator until the owner follows the invite.
+    const bot = items.find(m => m.member_id === -groupId);
+    const joined = bot?.join_date;
+    return count === items.length && count === settings.members_count && (count === 1 || count === 2) &&
+      new Set(items.map(m => m.member_id)).size === count &&
+      items.every(m => m.member_id === -groupId || m.member_id === ownerId) &&
+      bot?.is_owner === true && typeof joined === "number" && Number.isSafeInteger(joined) &&
+      joined >= Math.floor(startedAt / 1000) - 2 && joined <= Math.floor(startedAt / 1000) + 60;
+  }
+
   async inviteLink(peerId: number): Promise<string> {
     const response = await this.vk.api.messages.getInviteLink({ peer_id: peerId, group_id: this.config.access.groupId, reset: 0 });
     const url = new URL(response.link);

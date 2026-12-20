@@ -1476,6 +1476,11 @@ export class TaskPanels {
     const rename = this.store.getValue<RenameState>(`rename:${binding.id}`);
     return rename?.title === binding.title ? rename : null;
   }
+  async restoreCreatedTitle(binding: Binding): Promise<void> {
+    const pending = this.renameState(binding);
+    if (pending?.origin === "codex" && !pending.vkTitleUpdated)
+      await this.renameVk(binding, pending.title, this.store.streamGeneration(binding.id), true);
+  }
   private scheduleAutomaticRename(): void {
     if (this.automaticRename) return;
     const binding = this.store.bindings().find(candidate => {

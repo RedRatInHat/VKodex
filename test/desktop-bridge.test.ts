@@ -4073,10 +4073,24 @@ test("failed invitation lookup preserves the chat and permits retry without recr
   await s.handle("", access.ownerId, action);
   assert.equal(s.store.bindings()[0]!.paused, false);
   assert.equal(s.store.bindings()[0]!.chatState, "ready");
+  assert.match(s.chat.sent.at(-1)!.view.text, /Беседа подключена, но VK не вернул ссылку/u);
   s.store.recover(); s.chat.inviteError = null;
   await s.handle("", access.ownerId, action);
   assert.equal(s.chat.creates, 1);
   assert.match(s.chat.sent.at(-1)!.view.text, /https:\/\/vk\.me\/join\/fixture/u);
+});
+
+test("a detached binding cannot return a late invitation", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  s.chat.inviteLink = async () => {
+    s.store.setAttached(binding.id, false);
+    return "https://vk.me/join/stale";
+  };
+  await s.handle("", access.ownerId, s.store.action({ type: "open", task }));
+  assert.match(s.chat.sent.at(-1)!.view.text, /Привязка изменилась/u);
+  assert.doesNotMatch(JSON.stringify(s.chat.sent), /join\/stale/u);
+  assert.equal(s.store.getBinding(binding.id)?.attached, false);
 });
 
 test("opening a task never reads or restricts the conversation member list", async t => {
@@ -5456,6 +5470,78 @@ test("an existing database cannot silently change its configured owner", t => {
   const s = setup(t); s.store.assertOwner(101, 202); s.store.assertOwner(101, 202);
   assert.throws(() => s.store.assertOwner(303, 202), /another configured account/u);
 });
+
+for (const mode of ["immediate", "restart", "title", "creator", "outsider", "old", "taken", "detached", "wrong-peer", "accepted", "rejected"] as const)
+  test("VK conversation recovery only claims a proven creation: " + mode, async t => {
+    const s = setup(t);
+    const prior = s.store.ensureBinding({ ...task, threadId: "previous" });
+    s.store.setChat(prior.id, peerId - 1, 16);
+    const vk = new VK({ token: "fixture-token" });
+    let created = "", creates = 0, reads = 0, visible = mode !== "restart";
+    const current = () => s.store.bindings().find(b => b.threadId === task.threadId)!;
+    t.mock.method(vk.api, "callWithRequest", async ({ method, params }: { method: string; params: Record<string, unknown> }) => {
+      if (method === "messages.createChat") {
+        creates++;
+        created = String(params.title);
+        if (mode === "accepted") return { chat_id: 17 };
+        if (mode === "rejected") throw new ActionRejectedError("denied");
+        throw Error("lost response");
+      }
+      if (method === "messages.getConversationsById") {
+        reads++;
+        if (!visible) throw Error("offline");
+        if (mode === "detached") s.store.setAttached(current().id, false);
+        if (mode === "taken" && reads === 1) {
+          const other = s.store.ensureBinding({ ...task, threadId: "different" });
+          s.store.setChat(other.id, peerId, 17);
+        }
+        return { count: 1, items: [{ peer: { id: mode === "wrong-peer" ? peerId + 1 : peerId, type: "chat" }, can_write: { allowed: true },
+          chat_settings: { title: mode === "title" ? "[VKodex] " + task.title : created,
+            state: "in", members_count: mode === "outsider" ? 2 : 1, owner_id: mode === "creator" ? 42 : -202 } }] };
+      }
+      if (method === "messages.getConversationMembers") {
+        const items = [{ member_id: -202, is_owner: true, join_date: Math.floor(Date.now() / 1000) - (mode === "old" ? 120 : 0) }];
+        if (mode === "outsider") items.push({ member_id: 77, is_owner: false, join_date: 1 });
+        return { count: items.length, items };
+      }
+      throw Error("Unexpected test call");
+    });
+    const gateway = new DesktopVkGateway(loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" }), vk, 0);
+    Object.assign(s.chat, { createConversation: gateway.createConversation.bind(gateway),
+      matchesCreatedConversation: gateway.matchesCreatedConversation.bind(gateway) });
+    const action = s.store.action({ type: "open", task });
+    await s.handle("", access.ownerId, action);
+    if (mode === "restart") {
+      assert.equal(current().chatState, "uncertain");
+      assert.equal(s.chat.invites, 0);
+      visible = true;
+      s.store.recover();
+      await new TaskManager(access, s.desktop, s.chat, s.store, s.gate).handle(s.input("", access.ownerId, action));
+      await s.worker.flush();
+    }
+    assert.equal(creates, 1);
+    if (mode === "rejected") {
+      assert.equal(current().chatState, "planned");
+      assert.equal(reads, 0);
+      return;
+    }
+    if (mode !== "accepted") assert.ok(reads >= 1);
+    if (mode === "immediate" || mode === "restart" || mode === "accepted") {
+      assert.notEqual(created, "[VKodex] " + task.title);
+      assert.equal(current().chatState, "ready");
+      assert.equal(current().peerId, peerId);
+      assert.equal(s.chat.invites, 1);
+      assert.deepEqual(s.chat.renames, [{ peerId, title: "[VKodex] " + task.title }]);
+      assert.match(s.chat.sent.at(-1)!.view.text, /vk\.me\/join/u);
+      await s.handle("", access.ownerId, action);
+      assert.equal(creates, 1);
+    } else {
+      assert.equal(current().chatState, "uncertain");
+      assert.equal(current().peerId, null);
+      assert.equal(s.chat.invites, 0);
+      assert.equal(s.chat.renames.length, 0);
+    }
+  });
 
 test("unknown chat creation result blocks automatic recreation, including after recovery", async t => {
   const s = setup(t); s.chat.createError = new Error("timeout");
