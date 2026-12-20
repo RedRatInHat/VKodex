@@ -11,6 +11,11 @@ interface Output {
   readonly exact?: { readonly maxParts: number; allow(text: string): boolean };
 }
 
+/** Public progress is always quiet, including continuation chunks. */
+export function sessionProgress(text: string, { size, exact }: Pick<Output, "size" | "exact">): View[] {
+  return sessionOutput(text, { size, ...(exact && { exact }), silent: true });
+}
+
 /** Build the entire delivery before issuing a keyboard or enqueuing a part.
  * Callers retain their existing event IDs, order and transactional receipts. */
 export function sessionOutput(text: string, output: Output): View[] {

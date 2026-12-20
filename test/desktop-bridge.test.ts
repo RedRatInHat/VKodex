@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { exerciseModelControls } from "./support/application-model-contract.js";
 import { exerciseCatalogSelection } from "./support/application-catalog-contract.js";
+import { exercisePublication } from "./support/application-publication-contract.js";
 import { createDesktopRouting } from "../src/desktop/desktop-routing.js";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -29,7 +30,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { BridgeStore, migrateInboxJournal } from "../src/bridge/store.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
-import { ActionRejectedError, UncertainActionError, type AccountUsage, type CreateTaskRequest, type DesktopProject, type DesktopTask, type DesktopTasks, type EditLastUserTurnRequest, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskRef, type TaskDetails, type DesktopModel, type TaskGoal, type TaskGoalUpdate, type TaskRenameResult, type TransferTaskRequest, type UsageResetOutcome } from "../src/desktop/contracts.js";
+import { ActionRejectedError, UncertainActionError, type AccountUsage, type CreateTaskRequest, type DesktopProject, type DesktopTask, type DesktopTasks, type EditLastUserTurnRequest, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskEvent, type TaskRef, type TaskDetails, type DesktopModel, type TaskGoal, type TaskGoalUpdate, type TaskRenameResult, type TransferTaskRequest, type UsageResetOutcome } from "../src/desktop/contracts.js";
 import { ModelUnavailableForAccountError, taskKey } from "../src/core/codex-tasks.js";
 import { collectVkFiles, DesktopVkGateway, hasVkAttachments, vkKeyboard, vkSendParams } from "../src/platforms/vk/desktop-gateway.js";
 import { projectSnapshot } from "../src/desktop/projector.js";
@@ -5077,6 +5078,30 @@ test("revisions returning to the last confirmed view do not repeat an identical 
   s.store.enqueue("comment", peerId, { text: "Working\n\nдумаю...", silent: true }, binding.id, true);
   s.advance(); await s.worker.flush();
   assert.equal(s.chat.edits.length, 0); assert.equal(s.store.pendingDeliveries().length, 0);
+});
+
+for (const sourceId of ["", "work"]) test("shared publication on Codex " + (sourceId || "Desktop"), async t => {
+  const s = setup(t);
+  s.desktop.tasks = [{ ...task, sourceId }];
+  const binding = s.store.ensureBinding(s.desktop.tasks[0]!);
+  s.store.setChat(binding.id, peerId, 17);
+  let mirror = s.mirror;
+  const turnId = "submitted-turn";
+  const history: TaskEvent[] = [];
+  const sync = async () => {
+    mirror.acceptObservation(binding.id, history, [turnId]);
+    s.advance();
+    mirror.tick();
+    await s.worker.flush();
+  };
+  await exercisePublication({
+    peer: peerId, sent: () => s.chat.sent,
+    requests: () => s.desktop.submissions.map(req => req.text),
+    request: text => s.handle(text, peerId),
+    async observe(type, text) { history.push({ type, turnId, id: type, text }); await sync(); },
+    async recover() { mirror = new TaskMirror(s.store, 3_500, s.now); await sync(); },
+  });
+  assert.equal(s.desktop.submissions[0]!.task.sourceId ?? "", sourceId);
 });
 
 test("thinking stays separate and follows the newest commentary", async t => {

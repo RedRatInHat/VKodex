@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sessionOutput } from "../src/bridge/session-output.js";
+import { sessionOutput, sessionProgress } from "../src/bridge/session-output.js";
 
 const menu = { label: "Меню", action: "menu" };
+
+test("progress keeps every approved fragment quiet and leaves the final menu for the answer", () => {
+  const options = { size: 4, exact: { maxParts: 2, allow: (text: string) => !text.includes("omit") },
+    lastButtons: () => [menu] };
+  assert.deepEqual(sessionProgress("abcd1234", options), [{ text: "abcd", silent: true }, { text: "1234", silent: true }]);
+  assert.deepEqual(sessionProgress("abcdomit", options), []);
+  assert.deepEqual(sessionOutput("end", options), [{ text: "end", buttons: [menu] }]);
+});
 
 test("session output checks an exact transcript before splitting and never issues partial controls", () => {
   const allowed: string[] = [];

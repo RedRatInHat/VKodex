@@ -4,6 +4,7 @@ import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { exerciseInputContract } from "./support/application-input-contract.js";
+import { exercisePublication } from "./support/application-publication-contract.js";
 import { exerciseDeliveryContract, exerciseDeliveryDisconnect } from "./support/application-delivery-contract.js";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
@@ -1955,6 +1956,28 @@ function publicStep(id: string, parentID: string, text: string) {
       { ...part("text"), text: "internal", synthetic: true }, { ...part("tool"), state: { output: "internal" } },
       part("step-finish")] };
 }
+
+test("shared publication on OpenCode", async t => {
+  const s = await scenario(t, false, true);
+  s.flags.record = false;
+  const sync = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  await exercisePublication({
+    peer, sent: () => s.vk,
+    requests: () => s.inputs.map(body => body.parts[0].text),
+    async request(text) { await s.send(8, text); s.messages.push(admitted(s.inputs[0]!)); },
+    async observe(type, text) {
+      const parentID = s.inputs[0]!.messageID;
+      if (type === "progress") s.messages.push(publicStep("msg_work", parentID, text));
+      else {
+        const done = answer("msg_done", text);
+        s.messages.push({ ...done, info: { ...done.info, parentID } });
+      }
+      await sync();
+    },
+    async recover() { s.reboot(); await sync(); },
+  });
+  assert.doesNotMatch(JSON.stringify(s.vk), /hidden|internal/u);
+});
 
 test("owner route publishes a verified preamble before the final and neither hidden parts nor duplicates on recovery", async t => {
   const s = await scenario(t, false, true);

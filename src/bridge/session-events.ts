@@ -1,6 +1,6 @@
 import type { View } from "./contracts.js";
 import { sessionHome, type SessionNavigation } from "./session-keyboard.js";
-import { sessionOutput } from "./session-output.js";
+import { sessionOutput, sessionProgress } from "./session-output.js";
 
 /** A provider must classify public assistant output before constructing this
  * projection. No tool payloads, prompts or private model events are accepted. */
@@ -107,7 +107,7 @@ export function publishSessionEvents<Final extends Message>(history: PublicHisto
     conflict: () => target.conflict(),
     progress: (step, parent) => {
       if (!target.permitsOutput(step.text)) return false;
-      const parts = sessionOutput(application + " · ход работы\n\n" + step.text, output);
+      const parts = sessionProgress(application + " · ход работы\n\n" + step.text, output);
       parts.forEach((view, i) => target.enqueue(step.id + ":progress:" + i, view, parent));
       return parts.length > 0;
     },
