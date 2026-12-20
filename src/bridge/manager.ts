@@ -516,15 +516,26 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     if (!match) throw new ActionRejectedError(`Формат: /${command} <ID задачи> [каталог].`);
     const sourceId = match[2] === undefined ? undefined : commandSource(this.sources(), match[2]).id;
     if (command === "attach") {
-      const tasks = (await this.desktop.listTasks()).filter(task => task.threadId === match[1] && (sourceId === undefined || (task.sourceId ?? "") === sourceId));
-      if (tasks.length !== 1) throw new ActionRejectedError(tasks.length ? "В нескольких каталогах найден этот ID. Укажи каталог из /sources." : "Задача с таким ID не найдена.");
-      await this.open(input, tasks[0]!);
+      const selected = this.catalogChoice(await this.desktop.listTasks(),
+        task => task.threadId === match[1] && (sourceId === undefined || (task.sourceId ?? "") === sourceId),
+        "Задача с таким ID не найдена.", sourceId === undefined ? "В нескольких каталогах найден этот ID. Укажи каталог из /sources." : undefined);
+      await this.open(input, selected);
       return;
     }
     const bindings = this.store.bindings().filter(binding => binding.peerId !== null
       && binding.threadId === match[1] && (sourceId === undefined || (binding.sourceId ?? "") === sourceId));
     if (bindings.length !== 1) throw new ActionRejectedError(bindings.length ? "В нескольких каталогах найден этот ID. Укажи каталог из /sources." : "Связанная беседа не найдена.");
     await this.handleAction(input, command === "resume" ? { type: "resume", bindingId: bindings[0]!.id } : { type: "detach", bindingId: bindings[0]!.id });
+  }
+
+  // Resolve both text selectors and saved buttons against a fresh, unambiguous
+  // address. Do this synchronously after the catalog read and before any write.
+  private catalogChoice<T>(rows: readonly T[], matches: (row: T) => boolean, missing: string,
+    ambiguous = "Выбор неоднозначен. Обнови каталог через /list."): T {
+    this.applications.requireCodex();
+    const selected = rows.filter(matches);
+    if (selected.length !== 1) throw new ActionRejectedError(selected.length ? ambiguous : missing);
+    return selected[0]!;
   }
 
   private button(label: string, action: ManagerAction): Button { return { label: label.slice(0, 40), action: this.store.action(action, Date.now(), this.access.ownerId) }; }
@@ -539,8 +550,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         break;
       case "open": {
         // Re-read the catalog: titles and task availability may have changed since this button was rendered.
-        const task = (await this.desktop.listTasks()).find(task => sameTask(task, action.task));
-        if (!task) throw new ActionRejectedError("Задача больше не доступна в каталоге. Обнови список.");
+        const task = this.catalogChoice(await this.desktop.listTasks(), task => sameTask(task, action.task),
+          "Задача больше не доступна в каталоге. Обнови список.");
         await this.open(input, task);
         break;
       }
@@ -559,8 +570,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       case "project": {
         const draft = this.store.getDraft();
         if (draft?.stage !== "project") throw new ActionRejectedError("Этот шаг уже пройден. Используй /new или /cancel.");
-        const project = (await this.desktop.listProjects(draft.sourceId)).find(project => project.id === action.id);
-        if (!project) throw new ActionRejectedError("Проект больше не доступен.");
+        const project = this.catalogChoice(await this.desktop.listProjects(draft.sourceId),
+          project => project.id === action.id, "Проект больше не доступен.");
         this.store.saveDraft({ ...draft, stage: "environment", projectId: project.id, projectTitle: project.title });
         this.reply(input, this.environmentView({ ...draft, stage: "environment", projectId: project.id, projectTitle: project.title }));
         break;
@@ -639,7 +650,12 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       case "resume": {
         const binding = this.store.getBinding(action.bindingId);
         if (!binding || binding.peerId === null) throw new ActionRejectedError("Связанная беседа не найдена.");
-        if (!(await this.desktop.listTasks()).some(task => sameTask(task, binding))) throw new ActionRejectedError("Задача больше не доступна в каталоге Codex. Открой список и выбери доступную задачу.");
+        const generation = this.store.streamGeneration(binding.id);
+        this.catalogChoice(await this.desktop.listTasks(), task => sameTask(task, binding),
+          "Задача больше не доступна в каталоге Codex. Открой список и выбери доступную задачу.");
+        const current = this.store.byPeer(binding.peerId);
+        if (current?.id !== binding.id || !sameTask(current, binding) || this.store.streamGeneration(binding.id) !== generation)
+          throw new ActionRejectedError("Привязка задачи изменилась. Обнови список.");
         this.store.setPaused(binding.id, false);
         this.store.setAttached(binding.id, true);
         this.reply(input, { text: "Трансляция включена. Подключаюсь к задаче Codex." });
@@ -650,10 +666,12 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
 
   private async chooseProject(input: BridgeInput, page: number): Promise<void> {
     const tasks = await this.desktop.listTasks();
+    this.applications.requireCodex();
     let projects: readonly DesktopProject[] = [];
     const warnings = [...(this.desktop.catalogWarnings?.() ?? [])];
     try { projects = await this.desktop.listProjects(); }
     catch { warnings.push("Список проектов недоступен. Все найденные задачи можно открыть через «Все подряд»."); }
+    this.applications.requireCodex();
     const start = Math.max(0, Math.min(Math.floor(page), Math.max(0, Math.ceil(projects.length / PROJECT_PAGE_SIZE) - 1))) * PROJECT_PAGE_SIZE;
     const visible = projects.slice(start, start + PROJECT_PAGE_SIZE);
     const unassigned = tasks.filter(task => task.projectId === null).length;
@@ -677,11 +695,12 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
 
   private async list(input: BridgeInput, page: number, filter: TaskListFilter, showCommands = false): Promise<void> {
     const catalog = await this.desktop.listTasks();
+    this.applications.requireCodex();
     let tasks = catalog;
     let heading = "Все подряд";
     if (filter.kind === "project") {
-      const project = (await this.desktop.listProjects()).find(project => project.id === filter.projectId);
-      if (!project) throw new ActionRejectedError("Проект больше не доступен. Открой /list и выбери другой.");
+      const project = this.catalogChoice(await this.desktop.listProjects(), project => project.id === filter.projectId,
+        "Проект больше не доступен. Открой /list и выбери другой.");
       heading = `Проект: ${shortTitle(project.title, 120)}`;
       tasks = catalog.filter(task => task.projectId === project.id);
     } else if (filter.kind === "unassigned") {

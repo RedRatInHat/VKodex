@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { exerciseModelControls } from "./support/application-model-contract.js";
+import { exerciseCatalogSelection } from "./support/application-catalog-contract.js";
 import { createDesktopRouting } from "../src/desktop/desktop-routing.js";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -979,6 +980,96 @@ test("final menu shortcut is on the last chunk and opens fresh peer-scoped panel
   await s.manager.handle({ ...s.input("", peerId, MENU_BUTTON.action), senderId: 999 }); await s.worker.flush();
   assert.equal(s.chat.sent.length, count + 1); assert.equal(s.desktop.submissions.length, 0);
   assert.match(s.chat.sent.at(-1)!.view.text, /Режим просмотра/u);
+});
+
+for (const sourceId of ["", "work"]) test("shared catalog selection on Codex " + (sourceId || "Desktop"), async t => {
+  const s = setup(t);
+  s.desktop.sources.push({ id: "work", label: ".codex-work" });
+  const primary = s.desktop.projects[0]!;
+  const secondary = { ...primary, id: "project-b", title: "Another" };
+  const alpha = { ...task, title: "Alpha", sourceId };
+  const third = { ...alpha, title: "Third", threadId: "task-c" };
+  // Same thread ID as Alpha in the other catalog.
+  const bravo = { ...task, title: "Bravo", sourceId: sourceId ? "" : "work", projectId: secondary.id };
+  await exerciseCatalogSelection({
+    projects: "/list", project: /Project/u, projectCommand: () => "/list " + primary.id,
+    sessionCommand: () => "/attach " + alpha.threadId + " " + (sourceId || ".codex"),
+    async send(text, action) {
+      const before = s.chat.sent.length;
+      await s.handle(text, access.ownerId, action);
+      assert.equal(s.chat.sent.length, before + 1);
+      return s.chat.sent.at(-1)!.view;
+    },
+    configure(mode) {
+      s.desktop.projects = mode === "initial" ? [primary, secondary] : [secondary, primary];
+      s.desktop.tasks = mode === "initial" ? [alpha, third, bravo] : mode === "missing" ? [bravo, third] : [bravo, third, alpha];
+    },
+    linked: () => s.store.bindings().map(b => [b.sourceId ?? "", b.threadId, b.peerId].join("/")),
+    address: [sourceId, alpha.threadId, peerId].join("/"),
+  });
+  assert.equal(s.chat.creates, 1);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+for (const stage of ["tasks", "projects"]) test("native catalog retires before publishing " + stage, async t => {
+  const s = setup(t);
+  let projects = 0;
+  s.desktop.listTasks = async () => {
+    if (stage === "tasks") await s.registry.disconnect("codex");
+    return s.desktop.tasks;
+  };
+  s.desktop.listProjects = async () => {
+    projects++;
+    await s.registry.disconnect("codex");
+    return s.desktop.projects;
+  };
+  await s.handle(stage === "tasks" ? "/list" : "/list project-a");
+  assert.equal(projects, stage === "tasks" ? 0 : 1);
+  assert.match(s.chat.sent.at(-1)!.view.text, /отключено/u);
+  assert.equal(s.chat.creates, 0);
+  assert.deepEqual(s.store.bindings(), []);
+});
+
+for (const failure of ["revoked", "duplicate", "generation change"]) test("native catalog cannot resume a detached task on " + failure, async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  s.store.stopStreaming(binding.id);
+  s.desktop.listTasks = async () => {
+    if (failure === "revoked") await s.registry.disconnect("codex");
+    if (failure === "generation change") s.store.stopStreaming(binding.id);
+    return failure === "duplicate" ? [task, { ...task, title: "Conflict" }] : [task];
+  };
+  await s.handle("/resume task-a .codex");
+  assert.equal(s.store.getBinding(binding.id)?.attached, false);
+  assert.match(s.chat.sent.at(-1)!.view.text, /отключено|неоднознач|нескольк|изменилась/iu);
+});
+
+test("native catalog resumes the same detached task once after a fresh check", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  s.store.stopStreaming(binding.id);
+  await s.handle("/resume task-a .codex");
+  assert.equal(s.store.getBinding(binding.id)?.attached, true);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Трансляция включена/u);
+  assert.equal(s.chat.creates, 0);
+});
+
+for (const duplicate of ["project", "task"]) test("native catalog refuses duplicate full " + duplicate + " addresses", async t => {
+  const s = setup(t);
+  await s.handle("/list");
+  const project = s.chat.sent.at(-1)!.view.buttons![0]!;
+  await s.handle("", access.ownerId, project.action);
+  const session = s.chat.sent.at(-1)!.view.buttons![0]!;
+  if (duplicate === "project") s.desktop.projects.push({ ...s.desktop.projects[0]!, title: "Conflict" });
+  else s.desktop.tasks.push({ ...task, title: "Conflict" });
+  const button = duplicate === "project" ? project : session;
+  await s.handle("", access.ownerId, button.action);
+  assert.match(s.chat.sent.at(-1)!.view.text, /неоднознач|несколько|недоступ/iu);
+  await s.handle(duplicate === "project" ? "/list project-a" : "/attach task-a .codex");
+  assert.match(s.chat.sent.at(-1)!.view.text, /неоднознач|нескольк|недоступ/iu);
+  assert.equal(s.chat.creates, 0);
+  assert.equal(s.chat.invites, 0);
+  assert.deepEqual(s.store.bindings(), []);
 });
 
 test("manager menu separates the project overview from task browsing", async t => {

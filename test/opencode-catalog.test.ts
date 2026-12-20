@@ -1,4 +1,5 @@
 import { applicationStore } from "../src/bridge/application-store.js";
+import { exerciseCatalogSelection } from "./support/application-catalog-contract.js";
 import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { ApplicationRegistry, applicationChat } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
@@ -187,6 +188,27 @@ test("catalog labels remain unique for colliding session suffixes within VK size
   assert.doesNotMatch(view.text, /private-folder/u);
   assert.ok(view.text.length < 3700);
   assert.deepEqual(catalogView([...items].reverse()).buttons!.map(b => b.label).reverse(), labels);
+});
+
+test("shared catalog selection on OpenCode", async t => {
+  const f = fixture(t);
+  const third = endpoint("Third", 2000000043);
+  third.target.directory = f.a.target.directory;
+  await exerciseCatalogSelection({
+    projects: "/opencode", project: /same \(2\)/u, send: f.menu,
+    projectCommand: action => "/opencode project " + action.slice("oc:project:".length),
+    sessionCommand: action => "/opencode " + action.slice("oc:pick:".length),
+    configure(mode) {
+      f.reboot(mode === "initial" ? [f.a, third, f.b] : mode === "missing" ? [f.b, third] : [f.b, third, f.a]);
+    },
+    async confirm(card) {
+      assert.equal(card.buttons?.length, 1);
+      await f.menu("", card.buttons![0]!.action);
+    },
+    linked: () => openCodeJournal(f.state.store)!.bindings().map(b => [b.source, b.target.sessionID, b.peerId].join("/")),
+    address: [f.a.source, f.a.target.sessionID, f.a.peerId].join("/"),
+  });
+  assert.equal(f.a.inputs.length + third.inputs.length + f.b.inputs.length, 0);
 });
 
 test("OpenCode project picker separates same-named folders, keeps shortcuts and never reads session history", async t => {
