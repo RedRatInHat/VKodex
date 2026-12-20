@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { BridgeInput, HistoryAddress, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { StoredApplication } from "../bridge/applications.js";
+import type { SessionReceipt } from "../bridge/session-input.js";
 import type { ApplicationInputState, InputReceipt } from "../bridge/input-route.js";
 import { fileCount } from "./attachments.js";
 import { modelGrant, type ModelGrant } from "./models.js";
@@ -32,7 +33,6 @@ const compactAttempt = z.object({
   at: z.number().int().positive(),
 }).strict();
 export type CompactAttempt = z.infer<typeof compactAttempt>;
-export type Receipt = InputReceipt;
 
 const provider = "opencode";
 
@@ -209,7 +209,7 @@ export class OpenCodeJournal {
   // An owner may still write to a reserved VK conversation while the
   // corresponding project is not admitted. No catalog data is needed to
   // decline a fresh message privately. Never decline a possible dispatch.
-  declineInactive(input: BridgeInput, receipt: Receipt, access: OwnerAccess): boolean {
+  declineInactive(input: BridgeInput, receipt: InputReceipt, access: OwnerAccess): boolean {
     if (receipt.provider !== "opencode" || input.senderId !== access.ownerId || input.action ||
         input.conversationTitle !== undefined || input.editOfMessageId !== undefined || !this.store.currentInput(input)) return false;
     const b = this.byPeer(input.peerId);
@@ -348,11 +348,11 @@ export class OpenCodeJournal {
     return rows.map(r => JSON.parse(r.data) as Operation);
   }
 
-  dispatchDeadline(r: Receipt): number {
+  dispatchDeadline(r: SessionReceipt): number {
     return r.at > 0 ? r.at + 120_000 : 0;
   }
 
-  prepare(key: string, r: Receipt, input: TextInput): Operation {
+  prepare(key: string, r: SessionReceipt, input: TextInput): Operation {
     const binding = this.byPeer(r.peerId);
     if (!binding || binding.id !== r.bindingId || binding.permissionRevision !== r.permissionRevision ||
         (input.parts.length > 1 && !binding.files)) throw Error("Invalid input grant");

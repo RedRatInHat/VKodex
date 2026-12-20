@@ -3,6 +3,9 @@ import { test, type TestContext } from "node:test";
 import { applicationStore } from "../src/bridge/application-store.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { sessionCatalog } from "../src/bridge/session-catalog.js";
+import { sessionKeyboard } from "../src/bridge/session-keyboard.js";
+import type { SessionOperationRequest } from "../src/bridge/session-input.js";
+import type { View } from "../src/bridge/contracts.js";
 import { SessionDirectory, SessionLane, type ManagerNotices, type SessionEndpoint } from "../src/bridge/session-directory.js";
 
 const access = { ownerId: 42, groupId: 83 };
@@ -15,6 +18,8 @@ function fixture(t: TestContext) {
   const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }, { key: "other" }] });
   t.after(() => store.close());
   const calls: string[] = [];
+  const received: SessionOperationRequest[] = [];
+  const replies: View[] = [];
   let now = 110_000, revision = 1;
   const scoped = applicationStore(store, "lab", access, () => true, () => true, "/lab", () => now);
   store.registerInputSource("lab", () => ({ revision }));
@@ -24,7 +29,27 @@ function fixture(t: TestContext) {
     availableAction: () => true, card() { throw Error("not expected"); },
     ownsDelivery: d => d.peerId === peer,
     async sync() { calls.push("read " + source); },
-    async handle(input) { calls.push(source + " " + input.eventId); },
+    async manage(input) { calls.push(source + " " + input.eventId); },
+    session(context) {
+      return {
+        floor: 1, client: "Lab Desktop",
+        keyboard: sessionKeyboard({ application: "Lab", prefix: "ui", models: true, compact: true },
+          { id: binding.id, revision }),
+        panel: async () => ({
+          info: {
+            client: "Lab Desktop", version: "1", status: "ready", input: "text", activity: "idle",
+            manager: "/lab", report: () => "session report", delivery: () => "delivered",
+          },
+          live: { selectable: true, compact: () => calls.push("issued") },
+        }),
+        reply(view) { replies.push(view); },
+        async execute(request) {
+          assert.equal("senderId" in context.receipt, false);
+          received.push(request);
+          calls.push(source + " message:" + context.position);
+        },
+      };
+    },
     async stop() { calls.push("stop " + source); },
     health: () => ({ name: "lab", state: "ok", detail: source }),
   });
@@ -42,7 +67,7 @@ function fixture(t: TestContext) {
     store.receiveInput(request);
     return [request, key(request.peerId, request.eventId)] as const;
   }
-  return { a, b, calls, store, scoped, directory, binding, input, rotate: () => ++revision,
+  return { a, b, calls, received, replies, store, scoped, directory, binding, input, rotate: () => ++revision,
     status: (id: string) => notices.deliveryStatus(id),
     advance: (delta: number) => { now += delta; } };
 }
@@ -89,6 +114,73 @@ test("manager and conversation share a session writer and claim an event only on
   assert.deepEqual(f.calls, ["a message:4", "a message:5"]);
   assert.equal(f.store.inputState(chat[1]), "done");
   assert.equal(f.store.inputState(privateCommand[1]), "done");
+  await d.stop();
+});
+
+test("the directory keeps stale and unsupported VK input out of the native task executor", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  let i = 10;
+  for (const fields of [
+    { text: "/stop private" }, { text: "/new private" }, { text: "/button old" }, { action: "old" },
+    { text: "/compact private" }, { text: "/answer private" }, { editOfMessageId: 4 },
+    { replyToMessageId: 2 }, { hasAttachments: true }, { conversationTitle: "ignored" },
+  ]) {
+    const request = { eventId: "message:" + ++i, senderId: access.ownerId, peerId, text: "private", ...fields };
+    f.store.receiveInput(request);
+    const id = key(peerId, request.eventId);
+    await d.handle(request, id);
+    await d.handle(request, id);
+    assert.equal(f.store.inputState(id), "done");
+  }
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.replies.length, 9);
+  assert.doesNotMatch(JSON.stringify(f.replies), /private/u);
+  await d.stop();
+});
+
+test("the session executor receives normalized commands and original prompt text, without gateway fields", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  let i = 1;
+  const send = async (text: string, action?: string) => {
+    const request = { eventId: "message:" + i++, peerId, senderId: access.ownerId, text, ...(action && { action }) };
+    f.store.receiveInput(request);
+    const id = key(peerId, request.eventId);
+    await d.handle(request, id);
+    await d.handle(request, id);
+  };
+  await send("pre-boundary");
+  await send("/menu");
+  const models = f.replies[0]!.buttons!.find(b => b.label === "Модель")!;
+  await send("/models");
+  await send("ignored", models.action);
+  await send("/button " + models.action);
+  await send("/model Provider/Case");
+  await send("  prompt\n/compact ");
+  assert.deepEqual(f.received, [
+    ...Array(3).fill({ kind: "model", argument: "", button: undefined }),
+    { kind: "model", argument: "Provider/Case", button: undefined },
+    { kind: "prompt", text: "  prompt\n/compact " },
+  ]);
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.calls.filter(c => c === "issued").length, 1);
+  await d.stop();
+});
+
+test("a delayed panel must not issue controls or publish facts for a rotated session", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  const open = f.a.session;
+  f.a.session = context => {
+    const task = open(context)!;
+    return { ...task, async panel(page) { const result = await task.panel(page); f.rotate(); return result; } };
+  };
+  const request = { eventId: "message:27", peerId, senderId: access.ownerId, text: "/menu" };
+  f.store.receiveInput(request);
+  await d.handle(request, key(peerId, request.eventId));
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.replies, []);
   await d.stop();
 });
 
@@ -139,11 +231,12 @@ test("a queued observation cannot reopen a peer after stop or disconnect", async
 test("a lost result after a registered write cannot be replayed by the session directory", async t => {
   const f = fixture(t);
   const d = f.directory(f.a);
-  f.a.handle = async (_, receipt) => {
+  const open = f.a.session;
+  f.a.session = context => ({ ...open(context)!, async execute() {
     f.calls.push("write");
-    f.scoped.markInputSending([receipt]);
+    f.scoped.markInputSending([context.key]);
     throw Error("lost");
-  };
+  } });
   const chat = f.input(8);
   await assert.rejects(d.handle(...chat), /lost/u);
   f.store.recover();

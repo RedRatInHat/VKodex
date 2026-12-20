@@ -15,10 +15,10 @@ import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ApplicationChat } from "../bridge/applications.js";
 import type { BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
-import { isTaskMenuRequest, typedButton } from "../bridge/contracts.js";
-import { sessionPanel } from "../bridge/session-panel.js";
+import { typedButton } from "../bridge/contracts.js";
+import type { SessionContext, SessionOperationRequest, SessionReceipt, SessionTask } from "../bridge/session-input.js";
 import type { ApplicationStore } from "../bridge/application-store.js";
-import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Receipt, type Renewal } from "./journal.js";
+import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Renewal } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
 import { encodeFile, fileBytes, fileCount } from "./attachments.js";
 import type { PilotClient } from "./pilot-client.js";
@@ -48,9 +48,6 @@ function deliveryKey(b: OpenCodeBinding, key: string) {
   return ["oc", b.id, b.revision, key].join(":");
 }
 
-function messagePosition(input: BridgeInput) {
-  return Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
-}
 const managerLabels = {
   "compact-warn": "Сверить сжатие", "compact-release": "Закрыть без повтора",
   bind: "Подключить", check: "Проверить доставку", wait: "Ждать", warn: "Закрыть без повтора",
@@ -553,7 +550,7 @@ class SessionRoute {
     return this.manager(key, project + this.creationReport(updated), buttons);
   }
 
-  private async manage(input: BridgeInput, key: string) {
+  async manage(input: BridgeInput, key: string) {
     const reserved = this.store.peerReserved(this.pilot.peerId);
     if (reserved) return this.manager(key, reservationNotice(reserved));
     const b = this.binding();
@@ -664,7 +661,7 @@ class SessionRoute {
     });
   }
 
-  private requireLive(b: OpenCodeBinding, client: Link, receipt?: Receipt) {
+  private requireLive(b: OpenCodeBinding, client: Link, receipt?: SessionReceipt) {
     const current = this.binding();
     if (!this.exchanging() || !this.active(b) || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision ||
         current.permissionRevision !== b.permissionRevision || (receipt && receipt.permissionRevision !== b.permissionRevision) ||
@@ -780,9 +777,10 @@ class SessionRoute {
         !this.blocking(b) && !this.awaiting(b, snap, this.now())) return after;
   }
 
-  private async compact(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, button?: string) {
+  private async compact(context: SessionContext, b: OpenCodeBinding, button?: string) {
+    const { key, receipt: r } = context;
     const deadline = this.journal.dispatchDeadline(r);
-    const refuse = () => this.commandReply(b, input, key, r, { text: this.now() >= deadline
+    const refuse = () => this.commandReply(b, context, { text: this.now() >= deadline
       ? "Срок команды /compact истёк. Сжатие не запущено."
       : "Сжатие не запущено. Проверь свободную сессию и обнови /menu." });
     if (r.blocked || this.blocking(b) || this.journal.compaction(b.id) || this.now() >= deadline) return refuse();
@@ -793,7 +791,7 @@ class SessionRoute {
     const op = this.store.atomic(() => {
       this.requireLive(b, client, r);
       const at = this.now();
-      if (at >= deadline || this.blocking(b) || !this.store.currentInput(input)) return;
+      if (at >= deadline || this.blocking(b) || !context.current()) return;
       if (button) {
         const permit = this.store.getValue<CompactButton>(button);
         if (!permit || permit.after !== after || permit.bindingId !== b.id || permit.generation !== b.revision ||
@@ -841,11 +839,12 @@ class SessionRoute {
 
   // One short-lived choice for the next VK prompt. Never change Desktop
   // defaults. Refreshing the card invalidates its old single-use buttons.
-  private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, argument: string, button?: string) {
+  private async chooseModel(context: SessionContext, b: OpenCodeBinding, argument: string, button?: string) {
+    const { receipt: r } = context;
     const grant = b.models!;
     const cardKey = "oc-model-card:" + b.id;
     const keyboard = taskKeyboard(b, this.journal.window(b)?.tag);
-    const reply = (text: string) => this.commandReply(b, input, key, r, keyboard.back(text));
+    const reply = (text: string) => this.commandReply(b, context, keyboard.back(text));
     const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
     const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в OpenCode.");
     const deadline = this.journal.dispatchDeadline(r);
@@ -864,7 +863,7 @@ class SessionRoute {
     const order = this.modelOrder(b);
     // A VK callback has no message position of its own. Bound it by the
     // visible card and the current end of the same owner's conversation.
-    const position = id && input.action ? await this.chat.pilotFloor!(b.peerId) : messagePosition(input);
+    const position = id && context.origin === "button" ? await this.chat.pilotFloor!(b.peerId) : context.position;
     if (position === "hidden") return reply("VK не показывает позицию нажатия. Для выбора отправь /model " + grant.providerID + "/" + id);
     if (id && (!Number.isSafeInteger(position) || position <= Math.max(order.chosen, order.submitted))) return stale();
     if (card) {
@@ -872,11 +871,11 @@ class SessionRoute {
       const handle = this.store.outbox.handle(card.delivery);
       if (handle?.peerId !== b.peerId || !Number.isSafeInteger(handle.conversationMessageId) ||
           handle.conversationMessageId <= (this.journal.window(b)?.floor ?? b.floor) || handle.conversationMessageId > position ||
-          (!input.action && handle.conversationMessageId === position)) return stale();
+          (context.origin !== "button" && handle.conversationMessageId === position)) return stale();
     }
     this.requireLive(b, client, r);
     if (this.now() >= deadline) return expired();
-    if (!this.store.currentInput(input) || this.blocking(b) ||
+    if (!context.current() || this.blocking(b) ||
         (card && (card.after !== list.after || card.until <= this.now()))) return stale();
     const stamp = { after: list.after, epoch: client.epoch, until: this.now() + 120_000 };
     this.store.atomic(() => {
@@ -889,25 +888,19 @@ class SessionRoute {
       }
       const { view, actions } = keyboard.models(grant.providerID, snap.selection.model.modelID, list.ids);
       this.store.setValue(cardKey, { ...stamp, delivery: deliveryKey(b, r.operationId), ids: list.ids, actions } satisfies ModelCard);
-      this.commandReply(b, input, key, r, view);
+      this.commandReply(b, context, view);
     });
   }
 
-  private commandReply(b: OpenCodeBinding, input: BridgeInput, key: string, r: Receipt, view: View) {
+  private commandReply(b: OpenCodeBinding, context: SessionContext, view: View) {
+    const { key, receipt: r } = context;
     this.store.atomic(() => {
-      if (!input.action && input.editOfMessageId === undefined) this.store.setValue("oc-command:" + r.operationId, key);
+      if (context.origin === "message") this.store.setValue("oc-command:" + r.operationId, key);
       this.queue(b, r.operationId, view);
     });
   }
 
-  private async filesFor(input: BridgeInput, b: OpenCodeBinding, client: Link, deadline: number) {
-    const files = await this.chat.readFiles!(input, {
-      maxFiles: fileCount, maxBytes: fileBytes, deadline, check: () => this.requireLive(b, client),
-    });
-    return files.map(({ bytes, image }, i) => encodeFile(bytes, i + 1, image));
-  }
-
-  private async taskMenu(b: OpenCodeBinding, tag: string | undefined, page: SessionPage, blocked: boolean): Promise<View> {
+  private async taskPanel(b: OpenCodeBinding, page: SessionPage, blocked: boolean): ReturnType<SessionTask["panel"]> {
     // A help screen which advertises text, files or mutations needs the same
     // current state as the home screen. A blocked receipt cannot enable them.
     const current = page === "help" && blocked ? undefined
@@ -929,7 +922,7 @@ class SessionRoute {
     const project = projectLabel(this.pilot);
     const choice = b.models && this.store.getValue<ModelChoice>("oc-model-choice:" + b.id);
     const canSend = snap && snap.count + 2 <= sessionHistoryLimit && !snap.selection.model.variant;
-    return sessionPanel(taskKeyboard(b, tag), page, {
+    return { info: {
       client: "OpenCode Desktop", version: b.target.version, manager: picker.controls.command,
       status: text[state], activity, model: name,
       agent: agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent) ? agent : undefined,
@@ -941,57 +934,56 @@ class SessionRoute {
       choice: !choice || !b.models ? undefined : selectable && current && this.currentChoice(b, current.client, current.snap, choice)
         ? { model: b.models.providerID + "/" + choice.id } : "stale",
       report: () => this.report(b), delivery: () => this.notices.deliveryStatus(b.id).detail,
-    }, {
+    }, live: {
       selectable: !!selectable,
       compact: current && after ? token => this.store.setValue(token, {
         bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch, until: this.now() + 120_000,
       } satisfies CompactButton) : undefined,
-    });
+    } };
   }
 
-  private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {
-    const refuse = (text: string, buttons?: readonly Button[]) => {
-      const pending = this.journal.operation(r.operationId);
-      if (pending?.state === "prepared") this.journal.move(pending, "cancelled");
-      this.commandReply(b, input, key, r, { text, ...(buttons ? { buttons } : {}) });
+  session(context: SessionContext): SessionTask | undefined {
+    const b = this.binding();
+    const r = context.receipt;
+    if (!b || b.id !== r.bindingId || b.peerId !== r.peerId) throw Error("Wrong destination");
+    if (!this.active(b)) return;
+    const window = this.journal.window(b);
+    return {
+      floor: window?.floor ?? b.floor, client: "OpenCode Desktop",
+      keyboard: taskKeyboard(b, window?.tag),
+      fileHint: b.files ? "Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." : undefined,
+      create: () => this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
+      panel: page => this.taskPanel(b, page, !!r.blocked),
+      reply: view => this.decline(b, context, view),
+      execute: request => this.execute(context, b, request),
     };
-    if (input.senderId !== b.owner || input.conversationTitle !== undefined) return;
-    if (!input.action && input.editOfMessageId === undefined) {
-      const id = messagePosition(input);
-      if (!Number.isSafeInteger(id) || id <= (this.journal.window(b)?.floor ?? b.floor)) return;
-    }
-    if (input.replyToMessageId !== undefined || (!input.action && /^\/(?:answer|approve|reject)(?:\s|$)/iu.test(input.text.trim())))
-      return refuse("На вопросы и запросы разрешений отвечай в OpenCode Desktop. Сообщение не отправлено.");
-    const attached = input.hasAttachments && input.pilotFileBatch && b.files && this.chat.readFiles &&
-      input.vkSentAtMs && !input.action && input.text.trim() && !input.text.trimStart().startsWith("/");
-    if (((input.hasAttachments || input.pilotFileBatch) && !attached) || input.attachments?.length ||
-        input.attachmentError || input.editOfMessageId !== undefined || input.mergedEventIds)
-      return refuse(b.files ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." :
-        "Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
-    const tag = this.journal.window(b)?.tag;
-    const request = taskKeyboard(b, tag).request(input, () =>
-      this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined);
-    if (request.kind === "decline") return refuse(request.text);
-    if (request.kind === "page") {
-      const view = await this.taskMenu(b, tag, request.page, !!r.blocked);
-      return refuse(view.text, view.buttons);
-    }
+  }
+
+  private decline(b: OpenCodeBinding, context: SessionContext, view: View) {
+    const pending = this.journal.operation(context.receipt.operationId);
+    if (pending?.state === "prepared") this.journal.move(pending, "cancelled");
+    this.commandReply(b, context, view);
+  }
+
+  private async execute(context: SessionContext, b: OpenCodeBinding, request: SessionOperationRequest) {
+    const { key, receipt: r } = context;
+    const refuse = (text: string) => this.decline(b, context, { text });
     if (this.pilot.control) {
       const current = this.pilot.connection();
-      if (!current || r.connection !== current.epoch || (input.vkSentAtMs !== undefined &&
-        (current.connectedAt === undefined || input.vkSentAtMs < current.connectedAt)))
+      if (!current || r.connection !== current.epoch || (context.sentAt !== undefined &&
+        (current.connectedAt === undefined || context.sentAt < current.connectedAt)))
         return refuse("При получении сообщения связь с OpenCode отсутствовала или сменилась. Запрос не отправлен.");
     }
-    if (request.kind === "model") return this.chooseModel(input, key, r, b, request.argument, request.button);
-    if (request.kind === "compact") return this.compact(input, key, r, b, request.button);
-    if (!input.text.trim() || input.text.length > 8192 ||
-      this.pilot.permitsInput?.(input.text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
+    if (request.kind === "model") return this.chooseModel(context, b, request.argument, request.button);
+    if (request.kind === "compact") return this.compact(context, b, request.button);
+    const { text, files } = request;
+    if (text.length > 8192 || this.pilot.permitsInput?.(text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
     if (this.journal.compaction(b.id)) return refuse("Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь.");
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
     const expired = "Срок отправки истёк. Запрос не отправлен.";
     if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(expired);
     const order = b.models && this.modelOrder(b);
-    const position = messagePosition(input);
+    const position = context.position;
     if (order && position <= order.chosen)
       return refuse("Сообщение пришло из истории до выбора модели. Запрос не отправлен.");
     const choiceKey = "oc-model-choice:" + b.id;
@@ -1010,13 +1002,17 @@ class SessionRoute {
     const prior = this.journal.operation(r.operationId);
     if (prior && prior.state !== "prepared")
       return refuse("Операция уже зарегистрирована. Повторной отправки нет. Проверь /status.");
-    if (prior && (attached || prior.input.parts.length > 1))
+    if (prior && (files || prior.input.parts.length > 1))
       return refuse("Исходные вложения недоступны. Запрос не отправлен. Пришли текст и файлы вместе ещё раз.");
-    const plain = prepareText(input.text, selection);
+    const plain = prepareText(text, selection);
     let payload = prior ? textInputSchema.parse(prior.input) : plain;
-    if (attached) {
+    if (files) {
       try {
-        payload = withFiles(plain, await this.filesFor(input, b, client, this.journal.dispatchDeadline(r)));
+        const batch = await files({
+          maxFiles: fileCount, maxBytes: fileBytes, deadline: this.journal.dispatchDeadline(r),
+          check: () => this.requireLive(b, client, r),
+        });
+        payload = withFiles(plain, batch.map(({ bytes, image }, i) => encodeFile(bytes, i + 1, image)));
       } catch (error) {
         if (error instanceof MembershipUnavailable) throw error;
         return refuse("Не удалось загрузить или проверить все вложения. Весь запрос остался в VK. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно.");
@@ -1029,8 +1025,8 @@ class SessionRoute {
     const op = this.store.atomic(() => {
       this.requireLive(b, client, r);
       if (this.now() >= prepared.expires) return;
-      if (!this.store.currentInput(input) || this.blocking(b) || this.journal.compaction(b.id) ||
-        prepared.bindingId !== b.id || prepared.generation !== b.revision || prepared.input.parts[0].text !== input.text ||
+      if (!context.current() || this.blocking(b) || this.journal.compaction(b.id) ||
+        prepared.bindingId !== b.id || prepared.generation !== b.revision || prepared.input.parts[0].text !== text ||
         this.store.inputState(key) !== "preparing") throw Error("Stale dispatch");
       if (choice) {
         if (this.now() >= choice.until || !isDeepStrictEqual(choice, this.store.getValue(choiceKey))) return;
@@ -1059,7 +1055,7 @@ class SessionRoute {
         this.store.setValue(choiceKey, { ...choice, until: 0 });
       }
       if (result.reason === false)
-        refuse(attached ? "Запрос с файлами не отправлен. Проверь сессию, поддержку вложений у текущей модели и свободное место в истории OpenCode." :
+        refuse(files ? "Запрос с файлами не отправлен. Проверь сессию, поддержку вложений у текущей модели и свободное место в истории OpenCode." :
           choice ? "Сессия или выбор модели изменились либо достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." :
             "Сессия изменилась или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode.");
       else refuse(waitingNotice(result.reason));
@@ -1085,42 +1081,31 @@ class SessionRoute {
     });
   }
 
-  inactiveReason(input: BridgeInput) {
+  inactiveReason(menu: boolean) {
     try {
-      if (isTaskMenuRequest(input) && this.pilot.control && !this.pilot.control.state().enabled) return disconnected;
+      if (menu && this.pilot.control && !this.pilot.control.state().enabled) return disconnected;
       if (this.pilot.conflicting?.()) return conflicting;
     } catch { /* An inaccessible configuration yields the neutral notice. */ }
     return notAdmitted;
   }
 
-  async handle(input: BridgeInput, key: string, r: Receipt): Promise<void> {
-    try {
-      if (input.peerId === this.access.ownerId) {
-        await this.manage(input, key);
-      } else {
-        const b = this.binding();
-        if (!b || b.id !== r.bindingId || r.provider !== "opencode" || b.peerId !== input.peerId) throw Error("Wrong destination");
-        if (!this.active(b)) return this.notices.inactive(input, r);
-        await this.send(input, key, r, b);
-      }
-    } catch (error) {
-      const op = this.journal.operation(r.operationId);
-      if (error instanceof HistoryGap || error instanceof MembershipUnavailable) {
-        const b = this.binding();
-        if (b && (input.peerId === this.access.ownerId || b.id === r.bindingId)) this.lost(b, error);
-      }
-      if (op?.state === "prepared") this.journal.move(op, "cancelled");
-      if (op?.state === "dispatching") {
-        this.journal.move(op, "still_unknown");
-        this.store.finishInput(key, true);
-      }
-      if (r.provider === "opencode" && !this.allowed())
-        return this.notices.inactive(input, r);
-      if (op?.state !== "recorded") this.manager(key, error instanceof HistoryGap ?
-        "Историю нужно сверить. Открой /opencode в личном менеджере." : input.action ? "Действие недоступно. Проверь /opencode." :
-        this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." :
-        error instanceof MembershipUnavailable ? error.notice + " Запрос не отправлен." : unavailable);
+  failed(context: SessionContext, error: unknown) {
+    const { key, receipt: r } = context;
+    const op = this.journal.operation(r.operationId);
+    if (error instanceof HistoryGap || error instanceof MembershipUnavailable) {
+      const b = this.binding();
+      if (b && (r.provider === "unbound" || b.id === r.bindingId)) this.lost(b, error);
     }
+    if (op?.state === "prepared") this.journal.move(op, "cancelled");
+    if (op?.state === "dispatching") {
+      this.journal.move(op, "still_unknown");
+      this.store.finishInput(key, true);
+    }
+    if (r.provider !== "unbound" && !this.allowed()) return;
+    if (op?.state !== "recorded") this.manager(key, error instanceof HistoryGap ?
+      "Историю нужно сверить. Открой /opencode в личном менеджере." : context.origin === "button" ? "Действие недоступно. Проверь /opencode." :
+      this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." :
+      error instanceof MembershipUnavailable ? error.notice + " Запрос не отправлен." : unavailable);
   }
 
   async sync() {
@@ -1177,7 +1162,7 @@ export class OpenCodeRouter extends SessionDirectory<SessionRoute> {
     checkCatalog(pilots);
     const buttons = managerButtons<Decision, Proof>(picker.controls, managerLabels, store, access, now);
     super(access, store, {
-      picker, destination: buttons.destination, inactive: [notAdmitted, disconnected, conflicting],
+      picker, files: chat.readFiles, destination: buttons.destination, inactive: [notAdmitted, disconnected, conflicting],
       sessions: notices => pilots.map(pilot => new SessionRoute(access, store, chat, pilot, notices, buttons, now)),
     }, now);
     openCodeJournal(store)!.scopeToCatalog(destination => {

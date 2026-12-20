@@ -2,6 +2,9 @@ import type { ApplicationConnection, DeliveryScope } from "./applications.js";
 import type { ApplicationStore } from "./application-store.js";
 import type { BridgeInput, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "./contracts.js";
 import type { InputReceipt } from "./input-route.js";
+import { isTaskMenuRequest } from "./contracts.js";
+import { dispatchSessionInput, sessionContext, type SessionContext, type SessionTask } from "./session-input.js";
+import type { sessionFileReader } from "./session-files.js";
 import { ManagerCatalog, type CatalogSession } from "./manager-catalog.js";
 import { membershipIssues, type MembershipIssue } from "./session-audience.js";
 import type { sessionCatalog } from "./session-catalog.js";
@@ -37,9 +40,11 @@ export interface SessionEndpoint extends CatalogSession {
   readonly peerId: number;
   readonly source: string;
   readonly lane: SessionLane;
-  handle(input: BridgeInput, key: string, receipt: InputReceipt): Promise<void>;
+  manage(input: BridgeInput, key: string): Promise<void>;
+  session(context: SessionContext): SessionTask | undefined;
+  failed?(context: SessionContext, error: unknown): void;
   exchanging(): boolean;
-  inactiveReason?(input: BridgeInput): string;
+  inactiveReason?(menu: boolean): string;
   /** An unfinished pairing may still require cleanup after access expires. */
   readonly pairingPending?: boolean;
   ownsDelivery(delivery: Delivery, cmid?: number): boolean;
@@ -58,6 +63,7 @@ export interface ManagerNotices {
 
 interface DirectoryOptions<Route> {
   readonly picker: ReturnType<typeof sessionCatalog>;
+  readonly files?: ReturnType<typeof sessionFileReader> | undefined;
   readonly inactive: readonly [string, ...string[]];
   destination(token: string): string | undefined;
   sessions(notices: ManagerNotices): readonly Route[];
@@ -141,10 +147,21 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
         // An enabled catalog entry still allows private reconnect commands.
         const allowed = route.allowed();
         if (receipt.provider === this.store.provider && (!allowed || receipt.inactive || !route.exchanging())) {
-          return this.notices.inactive(input, receipt, allowed ? route.inactiveReason?.(input) : undefined);
+          return this.notices.inactive(input, receipt, allowed ? route.inactiveReason?.(isTaskMenuRequest(input)) : undefined);
         }
         if (!allowed) return;
-        await route.handle(input, key, receipt);
+        const context = sessionContext(input, key, receipt, () =>
+          !this.stopped && this.store.currentInput(input) && route.exchanging());
+        try {
+          if (receipt.provider === "unbound") return await route.manage(input, key);
+          const task = route.session(context);
+          if (!task) return this.notices.inactive(input, receipt);
+          await dispatchSessionInput(input, context, task, this.options.files);
+        } catch (error) {
+          if (!route.failed) throw error;
+          route.failed(context, error);
+          if (receipt.provider === this.store.provider && !route.allowed()) this.notices.inactive(input, receipt);
+        }
       } finally {
         // Never make a write retryable if an adapter exits without a result.
         if (!this.store.inputSettled(key)) this.store.finishInput(key, this.store.inputState(key) === "sending");
