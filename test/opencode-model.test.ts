@@ -1,3 +1,4 @@
+import { exerciseModelControls } from "./support/application-model-contract.js";
 import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
@@ -104,6 +105,34 @@ async function scenario(t: TestContext, approved = true) {
   return { send, flags, calls, published, desktop, file, events, get state() { return state; },
     restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
 }
+
+test("shared model controls on OpenCode", async t => {
+  const f = await scenario(t);
+  const id = openCodeJournal(f.state.store)!.byPeer(peerId)!.id;
+  await exerciseModelControls({
+    open: "Модель", path: ["2. org/v2"], primary: "qa/v1", alternate: "qa/org/v2",
+    async dispatch(input) {
+      const start = f.published.length;
+      await f.send(input.text, input);
+      return f.published.slice(start).at(-1)?.view;
+    },
+    async setAccess(enabled) {
+      const journal = openCodeJournal(f.state.store)!;
+      replaceModelAccess(f.state.store["db"], { expected: journal.byPeer(peerId)!,
+        checkpoint: checkpointDigest(journal.boundary(id)), window: null, models: enabled ? grant : null });
+      f.flags.approved = enabled;
+      f.restart();
+      await f.state.router.sync();
+      await f.state.worker.flush();
+    },
+    effects() {
+      const choice = f.state.store.getValue<{ id: string }>("oc-model-choice:" + id);
+      return { selected: choice ? providerID + "/" + choice.id : null, prompts: f.calls.length, reads: f.flags.list };
+    },
+  });
+  await f.send("actual request");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2"]);
+});
 
 test("revoked selectors stay unusable after a fresh pin, a restart and an identical grant", async t => {
   const f = await scenario(t);

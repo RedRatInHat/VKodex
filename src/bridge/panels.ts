@@ -891,6 +891,11 @@ export class TaskPanels {
       case "select": {
         if (!this.taskOptions(binding).selectModel || !action.model || !action.effort || state.model !== action.model) throw new ActionRejectedError("Выбор модели недоступен.");
         consume();
+        // A command supersedes a picker too. Retire all its alternatives
+        // before dispatch: a lost acknowledgement must not leave them live.
+        const picker = this.state(input.peerId);
+        if (picker?.bindingId === binding.id && (picker.view === "models" || picker.view === "efforts"))
+          this.store.setValue(`panel:${input.peerId}`, { ...picker, expiresAt: 0 });
         await this.desktop.selectModel(binding, action.model, action.effort, assertReady);
         assertReady();
         const note = `Для следующего хода: ${action.model} · ${action.effort}.`;

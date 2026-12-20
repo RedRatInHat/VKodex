@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { exerciseModelControls } from "./support/application-model-contract.js";
 import { createDesktopRouting } from "../src/desktop/desktop-routing.js";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -1851,6 +1852,31 @@ test("button discovery after rebinding offers goal refresh without the old resum
   assert.equal(s.desktop.submissions.length, 0);
 });
 
+for (const sourceId of ["", "work"]) test("shared model controls on Codex " + (sourceId || "Desktop"), async t => {
+  const s = setup(t);
+  const current = { ...task, sourceId };
+  s.desktop.tasks = [current];
+  s.store.setChat(s.store.ensureBinding(current).id, peerId, 17);
+  const selections = s.desktop.selections;
+  await exerciseModelControls({
+    open: "Модель / рассуждение", path: ["Model B", "high"], primary: "model-a low", alternate: "model-b high",
+    async dispatch(input) {
+      const { sent, edits } = s.chat;
+      const start = sent.length, updated = edits.length;
+      await s.manager.handle({ ...input, senderId: access.ownerId, peerId });
+      await s.worker.flush();
+      return edits.slice(updated).at(-1)?.view ?? sent.slice(start).at(-1)?.view;
+    },
+    async setAccess(enabled) { s.desktop.capabilities.selectModel = enabled; },
+    effects() {
+      const last = selections.at(-1);
+      return { selected: last ? last.model + " " + last.effort : null, prompts: s.desktop.submissions.length,
+        reads: s.desktop.modelSources.length, writes: selections.length };
+    },
+  });
+  assert.ok(selections.every(item => (item.task.sourceId ?? "") === sourceId));
+});
+
 function managedControls(t: Parameters<typeof setup>[0]) {
   const s = setup(t);
   const binding = s.attach();
@@ -2171,6 +2197,29 @@ test("model buttons cannot cross conversations or be replayed after cancellation
   assert.equal(s.desktop.selections.length, 0);
   const managerOnly = s.store.action({ type: "open", task });
   await s.handle("", peerId, managerOnly); assert.equal(s.chat.creates, 0);
+});
+
+test("model dispatch retires sibling options on uncertain writes but preserves unrelated panels and validation retries", async t => {
+  const s = setup(t); s.attach();
+  await s.handle("/models", peerId);
+  await clickPanel(s, "Model A");
+  const button = (level: string) => panelView(s).buttons!.find(b => b.label === level)!.action;
+  const low = button("low"), high = button("high");
+  await s.handle("/model model-b unsupported", peerId);
+  assert.equal(s.desktop.selections.length, 0);
+  s.desktop.selectError = new UncertainActionError();
+  await s.handle("", peerId, low);
+  assert.deepEqual(s.desktop.selections.map(item => item.effort), ["low"]);
+  s.store.recover();
+  s.desktop.selectError = null;
+  await s.handle("/button " + high, peerId);
+  assert.deepEqual(s.desktop.selections.map(item => item.effort), ["low"]);
+  await s.handle("/share", peerId);
+  const share = s.store.getValue("panel:" + peerId);
+  assert.ok(share);
+  await s.handle("/model model-b high", peerId);
+  assert.deepEqual(s.store.getValue("panel:" + peerId), share);
+  assert.deepEqual(s.desktop.selections.map(item => item.effort), ["low", "high"]);
 });
 
 test("a lost model acknowledgment cannot repeat a mutation after recovery", async t => {
