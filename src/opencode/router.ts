@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
+import { modelMenuAction, taskAction, taskControl, taskControls, type TaskPage } from "./task-controls.js";
 import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures, picker, projectLabel } from "./catalog.js";
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
@@ -43,26 +44,6 @@ function deliveryKey(b: OpenCodeBinding, key: string) {
 
 function messagePosition(input: BridgeInput) {
   return Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
-}
-const taskPages = ["home", "status", "session", "help"] as const;
-type TaskPage = typeof taskPages[number];
-function modelMenuAction(b: OpenCodeBinding, tag?: string) {
-  return "oc:models:" + (tag?.slice(0, 36) ?? b.id);
-}
-function taskAction(b: OpenCodeBinding, tag: string | undefined, page: TaskPage) {
-  // Keep the existing status button format, including its grant boundary.
-  return "oc:" + page + ":" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
-}
-
-function taskPage(input: BridgeInput, b: OpenCodeBinding, tag: string | undefined): TaskPage | "stale" | undefined {
-  const text = input.text.trim();
-  if (isTaskMenuRequest(input)) return !input.action && text === "/status" ? "status" : "home";
-  if (!input.action && (text === "/session" || text === "/help")) return text === "/session" ? "session" : "help";
-  const action = input.action ?? /^\/button\s+(\S+)$/u.exec(text)?.[1];
-  if (!action) return;
-  for (const page of taskPages) {
-    if (action.startsWith("oc:" + page + ":")) return action === taskAction(b, tag, page) ? page : "stale";
-  }
 }
 type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release" | "disconnect" | "reconnect" |
   "new-ask" | "new-confirm" | "new-check";
@@ -1009,10 +990,7 @@ class SessionRoute {
     const back = button("Меню задачи", "home");
     const refresh = button("Обновить", page);
     if (page === "help") {
-      const commands = ["OpenCode · Команды", "/menu — меню задачи", "/status — состояние связи и доставки",
-        "/session — сведения о сессии"];
-      if (b.models) commands.push("/model — выбрать модель для следующего сообщения");
-      if (b.compact) commands.push("/compact — сжать контекст свободной сессии");
+      const commands = ["OpenCode · Команды", ...taskControls(b).help()];
       if (b.files) commands.push("К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ.");
       commands.push(b.ownerText ? "Обычное сообщение продолжает сессию. Во время работы оно передаётся как уточнение."
         : "В этой беседе принимаются только контрольные сообщения.");
@@ -1031,17 +1009,17 @@ class SessionRoute {
     const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
     const selectable = idle && this.selectableModels(b, snap);
     if (page !== "session") {
-      if (page === "status") buttons.push(refresh);
-      if (selectable) buttons.push({ label: "Модель", action: modelMenuAction(b, tag) });
-      if (page === "home")
-        buttons.push(refresh, button("Статус", "status"), button("О сессии", "session"), button("Команды", "help"));
       const after = current && !held && this.readyForCompact(b, current.client, current.snap);
-      if (current && after) {
+      const actions = taskControls(b, { page, selectable: !!selectable, compact: !!after });
+      buttons.push(...actions.buttons((label, target) => {
+        if (target === "model") return { label, action: modelMenuAction(b, tag) };
+        if (target !== "compact") return button(label, target);
+        if (!current || !after) throw Error("Missing compaction proof");
         const action = "oc:compact:" + randomUUID();
         this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
           until: this.now() + 120_000 } satisfies CompactButton);
-        buttons.push({ label: "Сжать контекст", action });
-      }
+        return { label, action };
+      }, page === "home" ? ["model", "home", "status", "session", "help", "compact"] : ["status", "model", "compact"]));
       if (page === "status") return { text: this.report(b), buttons: [...buttons, back] };
     }
 
@@ -1100,13 +1078,13 @@ class SessionRoute {
       return refuse(b.files ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." :
         "Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
-    const page = taskPage(input, b, tag);
-    if (page === "stale") return refuse("Кнопка недоступна. Открой /menu в этой беседе.");
-    if (page) {
-      const view = await this.taskMenu(b, tag, page, !!r.blocked);
+    const control = taskControl(input, b, tag);
+    if (control?.status === "stale" || (control?.status === "unavailable" && input.action))
+      return refuse("Кнопка недоступна. Открой /menu в этой беседе.");
+    if (control?.status === "ready" && control.key !== "model" && control.key !== "compact") {
+      const view = await this.taskMenu(b, tag, control.key, !!r.blocked);
       return refuse(view.text, view.buttons);
     }
-    const models = modelMenuAction(b, tag);
     if (this.pilot.control) {
       const current = this.pilot.connection();
       if (!current || r.connection !== current.epoch || (input.vkSentAtMs !== undefined &&
@@ -1114,11 +1092,11 @@ class SessionRoute {
         return refuse("При получении сообщения связь с OpenCode отсутствовала или сменилась. Запрос не отправлен.");
     }
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
-    const button = input.action ?? /^\/button\s+(oc:(?:compact|model|models):[0-9a-f-]{36})$/u.exec(input.text.trim())?.[1];
-    if (b.models && ((!input.action && command === "/model") || button === models ||
-        (button && /^oc:model:[0-9a-f-]{36}$/u.test(button)))) return this.chooseModel(input, key, r, b, button);
-    if (b.compact && ((!input.action && input.text.trim() === "/compact") || (button && /^oc:compact:[0-9a-f-]{36}$/u.test(button))))
-      return this.compact(input, key, r, b, button);
+    if (control?.status === "ready") {
+      const token = "token" in control ? control.token : undefined;
+      if (control.key === "model") return this.chooseModel(input, key, r, b, token);
+      if (control.key === "compact") return this.compact(input, key, r, b, token);
+    }
     if (b.compact && !input.action && command === "/compact") return refuse("Пришли /compact отдельно, без параметров.");
     if (!input.action && command === "/new" && this.creationEnabled(b))
       return refuse("Чтобы создать сессию в этом проекте, отправь /opencode new " + this.code + " в личном менеджере.");

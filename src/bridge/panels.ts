@@ -1,4 +1,5 @@
 import { ApplicationRegistry } from "./applications.js";
+import { sessionActions } from "./session-actions.js";
 import { createHash, randomUUID } from "node:crypto";
 import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
@@ -295,31 +296,10 @@ export class TaskPanels {
   async text(input: BridgeInput): Promise<boolean> {
     const text = input.text.trim();
     const healthRequested = input.peerId === this.access.ownerId && text === "/health";
-    if (input.senderId === this.access.ownerId && text === "/open") {
-      const binding = this.store.byPeer(input.peerId);
-      if (!binding) return false;
-      if (this.desktop.isTaskArchived && await this.desktop.isTaskArchived(binding).catch(() => false)) {
-        throw new ActionRejectedError("Эта VK-беседа привязана к архивной задаче Codex. /open архив не восстановит. Отправь /detach либо выбери актуальную копию задачи в менеджере.");
-      }
-      if (!this.desktop.revealTask && !this.desktop.ensureOpen) throw new ActionRejectedError("Открытие задачи недоступно в текущем подключении.");
-      await this.beforeReveal?.(binding);
-      const opened = await (this.desktop.revealTask?.(binding) ?? this.desktop.ensureOpen!(binding));
-      this.store.markDesktopHandoff(binding.id, binding, "launched");
-      this.reply(input, { text: opened === "confirmed" ? "Codex подтвердил открытие задачи. Можно отправить сообщение."
-        : "Команда открытия отправлена настроенному приложению Codex." });
-      return true;
-    }
     if (input.senderId === this.access.ownerId && text === "/limits") {
       const binding = this.store.byPeer(input.peerId);
       const state = this.newState(input.peerId, binding?.id ?? null, "home", true);
       await this.renderLimits(input.peerId, state);
-      return true;
-    }
-    if (input.senderId === this.access.ownerId && text === "/goal") {
-      const binding = this.store.byPeer(input.peerId);
-      if (!binding) return false;
-      const state = this.newState(input.peerId, binding.id, "goal", true);
-      await this.renderGoal(binding, state);
       return true;
     }
     if (["/menu", "/status", "Меню"].includes(text) || (input.peerId === this.access.ownerId && ["/start", "/health"].includes(text))) {
@@ -367,6 +347,11 @@ export class TaskPanels {
     const state = this.state(input.peerId);
     if (!state || state.id !== action.screenId || state.expiresAt <= Date.now()) throw new ActionRejectedError("Это меню устарело. Открой /menu заново.");
     if ((action.bindingId ?? null) !== state.bindingId) throw new ActionRejectedError("Кнопка относится к другой задаче.");
+    if (state.bindingId) {
+      const task = this.bound(input.peerId, state.bindingId);
+      const control = this.taskControls(task, state.view).callback(action.command);
+      if (control?.status === "unavailable") this.unavailableAction(control.key);
+    }
     await this.runAction(input, action, state);
   }
 
@@ -403,7 +388,14 @@ export class TaskPanels {
       this.assertShortcutBinding(input, binding, generation);
       return this.runAction(input, { ...action, command, ...args }, state, projectSelector);
     };
-    switch (verb) {
+    const control = this.taskControls(binding).command(text);
+    if (control?.status === "invalid") throw new ActionRejectedError("У команды " + verb + " нет параметров.");
+    if (control?.status === "unavailable") this.unavailableAction(control.key);
+    const intent = control?.key ?? verb;
+    switch (intent) {
+      case "openDesktop":
+        await run("openDesktop");
+        return true;
       case "/model": {
         if (!first || words.length > 2) throw new ActionRejectedError("Формат: /model <модель> [уровень]. Список: /models.");
         if (!this.desktop.capabilities.selectModel) throw new ActionRejectedError("Выбор модели недоступен в текущем подключении.");
@@ -413,11 +405,11 @@ export class TaskPanels {
         await run("select", selection);
         return true;
       }
-      case "/models":
+      case "models":
         if (words.length > 1) throw new ActionRejectedError("Формат: /models [страница].");
         await run("models", { page: commandPage(first) });
         return true;
-      case "/rename":
+      case "rename":
         if (!raw) { await run("rename"); return true; }
         if (/^[^\r\n\x00-\x1f]{1,120}$/u.test(raw)) {
           state.view = "renameConfirm"; state.title = raw;
@@ -431,11 +423,11 @@ export class TaskPanels {
         await run("renameVk", { title: rename.title });
         return true;
       }
-      case "/archive": case "/share": case "/path": case "/link": case "/export":
-        if (raw) throw new ActionRejectedError(`У команды ${verb} нет параметров.`);
-        await run(verb === "/archive" ? "archive" : verb === "/share" ? "share" : verb === "/path" ? "path" : verb === "/link" ? "link" : "export");
+      case "archive": case "share": case "path": case "link": case "export":
+        await run(intent);
         return true;
-      case "/goal": {
+      case "goal": {
+        if (!first) { await run("goal"); return true; }
         if (first === "set") {
           const match = /^set\s+(keep|none|[1-9]\d*)\s+([\s\S]+)$/u.exec(raw);
           if (!match || match[2]!.length > 8_000 || /\x00/u.test(match[2]!)) throw new ActionRejectedError("Формат: /goal set <keep|none|число> <текст цели до 8000 символов>.");
@@ -456,7 +448,7 @@ export class TaskPanels {
         await run(first === "pause" ? "goalPause" : first === "resume" ? "goalResume" : "goalClear");
         return true;
       }
-      case "/move":
+      case "move":
         if (!first) { await run("move"); return true; }
         if (first === "project") {
           const selector = raw.slice(first.length).trim();
@@ -570,8 +562,13 @@ export class TaskPanels {
     assertReady();
     switch (action.command) {
       case "openDesktop": {
+        if (this.desktop.isTaskArchived && await this.desktop.isTaskArchived(binding).catch(() => false)) {
+          throw new ActionRejectedError("Эта VK-беседа привязана к архивной задаче Codex. /open архив не восстановит. Отправь /detach либо выбери актуальную копию задачи в менеджере.");
+        }
+        assertReady();
         if (!this.desktop.revealTask && !this.desktop.ensureOpen) throw new ActionRejectedError("Открытие задачи недоступно в текущем подключении.");
         await this.beforeReveal?.(binding);
+        assertReady();
         const opened = await (this.desktop.revealTask?.(binding) ?? this.desktop.ensureOpen!(binding));
         this.store.markDesktopHandoff(binding.id, binding, "launched");
         this.reply(input, { text: opened === "confirmed" ? "Codex подтвердил открытие задачи. Можно отправить сообщение."
@@ -757,7 +754,7 @@ export class TaskPanels {
         break;
       }
       case "goal": {
-        const next = this.newState(input.peerId, binding.id, "goal");
+        const next = this.newState(input.peerId, binding.id, "goal", !input.action);
         await this.renderGoal(binding, next);
         break;
       }
@@ -913,12 +910,9 @@ export class TaskPanels {
       }
       case "share": {
         const next = this.newState(input.peerId, binding.id, "share");
-        this.show(input.peerId, next, { text: "Можно явно открыть задачу в настроенном приложении Codex, получить локальную ссылку или файл с видимой перепиской.\n\nОбычные сообщения из VK никогда не выводят окно приложения поверх остальных. Публичную ссылку этот мост не создаёт — для неё используй «Поделиться» в десктопе.", buttons: [
-          ...((this.desktop.revealTask || this.desktop.ensureOpen) ? [this.button(input.peerId, next, "Открыть в Codex", "openDesktop")] : []),
-          this.button(input.peerId, next, "Диплинк", "link"),
-          ...(this.desktop.capabilities.exportMarkdown ? [this.button(input.peerId, next, "Markdown-файл", "export")] : []),
-          this.button(input.peerId, next, "Назад", "home"),
-        ] }); break;
+        this.show(input.peerId, next, { text: "Можно явно открыть задачу в настроенном приложении Codex, получить локальную ссылку или файл с видимой перепиской.\n\nОбычные сообщения из VK никогда не выводят окно приложения поверх остальных. Публичную ссылку этот мост не создаёт — для неё используй «Поделиться» в десктопе.",
+          buttons: this.taskControls(binding, next.view).buttons((label, command) => this.button(input.peerId, next, label, command),
+            ["openDesktop", "link", "export", "home"]) }); break;
       }
       case "path": {
         await this.refresh(binding);
@@ -1381,19 +1375,42 @@ export class TaskPanels {
     const text = textConfirmation ? `${view.text}\n\nПодтвердить командой: /button ${textConfirmation.action}` : view.text;
     this.store.enqueue(state.messageKey, peerId, boundedInteractiveView({ ...view, text, silent: true }), state.bindingId, "panel");
   }
+  private taskControls(binding: Binding, view: PanelState["view"] = "home") {
+    const desktop = this.desktop;
+    const share = view === "share";
+    return sessionActions([
+      { key: "models", label: "Модель / рассуждение", command: "/models", arguments: "optional",
+        available: () => !!desktop.capabilities.selectModel },
+      { key: "home", label: share ? "Назад" : "Обновить", command: "/menu", available: () => true },
+      { key: "limits", label: "Лимиты Codex", command: "/limits", arguments: "optional",
+        available: () => !!desktop.capabilities.accountUsage && !!desktop.accountUsage },
+      { key: "goal", label: "Цель", command: "/goal", arguments: "optional",
+        available: () => !!desktop.capabilities.goals && !!desktop.getGoal && !!desktop.setGoal && !!desktop.clearGoal },
+      { key: "rename", label: "Переименовать", command: "/rename", arguments: "optional",
+        available: () => !!desktop.capabilities.renameTask },
+      { key: "archive", label: "Архивировать", command: "/archive", available: () => !!desktop.capabilities.archiveTask },
+      { key: "move", label: "Переместить", command: "/move", arguments: "optional",
+        available: () => !!desktop.capabilities.moveTask || !!desktop.capabilities.transferTask },
+      { key: "share", label: "Поделиться", command: "/share", available: () => true },
+      { key: "path", label: "Рабочая директория", command: "/path", available: () => true },
+      { key: "openDesktop", label: "Открыть в Codex", command: "/open", available: () =>
+        !desktop.revealTask && !desktop.ensureOpen ? false : share || this.details(binding.id).status === "unavailable" || "command" },
+      { key: "link", label: "Диплинк", command: "/link", available: () => share || "command" },
+      { key: "export", label: "Markdown-файл", command: "/export",
+        available: () => !!desktop.capabilities.exportMarkdown && (share || "command") },
+    ]);
+  }
+
+  private unavailableAction(key: string): never {
+    if (key === "openDesktop") throw new ActionRejectedError("Открытие задачи недоступно в текущем подключении.");
+    if (key === "models") throw new ActionRejectedError("Выбор модели недоступен в текущем подключении.");
+    throw new ActionRejectedError("Действие недоступно в текущем подключении. Обнови /menu.");
+  }
+
   private renderTask(binding: Binding, state: PanelState): void {
     if (binding.peerId === null) return;
     const button = (label: string, command: PanelAction["command"]) => this.button(binding.peerId!, state, label, command);
-    const buttons = [button("Модель / рассуждение", "models"), button("Обновить", "home")];
-    if (this.desktop.capabilities.accountUsage && this.desktop.accountUsage) buttons.push(button("Лимиты Codex", "limits"));
-    if (this.desktop.capabilities.goals && this.desktop.getGoal && this.desktop.setGoal && this.desktop.clearGoal) buttons.push(button("Цель", "goal"));
-    if (this.desktop.capabilities.renameTask) buttons.push(button("Переименовать", "rename"));
-    if (this.desktop.capabilities.archiveTask) buttons.push(button("Архивировать", "archive"));
-    if (this.desktop.capabilities.moveTask || this.desktop.capabilities.transferTask) buttons.push(button("Переместить", "move"));
-    buttons.push(button("Поделиться", "share"), button("Рабочая директория", "path"));
-    if (this.details(binding.id).status === "unavailable" && (this.desktop.revealTask || this.desktop.ensureOpen)) {
-      buttons.push(button("Открыть в Codex", "openDesktop"));
-    }
+    const buttons = this.taskControls(binding).buttons(button);
     const transfer = this.store.transfer(binding.id);
     if (transfer && !["complete", "cancelled"].includes(transfer.phase)) {
       if (buttons.length >= 10) {

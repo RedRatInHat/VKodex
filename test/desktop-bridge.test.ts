@@ -1632,6 +1632,44 @@ test("task card only refreshes on request and never replaces an open model choos
   assert.deepEqual(panelView(s), chooser);
 });
 
+test("a task archived after showing its menu cannot be opened by an old button or /open", async t => {
+  for (const throughButton of [true, false]) {
+    const s = setup(t); s.attach();
+    s.desktop.inspectError = new TaskNotOpenError();
+    await s.handle("/menu", peerId);
+    const token = panelView(s).buttons!.find(b => b.label === "Открыть в Codex")!.action;
+    s.desktop.isTaskArchived = async () => true;
+    await s.handle(throughButton ? "" : "/open", peerId, throughButton ? token : undefined);
+    assert.equal(s.desktop.opened.length, 0);
+    assert.match(s.chat.sent.at(-1)!.view.text, /архивной задаче/u);
+  }
+});
+
+test("an online task keeps its explicit open action in Share without adding it to Home", async t => {
+  const s = setup(t); s.attach();
+  await s.handle("/menu", peerId);
+  assert.ok(!panelView(s).buttons!.some(b => b.label === "Открыть в Codex"));
+  await clickPanel(s, "Поделиться");
+  await clickPanel(s, "Открыть в Codex");
+  assert.equal(s.desktop.opened.length, 1);
+});
+
+test("revoking model access rejects a displayed button and /models before reading the catalog", async t => {
+  const s = setup(t); s.attach();
+  await s.handle("/menu", peerId);
+  const token = panelView(s).buttons!.find(b => b.label === "Модель / рассуждение")!.action;
+  let reads = 0;
+  s.desktop.listModels = async () => { reads++; return []; };
+  s.desktop.capabilities.selectModel = false;
+  await s.handle("", peerId, token);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
+  await s.handle("/models", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
+  assert.equal(reads, 0);
+  await s.handle("/menu", peerId);
+  assert.ok(!panelView(s).buttons!.some(b => b.label === "Модель / рассуждение"));
+});
+
 test("menu remains usable offline and invalidates a former mutation confirmation", async t => {
   const s = setup(t); s.attach();
   await s.handle("/menu", peerId); await clickPanel(s, "Архивировать");
