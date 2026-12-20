@@ -1,4 +1,5 @@
 import type { BridgeInput, Delivery, HistoryAddress, OwnerAccess, View } from "./contracts.js";
+import { permitReadback } from "./delivery-readback.js";
 import { assertApplicationKey } from "./application-schema.js";
 import type { BridgeStore } from "./store.js";
 
@@ -58,20 +59,9 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
     resumeReadback(input: BridgeInput, d: Delivery, nonce: string) {
       return store.atomic(() => {
         const id = JSON.stringify([input.peerId, input.eventId]);
-        if (!managerCommand || !active() || !managerInput(id) || store.inputState(id) !== "processing" ||
-            inputReceipt(id)?.provider !== "unbound" || !/^[0-9a-f]{16}$/u.test(nonce) ||
-            !d.firstView || !store.currentApplicationDelivery(d, provider)) return false;
-        const request = store.originalInput(input);
-        const position = Number(/^message:(\d+)$/u.exec(request.eventId)?.[1]);
-        if (request.peerId !== access.ownerId || request.senderId !== access.ownerId || !store.currentInput(request) ||
-            !Number.isSafeInteger(position) || position < 1 || request.action !== undefined ||
-            request.hasAttachments || request.attachments?.length || request.attachmentError || request.mergedEventIds ||
-            request.editOfMessageId !== undefined || request.replyToMessageId !== undefined ||
-            request.text.trim() !== managerCommand + " verify " + nonce) return false;
-        const denial = store.readbackDenial(d, access);
-        if (denial?.nonce !== nonce) return false;
-        store.setValue(denial.key, null);
-        return true;
+        return !!managerCommand && active() && managerInput(id) && !!d.firstView &&
+          store.currentApplicationDelivery(d, provider) &&
+          permitReadback(store, access, input, managerCommand, { delivery: d, nonce });
       });
     },
     retireMarker(id: string) {

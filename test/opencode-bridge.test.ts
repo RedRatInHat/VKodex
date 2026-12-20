@@ -922,6 +922,64 @@ test("OpenCode Health and verify ignore pending VK receipts from earlier provide
   assert.deepEqual(router.health(), before);
 });
 
+test("a denied Codex readback survives restart and only a fresh private owner command may resume that lookup", async t => {
+  const s = await scenario(t, true, true);
+  const addr = peer + 1;
+  const binding = s.state.store.ensureBinding({ hostId: "local", sourceId: "vscode", threadId: sessionID,
+    title: "Same", workspace: target.directory, updatedAt: 1 });
+  s.state.store.setChat(binding.id, addr, 6);
+  const key = "test:readback";
+  const panel = (text: string) => s.state.store.enqueue(key, addr, { text }, binding.id, "panel");
+  panel("first");
+  const flush = async () => { s.jump(); await s.state.worker.flush(); };
+  s.flags.loseVK = true;
+  await flush();
+  s.flags.loseVK = false;
+  s.flags.denied = true;
+  await flush();
+  const pending = () => s.state.store.pendingDeliveries().find(d => d.key === key)!;
+  assert.equal(s.flags.reads, 1);
+  s.reboot();
+  panel("second");
+  await flush();
+  assert.equal(s.flags.reads, 1);
+  assert.equal(pending().firstView?.text, "first");
+  const manager = async (id: number, text: string, changes?: Partial<BridgeInput>) => {
+    await s.send(id, text, { peerId: 42, ...changes });
+    await flush();
+  };
+  const command = async (id: number) => {
+    await manager(id, "/health");
+    const tip = s.vk.at(-1)!;
+    assert.equal(tip.peerId, 42);
+    assert.match(tip.view.text, /код 15/u);
+    const cmd = tip.view.text.match(/\/health verify [0-9a-f]{16}/u)?.[0];
+    assert.ok(cmd);
+    return cmd;
+  };
+  const first = await command(11);
+  await manager(12, first, { senderId: 73 });
+  await manager(13, first, { hasAttachments: true });
+  await manager(14, first, { editOfMessageId: 11 });
+  await manager(15, first, { replyToMessageId: 11 });
+  await manager(16, first.replace("/health", "/opencode"));
+  assert.equal(s.flags.reads, 1);
+  await manager(17, first);
+  assert.equal(s.flags.reads, 2);
+  const second = await command(18);
+  assert.notEqual(first, second);
+  await manager(19, first);
+  assert.equal(s.flags.reads, 2);
+  s.flags.denied = false;
+  panel("first");
+  await manager(20, second);
+  assert.equal(s.flags.reads, 3);
+  assert.ok(s.state.store.deliveryHandle(key));
+  assert.equal(pending(), undefined);
+  assert.equal(s.vk.filter(m => m.peerId === addr).length, 1);
+  assert.equal(s.inputs.length, 0);
+});
+
 test("manager history access denial survives restart, never suppresses a new reply and requires a fresh owner decision", async t => {
   const s = await scenario(t);
   s.flags.loseVK = true;

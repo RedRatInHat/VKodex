@@ -1027,6 +1027,23 @@ test("different critical deliveries do not inherit the age of a completed messag
   assert.equal((await s.monitor.check(true)).checks.find(check => check.name === "vk_delivery")!.state, "ok");
 });
 
+test("VK Health retains the denial of an active receipt without exposing its code or message", async t => {
+  const { store, monitor } = setup(t);
+  const status = async () => (await monitor.check(true)).checks.find(c => c.name === "vk_delivery")!;
+  store.enqueue("pending", access.ownerId, { text: "PRIVATE" });
+  store.sending(store.pendingDeliveries()[0]!);
+  const d = store.pendingDeliveries()[0]!;
+  store.denyReadback(d, access);
+  store.recordDeliverySuccess();
+  const code = store.readbackDenial(d, access)!.nonce;
+  const check = await status();
+  assert.equal(check.state, "degraded");
+  assert.match(check.detail, /код 15.+\/health/u);
+  assert.ok(!check.detail.includes(code) && !check.detail.includes("PRIVATE"));
+  store.completed(d);
+  assert.equal((await status()).state, "ok");
+});
+
 test("ordinary background revisions never accumulate a false delivery age", async t => {
   const s = setup(t);
   s.store.enqueue("thinking", access.ownerId, { text: "думаю...", silent: true }, null, "activity");

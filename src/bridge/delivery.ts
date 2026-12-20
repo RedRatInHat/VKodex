@@ -77,7 +77,7 @@ export class DeliveryWorker {
       await authorize();
       try { receipt = await this.chat.findSent(d.peerId, d.firstView, d.id); }
       catch (error) {
-        if (error instanceof ChatHistoryDeniedError && provider !== undefined) this.store.denyReadback(d, this.gate.access);
+        if (error instanceof ChatHistoryDeniedError) this.store.denyReadback(d, this.gate.access);
         throw error;
       }
     } else {
@@ -179,6 +179,7 @@ export class DeliveryWorker {
         continue;
       }
       if (this.suppressed(delivery)) { this.store.skipPresentation(delivery); continue; }
+      if (this.store.readbackDenial(delivery, this.gate.access)) continue;
       const streamed = delivery.kind === "commentary" || delivery.kind === "activity";
       if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) continue;
       if (!this.active(delivery)) continue;
@@ -221,7 +222,7 @@ export class DeliveryWorker {
         this.retries.delete(delivery.id);
         if (streamed) this.lastCommentaryEdit.set(delivery.key, this.now());
       } catch (error) {
-        if (error instanceof SupersededDelivery) {
+        if (error instanceof SupersededDelivery || this.store.readbackDenial(delivery, this.gate.access)) {
           this.retries.delete(delivery.id);
           continue;
         }
@@ -235,7 +236,7 @@ export class DeliveryWorker {
         const attempts = (this.retries.get(delivery.id)?.attempts ?? 0) + 1;
         // Cleanup is best-effort. A community that cannot delete for everyone
         // must not accumulate an immortal queue or block normal VK delivery.
-        if (delivery.kind === "delete" && attempts >= 3) {
+        if (delivery.kind === "delete" && attempts >= 3 && this.store.deliveryHandle(delivery.key)) {
           this.store.completed(delivery); this.retries.delete(delivery.id); continue;
         }
         this.retries.set(delivery.id, { attempts, after: this.now() + Math.min(60_000, 1_000 * 2 ** Math.min(attempts - 1, 6)) });

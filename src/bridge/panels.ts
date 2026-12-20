@@ -12,6 +12,7 @@ import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, Ma
 import { MENU_BUTTON, taskChatTitle } from "./contracts.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore } from "./store.js";
+import { nativeDenials, readbackNotice } from "./delivery-readback.js";
 import { formatHealthSummary } from "./health.js";
 import { boundedInteractiveView, inlineMenu, pageSize, taskCardLines, type MenuItem } from "./interactive-view.js";
 import { TaskTransfers, transferStatus, type TransferredGoalUsage } from "./transfers.js";
@@ -1622,6 +1623,7 @@ export class TaskPanels {
     const health = this.store.getValue<BridgeHealthSnapshot>("health:latest");
     const text = [
       "VKodex · менеджер",
+      ...[readbackNotice("/health", nativeDenials(this.store, this.access)[0]).trim()].filter(Boolean),
       `Процесс: ${path.basename(process.execPath)}`,
       `Мост работает: ${number((Date.now() - this.startedAt) / 60_000)} мин`,
       `Задач в каталоге: ${this.catalogCount ?? "нет данных"}`,

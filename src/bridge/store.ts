@@ -1158,20 +1158,27 @@ export class BridgeStore {
   private readbackKey(d: Delivery, access: OwnerAccess) {
     // Keep the durable key for previously denied OpenCode receipts.
     const provider = this.deliveryProvider(d.key);
+    // A native message may acquire a new revision while its original
+    // random_id and receipt are unchanged. Keep that lookup paused.
+    if (provider === undefined)
+      return ["vk-readback", access.groupId, access.ownerId, d.peerId, d.bindingId, d.id].join(":");
     if (!provider) throw Error("Unknown application delivery");
     const prefix = provider === "opencode" ? "oc-readback" : "application-readback:" + provider;
     return [prefix, access.groupId, access.ownerId, d.peerId, d.bindingId, d.id, d.revision].join(":");
   }
 
   readbackDenial(d: Delivery, access: OwnerAccess) {
-    if (!d.firstView) return undefined;
+    if (!d.firstView || d.handle) return undefined;
     const key = this.readbackKey(d, access);
     const nonce = this.getValue<string>(key);
     return nonce ? { key, nonce } : undefined;
   }
 
   denyReadback(d: Delivery, access: OwnerAccess) {
-    if (d.firstView && this.isPending(d) && !this.readbackDenial(d, access))
+    if (!d.firstView || d.handle || this.readbackDenial(d, access)) return;
+    if (this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
+        "AND first_view=? AND handle IS NULL AND delivered_revision<revision")
+        .get(d.id, d.key, d.bindingId, d.peerId, JSON.stringify(d.firstView)))
       this.setValue(this.readbackKey(d, access), randomUUID().replaceAll("-", "").slice(0, 16));
   }
 
@@ -2111,8 +2118,9 @@ export class BridgeStore {
     this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE key = ? AND kind = 'activity'").run(key);
   }
 
-  pendingDeliveries(): Delivery[] {
-    const rows = this.db.prepare(`SELECT * FROM bridge_delivery WHERE revision > delivered_revision
+  pendingDeliveries(only?: "unconfirmed"): Delivery[] {
+    const filter = only === "unconfirmed" ? "AND first_view IS NOT NULL AND handle IS NULL" : "";
+    const rows = this.db.prepare(`SELECT * FROM bridge_delivery WHERE revision > delivered_revision ${filter}
       AND kind IN ('send', 'commentary', 'panel', 'activity', 'delete')
       ORDER BY CASE kind WHEN 'send' THEN 0 WHEN 'panel' THEN 1 WHEN 'commentary' THEN 2 WHEN 'activity' THEN 3 ELSE 4 END, id`).all() as {
       id: number; key: string; binding_id: string | null; peer_id: number; kind: Delivery["kind"]; view: string; first_view: string | null; handle: string | null; revision: number; delivered_revision: number;

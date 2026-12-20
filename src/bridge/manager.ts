@@ -5,6 +5,7 @@ import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailabl
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
 import { TaskSuggestions } from "./suggestions.js";
+import { readbackCode, resumeNativeReadback } from "./delivery-readback.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
 import { currentCodexStream, settleCodexPrompt, submitCodexPrompt, trackCodexTurn } from "./codex-receipt.js";
@@ -432,6 +433,13 @@ class CodexInput implements ApplicationInput, InputScheduling {
 
   private async handleManager(input: BridgeInput): Promise<void> {
     const text = input.text.trim();
+    const code = readbackCode("/health", text);
+    if (code) {
+      const permitted = resumeNativeReadback(this.store, this.access, input, code);
+      this.reply(input, { text: permitted ? "Сверка квитанции разрешена. Повторной отправки не будет. Состояние — /health."
+        : "Сверка недоступна. Открой /health в личном менеджере." });
+      return;
+    }
     if (text === "/help") {
       this.reply(input, { text: this.managerHelp() });
       return;

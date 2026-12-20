@@ -1,5 +1,6 @@
 import type { ApplicationStore } from "./application-store.js";
 import type { BridgeInput, Delivery, HealthCheckResult, OwnerAccess, View } from "./contracts.js";
+import { readbackHealth, readbackNotice } from "./delivery-readback.js";
 import { typedButton } from "./contracts.js";
 import { managerControl, standaloneManagerInput, type ManagerControl, type ManagerRequest } from "./manager-buttons.js";
 import type { CatalogEntry, sessionCatalog } from "./session-catalog.js";
@@ -87,21 +88,11 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
   }
 
   notice() {
-    const entry = this.denials()[0];
-    if (!entry) return "";
-    const where = entry.delivery.bindingId ? "в беседе " + entry.delivery.peerId : "в личном менеджере";
-    return "VK запретил сверку доставки " + where + " (код 15). Повторной отправки не будет. " +
-      "После восстановления доступа проверь квитанцию командой\n" +
-      this.directory.picker.controls.command + " verify " + entry.nonce + "\n\n";
+    return readbackNotice(this.directory.picker.controls.command, this.denials()[0]);
   }
 
   health(current: HealthCheckResult): HealthCheckResult {
-    const denied = this.denials().length;
-    if (!denied) return current;
-    return { ...current, state: current.state === "failed" ? "failed" : "degraded",
-      detail: "VK запретил сверку доставки (код 15). Остановлено проверок — " + denied +
-        ". После восстановления доступа открой " + this.directory.picker.controls.command +
-        " в личном менеджере. " + current.detail };
+    return readbackHealth(this.directory.picker.controls.command, this.denials().length, current);
   }
 
   private finish(input: BridgeInput, key: string, view: View, options: { verify?: string; renderedFor?: string } = {}) {

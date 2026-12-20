@@ -2,6 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { diagnosticOutput } from "../lib/console-output.js";
 import { taskKey, type CodexTasks } from "../core/codex-tasks.js";
+import { nativeDenials, readbackHealth } from "./delivery-readback.js";
 import { CodexHealth } from "./codex-health.js";
 import { runHealthProbes, withTimeout } from "./health-probes.js";
 import type { TaskStateRouteDiagnostic } from "../core/task-state.js";
@@ -276,13 +277,13 @@ export class BridgeHealthMonitor {
         ? "degraded"
         : "ok";
     const failureDetail = unresolvedFailure ? ` Последний сбой: ${unresolvedFailure.type}, ${unresolvedFailure.kind}/${unresolvedFailure.operation}.` : "";
-    checks.push({
+    checks.push(readbackHealth("/health", nativeDenials(this.store, this.access).length, {
       name: "vk_delivery",
       state: deliveryState,
       detail: delivery.pauseRemainingMs > 0
         ? `VK ограничил частоту; повтор через ${Math.ceil(delivery.pauseRemainingMs / 1_000)} с. Очередь: ${delivery.criticalPending} важных, ${delivery.streamPending} фоновых.${failureDetail}`
         : `Очередь: ${delivery.criticalPending} важных, ${delivery.streamPending} фоновых; отменённых записей: ${delivery.inactivePending}${criticalAge ? `; важные ожидают ${Math.round(criticalAge / 1_000)} с` : ""}.${failureDetail}`,
-    });
+    }));
 
     const held = this.store.deferredMirrors({ includeLegacy: false })
       .filter(item => this.store.getBinding(item.bindingId)?.attached);
