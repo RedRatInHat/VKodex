@@ -1504,7 +1504,7 @@ test("status refresh stays local and a stale control or edited message never bec
 
 test("provider-specific refusals are actionable, private, and never call the session", async t => {
   const s = await scenario(t);
-  const commands = ["/stop", "/queue later", "/model gpt-6", "/open", "/compact", "/goal", "/limits", "/suggest", "/new"];
+  const commands = ["/stop", "/queue later", "/model gpt-6", "/models", "/open", "/compact", "/goal", "/limits", "/suggest", "/new"];
   for (const [index, command] of commands.entries()) {
     await s.send(index + 8, command);
     await s.state.worker.flush();

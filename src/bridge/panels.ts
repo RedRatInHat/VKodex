@@ -1,5 +1,5 @@
 import { ApplicationRegistry } from "./applications.js";
-import { sessionActions } from "./session-actions.js";
+import { sessionControls } from "./session-controls.js";
 import { createHash, randomUUID } from "node:crypto";
 import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
@@ -389,16 +389,15 @@ export class TaskPanels {
       return this.runAction(input, { ...action, command, ...args }, state, projectSelector);
     };
     const control = this.taskControls(binding).command(text);
-    if (control?.status === "invalid") throw new ActionRejectedError("У команды " + verb + " нет параметров.");
+    if (control?.status === "invalid" && control.key !== "select") throw new ActionRejectedError("У команды " + verb + " нет параметров.");
     if (control?.status === "unavailable") this.unavailableAction(control.key);
     const intent = control?.key ?? verb;
     switch (intent) {
       case "openDesktop":
         await run("openDesktop");
         return true;
-      case "/model": {
+      case "select": {
         if (!first || words.length > 2) throw new ActionRejectedError("Формат: /model <модель> [уровень]. Список: /models.");
-        if (!this.desktop.capabilities.selectModel) throw new ActionRejectedError("Выбор модели недоступен в текущем подключении.");
         if (this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Перенос ещё выполняется. /menu покажет этап.");
         const selection = commandModel(await this.desktop.listModels(binding), first, second);
         state.model = selection.model;
@@ -911,8 +910,7 @@ export class TaskPanels {
       case "share": {
         const next = this.newState(input.peerId, binding.id, "share");
         this.show(input.peerId, next, { text: "Можно явно открыть задачу в настроенном приложении Codex, получить локальную ссылку или файл с видимой перепиской.\n\nОбычные сообщения из VK никогда не выводят окно приложения поверх остальных. Публичную ссылку этот мост не создаёт — для неё используй «Поделиться» в десктопе.",
-          buttons: this.taskControls(binding, next.view).buttons((label, command) => this.button(input.peerId, next, label, command),
-            ["openDesktop", "link", "export", "home"]) }); break;
+          buttons: this.taskControls(binding, next.view).buttons((label, command) => this.button(input.peerId, next, label, command)) }); break;
       }
       case "path": {
         await this.refresh(binding);
@@ -1378,32 +1376,26 @@ export class TaskPanels {
   private taskControls(binding: Binding, view: PanelState["view"] = "home") {
     const desktop = this.desktop;
     const share = view === "share";
-    return sessionActions([
-      { key: "models", label: "Модель / рассуждение", command: "/models", arguments: "optional",
-        available: () => !!desktop.capabilities.selectModel },
-      { key: "home", label: share ? "Назад" : "Обновить", command: "/menu", available: () => true },
-      { key: "limits", label: "Лимиты Codex", command: "/limits", arguments: "optional",
-        available: () => !!desktop.capabilities.accountUsage && !!desktop.accountUsage },
-      { key: "goal", label: "Цель", command: "/goal", arguments: "optional",
-        available: () => !!desktop.capabilities.goals && !!desktop.getGoal && !!desktop.setGoal && !!desktop.clearGoal },
-      { key: "rename", label: "Переименовать", command: "/rename", arguments: "optional",
-        available: () => !!desktop.capabilities.renameTask },
-      { key: "archive", label: "Архивировать", command: "/archive", available: () => !!desktop.capabilities.archiveTask },
-      { key: "move", label: "Переместить", command: "/move", arguments: "optional",
-        available: () => !!desktop.capabilities.moveTask || !!desktop.capabilities.transferTask },
-      { key: "share", label: "Поделиться", command: "/share", available: () => true },
-      { key: "path", label: "Рабочая директория", command: "/path", available: () => true },
-      { key: "openDesktop", label: "Открыть в Codex", command: "/open", available: () =>
-        !desktop.revealTask && !desktop.ensureOpen ? false : share || this.details(binding.id).status === "unavailable" || "command" },
-      { key: "link", label: "Диплинк", command: "/link", available: () => share || "command" },
-      { key: "export", label: "Markdown-файл", command: "/export",
-        available: () => !!desktop.capabilities.exportMarkdown && (share || "command") },
-    ]);
+    return sessionControls({
+      models: () => !!desktop.capabilities.selectModel,
+      home: () => true,
+      limits: () => !!desktop.capabilities.accountUsage && !!desktop.accountUsage,
+      goal: () => !!desktop.capabilities.goals && !!desktop.getGoal && !!desktop.setGoal && !!desktop.clearGoal,
+      rename: () => !!desktop.capabilities.renameTask,
+      archive: () => !!desktop.capabilities.archiveTask,
+      move: () => !!desktop.capabilities.moveTask || !!desktop.capabilities.transferTask,
+      share: () => true,
+      path: () => true,
+      openDesktop: () => !desktop.revealTask && !desktop.ensureOpen ? false
+        : share || this.details(binding.id).status === "unavailable" || "command",
+      link: () => share || "command",
+      export: () => !!desktop.capabilities.exportMarkdown && (share || "command"),
+    }, { application: "Codex", page: share ? "share" : "home", modelEffort: true, modelPages: true });
   }
 
   private unavailableAction(key: string): never {
     if (key === "openDesktop") throw new ActionRejectedError("Открытие задачи недоступно в текущем подключении.");
-    if (key === "models") throw new ActionRejectedError("Выбор модели недоступен в текущем подключении.");
+    if (key === "models" || key === "select") throw new ActionRejectedError("Выбор модели недоступен в текущем подключении.");
     throw new ActionRejectedError("Действие недоступно в текущем подключении. Обнови /menu.");
   }
 

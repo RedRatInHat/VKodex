@@ -1673,6 +1673,9 @@ test("revoking model access rejects a displayed button and /models before readin
   assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
   await s.handle("/models", peerId);
   assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
+  await s.handle("/model model-b high", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
+  assert.equal(s.desktop.selections.length, 0);
   assert.equal(reads, 0);
   await s.handle("/menu", peerId);
   assert.ok(!panelView(s).buttons!.some(b => b.label === "Модель / рассуждение"));

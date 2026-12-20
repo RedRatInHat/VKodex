@@ -1,6 +1,44 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { sessionActions } from "../src/bridge/session-actions.js";
+import { sessionControls } from "../src/bridge/session-controls.js";
+
+const button = (label: string, action: string) => ({ label, action });
+
+test("session controls share model access across a direct choice, a list, help and options", () => {
+  let approved = true;
+  const controls = sessionControls({ status: () => true, home: () => true, models: () => approved },
+    { application: "Example", modelListAlias: true });
+  assert.deepEqual(controls.buttons(button).map(b => b.action), ["models", "home", "status"]);
+  assert.deepEqual(controls.command("/models"), controls.command("/model"));
+  assert.deepEqual(controls.callback("models"), controls.command("/models"));
+  assert.equal(controls.command("/models Vendor/CaseSensitive")?.status, "invalid");
+  assert.deepEqual(controls.command("/model Vendor/CaseSensitive"), { key: "select", argument: "Vendor/CaseSensitive", status: "ready" });
+  assert.equal(controls.help().filter(line => line.startsWith("/model")).length, 2);
+  approved = false;
+  assert.deepEqual(controls.buttons(button).map(b => b.action), ["home", "status"]);
+  assert.equal(controls.help().some(line => line.startsWith("/model")), false);
+  for (const choice of [controls.callback("select"), controls.callback("models"), controls.command("/model"),
+      controls.command("/models"), controls.command("/model Vendor/CaseSensitive")])
+    assert.equal(choice?.status, "unavailable");
+});
+
+test("common controls do not invent capabilities and preserve the paged and share layouts", () => {
+  const only = sessionControls({ home: () => true }, { application: "Minimal" });
+  assert.deepEqual(only.buttons(button), [button("Обновить", "home")]);
+  assert.equal(only.command("/model x"), undefined);
+  assert.equal(only.callback("select"), undefined);
+  const controls = sessionControls({ home: () => true, models: () => true, openDesktop: () => "command" },
+    { application: "Example", modelEffort: true, modelPages: true });
+  assert.equal(controls.command("/model")?.status, "invalid");
+  assert.equal(controls.command("/models 2")?.status, "ready");
+  assert.equal(controls.command("/open")?.status, "ready");
+  assert.equal(controls.callback("openDesktop")?.status, "unavailable");
+  assert.deepEqual(controls.buttons(button).map(b => b.label), ["Модель / рассуждение", "Обновить"]);
+  const share = sessionControls({ home: () => true, models: () => true, link: () => true, openDesktop: () => true },
+    { application: "Example", page: "share" });
+  assert.deepEqual(share.buttons(button).map(b => b.label), ["Открыть в Example", "Диплинк", "Назад"]);
+});
 
 test("the same policy removes buttons and denies stale callbacks and commands after permission loss", () => {
   let permission = true;

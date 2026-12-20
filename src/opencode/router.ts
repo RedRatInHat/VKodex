@@ -103,6 +103,7 @@ const unsupported = new Map([
   ["/stop", "Остановить конкретный ход безопасно можно только в приложении."],
   ["/queue", "Отложенный запуск после текущего хода не подтверждён. Запрос не поставлен в очередь."],
   ["/open", "Перейди к сессии в приложении. Мост не может подтвердить открытие нужной вкладки."],
+  ["/models", "Список доступен после подключения выбора модели. Открой его в приложении."],
   ["/model", "Меняй модель в приложении. Для продолжения нужна проверка выбора модели."],
   ["/compact", "Сжатие через мост недоступно. После изменения истории нужна повторная сверка."],
   ["/new", "Пилот поддерживает только выбранную сессию. Новый чат не создан."],
@@ -896,7 +897,7 @@ class SessionRoute {
 
   // One short-lived choice for the next VK prompt. Never change Desktop
   // defaults. Refreshing the card invalidates its old single-use buttons.
-  private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, action?: string) {
+  private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, argument: string, action?: string) {
     const grant = b.models!;
     const cardKey = "oc-model-card:" + b.id;
     const back = { label: "Меню задачи", action: taskAction(b, this.journal.window(b)?.tag, "home") };
@@ -911,8 +912,7 @@ class SessionRoute {
     const card = button && this.store.getValue<ModelCard>(cardKey);
     if (button && (!card || !card.actions.includes(button) || card.until <= this.now())) return stale();
     if (r.blocked || this.blocking(b)) return unavailable();
-    const requested = card ? card.ids[card.actions.indexOf(button!)] :
-      action ? undefined : input.text.trim().split(/\s+/u).slice(1).join(" ") || undefined;
+    const requested = card ? card.ids[card.actions.indexOf(button!)] : argument || undefined;
     const id = card ? requested : grant.ids.find(value => grant.providerID + "/" + value === requested);
     if (requested && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
     const { client, snap } = await this.observe(b, true);
@@ -1014,14 +1014,14 @@ class SessionRoute {
       const after = current && !held && this.readyForCompact(b, current.client, current.snap);
       const actions = taskControls(b, { page, selectable: !!selectable, compact: !!after });
       buttons.push(...actions.buttons((label, target) => {
-        if (target === "model") return { label, action: modelMenuAction(b, tag) };
+        if (target === "models") return { label, action: modelMenuAction(b, tag) };
         if (target !== "compact") return button(label, target);
         if (!current || !after) throw Error("Missing compaction proof");
         const action = "oc:compact:" + randomUUID();
         this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
           until: this.now() + 120_000 } satisfies CompactButton);
         return { label, action };
-      }, page === "home" ? ["model", "home", "status", "session", "help", "compact"] : ["status", "model", "compact"]));
+      }));
       if (page === "status") return { text: this.report(b), buttons: [...buttons, back] };
     }
 
@@ -1083,7 +1083,8 @@ class SessionRoute {
     const control = taskControl(input, b, tag);
     if (control?.status === "stale" || (control?.status === "unavailable" && input.action))
       return refuse("Кнопка недоступна. Открой /menu в этой беседе.");
-    if (control?.status === "ready" && control.key !== "model" && control.key !== "compact") {
+    if (control?.status === "invalid" && control.key === "models") return refuse("Пришли /models без параметров. Для выбора используй /model <модель>.");
+    if (control?.status === "ready" && control.key !== "models" && control.key !== "select" && control.key !== "compact") {
       const view = await this.taskMenu(b, tag, control.key, !!r.blocked);
       return refuse(view.text, view.buttons);
     }
@@ -1096,7 +1097,7 @@ class SessionRoute {
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
     if (control?.status === "ready") {
       const token = "token" in control ? control.token : undefined;
-      if (control.key === "model") return this.chooseModel(input, key, r, b, token);
+      if (control.key === "models" || control.key === "select") return this.chooseModel(input, key, r, b, control.argument, token);
       if (control.key === "compact") return this.compact(input, key, r, b, token);
     }
     if (b.compact && !input.action && command === "/compact") return refuse("Пришли /compact отдельно, без параметров.");

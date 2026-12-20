@@ -265,6 +265,23 @@ test("OpenCode menu hides stale or unavailable model choices after a changed ses
   }
 });
 
+test("the shared /models command lists an admitted catalog and can never apply a selection", async t => {
+  const f = await scenario(t);
+  const help = await f.send("/help");
+  assert.match(help.text, /\/models\b/u);
+  const list = await f.send("/models");
+  assert.match(list.text, /\/model qa\/org\/v2/u);
+  const legacy = await f.send("/model");
+  assert.equal(legacy.text, list.text);
+  assert.deepEqual(legacy.buttons?.map(b => b.label), list.buttons?.map(b => b.label));
+  const before = f.flags.list;
+  assert.match((await f.send("/models qa/org/v2")).text, /без параметров/u);
+  assert.equal(f.flags.list, before);
+  assert.equal(f.calls.length, 0);
+  await f.send("test default");
+  assert.deepEqual(f.calls.map(c => c.model), [{ providerID, modelID: "v1" }]);
+});
+
 test("OpenCode model menu button uses the same command path and partial choices do not silently fall back", async t => {
   const f = await scenario(t);
   const menu = await f.send("/menu");
