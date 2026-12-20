@@ -5069,6 +5069,76 @@ test("thinking cycles one silent message and leaves the final answer separate", 
   const edits = s.chat.edits.length; s.advance(); activity.tick(); await s.worker.flush(); assert.equal(s.chat.edits.length, edits);
 });
 
+for (const phase of ["send", "edit"] as const) {
+  test(`thinking survives repeated live and rollout observations in the VK ${phase} slot`, async t => {
+    const s = setup(t); const b = s.attach();
+    const activity = new TaskActivity(s.store, s.now);
+    const chat: BridgeChat = s.chat;
+    const edit = chat.edit.bind(chat);
+    const waitForSlot = () => {
+      s.advance(1_000); activity.observe(b.id, "running", "turn");
+      s.advance(1_000); activity.observeRollout(b.id, "running", "turn");
+      activity.tick();
+    };
+    activity.observe(b.id, "running", "turn");
+    if (phase === "edit") {
+      await s.worker.flush();
+      s.advance(20_000); activity.tick();
+      chat.edit = async (handle, view, authorize) => {
+        waitForSlot(); await authorize!(); await edit(handle, view);
+      };
+    } else {
+      chat.sendChecked = async (peer, view, id, authorize) => {
+        waitForSlot(); await authorize(); return chat.send(peer, view, id);
+      };
+    }
+    await s.worker.flush();
+    assert.equal(s.chat.sent.length, 1);
+    assert.equal(s.chat.edits.length, phase === "edit" ? 1 : 0);
+    assert.equal(s.store.pendingDeliveries().length, 0);
+    s.advance(10_000); activity.observe(b.id, "running", "turn");
+    assert.equal(s.store.pendingDeliveries().length, 0, "observations cannot bypass the frame interval");
+    s.advance(8_000); activity.tick(); await s.worker.flush();
+    assert.equal(s.chat.sent.length, 1);
+    assert.deepEqual(s.chat.edits.at(-1)!.handle, s.chat.sent[0]!.handle);
+    assertThinking(s.chat.edits.at(-1)!.view.text, phase === "edit" ? "думаю." : "думаю..");
+  });
+}
+
+test("thinking keeps the first queued frame through a tick but cancels it on completion", async t => {
+  for (const finish of [false, true]) {
+    const s = setup(t); const b = s.attach(); const activity = new TaskActivity(s.store, s.now);
+    const chat: BridgeChat = s.chat;
+    activity.observe(b.id, "running", null);
+    s.advance(19_000);
+    chat.sendChecked = async (peer, view, id, authorize) => {
+      s.advance(2_000); activity.observe(b.id, "running", "turn"); activity.tick();
+      if (finish) activity.observe(b.id, "idle", "turn");
+      await authorize(); return chat.send(peer, view, id);
+    };
+    await s.worker.flush();
+    assert.equal(s.chat.sent.length, finish ? 0 : 1);
+    assert.equal(s.store.pendingDeliveries().length, 0);
+    if (!finish) {
+      s.store.deleteTurnDeliveries(b, "turn"); await s.worker.flush();
+      assert.deepEqual(s.chat.deletes, [s.chat.sent[0]!.handle]);
+    }
+  }
+});
+
+test("thinking resumes ticking after a failed edit and reuses its VK message", async t => {
+  const s = setup(t); const b = s.attach(); const activity = new TaskActivity(s.store, s.now);
+  activity.observe(b.id, "running", "turn"); await s.worker.flush();
+  s.chat.failEdits = true;
+  s.advance(20_000); activity.tick(); await s.worker.flush();
+  assert.equal(s.chat.edits.length, 0);
+  s.chat.failEdits = false;
+  s.advance(20_000); activity.tick(); await s.worker.flush();
+  assert.equal(s.chat.sent.length, 1);
+  assert.deepEqual(s.chat.edits[0]!.handle, s.chat.sent[0]!.handle);
+  assertThinking(s.chat.edits[0]!.view.text, "думаю.");
+});
+
 test("thinking uses a flood-safe twenty-second interval by default", async t => {
   const s = setup(t); const binding = s.attach(); const activity = new TaskActivity(s.store, s.now);
   activity.observe(binding.id, "running", "turn"); await s.worker.flush();

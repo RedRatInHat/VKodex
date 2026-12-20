@@ -256,6 +256,7 @@ function managedBinding(row: ManagedOwnerBindingRow): ManagedOwnerBinding {
 export class BridgeStore {
   private readonly db: Database;
   private readonly enabledApplications = new Set<string>();
+  private readonly writingActivity = new Set<string>();
   private readonly journals = new Map<string, ApplicationJournal>();
   private inputs: InputJournal;
   private applicationsInitialized = false;
@@ -2124,6 +2125,18 @@ export class BridgeStore {
     this.db.prepare(`UPDATE bridge_delivery SET kind = 'delete', revision = revision + 1,
       delivered_revision = CASE WHEN first_view IS NULL AND handle IS NULL THEN revision + 1 ELSE delivered_revision END
       WHERE key = ? AND kind = 'activity'`).run(key);
+  }
+
+  identifyActivityTurn(key: string, turnId: string): void {
+    this.db.prepare("UPDATE bridge_delivery SET turn_id = ? WHERE key = ? AND kind = 'activity' AND turn_id IS NULL").run(turnId, key);
+  }
+
+  // A frame only needs protection while a local writer waits for VK.
+  // Queued frames must keep ticking during reconnects and retry backoff.
+  activityInFlight(key: string): boolean { return this.writingActivity.has(key); }
+  holdActivityFrame(key: string): () => void {
+    this.writingActivity.add(key);
+    return () => { this.writingActivity.delete(key); };
   }
 
   activateActivity(key: string): void {

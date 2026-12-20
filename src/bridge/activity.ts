@@ -156,9 +156,12 @@ export class TaskActivity {
     const running = this.running.get(bindingId);
     const rolloutAt = source === "rollout" ? this.now() : null;
     if (running?.state.key === current.key) {
+      // Repeated live/rollout observations renew liveness, not the frame.
+      // Changing the timestamp here invalidates a queued VK send or edit.
+      if (!running.state.turnId && current.turnId) this.store.identifyActivityTurn(current.key, current.turnId);
       running.state = current;
       running.rolloutAt = rolloutAt;
-      this.render(current, binding.peerId, bindingId, FRAMES[running.frame]!); return;
+      return;
     }
     this.running.set(bindingId, { state: current, frame: 0, nextAt: this.now() + this.intervalMs, rolloutAt });
     this.render(current, binding.peerId, bindingId, FRAMES[0]);
@@ -187,7 +190,9 @@ export class TaskActivity {
         if (next) next.rolloutAt = activity.rolloutAt;
         continue;
       }
-      if (this.now() < activity.nextAt) continue;
+      // Let a write waiting for its VK slot finish even across a timer tick.
+      // Completion, replacement and detach still invalidate it immediately.
+      if (this.now() < activity.nextAt || this.store.activityInFlight(activity.state.key)) continue;
       activity.frame = (activity.frame + 1) % FRAMES.length;
       activity.nextAt = this.now() + this.intervalMs;
       this.render(activity.state, binding.peerId, bindingId, FRAMES[activity.frame]!);

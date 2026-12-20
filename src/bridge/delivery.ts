@@ -214,6 +214,8 @@ export class DeliveryWorker {
       if (streamed && delivery.handle && !this.store.isPriorityDelivery(delivery) && this.now() - (this.lastCommentaryEdit.get(delivery.key) ?? -Infinity) < this.editIntervalMs) continue;
       if (!await this.gate.check(delivery.peerId) || !this.active(delivery)) continue;
       if (attempted >= this.maxDeliveriesPerFlush) return;
+      if (delivery.kind === "activity" && this.store.activityInFlight(delivery.key)) continue;
+      const releaseFrame = delivery.kind === "activity" ? this.store.holdActivityFrame(delivery.key) : undefined;
       attempted++;
       try {
         if (delivery.id > 2_147_483_647) throw new Error("VK random_id range exhausted");
@@ -267,6 +269,8 @@ export class DeliveryWorker {
           this.store.completed(delivery); this.retries.delete(delivery.id); continue;
         }
         this.retries.set(delivery.id, { attempts, after: this.now() + Math.min(60_000, 1_000 * 2 ** Math.min(attempts - 1, 6)) });
+      } finally {
+        releaseFrame?.();
       }
     }
   }
