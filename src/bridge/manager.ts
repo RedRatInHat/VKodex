@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { acceptsSender, BridgeInbox, replyToManager, type NativeInputHandler } from "./inbox.js";
-import { ApplicationRegistry } from "./applications.js";
+import { acceptsSender, BridgeInbox, replyToManager } from "./inbox.js";
+import { ApplicationRegistry, type ApplicationInput, type InputScheduling } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
@@ -76,13 +76,14 @@ export class TaskManager extends BridgeInbox {
 
   constructor(...args: ConstructorParameters<typeof CodexInput>) {
     const codex = new CodexInput(...args);
-    super(codex.access, codex.store, codex.applications, codex);
+    codex.applications.registerCodexInput(codex.access, codex.store, codex);
+    super(codex.access, codex.store, codex.applications);
     this.panels = codex.panels;
     this.questions = codex.questions;
   }
 }
 
-class CodexInput implements NativeInputHandler {
+class CodexInput implements ApplicationInput, InputScheduling {
   readonly panels: TaskPanels;
   readonly questions: TaskQuestions;
 

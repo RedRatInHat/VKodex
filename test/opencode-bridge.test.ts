@@ -201,11 +201,14 @@ test("OpenCode creation stays private, requires the current plugin and cannot co
   const registry = new ApplicationRegistry({ access: { ownerId: 42, groupId: 1 }, chat: {} as BridgeChat, store,
     now: Date.now, applications: [openCodeApplication()] });
   t.after(() => registry.stop());
+  registry.registerCodexInput({ ownerId: 42, groupId: 1 }, store, {
+    async handle() { assert.fail("route must not dispatch"); }, canBatch: () => false, parallelRead: () => false,
+  });
   const command = (text: string) => registry.route({ text, peerId: 42, senderId: 42, eventId: "message:13" },
-    true, "unbound").kind === "declined";
-  assert.equal(command("/new"), false);
-  assert.equal(command("/new opencode none local qa high\nName\nhello"), false);
-  assert.equal(command("/new opencode"), true);
+    true, "unbound");
+  assert.deepEqual(command("/new"), { kind: "connected", key: "codex" });
+  assert.deepEqual(command("/new opencode none local qa high\nName\nhello"), { kind: "connected", key: "codex" });
+  assert.equal(command("/new opencode").kind, "declined");
   const old = await scenario(t, false, true, false, false, true);
   await old.send(12, "/opencode new", { peerId: 42 });
   await old.state.worker.flush();

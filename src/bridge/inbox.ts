@@ -6,12 +6,6 @@ import { InputBatcher } from "./input-batcher.js";
 import type { IngressReceipt } from "./input-route.js";
 import type { BridgeStore } from "./store.js";
 
-export interface NativeInputHandler {
-  canBatch(input: BridgeInput): boolean;
-  parallelRead(input: BridgeInput): boolean;
-  handle(input: BridgeInput): Promise<void>;
-}
-
 export function acceptsSender(input: BridgeInput, access: OwnerAccess) {
   return input.peerId === access.ownerId ? input.senderId === access.ownerId
     : input.senderId !== access.groupId && input.senderId !== -access.groupId;
@@ -21,18 +15,18 @@ export function replyToManager(store: BridgeStore, access: OwnerAccess, input: B
   store.enqueue(`reply:${input.peerId}:${input.eventId}`, access.ownerId, view.buttons ? view : { ...view, buttons: [MENU_BUTTON] });
 }
 
-/** Single durable ingress for private commands, application sessions and
- * the existing native handler. Replay uses the original event and receipt. */
+/** Single durable ingress for private commands and application sessions.
+ * Replay uses the original event and receipt. */
 export class BridgeInbox {
   private readonly inputBatcher: InputBatcher;
   private readonly activeInputs = new Set<string>();
   private readonly tails = new Map<string, Promise<void>>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore,
-    private readonly applications: ApplicationRegistry, private readonly native: NativeInputHandler) {
+    private readonly applications: ApplicationRegistry) {
     this.inputBatcher = new InputBatcher(
-      input => this.enqueueInput(input, input.peerId !== access.ownerId && native.parallelRead(input)),
-      input => input.peerId !== access.ownerId && native.canBatch(input), 1500, 3000, store);
+      input => this.enqueueInput(input, applications.parallelRead(input)),
+      input => applications.canBatch(input), 1500, 3000, store);
   }
 
   /** Startup quarantine must never claim an event or try to run a command. */
@@ -45,13 +39,18 @@ export class BridgeInbox {
   handle(input: BridgeInput, ingress?: IngressReceipt): Promise<void> {
     if (!acceptsSender(input, this.access)) return Promise.resolve();
     const key = JSON.stringify([input.peerId, input.eventId]);
-    if (this.activeInputs.has(key) || !this.store.receiveInput(input, Date.now(), ingress)) return Promise.resolve();
+    if (this.activeInputs.has(key) || this.inputBatcher.holds(input) ||
+        !this.store.receiveInput(input, Date.now(), ingress)) return Promise.resolve();
     input = this.store.originalInput(input);
+    // Only the batcher produces a composite; a raw event cannot speak for other receipts.
+    if (input.mergedEventIds) {
+      this.rejectEvent(key);
+      return Promise.resolve();
+    }
     diagnosticEvent("input.received", { peerId: input.peerId, eventId: input.eventId });
     this.activeInputs.add(key);
     try {
-      const route = this.route(input, key);
-      const work = route.kind === "native" ? this.inputBatcher.handle(input) : this.enqueueInput(input, false);
+      const work = this.inputBatcher.handle(input);
       return work.finally(() => this.activeInputs.delete(key));
     }
     catch (error) { this.activeInputs.delete(key); throw error; }
@@ -70,8 +69,10 @@ export class BridgeInbox {
     for (const input of inputs) void this.handle(input).catch(() => {});
   }
 
-  private route(input: BridgeInput, key: string) {
-    return this.applications.route(input, input.peerId === this.access.ownerId, this.store.inputReceipt(key)?.provider);
+  private rejectEvent(key: string) {
+    this.store.atomic(() => {
+      if (this.store.claimInput(key)) this.store.finishInput(key);
+    });
   }
 
   private enqueueInput(input: BridgeInput, preview: boolean): Promise<void> {
@@ -96,13 +97,9 @@ export class BridgeInbox {
     const work = previous.then(() => {
       diagnosticEvent("input.started", { queueWaitMs: performance.now() - queuedAt });
       const key = JSON.stringify([input.peerId, input.eventId]);
-      const route = this.route(input, key);
+      const route = this.applications.select(input);
       if (route.kind === "denied") {
-        // Only this event belongs to the rejected author. Its part IDs are
-        // not authority to settle other messages in the same conversation.
-        this.store.atomic(() => {
-          if (this.store.claimInput(key)) this.store.finishInput(key);
-        });
+        this.rejectEvent(key);
         return;
       }
       const current = this.store.currentInput(input);
@@ -118,8 +115,7 @@ export class BridgeInbox {
         });
         return;
       }
-      if (route.kind === "connected") return this.applications.dispatch(route, input, key);
-      return this.native.handle(input);
+      return this.applications.dispatch(route, input, key);
     });
     const settled = work.catch(() => {});
     this.tails.set(lane, settled);

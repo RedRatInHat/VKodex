@@ -48,8 +48,16 @@ export type DeliveryScope = { kind: "owner" } | ({
   audienceChecked?(issue?: MembershipIssue): void;
 } & ({ kind: "session" } | { kind: "marker"; verified(): void; failed(): void }));
 
-export interface ApplicationConnection {
+export interface ApplicationInput {
   handle(input: BridgeInput, receiptId: string): Promise<void>;
+}
+
+export interface InputScheduling {
+  canBatch(input: BridgeInput): boolean;
+  parallelRead(input: BridgeInput): boolean;
+}
+
+export interface ApplicationConnection extends ApplicationInput {
   readonly inputState?: InputSource;
   /** Omit for live-only connections. Rotate on revoke/regrant. No I/O or new subscription. */
   historyRevision?(address: HistoryAddress): string | undefined;
@@ -95,12 +103,18 @@ export interface ApplicationRegistration extends StoredApplication {
 }
 
 type Started = ReturnType<ApplicationRegistration["start"]>;
-type Route = { kind: "native" } | { kind: "denied" } | { kind: "declined"; reason?: string } |
+type Route = { kind: "denied" } | { kind: "declined"; reason?: string } |
   { kind: "connected"; key: string; managerAction?: string };
 
 export class ApplicationRegistry {
-  private readonly ownerId: number | undefined;
-  private readonly active = new Map<string, { app: Started; currentInput: ApplicationStore["currentInput"] }>();
+  private ownerId: number | undefined;
+  private store: BridgeStore | undefined;
+  private readonly active = new Map<string, {
+    app?: Started;
+    input: ApplicationInput | undefined;
+    scheduling?: InputScheduling;
+    currentInput: ApplicationStore["currentInput"];
+  }>();
   private readonly registrations: readonly ApplicationRegistration[];
   private readonly addresses = new Map<string, ApplicationRegistration>();
   private readonly failures = new Set<string>();
@@ -111,6 +125,7 @@ export class ApplicationRegistry {
 
   constructor(options?: Omit<ApplicationContext, "chat" | "store"> & { readonly store: BridgeStore; readonly chat: BridgeChat; readonly applications: readonly ApplicationRegistration[] }) {
     this.ownerId = options?.access.ownerId;
+    this.store = options?.store;
     this.registrations = options ? [...options.applications] : [];
     if (!options) return;
     // Validate the entire manifest before a factory can register a subscription.
@@ -145,7 +160,7 @@ export class ApplicationRegistry {
           id => this.managerInputs.get(id) === app.key, app.catalog?.command, now);
         const { currentInput } = scoped;
         const started = app.start({ access, store: scoped, now, chat: applicationChat(chat, access, scoped, now) });
-        this.active.set(app.key, { app: started, currentInput });
+        this.active.set(app.key, { app: started, input: started.connection, currentInput });
         if (started.connection && app.storage?.enabled === false) throw Error("Inactive application");
         if (started.connection?.inputState) {
           const release = store.registerInputSource(app.key, address => {
@@ -160,8 +175,18 @@ export class ApplicationRegistry {
     }
   }
 
+  /** Reserved at assembly. Only this handler has the legacy member grants,
+   * split message journal and read-only preview lane. */
+  registerCodexInput(access: OwnerAccess, store: BridgeStore, handler: ApplicationInput & InputScheduling) {
+    if (this.closing || this.active.has("codex") || this.store && this.store !== store ||
+        this.ownerId !== undefined && this.ownerId !== access.ownerId) throw Error("Invalid Codex input registration");
+    this.store = store;
+    this.ownerId = access.ownerId;
+    this.active.set("codex", { input: handler, scheduling: handler, currentInput: event => store.currentInput(event) });
+  }
+
   connection(key: string): ApplicationConnection | undefined {
-    return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.app.connection;
+    return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.app?.connection;
   }
 
   historyRevision(provider: string, address: HistoryAddress): string | undefined {
@@ -180,45 +205,73 @@ export class ApplicationRegistry {
   }
 
   route(input: BridgeInput, manager: boolean, provider: string | undefined): Route {
+    // Drain the built-in inbox on normal shutdown, but revoke explicit disconnects immediately.
+    const fallback = (): Route => this.active.get("codex")?.input && !this.failures.has("codex")
+      ? { kind: "connected", key: "codex" } : { kind: "declined" };
     // Undefined is the pre-journal Codex schema. Only the private manager may
     // select another application, and never over a stored task address.
     if (provider !== undefined && provider !== "unbound") {
-      if (provider === "codex") return { kind: "native" };
+      if (provider === "codex") return fallback();
       // Registered sessions have no member grants yet. Settle unauthorized
       // events in the inbox without forwarding content or calling recovery.
       if (this.ownerId !== undefined && input.senderId !== this.ownerId) return { kind: "denied" };
       const connection = this.connection(provider);
       return connection && !manager ? { kind: "connected", key: provider } : { kind: "declined" };
     }
-    if (!manager) return { kind: "native" };
+    if (!manager) return fallback();
     if (this.ownerId !== undefined && (input.peerId !== this.ownerId || input.senderId !== this.ownerId))
       return { kind: "declined" };
     const request = catalogRequest(input.text, input.action);
-    if (!request) return { kind: "native" };
+    if (!request) return fallback();
     const app = this.addresses.get(request.prefix ?? request.command);
-    if (!app || (request.create?.alias && !app.catalog?.newSession)) return { kind: "native" };
+    if (!app || (request.create?.alias && !app.catalog?.newSession)) return fallback();
     if (this.failures.has(app.key)) return { kind: "declined" };
     if (!this.connection(app.key)) return { kind: "declined", reason: app.unavailable };
     return request.action && input.action === undefined
       ? { kind: "connected", key: app.key, managerAction: request.action } : { kind: "connected", key: app.key };
   }
 
+  select(input: BridgeInput): Route {
+    // A combined message is synthetic. Route by the first original receipt;
+    // currentInput checks every part against that same address and sender.
+    const first = input.mergedEventIds?.[0] ?? input.eventId;
+    const receipt = this.store?.inputReceipt(JSON.stringify([input.peerId, first]));
+    if (!receipt) return { kind: "declined" };
+    if (receipt.peerId !== input.peerId || receipt.senderId !== input.senderId) return { kind: "denied" };
+    const route = this.route(input, input.peerId === this.ownerId, receipt.provider);
+    if (input.mergedEventIds && route.kind === "connected" &&
+        (receipt.provider !== route.key || !this.active.get(route.key)?.scheduling)) return { kind: "declined" };
+    return route;
+  }
+
+  private scheduling(input: BridgeInput): InputScheduling | undefined {
+    if (input.peerId === this.ownerId) return;
+    const route = this.select(input);
+    if (route.kind === "connected") return this.active.get(route.key)?.scheduling;
+  }
+
+  canBatch(input: BridgeInput): boolean {
+    return !!this.scheduling(input)?.canBatch(input) && !!this.store?.currentInput(input);
+  }
+
+  parallelRead(input: BridgeInput): boolean {
+    return !input.mergedEventIds && !!this.scheduling(input)?.parallelRead(input);
+  }
+
   // The private manager has no persistent application binding. Only lend its
   // receipt to the selected handler, never during route or capability checks.
   async dispatch(route: Extract<Route, { kind: "connected" }>, input: BridgeInput, id: string) {
-    const connection = this.connection(route.key);
+    const selected = this.select(input);
+    const endpoint = this.active.get(route.key);
     const manager = input.peerId === this.ownerId;
-    if (!connection || input.senderId !== this.ownerId || id !== JSON.stringify([input.peerId, input.eventId]) ||
-        this.managerInputs.has(id) || (!manager && route.managerAction)) throw Error("Invalid application dispatch");
-    if (manager) {
-      const selected = this.route(input, true, "unbound");
-      if (selected.kind !== "connected" || selected.key !== route.key || selected.managerAction !== route.managerAction)
-        throw Error("Stale manager selection");
-      this.managerInputs.set(id, route.key);
-    }
+    if (!endpoint?.input || selected.kind !== "connected" || selected.key !== route.key ||
+        selected.managerAction !== route.managerAction || manager && input.senderId !== this.ownerId ||
+        id !== JSON.stringify([input.peerId, input.eventId]) || this.managerInputs.has(id))
+      throw Error("Invalid application dispatch");
+    if (manager) this.managerInputs.set(id, route.key);
     try {
-      if (!this.active.get(route.key)?.currentInput(input)) throw Error("Stale application dispatch");
-      await connection.handle(route.managerAction ? { ...input, action: route.managerAction } : input, id);
+      if (!endpoint.currentInput(input)) throw Error("Stale application dispatch");
+      await endpoint.input.handle(route.managerAction ? { ...input, action: route.managerAction } : input, id);
     } finally { if (manager) this.managerInputs.delete(id); }
   }
 
@@ -237,7 +290,7 @@ export class ApplicationRegistry {
   health(): HealthCheckResult[] {
     const checks: HealthCheckResult[] = [];
     for (const [key, { app }] of this.active) {
-      if (this.failures.has(key)) continue;
+      if (!app || this.failures.has(key)) continue;
       try {
         const check = app.health();
         if (check) checks.push(check);
@@ -267,7 +320,7 @@ export class ApplicationRegistry {
     const previous = this.shutdowns.get(key);
     if (previous) return previous;
     const registrations = this.registrations.filter(item => item.key === key);
-    if (!registrations.length) return Promise.resolve();
+    if (!registrations.length && !this.active.has(key)) return Promise.resolve();
     if (!this.closing) this.failures.add(key);
     this.releaseInputs.get(key)?.();
     this.releaseInputs.delete(key);

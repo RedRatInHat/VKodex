@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 
 interface Pending {
   id: string;
+  sealed?: boolean;
   parts: BridgeInput[];
   timer: ReturnType<typeof setTimeout>;
   started: number;
@@ -25,6 +26,7 @@ function mergedInput(parts: readonly BridgeInput[]): BridgeInput {
 /** VK does not provide a split-message ID. Collect a short burst after a long part. */
 export class InputBatcher {
   private readonly pending = new Map<number, Pending>();
+  private readonly flushing = new Set<string>();
   constructor(private readonly send: (input: BridgeInput) => Promise<void>, private readonly eligible: (input: BridgeInput) => boolean,
     private readonly delayMs = 1500, private readonly threshold = 3000, private readonly store?: BatchStore) {}
 
@@ -42,7 +44,7 @@ export class InputBatcher {
         this.store.removeInputBatch(saved.peerId, saved.id);
         continue;
       }
-      const batch: Pending = { id: saved.id, parts: [...saved.parts], timer: setTimeout(() => {}, 0),
+      const batch: Pending = { id: saved.id, sealed: saved.state === "dispatching", parts: [...saved.parts], timer: setTimeout(() => {}, 0),
         started: saved.startedAt, updated: saved.updatedAt, resolve: [], reject: [] };
       this.pending.set(saved.peerId, batch);
       clearTimeout(batch.timer);
@@ -52,12 +54,21 @@ export class InputBatcher {
     }
   }
 
+  /** Recovery also replays the raw journal. While a batch owns a part it
+   * cannot run separately, even when the batch is waiting in the peer lane. */
+  holds(input: BridgeInput): boolean {
+    return this.flushing.has(JSON.stringify([input.peerId, input.eventId])) ||
+      !!this.pending.get(input.peerId)?.parts.some(part => part.eventId === input.eventId);
+  }
+
   handle(input: BridgeInput): Promise<void> {
     const previous = this.pending.get(input.peerId);
-    const plain = this.eligible(input) && !input.action && input.editOfMessageId === undefined && input.replyToMessageId === undefined
+    const plain = (previous || input.text.length >= this.threshold) && !input.action && input.editOfMessageId === undefined && input.replyToMessageId === undefined
       && !input.text.trimStart().startsWith("/") && !!input.text.trim()
-      && !input.attachments?.length && !input.hasAttachments && !input.attachmentError;
-    if (previous && plain && previous.parts[0]!.senderId === input.senderId
+      && !input.attachments?.length && !input.hasAttachments && !input.attachmentError && this.eligible(input);
+    // A recorded dispatch is immutable. A collecting burst, however, might
+    // have split across a rebind: the partial tail must never start a turn.
+    if (previous && !previous.sealed && plain && previous.parts[0]!.senderId === input.senderId
       && Date.now() - previous.started < 10_000
       && previous.parts.reduce((n, p) => n + p.text.length + 1, 0) + input.text.length <= 64_000) {
       return this.append(previous, input);
@@ -88,8 +99,11 @@ export class InputBatcher {
     const input = mergedInput(batch.parts);
     this.store?.saveInputBatch({ id: batch.id, peerId, parts: batch.parts, startedAt: batch.started,
       updatedAt: batch.updated, state: "dispatching" } satisfies SavedInputBatch);
+    const ids = batch.parts.map(part => JSON.stringify([peerId, part.eventId]));
+    for (const id of ids) this.flushing.add(id);
     try { await this.send(input); this.store?.removeInputBatch(peerId, batch.id); batch.resolve.forEach(resolve => resolve()); }
     catch (error) { batch.reject.forEach(reject => reject(error)); }
+    finally { for (const id of ids) this.flushing.delete(id); }
   }
   async idle(): Promise<void> { await Promise.all([...this.pending.keys()].map(peer => this.flush(peer))); }
   /** Disarm this process's timers without erasing batches for a successor. */

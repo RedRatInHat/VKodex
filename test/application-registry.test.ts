@@ -17,6 +17,7 @@ const access = { ownerId: 99, groupId: 23 };
 const context = { access, chat: {} as BridgeChat, store: {} as BridgeStore, now: Date.now };
 const input: BridgeInput = { senderId: 99, peerId: 99, text: "/pick", eventId: "message:22" };
 const unreachable = (): never => { throw Error("no dispatch expected"); };
+const unusedCodex = { handle: unreachable, canBatch: unreachable, parallelRead: unreachable };
 
 function deliveryChat(chat: Pick<BridgeChat, "sendChecked" | "findSent" | "verifyPilotMarker" | "pilotMembers"> & Partial<Pick<BridgeChat, "send">>) {
   return chat as BridgeChat;
@@ -148,14 +149,17 @@ test("the manager pages registered applications within one keyboard and retires 
 test("receipts override command text and unknown task addresses never fall back", () => {
   const a = fixture("one"), b = fixture("two");
   const registry = new ApplicationRegistry({ ...context, applications: [a.registration, b.registration] });
+  assert.equal(registry.route(input, false, "codex").kind, "declined");
+  registry.registerCodexInput(access, context.store, unusedCodex);
+  assert.throws(() => registry.registerCodexInput(access, context.store, unusedCodex));
   assert.deepEqual(registry.route(input, false, "one"), { kind: "connected", key: "one" });
   assert.deepEqual(registry.route(input, false, "two"), { kind: "connected", key: "two" });
-  assert.equal(registry.route(input, true, "unbound").kind, "native");
+  assert.deepEqual(registry.route(input, true, "unbound"), { kind: "connected", key: "codex" });
   assert.equal(registry.route(input, true, "one").kind, "declined");
   assert.equal(registry.route(input, false, "unknown").kind, "declined");
   assert.equal(registry.route(input, false, "").kind, "declined");
-  assert.equal(registry.route(input, false, "codex").kind, "native");
-  assert.equal(registry.route(input, false, undefined).kind, "native");
+  assert.deepEqual(registry.route(input, false, "codex"), { kind: "connected", key: "codex" });
+  assert.deepEqual(registry.route(input, false, undefined), { kind: "connected", key: "codex" });
   assert.deepEqual(registry.route({ ...input, text: "/two" }, true, "unbound"),
     { kind: "connected", key: "two" });
   assert.deepEqual(a.calls, ["start"]);
@@ -190,8 +194,9 @@ test("a declared catalog cannot intercept native manager commands, aliases or su
   const other = fixture("other");
   const registry = new ApplicationRegistry({ ...context,
     applications: [...broken, occupied, other].map(f => f.registration) });
+  registry.registerCodexInput(access, context.store, unusedCodex);
   for (const text of [...native, "/apps 2", "/new other", "/button suggest-send:test", "/new other none local qa high\nTask\nPrompt"])
-    assert.equal(registry.route({ ...input, text }, true, undefined).kind, "native", text);
+    assert.deepEqual(registry.route({ ...input, text }, true, undefined), { kind: "connected", key: "codex" }, text);
   assert.deepEqual(registry.entries.map(item => item.key), ["other"]);
   assert.ok([...broken, occupied].every(f => !f.calls.length));
   await registry.stop();
@@ -384,9 +389,10 @@ test("the common inbox replays the original authorized input without loading a n
   const store = new BridgeStore(":memory:", { applications: [app] });
   t.after(() => store.close());
   const registry = new ApplicationRegistry({ ...context, store, applications: [app] });
-  const inbox = new BridgeInbox(access, store, registry, {
+  registry.registerCodexInput(access, store, {
     handle: unreachable, canBatch: unreachable, parallelRead: unreachable,
   });
+  const inbox = new BridgeInbox(access, store, registry);
   scoped.bind({ peerId, threadId: "session", sourceId: "local" }, "One", 1);
   const now = Date.now() - 20_000;
   const old = { ...input, peerId, text: "old" };
@@ -403,6 +409,115 @@ test("the common inbox replays the original authorized input without loading a n
   await inbox.idle();
   assert.equal(store.replayableInputStats().count, 0);
   assert.deepEqual(received, ["fresh"]);
+  await registry.stop();
+});
+
+test("the input registry revokes a queued Codex action without disabling another application", async t => {
+  const peerId = 2_000_000_069;
+  const writes: string[] = [];
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const item = fixture("one", {
+    async handle(event) { writes.push("catalog " + event.text); },
+  });
+  const store = new BridgeStore(":memory:", { applications: [item.registration] });
+  t.after(() => store.close());
+  const binding = store.ensureBinding({ hostId: "local", threadId: "native", title: "Codex", workspace: "/fixture", updatedAt: 1 });
+  store.setChat(binding.id, peerId, 69);
+  const registry = new ApplicationRegistry({ ...context, store, applications: [item.registration] });
+  registry.registerCodexInput(access, store, {
+    canBatch: () => true, parallelRead: () => false,
+    async handle(event) {
+      const key = JSON.stringify([event.peerId, event.eventId]);
+      assert.ok(store.claimInput(key));
+      writes.push(event.text);
+      if (event.text === "first") await hold;
+      store.finishInput(key);
+    },
+  });
+  const inbox = new BridgeInbox(access, store, registry);
+  const first = inbox.handle({ ...input, senderId: 100, peerId, text: "first" });
+  const later = { ...input, peerId, eventId: "message:23", text: "later" };
+  const second = inbox.handle(later);
+  await new Promise(resolve => setImmediate(resolve));
+  const closed = registry.disconnect("codex");
+  release();
+  await Promise.all([first, second, closed]);
+  await inbox.handle(later);
+  await inbox.handle({ ...input, text: "/one" });
+  assert.deepEqual(writes, ["first", "catalog /one"]);
+  assert.equal(store.inputState(JSON.stringify([peerId, later.eventId])), "done");
+  await registry.stop();
+});
+
+test("the input registry restores an entire Codex batch once and separates a fresh generation", async t => {
+  for (const scenario of ["collecting", "dispatching", "rebound"]) {
+    const peerId = 2_000_000_070;
+    const store = new BridgeStore(":memory:");
+    t.after(() => store.close());
+    const binding = store.ensureBinding({ hostId: "local", threadId: "n", title: "Codex", workspace: "/fixture", updatedAt: 1 });
+    store.setChat(binding.id, peerId, 70);
+    const registry = new ApplicationRegistry();
+    const calls: string[] = [];
+    registry.registerCodexInput(access, store, {
+      canBatch: () => true, parallelRead: () => false,
+      async handle(event) {
+        calls.push(event.text);
+        const ids = [event.eventId, ...(event.mergedEventIds ?? [])].map(id => JSON.stringify([peerId, id]));
+        for (const id of ids) assert.ok(store.claimInput(id));
+        store.finishInputs(ids);
+      },
+    });
+    const inbox = new BridgeInbox(access, store, registry);
+    const now = Date.now();
+    const parts = ["head", "tail"].map((text, i) => ({ ...input, peerId, text, eventId: "message:" + (30 + i) }));
+    for (const part of parts) assert.ok(store.receiveInput(part, now));
+    store.saveInputBatch({ id: "saved", peerId, parts, startedAt: now, updatedAt: now,
+      state: scenario === "collecting" ? "collecting" : "dispatching" });
+    store.recover();
+    inbox.recoverInputs();
+    if (scenario === "rebound") store.setValue("stream-generation:" + binding.id, store.streamGeneration(binding.id) + 1);
+    const fresh = inbox.handle({ ...input, peerId, text: "fresh", eventId: "message:33" });
+    const draining = inbox.idle();
+    const repeated = inbox.handle(parts[1]!);
+    await Promise.all([draining, repeated, fresh]);
+    assert.deepEqual(calls, scenario === "rebound" ? ["fresh"] :
+      scenario === "collecting" ? ["head\ntail\nfresh"] : ["head\ntail", "fresh"]);
+    assert.equal(store.replayableInputStats().count, 0);
+    await registry.stop();
+  }
+});
+
+test("the input registry cannot present a restored external batch to the Codex handler", async t => {
+  const peerId = 2_000_000_071;
+  let scoped!: ApplicationStore;
+  const calls: string[] = [];
+  const { registration } = fixture("one", {
+    inputState: () => ({ revision: 1 }),
+    async handle(event) { calls.push("app " + event.text); },
+  });
+  const app: ApplicationRegistration = {
+    ...registration, start(ctx) { scoped = ctx.store; return registration.start(ctx); },
+  };
+  const store = new BridgeStore(":memory:", { applications: [app] });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications: [app] });
+  scoped.bind({ peerId, threadId: "one", sourceId: "local" }, "Other", 1);
+  registry.registerCodexInput(access, store, {
+    async handle(event) { calls.push("native " + event.text); },
+    canBatch: () => false, parallelRead: () => false,
+  });
+  const inbox = new BridgeInbox(access, store, registry);
+  const parts = ["part 1", "part 2"].map((text, i) => ({ ...input, peerId, text, eventId: "message:" + (30 + i) }));
+  const now = Date.now();
+  for (const part of parts) assert.ok(store.receiveInput(part, now));
+  store.saveInputBatch({ id: "obsolete", peerId, parts, startedAt: now, updatedAt: now, state: "dispatching" });
+  store.recover();
+  inbox.recoverInputs();
+  await inbox.idle();
+  assert.deepEqual(calls, []);
+  assert.equal(store.inputBatches().length, 0);
+  for (const part of parts) assert.equal(store.inputState(JSON.stringify([peerId, part.eventId])), "done");
   await registry.stop();
 });
 
@@ -452,7 +567,7 @@ test("the core settles unauthorized application events without sharing their pay
   await manager.handle(owner);
   await manager.handle(owner);
   assert.deepEqual(received, ["message:23"]);
-  assert.equal(registry.route(denied, false, "codex").kind, "native");
+  assert.deepEqual(registry.route(denied, false, "codex"), { kind: "connected", key: "codex" });
   await registry.stop();
 });
 
