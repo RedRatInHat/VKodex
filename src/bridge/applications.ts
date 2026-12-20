@@ -189,15 +189,24 @@ export class ApplicationRegistry {
     }
   }
 
-  /** Reserved at assembly. Only this handler has the legacy member grants,
-   * split message journal and read-only preview lane. */
-  registerCodexInput(access: OwnerAccess, store: BridgeStore, handler: ApplicationInput & InputScheduling) {
-    if (this.closing || this.active.has("codex") || this.store && this.store !== store ||
-        this.ownerId !== undefined && this.ownerId !== access.ownerId) throw Error("Invalid Codex input registration");
+  private registerInbox(key: "unbound" | "codex", access: OwnerAccess, store: BridgeStore, handler: ApplicationInput,
+    scheduling?: InputScheduling) {
+    if (this.closing || this.active.has(key) || this.store && this.store !== store ||
+        this.ownerId !== undefined && this.ownerId !== access.ownerId) throw Error("Invalid inbox registration");
     this.store = store;
     this.ownerId = access.ownerId;
-    this.active.set("codex", { input: handler, scheduling: handler, lifecycle: this.codexLifecycle,
+    this.active.set(key, { input: handler, ...(scheduling && { scheduling }), lifecycle: key === "codex" ? this.codexLifecycle : undefined,
       currentInput: event => store.currentInput(event) });
+  }
+
+  // The owner's private manager has no application binding or client lifetime.
+  registerManagerInput(access: OwnerAccess, store: BridgeStore, handler: ApplicationInput) {
+    this.registerInbox("unbound", access, store, handler);
+  }
+
+  /** Only native tasks have the legacy member grants, split message journal and preview lane. */
+  registerCodexInput(access: OwnerAccess, store: BridgeStore, handler: ApplicationInput & InputScheduling) {
+    this.registerInbox("codex", access, store, handler, handler);
   }
 
   connection(key: string): ApplicationConnection | undefined {
@@ -252,9 +261,9 @@ export class ApplicationRegistry {
     if (this.ownerId !== undefined && (input.peerId !== this.ownerId || input.senderId !== this.ownerId))
       return { kind: "declined" };
     const request = catalogRequest(input.text, input.action);
-    if (!request) return fallback();
-    const app = this.addresses.get(request.prefix ?? request.command);
-    if (!app || (request.create?.alias && !app.catalog?.newSession)) return fallback();
+    const app = request && this.addresses.get(request.prefix ?? request.command);
+    if (!request || !app || (request.create?.alias && !app.catalog?.newSession))
+      return this.active.has("unbound") ? { kind: "connected", key: "unbound" } : fallback();
     if (this.failures.has(app.key)) return { kind: "declined" };
     if (!this.connection(app.key)) return { kind: "declined", reason: app.unavailable };
     return request.action && input.action === undefined

@@ -231,6 +231,80 @@ test("a manager receipt cannot be redirected to a different registered adapter a
   assert.deepEqual(calls, ["one"]);
 });
 
+for (const timing of ["before menu", "during catalog", "after menu"]) {
+  test("private navigation survives native retirement " + timing, async t => {
+    let scoped!: ApplicationStore;
+    const selected: string[] = [];
+    const { registration } = fixture("other", {
+      async handle(event, id) {
+        assert.ok(scoped.claimInput(id));
+        selected.push(event.action ?? event.text);
+        scoped.finishInput(id);
+      },
+    });
+    const applications = [{ ...registration, start(ctx: Parameters<typeof registration.start>[0]) {
+      scoped = ctx.store; return registration.start(ctx);
+    } }];
+    const store = new BridgeStore(":memory:", { applications });
+    const registry = new ApplicationRegistry({ ...context, store, applications });
+    t.after(async () => { await registry.stop(); store.close(); });
+    const nativeReads: string[] = [];
+    const desktop = new Proxy({
+      capabilities: { createTask: true },
+      async listTasks() {
+        if (timing === "during catalog") await registry.disconnect("codex");
+        return [];
+      },
+    }, { get(target, key, receiver) {
+      if (registry.codexDisconnected) nativeReads.push(String(key));
+      return Reflect.get(target, key, receiver);
+    } }) as unknown as CodexTasks;
+    let checks = 0;
+    const manager = new TaskManager(access, desktop, context.chat, store, new AccessGate(access, store),
+      undefined, async () => ({ state: "ok", checkedAt: ++checks, pid: 1, uptimeSeconds: 1, checks: [] }),
+      undefined, undefined, undefined, undefined, undefined, undefined, registry);
+    let count = 0;
+    const send = async (text: string, action?: string) => {
+      const event = { ...input, text, ...(action && { action }), eventId: "message:" + ++count };
+      await manager.handle(event);
+      await manager.handle(event);
+      assert.equal(store.inputState(JSON.stringify([event.peerId, event.eventId])), "done");
+    };
+    // Sends are sorted ahead of panels, even when the panel predates this reply.
+    const reply = () => store.pendingDeliveries().find(d => d.key === "reply:" + access.ownerId + ":message:" + count)!.view;
+    const view = () => store.pendingDeliveries().filter(d => d.kind === "panel").at(-1)!.view;
+    if (timing === "before menu") await registry.disconnect("codex");
+    await send("/menu");
+    if (timing === "after menu") {
+      const stale = view().buttons!.find(b => b.label === "Проекты")!.action;
+      await registry.disconnect("codex");
+      await send("/menu", stale);
+      assert.match(reply().text, /отключено/u);
+      await send("/status");
+    }
+    assert.match(view().text, /VKodex · менеджер/u);
+    assert.doesNotMatch(view().text, /выбери проект/iu);
+    assert.ok(view().buttons!.some(b => b.action === "other:menu"));
+    assert.ok(!view().buttons!.some(b => /Codex|Проекты|Новая задача/u.test(b.label)));
+    await send("", view().buttons!.find(b => b.label === "Проверить здоровье")!.action);
+    assert.equal(checks, 1);
+    await send("/help");
+    assert.match(reply().text, /\/other/u);
+    assert.doesNotMatch(reply().text, /\/new|\/list|\/attach/u);
+    await send("/list");
+    assert.match(reply().text, /отключено/u);
+    await send("/apps");
+    assert.match(view().text, /VKodex · приложения/u);
+    await send("/button " + view().buttons!.find(b => b.label === "Менеджер")!.action);
+    assert.match(view().text, /VKodex · менеджер/u);
+    const pick = view().buttons!.find(b => b.action === "other:menu")!.action;
+    await manager.handle({ ...input, senderId: 101, action: pick });
+    await send("", pick);
+    assert.deepEqual(selected, ["other:menu"]);
+    assert.deepEqual(nativeReads, []);
+  });
+}
+
 test("the manager pages registered applications within one keyboard and retires stale pages without dispatch", async t => {
   const store = new BridgeStore();
   t.after(() => store.close());

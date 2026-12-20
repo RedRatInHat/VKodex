@@ -75,16 +75,18 @@ export class TaskManager extends BridgeInbox {
   readonly panels: TaskPanels;
   readonly questions: TaskQuestions;
 
-  constructor(...args: ConstructorParameters<typeof CodexInput>) {
-    const codex = new CodexInput(...args);
-    codex.applications.registerCodexInput(codex.access, codex.store, codex);
-    super(codex.access, codex.store, codex.applications);
-    this.panels = codex.panels;
-    this.questions = codex.questions;
+  constructor(...args: ConstructorParameters<typeof BridgeCommands>) {
+    const commands = new BridgeCommands(...args);
+    const { access, store, applications } = commands;
+    applications.registerCodexInput(access, store, commands);
+    applications.registerManagerInput(access, store, commands);
+    super(access, store, applications);
+    this.panels = commands.panels;
+    this.questions = commands.questions;
   }
 }
 
-class CodexInput implements ApplicationInput, InputScheduling {
+class BridgeCommands implements ApplicationInput, InputScheduling {
   readonly panels: TaskPanels;
   readonly questions: TaskQuestions;
 
@@ -314,7 +316,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
         finish(); return;
       }
       if (!managerPeer && !input.action && queuedText === undefined && await this.questions.text(input)) { finish(); return; }
-      this.assertInputRoute(input);
+      if (!managerPeer) this.assertInputRoute(input);
       if (input.attachments?.length) {
         if (managerPeer) throw new ActionRejectedError("Менеджер VKodex не принимает вложения. Если у задачи нет VK-беседы, сначала подключи её через список задач.");
         if (input.action || (text.startsWith("/") && queuedText === undefined)) throw new ActionRejectedError("Команду или кнопку нельзя отправить вместе с вложением. Для запроса с файлом используй /queue или пришли файл без команды.");
@@ -329,6 +331,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
         }
         const action = this.store.scopedAction(input.action, input.peerId, managerPeer);
         if (!action) throw new ActionRejectedError("Кнопка устарела или относится к другой беседе. Открой /menu заново.");
+        if (action.type !== "panel") this.applications.requireCodex();
         if (action.type === "question") await this.questions.action(input, action);
         else if (action.type === "panel") { panelScreen = action.screenId; await this.panels.action(input, action); }
         else if (managerPeer) await this.handleAction(input, action);
@@ -372,7 +375,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
       if (action === MENU_BUTTON.action || this.applications.availableAction(input, action) ||
           (available && suggestionCallback(action)?.id === available)) return true;
       const saved = this.store.scopedAction(action, input.peerId, input.peerId === this.access.ownerId);
-      return saved?.type === "panel" ? this.panels.availableAction({ ...input, text: "", action }, saved) : !!saved;
+      return saved?.type === "panel" ? this.panels.availableAction({ ...input, text: "", action }, saved) : !!saved && !this.applications.codexDisconnected;
     }) ?? [];
     if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
@@ -387,16 +390,19 @@ class CodexInput implements ApplicationInput, InputScheduling {
       "/help — эта справка",
       options.health ? "/health — полная проверка моста" : "/health — последнее известное состояние моста",
       "/load, /pc — текущая нагрузка компьютера",
-      ...(options.limits ? ["/limits — лимиты аккаунта Codex"] : []),
+    ];
+    if (options.limits) lines.push("/limits — лимиты аккаунта Codex");
+    if (options.codex) lines.push(
       "/list — задачи по проектам",
       "/list <projects|all|none|ID проекта> [страница]",
       sourcesHelp,
       "/attach <ID задачи> [каталог] — получить ссылку на VK-беседу",
       "/resume <ID задачи> [каталог], /detach <ID задачи> [каталог] — включить или отключить трансляцию",
-    ];
+    );
     if (options.create) lines.push("/new — создать новую задачу",
       "/new <каталог> <ID проекта|none> <local|worktree> <модель> <уровень> — затем название и промпт с новой строки");
-    lines.push("/cancel — отменить мастер создания", "", buttonHelp);
+    if (options.codex) lines.push("/cancel — отменить мастер создания");
+    lines.push("", buttonHelp);
     const entries = this.applications.entries;
     if (entries.length) lines.push("/apps [страница] — приложения и команды");
     const base = unknown ? unknownCommand(lines.join("\n")) : lines.join("\n");
@@ -434,6 +440,12 @@ class CodexInput implements ApplicationInput, InputScheduling {
 
   private async handleManager(input: BridgeInput): Promise<void> {
     const text = input.text.trim();
+    if (text === "/help") {
+      this.reply(input, { text: this.managerHelp() });
+      return;
+    }
+    if (["/load", "/pc"].includes(text)) { this.reply(input, { text: await this.loadReport() }); return; }
+    this.applications.requireCodex();
     const code = readbackCode("/health", text);
     if (code) {
       const permitted = resumeNativeReadback(this.store, this.access, input, code);
@@ -441,11 +453,6 @@ class CodexInput implements ApplicationInput, InputScheduling {
         : "Сверка недоступна. Открой /health в личном менеджере." });
       return;
     }
-    if (text === "/help") {
-      this.reply(input, { text: this.managerHelp() });
-      return;
-    }
-    if (["/load", "/pc"].includes(text)) { this.reply(input, { text: await this.loadReport() }); return; }
     if (["/start", "/list"].includes(text)) { await this.chooseProject(input, 0); return; }
     if (/^\/list\s/u.test(text)) {
       const match = /^\/list\s+(\S+)(?:\s+(\S+))?$/u.exec(text);
@@ -1046,7 +1053,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
     try { prepared = await this.files?.prepare(binding, operationId, input.attachments ?? []); }
     catch (error) { diagnosticEvent("input.result", { outcome: "not-dispatched", dispatched: false,
       ...diagnosticError(error) }); throw error; }
-    let author: ReturnType<CodexInput["sharedAuthor"]>;
+    let author: ReturnType<BridgeCommands["sharedAuthor"]>;
     try {
       author = this.store.atomic(() => {
         this.assertInputRoute(input);

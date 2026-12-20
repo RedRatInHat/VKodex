@@ -341,16 +341,25 @@ export class TaskPanels {
   async text(input: BridgeInput): Promise<boolean> {
     const text = input.text.trim();
     const healthRequested = input.peerId === this.access.ownerId && text === "/health";
+    if (["/menu", "/status", "Меню"].includes(text) || (input.peerId === this.access.ownerId && ["/start", "/health"].includes(text))) {
+      if (healthRequested) await this.healthCheck?.();
+      await this.home(input.peerId, undefined, true);
+      return true;
+    }
+    if (input.peerId === this.access.ownerId && input.senderId === this.access.ownerId && input.editOfMessageId === undefined) {
+      const [verb, ...words] = text.split(/\s+/u);
+      if (verb === "/apps") {
+        if (words.length > 1) throw new ActionRejectedError("Используй /apps или /apps <страница>.");
+        this.renderApplications(commandPage(words[0]), true);
+        return true;
+      }
+      if (this.applications.codexDisconnected) return false;
+    }
     if (input.senderId === this.access.ownerId && text === sessionVerb("limits")) {
       this.checkLimitsAccess();
       const binding = this.store.byPeer(input.peerId);
       const state = this.newState(input.peerId, binding?.id ?? null, "home", true);
       await this.runAction(input, { type: "panel", screenId: state.id, command: "limits" }, state);
-      return true;
-    }
-    if (["/menu", "/status", "Меню"].includes(text) || (input.peerId === this.access.ownerId && ["/start", "/health"].includes(text))) {
-      if (healthRequested) await this.healthCheck?.();
-      await this.home(input.peerId, undefined, true);
       return true;
     }
     if (input.senderId === this.access.ownerId && input.editOfMessageId === undefined && await this.shortcut(input, text)) return true;
@@ -398,6 +407,8 @@ export class TaskPanels {
     const state = this.state(input.peerId);
     if (!state || state.id !== action.screenId || state.expiresAt <= Date.now()) throw new ActionRejectedError("Это меню устарело. Открой /menu заново.");
     if ((action.bindingId ?? null) !== state.bindingId) throw new ActionRejectedError("Кнопка относится к другой задаче.");
+    if (state.bindingId || input.peerId !== this.access.ownerId || !["applications", "home", "health"].includes(action.command))
+      this.applications.requireCodex();
     if (state.bindingId) {
       const task = this.bound(input.peerId, state.bindingId);
       // These two refreshes discard all old choices and read a fresh
@@ -437,11 +448,6 @@ export class TaskPanels {
   private async shortcut(input: BridgeInput, text: string): Promise<boolean> {
     if (!text.startsWith("/")) return false;
     const [verb, ...words] = text.split(/\s+/u);
-    if (verb === "/apps" && input.peerId === this.access.ownerId) {
-      if (words.length > 1) throw new ActionRejectedError("Используй /apps или /apps <страница>.");
-      this.renderApplications(commandPage(words[0]), true);
-      return true;
-    }
     if (verb === "/sources" && !words.length) {
       const sources = this.desktop.listSources?.() ?? [{ id: "", label: "Основной" }];
       this.reply(input, { text: sources.map(source => `${source.label} · ${source.id || ".codex"}`).join("\n") });
@@ -1554,9 +1560,11 @@ export class TaskPanels {
     this.store.enqueue(state.messageKey, peerId, boundedInteractiveView({ ...view, text, silent: true }), state.bindingId, "panel");
   }
   get managerOptions() {
+    const codex = !this.applications.codexDisconnected;
     return {
-      create: !!this.desktop.capabilities.createTask,
-      limits: !!this.desktop.capabilities.accountUsage && !!this.desktop.accountUsage,
+      codex,
+      create: codex && !!this.desktop.capabilities.createTask,
+      limits: codex && !!this.desktop.capabilities.accountUsage && !!this.desktop.accountUsage,
       health: !!this.healthCheck,
     };
   }
@@ -1648,7 +1656,7 @@ export class TaskPanels {
     state.applicationIndex = this.applicationIndex();
     const visible = entries.slice(page * size, (page + 1) * size);
     const lines = ["VKodex · приложения", "Страница " + (page + 1) + "/" + pages];
-    if (!visible.length) lines.push("Дополнительных приложений нет. Задачи Codex доступны в /menu.");
+    if (!visible.length) lines.push(this.applications.codexDisconnected ? "Нет доступных приложений." : "Дополнительных приложений нет. Задачи Codex доступны в /menu.");
     const buttons = visible.map(entry => {
       lines.push("", short(entry.hint, 180), short(entry.help, 180));
       return entry.button;
@@ -1660,27 +1668,41 @@ export class TaskPanels {
   }
 
   private renderManager(state: PanelState): void {
-    const bindings = this.store.bindings(); const active = bindings.filter(binding => binding.attached && binding.peerId !== null);
+    const options = this.managerOptions;
     const health = this.store.getValue<BridgeHealthSnapshot>("health:latest");
     const text = [
       "VKodex · менеджер",
-      ...[readbackNotice("/health", nativeDenials(this.store, this.access)[0]).trim()].filter(Boolean),
+      ...(options.codex ? [readbackNotice("/health", nativeDenials(this.store, this.access)[0]).trim()].filter(Boolean) : []),
       `Процесс: ${path.basename(process.execPath)}`,
       `Мост работает: ${number((Date.now() - this.startedAt) / 60_000)} мин`,
-      `Задач в каталоге: ${this.catalogCount ?? "нет данных"}`,
-      `Связанных бесед: ${bindings.filter(binding => binding.peerId !== null).length}`,
-      `Трансляция включена: ${active.length}`,
-      `Подключено к Codex: ${active.filter(binding => this.live.has(binding.id)).length}`,
-      `Сообщений в очереди: ${this.store.pendingCount()}`, "",
-      ...(health ? [formatHealthSummary(health), ""] : this.desktop.compatibility ? [`Health: ещё не запускался`, `Live API: ${this.desktop.compatibility().state}`, this.desktop.compatibility().message, ""] : ["Health: ещё не запускался", ""]),
-      ...(this.desktop.catalogWarnings?.() ?? []),
-      "Комментарии — тихо; готовые ответы — с уведомлением.", "Команды и изменения файлов не пересылаются.", "",
-      "Выбери проект, затем задачу, чтобы открыть связанную VK-беседу. /menu — открыть меню снова.",
     ];
-    const options = this.managerOptions;
-    const buttons: MenuItem[] = [this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 })];
-    if (options.create) buttons.push(this.token(this.access.ownerId, state, "Новая задача", { type: "new" }));
-    buttons.push(this.button(this.access.ownerId, state, "Проекты", "projects"));
+    if (options.codex) {
+      const bindings = this.store.bindings();
+      const active = bindings.filter(binding => binding.attached && binding.peerId !== null);
+      text.push(
+        `Задач в каталоге: ${this.catalogCount ?? "нет данных"}`,
+        `Связанных бесед: ${bindings.filter(binding => binding.peerId !== null).length}`,
+        `Трансляция включена: ${active.length}`,
+        `Подключено к Codex: ${active.filter(binding => this.live.has(binding.id)).length}`,
+      );
+    } else text.push("Подключение Codex отключено.");
+    text.push(`Сообщений в очереди: ${this.store.pendingCount()}`, "");
+    if (health) text.push(formatHealthSummary(health));
+    else {
+      text.push("Health: ещё не запускался");
+      const api = options.codex && this.desktop.compatibility?.();
+      if (api) text.push(`Live API: ${api.state}`, api.message);
+    }
+    text.push("");
+    const buttons: MenuItem[] = [];
+    if (options.codex) {
+      text.push(...(this.desktop.catalogWarnings?.() ?? []),
+        "Комментарии — тихо; готовые ответы — с уведомлением.", "Команды и изменения файлов не пересылаются.", "",
+        "Выбери проект, затем задачу, чтобы открыть связанную VK-беседу. /menu — открыть меню снова.");
+      buttons.push(this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 }));
+      if (options.create) buttons.push(this.token(this.access.ownerId, state, "Новая задача", { type: "new" }));
+      buttons.push(this.button(this.access.ownerId, state, "Проекты", "projects"));
+    }
     const entries = this.applications.entries;
     if (entries.length) buttons.push({
       choices: entries.map(entry => () => entry.button),
