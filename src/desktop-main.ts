@@ -94,7 +94,7 @@ async function loadPilot() {
   const directory = process.env.VKODEX_OPENCODE_PILOT_DIRECTORY?.trim();
   const list = process.env.VKODEX_OPENCODE_PILOT_DIRECTORIES?.trim();
   if ((!directory && !list) || process.env.VKODEX_PREDECESSOR_SNAPSHOT_SHA256) return;
-  if (!runtimeLease.supportsOpenCode) {
+  if (!runtimeLease.supportsApplications) {
     logger.warn("OpenCode disabled. Prepare a compatible runtime data directory before enabling the pilot.");
     return { pilots: [], unavailable: 1, onChange(_wake: (source: string) => void) {}, close() {} };
   }
@@ -109,7 +109,8 @@ async function loadPilot() {
   }
 }
 const pilot = await loadPilot();
-const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"), { openCode: !!pilot?.pilots.length });
+const applications = [openCodeApplication(pilot)];
+const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"), { applications });
 store.assertPrimaryHome(config.codexHome);
 const gateway = new DesktopVkGateway(config, undefined, undefined, logger);
 const catalog = new MultiDesktopCatalog(config.codexHomes,
@@ -176,7 +177,7 @@ const observe = (state: import("./core/task-state.js").TaskState,
     ? observeAppServerTaskState(state, previous, now, options) : observeTaskState(state, previous, now, options);
 const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
   { states, ...(passiveStates ? { passiveStates } : {}), observe, history: new RolloutTaskHistoryRecovery(), suggestionSampling,
-    applications: [openCodeApplication(pilot)],
+    applications,
     ...(startupAdmission ? { startupAdmission } : {}),
     inspectExternalOwner: task => inspectThroughOwner(catalog.sourceHome(task), task.threadId),
     inspectManagedRestartTurn: (task, snapshot) => managedResolver.owns(task)

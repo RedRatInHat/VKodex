@@ -1,5 +1,6 @@
 import type { ApplicationRegistration, ManagerEntry } from "../bridge/applications.js";
 import { picker } from "./catalog.js";
+import { openCodeJournal, openCodeStorage } from "./journal.js";
 import { openCodeHealth, OpenCodeRouter, pilotCommand, type OpenCodePilot } from "./router.js";
 
 const manager: ManagerEntry = {
@@ -15,7 +16,7 @@ export function openCodeApplication(options: {
 } = {}): ApplicationRegistration {
   const { pilots = [], unavailable = 0, conflicts = 0 } = options;
   return {
-    key: "opencode",
+    ...openCodeStorage(pilots.length > 0),
     ...(pilots.length || unavailable ? { manager } : {}),
     unavailable: "OpenCode недоступен. Проверь плагин в OpenCode Desktop и подключение к мосту. Запросы в сессии не отправлены.",
     matchesManager: pilotCommand,
@@ -23,7 +24,7 @@ export function openCodeApplication(options: {
       const connection = pilots.length ? new OpenCodeRouter(access, store, chat, pilots, now) : undefined;
       return {
         ...(connection ? { connection } : {}),
-        health: () => openCodeHealth(store.openCode, connection, unavailable, now(), conflicts),
+        health: () => openCodeHealth(openCodeJournal(store), connection, unavailable, now(), conflicts),
       };
     },
   };

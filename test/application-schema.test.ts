@@ -8,7 +8,7 @@ function setup(quoted = false) {
   const db = new Database(":memory:");
   db.pragma("foreign_keys = ON");
   db.exec("CREATE TABLE " + (quoted ? '"bridge_bindings"' : 'bridge_bindings') + " (" + bindingColumns + ")");
-  installProviderColumn(db);
+  installProviderColumn(db, "legacy");
   db.exec(`CREATE TABLE history (binding_id TEXT REFERENCES bridge_bindings(id), receipt TEXT);
     INSERT INTO bridge_bindings(rowid,id,host_id,thread_id,title,peer_id,source_id) VALUES(7,'initial','local','same','A',2000000001,'x');
     INSERT INTO bridge_bindings(rowid,id,host_id,thread_id,title,peer_id,source_id,provider,attached)
@@ -27,8 +27,9 @@ function snapshot(db: Database.Database) {
 
 test("ordinary Codex updates retain an existing host beginning with @ on both legacy schemas", t => {
   const task = { hostId: "@legacy", threadId: "same", sourceId: "x", title: "Before", workspace: process.cwd(), updatedAt: 1 };
-  for (const openCode of [false, true]) {
-    const store = new BridgeStore(":memory:", { openCode });
+  for (const provider of [false, true]) {
+    const store = new BridgeStore(":memory:", { applications: provider ? [{ key: "lab" }] : [] });
+    if (provider) migrateBindingProviders(store["db"], "legacy");
     t.after(() => store.close());
     const db = store["db"];
     db.exec(`INSERT INTO bridge_bindings(id, host_id, thread_id, source_id, title, peer_id, chat_state)
@@ -42,7 +43,7 @@ test("ordinary Codex updates retain an existing host beginning with @ on both le
 });
 
 test("the expanded schema blocks a Codex upsert on another application's address", t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }] });
   t.after(() => store.close());
   const db = store["db"];
   migrateBindingProviders(db, "applications");

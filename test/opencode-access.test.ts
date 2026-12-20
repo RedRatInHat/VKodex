@@ -1,3 +1,4 @@
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -17,11 +18,11 @@ const window = { tag, floor: 3, observed: 0 };
 const input = { eventId: "message:12", peerId, senderId: 1, text: "old" };
 
 function fixture(t: TestContext) {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
   t.after(() => store.close());
   const db = store["db"];
   migrateBindingProviders(db, "applications");
-  const journal = store.openCode!;
+  const journal = openCodeJournal(store)!;
   journal.scopeToCatalog(() => true);
   const b = journal.bind({ peerId, owner: 1, group: 9, floor: 1, source: randomUUID(), ownerText: true, target, boundary });
   store.setValue("oc-window:" + b.id, window);

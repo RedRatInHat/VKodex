@@ -1,3 +1,4 @@
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
 import test, { type TestContext } from "node:test";
@@ -57,7 +58,7 @@ async function scenario(t: TestContext, approved = true) {
     }, findSent: async () => null,
   } as unknown as BridgeChat;
   function boot() {
-    const store = new BridgeStore(file, { openCode: true });
+    const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     store.recover();
     const permission = flags.approved ? { grant, provider } : undefined;
     const session = new OpenCodeSession({
@@ -108,14 +109,14 @@ test("revoked selectors stay unusable after a fresh pin, a restart and an identi
   const old = (await f.send("/menu")).buttons!.find(b => b.label === "Модель")!.action;
   const oldChoice = (await f.send("/models")).buttons![1]!.action;
   const change = (models: typeof grant | null) => {
-    const journal = f.state.store.openCode!;
+    const journal = openCodeJournal(f.state.store)!;
     const b = journal.byPeer(peerId)!;
     return replaceModelAccess(f.state.store["db"], {
       expected: b, checkpoint: checkpointDigest(journal.boundary(b.id)), window: null, models,
     });
   };
   const first = change(null);
-  assert.equal(f.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.gatewayBindings().length, 0);
   f.flags.approved = false;
   f.restart();
   assert.equal((await f.send("/menu")).buttons?.some(b => b.label === "Модель"), false);
@@ -126,7 +127,7 @@ test("revoked selectors stay unusable after a fresh pin, a restart and an identi
   const again = change(grant);
   assert.equal(first.id, again.id);
   assert.equal(again.permissionRevision, 2);
-  assert.equal(f.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.gatewayBindings().length, 0);
   f.flags.approved = true;
   f.restart();
   await f.state.router.sync();
@@ -146,10 +147,10 @@ test("revoked selectors stay unusable after a fresh pin, a restart and an identi
 test("a text-only chat can gain, lose and regain model access without rewriting history or repeating replies", async t => {
   const f = await scenario(t, false);
   await f.send("first");
-  const original = f.state.store.openCode!.byPeer(peerId)!;
-  const saved = f.state.store.openCode!.boundary(original.id);
+  const original = openCodeJournal(f.state.store)!.byPeer(peerId)!;
+  const saved = openCodeJournal(f.state.store)!.boundary(original.id);
   const update = async (enable: boolean) => {
-    const journal = f.state.store.openCode!;
+    const journal = openCodeJournal(f.state.store)!;
     const expected = journal.byPeer(peerId)!;
     const checkpoint = journal.boundary(expected.id);
     replaceModelAccess(f.state.store["db"], { expected, checkpoint: checkpointDigest(checkpoint), window: null,
@@ -158,7 +159,7 @@ test("a text-only chat can gain, lose and regain model access without rewriting 
     f.restart();
     await f.state.router.sync();
     await f.state.worker.flush();
-    const current = f.state.store.openCode!;
+    const current = openCodeJournal(f.state.store)!;
     assert.deepEqual(current.boundary(original.id), checkpoint);
     assert.equal(current.admission(current.byPeer(peerId)!).legacyTextCount, 4);
     assert.equal((await f.send("/menu")).buttons?.some(b => b.label === "Модель"), enable);
@@ -172,7 +173,7 @@ test("a text-only chat can gain, lose and regain model access without rewriting 
   await f.send("/model qa/org/v2");
   await f.send("fourth");
   assert.deepEqual(f.calls.map(c => c.model.modelID), ["v1", "v1", "v1", "org/v2"]);
-  const latest = f.state.store.openCode!.boundary(original.id);
+  const latest = openCodeJournal(f.state.store)!.boundary(original.id);
   assert.deepEqual({ ...latest, observed: latest.observed.slice(0, saved.observed.length) }, saved);
   assert.deepEqual(f.published.map(m => m.view.text).filter(s => s.startsWith("reply ")), ["reply 1", "reply 2", "reply 3", "reply 4"]);
 });
@@ -183,14 +184,14 @@ test("revoking VK model selection keeps the approved Desktop model and later man
   await f.send("/model qa/org/v2");
   await f.send("use second");
   assert.equal(f.calls.at(-1)?.model.modelID, "org/v2");
-  const journal = f.state.store.openCode!;
+  const journal = openCodeJournal(f.state.store)!;
   const expected = journal.byPeer(peerId)!;
   const checkpoint = checkpointDigest(journal.boundary(expected.id));
   const changed = replaceModelAccess(f.state.store["db"], { expected, checkpoint, window: null, models: null });
   assert.equal(changed.models, undefined);
   const lists = f.flags.list;
   f.restart();
-  assert.deepEqual(f.state.store.openCode!.gatewayBindings().map(b => b.id), [expected.id]);
+  assert.deepEqual(openCodeJournal(f.state.store)!.gatewayBindings().map(b => b.id), [expected.id]);
   const manager = await f.send("/opencode", { peerId: access.ownerId });
   assert.doesNotMatch(manager.text, /Выбор модели через/u);
   const menu = await f.send("/menu");
@@ -304,8 +305,8 @@ test("model choice cannot follow an intervening Desktop turn, expired grant, con
     await f.send("must not run");
     assert.deepEqual(f.calls, [], change);
     assert.ok(f.published.some(item => /не отправлен/u.test(item.view.text)), change);
-    const b = f.state.store.openCode!.byPeer(peerId)!;
-    assert.equal(f.state.store.openCode!.pending(b.id).length, 0, change);
+    const b = openCodeJournal(f.state.store)!.byPeer(peerId)!;
+    assert.equal(openCodeJournal(f.state.store)!.pending(b.id).length, 0, change);
   }
 });
 

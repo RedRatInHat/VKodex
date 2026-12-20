@@ -7,7 +7,6 @@ import { BridgeStore } from "../src/bridge/store.js";
 import { TaskPanels } from "../src/bridge/panels.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { vkKeyboard } from "../src/platforms/vk/desktop-gateway.js";
-import { migrateBindingProviders } from "../src/bridge/application-schema.js";
 
 const access = { ownerId: 99, groupId: 23 };
 const context = { access, chat: {} as BridgeChat, store: {} as BridgeStore, now: Date.now };
@@ -233,10 +232,9 @@ test("a stale application cannot write after disconnection in the VK queue or cl
 });
 
 test("provider, audience and the original peer must still match inside a registered VK write", async t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [{ key: "one" }] });
   t.after(() => store.close());
   const db = store["db"];
-  migrateBindingProviders(db, "applications");
   const peer = 2_000_000_221;
   db.prepare("INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached) " +
     "VALUES ('a', 'one', '@one', 'root', 'session', 'Fixture', ?, 0)").run(peer);
@@ -309,13 +307,10 @@ test("disabled, unrecognized and stale deliveries stay in their own lane while o
 });
 
 test("the core preserves the first input grant across preparation, recovery, revocation and disconnect", async t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [{ key: "one" }] });
   t.after(() => store.close());
-  const db = store["db"];
-  migrateBindingProviders(db, "applications");
   const peer = 2_000_000_333;
-  db.prepare("INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached) " +
-    "VALUES ('one-id','one','@one','folder','session','Fixture',?,0)").run(peer);
+  const bound = store.bindApplication("one", { peerId: peer, sourceId: "folder", threadId: "session" }, "Fixture", 8);
   const event = { ...input, peerId: peer, text: "first", vkSentAtMs: 1000 };
   const id = JSON.stringify([peer, event.eventId]);
   const denied = store.prepareIngress({ ...event, eventId: "message:20" }, 1200);
@@ -323,7 +318,7 @@ test("the core preserves the first input grant across preparation, recovery, rev
   assert.equal(denied.deferredFileLimit, 0);
   let grant = 7;
   const one = fixture("one", { inputState(address) {
-    assert.deepEqual(address, { id: "one-id", peerId: peer, sourceId: "folder", threadId: "session" });
+    assert.deepEqual(address, { id: bound.id, peerId: peer, sourceId: "folder", threadId: "session" });
     return { revision: 1, permissionRevision: grant, fileLimit: 4 };
   } });
   const registry = new ApplicationRegistry({ ...context, store, applications: [one.registration] });
@@ -353,13 +348,10 @@ test("the core preserves the first input grant across preparation, recovery, rev
 });
 
 test("missing, corrupt or refused input state is isolated before files and cannot redirect a later grant", async t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [{ key: "one" }] });
   t.after(() => store.close());
-  const db = store["db"];
-  migrateBindingProviders(db, "applications");
   const peerId = 2_000_000_345;
-  db.prepare("INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached) " +
-    "VALUES ('a','one','@one','folder','session','Fixture',?,0)").run(peerId);
+  store.bindApplication("one", { peerId, sourceId: "folder", threadId: "session" }, "Fixture", 8);
   let state = "missing";
   const one = fixture("one", { inputState() {
     if (state === "broken") throw Error("offline");
@@ -388,21 +380,18 @@ test("missing, corrupt or refused input state is isolated before files and canno
 });
 
 test("history recovery requires the registered source and its original admission, even for matching native IDs", async t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const keys = ["one", "two", "offline", "broken", "unknown"];
+  const store = new BridgeStore(":memory:", { applications: keys.map(key => ({ key })) });
   t.after(() => store.close());
-  const db = store["db"];
-  migrateBindingProviders(db, "applications");
   const peer = 2_000_000_221;
-  for (const [i, key] of ["one", "two", "offline", "broken", "unknown"].entries()) {
-    db.prepare(`INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached)
-      VALUES (?, ?, ?, 'root', 'session', 'Fixture', ?, 0)`).run("id-" + key, key, "@" + key, peer + i);
-  }
+  const sources = keys.map((key, i) => store.bindApplication(key,
+    { sourceId: "root", threadId: "session", peerId: peer + i }, "Fixture", 1));
   const task = store.ensureBinding({ hostId: "local", sourceId: "root", threadId: "session",
     title: "Fixture", workspace: process.cwd(), updatedAt: 1 });
   store.setChat(task.id, peer + 5, 226);
   let revision = "v1";
   const registry = new ApplicationRegistry({ ...context, store, applications: [
-    fixture("one", { historyRevision: address => address.id === "id-one" && address.sourceId === "root" &&
+    fixture("one", { historyRevision: address => address.id === sources[0]!.id && address.sourceId === "root" &&
       address.threadId === "session" ? revision : undefined }).registration,
     fixture("two", { historyRevision: () => undefined }).registration,
     fixture("offline").registration,

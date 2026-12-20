@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { VK } from "vk-io";
-import { migrateBindingProviders } from "../src/bridge/application-schema.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import type { HistoryAccess } from "../src/bridge/contracts.js";
 import { BridgeStore } from "../src/bridge/store.js";
@@ -15,13 +14,11 @@ const payload = { peer_id: peer, from_id: 42, conversation_message_id: 8, id: 0,
 
 async function checkHistory(t: TestContext, change: "none" | "access" | "generation" | "checkpoint") {
   const application = change === "none" || change === "access";
-  const store = new BridgeStore(":memory:", { openCode: application });
+  const store = new BridgeStore(":memory:", { applications: application ? [{ key: "lab" }] : [] });
   t.after(() => store.close());
+  let id: string | undefined;
   if (application) {
-    const db = store["db"];
-    migrateBindingProviders(db, "applications");
-    db.prepare(`INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached)
-      VALUES ('test', 'lab', '@lab', 'folder', 'session', 'Fixture', ?, 0)`).run(peer);
+    id = store.bindApplication("lab", { sourceId: "folder", threadId: "session", peerId: peer }, "Fixture", 7).id;
   } else {
     const task = store.ensureBinding({ hostId: "local", sourceId: "folder", threadId: "session",
       title: "Fixture", updatedAt: 1, workspace: process.cwd() });
@@ -30,7 +27,7 @@ async function checkHistory(t: TestContext, change: "none" | "access" | "generat
   store.setValue(cursor, 7);
   let revision = "v1";
   const policy: HistoryAccess = {
-    historyRevision: (provider, address) => provider === "lab" && address.id === "test" ? revision : undefined,
+    historyRevision: (provider, address) => provider === "lab" && address.id === id ? revision : undefined,
   };
   const vk = new VK({ token: "test-only" });
   const poll = t.mock.method(vk.updates, "startPolling", async () => {});

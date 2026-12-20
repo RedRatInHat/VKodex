@@ -1,3 +1,4 @@
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { ApplicationRegistry, applicationChat } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
@@ -47,9 +48,9 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
 });
 
 test("a project renewal checks the exact prefix, capabilities and pending work again before activation", t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
   t.after(() => store.close());
-  const journal = store.openCode!;
+  const journal = openCodeJournal(store)!;
   journal.scopeToCatalog(() => true);
   const target = { sessionID, directory: process.cwd(), version: "1.18.21", projectID: "b".repeat(40) };
   const prefixIds = ["msg_old", "msg_reply"];
@@ -215,13 +216,13 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       await assert.rejects(invoke("pair-owner", ...args.slice(1), "42", "101"));
       const source = JSON.parse(await readFile(path.join(first.root, "stage.json"), "utf8")).source;
       const target = { sessionID, projectID, directory: project, version: "1.18.21" };
-      const b = new BridgeStore(file, { openCode: true });
+      const b = new BridgeStore(file, { applications: [openCodeStorage(true)] });
       try {
-        b.openCode!.scopeToCatalog(() => true);
+        openCodeJournal(b)!.scopeToCatalog(() => true);
         const original = new OpenCodeSession(host.client.session, target, undefined, true, compact,
           scope.models && { grant: scope.models, provider: host.client.provider! });
         const boundary = await original.attach();
-        const old = b.openCode!.bind({ source, target, peerId, ownerText: true, owner: 42, group: 101, floor: 1, boundary, ...scope });
+        const old = openCodeJournal(b)!.bind({ source, target, peerId, ownerText: true, owner: 42, group: 101, floor: 1, boundary, ...scope });
         if (model) {
           b.setValue("oc-model-card:" + old.id, { actions: ["oc:model:" + crypto.randomUUID()] });
           b.setValue("oc-model-choice:" + old.id, { epoch: crypto.randomUUID(), after: "msg_done", id: "v2", until: Date.now() + 120_000 });
@@ -239,7 +240,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
               { ...part("step-finish"), reason: "tool-calls" }] },
           { info: { id: "msg_done", sessionID, role: "assistant", parentID, finish: "stop", time: { completed: 7 } },
             parts: [{ id: "prt_done", sessionID, messageID: "msg_done", type: "text", text: "not public", time: { end: 6 } }] });
-        b.openCode!.advance(old.id, (await original.read()).checkpoint);
+        openCodeJournal(b)!.advance(old.id, (await original.read()).checkpoint);
         b.setValue("oc-state:" + old.id, { state: "idle" });
         reads = 0;
       } finally { b.close(); }
@@ -285,13 +286,13 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       findSent: async () => null,
     } as unknown as BridgeChat;
     for (const other of [{ ownerId: 99, groupId: 101 }, { ownerId: 42, groupId: 100 }]) {
-      const store = new BridgeStore(":memory:", { openCode: true });
+      const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
       const invalid = new OpenCodeRouter(other, store, applicationChat(chat), pipe.pilot);
       assert.equal(invalid.health().state, "degraded");
       assert.match(invalid.health().detail, /допуск|полномочия/iu);
       store.close();
     }
-    const store = new BridgeStore(file, { openCode: true });
+    const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     t.after(() => store.close());
     const applications = new ApplicationRegistry({ access, store, chat: chat, now: Date.now,
       applications: [openCodeApplication({ pilots: [pipe.pilot] })] });
@@ -317,17 +318,17 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     assert.equal(store.gatewayPeers().length, 0);
     await send("", { peerId: 42, eventId: "callback:owner", action: card.action });
     assert.equal(store.gatewayPeers().length, 1);
-    assert.equal(store.openCode!.bindings()[0]!.ownerText, true);
-    assert.equal(!!store.openCode!.bindings()[0]!.files, files);
+    assert.equal(openCodeJournal(store)!.bindings()[0]!.ownerText, true);
+    assert.equal(!!openCodeJournal(store)!.bindings()[0]!.files, files);
     if (renewal) {
-      const [binding] = store.openCode!.bindings();
+      const [binding] = openCodeJournal(store)!.bindings();
       assert.ok(binding);
       assert.equal(binding.target.projectID, projectID);
       assert.equal(binding.target.sessionID, sessionID);
       assert.deepEqual(binding.models, scope.models);
       assert.equal(binding.compact, scope.compact);
-      assert.deepEqual(store.openCode!.boundary(binding.id).ids, [...(prefixIds ?? []), "msg_0", "msg_1"]);
-      assert.equal(store.openCode!.window(binding)?.floor, 3);
+      assert.deepEqual(openCodeJournal(store)!.boundary(binding.id).ids, [...(prefixIds ?? []), "msg_0", "msg_1"]);
+      assert.equal(openCodeJournal(store)!.window(binding)?.floor, 3);
       assert.equal(calls.length, 0);
       if (model) {
         assert.equal(store.getValue("oc-model-choice:" + binding.id), null);
@@ -378,7 +379,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       [[peerId, "Ответ 1"], [peerId, "Ответ 2"]]);
     assert.ok(!JSON.stringify(sent).includes("test-fixture"));
     if (existing) {
-      assert.equal(store.openCode!.boundary(store.openCode!.bindings()[0]!.id).ids.length, 4);
+      assert.equal(openCodeJournal(store)!.boundary(openCodeJournal(store)!.bindings()[0]!.id).ids.length, 4);
       // A directory with the old name is not the one the operator approved.
       const backup = repo + "-previous";
       assert.equal(path.dirname(backup), realpathSync.native(tmpdir()));
@@ -471,10 +472,10 @@ test("a renewal loaded before the next Desktop is identified waits for its verif
     for (let i = 0; i < 50 && !(await readdir(stage.root)).includes("detected"); i++) await delay(100);
     assert.match(await readFile(candidate("detected"), "utf8"), /^[a-f0-9-]{36}$/u);
     assert.ok(!(await readdir(stage.root)).includes("private"));
-    const store = new BridgeStore(file("fixture.sqlite"), { openCode: true });
+    const store = new BridgeStore(file("fixture.sqlite"), { applications: [openCodeStorage(true)] });
     try {
-      store.openCode!.scopeToCatalog(() => true);
-      const binding = store.openCode!.bind({ source: old.source, target, peerId, ownerText: true,
+      openCodeJournal(store)!.scopeToCatalog(() => true);
+      const binding = openCodeJournal(store)!.bind({ source: old.source, target, peerId, ownerText: true,
         owner: access.ownerId, group: access.groupId, floor: 1, boundary });
       store.setValue("oc-state:" + binding.id, { state: "idle" });
     } finally { store.close(); }

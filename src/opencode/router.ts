@@ -13,7 +13,7 @@ import type { BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, 
 import { isTaskMenuRequest, typedButton } from "../bridge/contracts.js";
 import { taskCardLines } from "../bridge/interactive-view.js";
 import type { BridgeStore } from "../bridge/store.js";
-import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt, Renewal } from "./journal.js";
+import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Receipt, type Renewal } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
 import { encodeFile, fileBytes, fileCount } from "./attachments.js";
 import { downloadVkFile } from "../bridge/files.js";
@@ -96,7 +96,7 @@ const notAdmitted = "При обработке сообщения подключ
 // This fixed owner receipt is independent of the revoked route. It contains
 // neither session data nor actions, and cannot unlock any prior delivery.
 function declineInactive(store: BridgeStore, access: OwnerAccess, input: BridgeInput, receipt: Receipt, reason = notAdmitted) {
-  if (store.openCode!.declineInactive(input, receipt, access))
+  if (openCodeJournal(store)!.declineInactive(input, receipt, access))
     store.enqueue("oc-private:inactive:" + access.groupId + ":" + receipt.operationId, access.ownerId, { text: reason });
 }
 
@@ -160,9 +160,10 @@ class SessionRoute {
 
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: ApplicationChat,
     readonly pilot: OpenCodePilot, private readonly notice: () => string, private readonly now: () => number = Date.now) {
-    if (!store.openCode?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.checkedDelivery ||
+    const journal = openCodeJournal(store);
+    if (!journal?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.checkedDelivery ||
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
-    this.journal = store.openCode;
+    this.journal = journal;
     // The catalog is fixed for the lifetime of this connection. A changed
     // permission record requires a fresh, independently approved route.
     let binding: OpenCodeBinding | undefined;
@@ -1348,7 +1349,7 @@ export class OpenCodeRouter {
       this.peers.set(route.pilot.peerId, route);
       this.codes.set(route.code, route);
     }
-    store.openCode!.scopeToCatalog(destination => {
+    openCodeJournal(store)!.scopeToCatalog(destination => {
       const route = this.peers.get(destination.peerId);
       return !!route && route.matches(destination) && route.exchanging() && route.active(destination);
     }, peer => this.peers.get(peer)?.inputConnection());
@@ -1357,7 +1358,7 @@ export class OpenCodeRouter {
   private entries() { return this.routes.filter(route => route.allowed()); }
 
   historyRevision(address: HistoryAddress) {
-    return this.stopped ? undefined : this.store.openCode?.historyRevision(address);
+    return this.stopped ? undefined : openCodeJournal(this.store)?.historyRevision(address);
   }
 
   private control(action: string) {

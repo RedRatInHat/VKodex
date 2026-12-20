@@ -1,6 +1,8 @@
+import type { Database } from "better-sqlite3";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
-import type { InputSource } from "./input-route.js";
+import type { ApplicationInputState, InputReceipt, InputSource } from "./input-route.js";
+import { assertApplicationKey } from "./application-schema.js";
 import { typedButton } from "./contracts.js";
 
 // Give factories the reads needed for admission and input preparation.
@@ -52,8 +54,24 @@ export interface ApplicationConnection {
   stop(): Promise<void>;
 }
 
-export interface ApplicationRegistration {
+/** Optional protocol-specific state. The binding and inbox are always owned
+ * by the bridge. Disabled adapters may still need to settle existing work. */
+export interface ApplicationJournal {
+  recover(): void;
+  inputState?(target: HistoryAddress, preparing: boolean): ApplicationInputState & { address?: string };
+  historyRevision?(target: HistoryAddress): string | undefined;
+  declineInactive?(input: BridgeInput, receipt: InputReceipt, access: OwnerAccess): boolean;
+}
+
+export interface StoredApplication {
   readonly key: string;
+  readonly storage?: {
+    readonly enabled: boolean;
+    open(db: Database, store: BridgeStore): ApplicationJournal | undefined;
+  };
+}
+
+export interface ApplicationRegistration extends StoredApplication {
   readonly manager?: ManagerEntry;
   readonly unavailable: string;
   /** Only for additional shortcuts. The declared home button routes in the core. */
@@ -85,8 +103,7 @@ export class ApplicationRegistry {
     const keys = new Set<string>();
     const buttons = new Map<string, string>();
     for (const app of this.registrations) {
-      if (!/^[a-z][a-z0-9_-]{0,47}$/u.test(app.key) || app.key === "unbound" || app.key === "codex")
-        throw Error("Invalid application key");
+      assertApplicationKey(app.key);
       if (keys.has(app.key)) this.failures.add(app.key);
       keys.add(app.key);
       const action = app.manager?.button.action;

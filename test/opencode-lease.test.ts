@@ -1,3 +1,4 @@
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
@@ -17,7 +18,7 @@ test("a pilot must never implicitly upgrade an ordinary running or idle Codex da
   const dir = await staging();
   const normal = leases.acquireRuntimeLease(dir);
   t.after(() => normal.close());
-  assert.equal(normal.supportsOpenCode, false);
+  assert.equal(normal.supportsApplications, false);
   assert.throws(() => leases.prepareProviderDataDirectory(dir));
   assert.throws(() => leases.acquireRuntimeLease(dir), leases.RuntimeAlreadyRunningError);
   normal.close();
@@ -35,19 +36,19 @@ test("provider data requires the new lease before and after rollback and still h
   assert.throws(() => leases.prepareProviderDataDirectory(dir));
   const held = leases.acquireRuntimeLease(dir);
   t.after(() => held.close());
-  assert.equal(held.supportsOpenCode, true);
+  assert.equal(held.supportsApplications, true);
   assert.throws(() => leases.acquireRuntimeLease(dir), leases.RuntimeAlreadyRunningError);
   const db = path.join(dir, "vkodex.sqlite");
-  const enabled = new BridgeStore(db, { openCode: held.supportsOpenCode });
-  assert.equal(enabled.openCode?.enabled, true);
+  const enabled = new BridgeStore(db, { applications: [openCodeStorage(held.supportsApplications)] });
+  assert.equal(openCodeJournal(enabled)?.enabled, true);
   enabled.close();
   held.close();
   const rollback = leases.acquireRuntimeLease(dir);
   t.after(() => rollback.close());
-  const disabled = new BridgeStore(db);
-  assert.equal(disabled.openCode?.enabled, false);
+  const disabled = new BridgeStore(db, { applications: [openCodeStorage(false)] });
+  assert.equal(openCodeJournal(disabled)?.enabled, false);
   disabled.close();
-  assert.equal(rollback.supportsOpenCode, true);
+  assert.equal(rollback.supportsApplications, true);
   assert.ok((await lstat(gate)).isDirectory());
   const url = pathToFileURL(path.resolve("src/desktop/runtime-lease.ts")).href;
   const code = 'import { acquireRuntimeLease, RuntimeAlreadyRunningError } from ' + JSON.stringify(url) +
@@ -82,7 +83,7 @@ test("the operator only stages new empty data roots with the compatible lock lay
     assert.equal(path.relative(parent, path.dirname(path.dirname(dataDirectory))), "");
     assert.deepEqual(await readdir(dataDirectory), ["runtime-lease.sqlite"]);
     const lease = leases.acquireRuntimeLease(dataDirectory);
-    try { assert.equal(lease.supportsOpenCode, true); } finally { lease.close(); }
+    try { assert.equal(lease.supportsApplications, true); } finally { lease.close(); }
   });
 
 // Both real entrypoints run against clean, synthetic profiles. Stop at store

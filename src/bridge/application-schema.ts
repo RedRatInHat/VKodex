@@ -11,16 +11,15 @@ export function hasProvider(db: Database): boolean {
   return (db.pragma("table_info(bridge_bindings)") as { name: string }[]).some(c => c.name === "provider");
 }
 
+export function assertApplicationKey(key: string): void {
+  if (typeof key !== "string" || !/^[a-z][a-z0-9_-]{0,47}$/u.test(key) || key === "unbound" || key === "codex")
+    throw Error("Invalid application key");
+}
+
 const legacyProvider = "provider TEXT NOT NULL DEFAULT 'codex' " +
   "CHECK ((provider = 'codex' AND host_id <> '@opencode') OR (provider = 'opencode' AND host_id = '@opencode' AND attached = 0))";
 const legacyGuard = "CREATE TRIGGER protect_provider BEFORE UPDATE ON bridge_bindings WHEN OLD.provider <> NEW.provider OR OLD.provider = 'opencode' " +
   "BEGIN SELECT RAISE(ABORT, 'Immutable OpenCode binding'); END";
-
-/** Preserve the exact schema produced by the original optional provider install. */
-export function installProviderColumn(db: Database): void {
-  if (db.prepare("SELECT 1 FROM bridge_bindings WHERE host_id = '@opencode'").get()) throw Error("Reserved host in use");
-  db.exec("ALTER TABLE bridge_bindings ADD COLUMN " + legacyProvider + ";" + legacyGuard);
-}
 
 const applicationProvider = `provider TEXT NOT NULL DEFAULT 'codex' CHECK (
   (provider = 'codex' AND host_id NOT GLOB '@*') OR
@@ -37,6 +36,18 @@ const formats = {
   legacy: { provider: legacyProvider, guard: legacyGuard },
   applications: { provider: applicationProvider, guard: applicationGuard },
 };
+
+/** Only for the first installation. Existing stores change format offline. */
+export function installProviderColumn(db: Database, format: Format): void {
+  const match = format === "legacy" ? "@opencode" : "@*";
+  if (db.prepare("SELECT 1 FROM bridge_bindings WHERE host_id GLOB ?").get(match)) throw Error("Reserved host in use");
+  db.exec("ALTER TABLE bridge_bindings ADD COLUMN " + formats[format].provider + ";" + formats[format].guard);
+}
+
+export function assertProviderSupported(db: Database, key: string) {
+  if (currentFormat(db).format === "legacy" && key !== "opencode")
+    throw Error("The existing application catalog requires an offline upgrade");
+}
 
 function definition(format: Format, quoted: boolean) {
   const name = quoted ? '"bridge_bindings"' : "bridge_bindings";

@@ -11,7 +11,7 @@ export class RuntimeAlreadyRunningError extends Error {
   }
 }
 
-export interface RuntimeLease { readonly supportsOpenCode: boolean; close(): void }
+export interface RuntimeLease { readonly supportsApplications: boolean; close(): void }
 
 const leaseName = "runtime-lease.sqlite";
 const providerFormat = "providers-v1\n";
@@ -30,7 +30,7 @@ export function prepareProviderDataDirectory(dataDirectory: string): void {
 function leaseLocation(dataDirectory: string) {
   const entry = path.join(dataDirectory, leaseName);
   const stat = lstatSync(entry, { throwIfNoEntry: false });
-  if (!stat || stat.isFile()) return { filename: entry, supportsOpenCode: false };
+  if (!stat || stat.isFile()) return { filename: entry, supportsApplications: false };
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new TypeError("Invalid runtime lease location");
   const marker = path.join(entry, "format");
   const format = lstatSync(marker);
@@ -39,7 +39,7 @@ function leaseLocation(dataDirectory: string) {
   const filename = path.join(entry, "exclusive.sqlite");
   const lock = lstatSync(filename, { throwIfNoEntry: false });
   if (lock && (!lock.isFile() || lock.nlink !== 1)) throw new TypeError("Invalid provider runtime lease");
-  return { filename, supportsOpenCode: true };
+  return { filename, supportsApplications: true };
 }
 
 /** Keep the OS-backed SQLite write lock for the entire process lifetime.
@@ -48,8 +48,8 @@ function leaseLocation(dataDirectory: string) {
 export function acquireRuntimeLease(dataDirectory: string): RuntimeLease {
   if (!path.isAbsolute(dataDirectory)) throw new TypeError("Runtime data directory must be absolute");
   mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
-  const { filename, supportsOpenCode } = leaseLocation(dataDirectory);
-  return { supportsOpenCode, close: takeLock(filename, "data") };
+  const { filename, supportsApplications } = leaseLocation(dataDirectory);
+  return { supportsApplications, close: takeLock(filename, "data") };
 }
 
 // Both entrypoints must agree on the VK community even when their data

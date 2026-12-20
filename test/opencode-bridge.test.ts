@@ -1,3 +1,4 @@
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
@@ -101,7 +102,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     stateOfPair = { enabled, revision: randomUUID() };
   } };
   const boot = () => {
-    const store = new BridgeStore(file, { openCode: true });
+    const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     store.recover();
     const provider = { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa", models: {
       small: { id: "small", attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
@@ -138,13 +139,13 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   assert.ok(button);
   await send(2, "", { peerId: 42, eventId: "callback:bind", action: button.action });
   await state.worker.flush();
-  assert.equal(state.store.openCode!.bindings().length, 1);
+  assert.equal(openCodeJournal(state.store)!.bindings().length, 1);
   assert.equal(state.store.bindings().length, 0);
   return { get state() { return state; }, file, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     onMembers(check: () => void) { onMembers = check; },
     loadUsing(fn: NonNullable<BridgeChat["pilotFiles"]>) { loader = fn; },
     renew(floor: number | "hidden", previous: string | null = null) {
-      const b = state.store.openCode!.bindings()[0]!;
+      const b = openCodeJournal(state.store)!.bindings()[0]!;
       const { digest: checkpoint, observed } = inspectOpenCodeJournal(file, target,
         { ...access, source, peerId: peer, compact: b.compact, files: b.files }).checkpoint;
       grant = { checkpoint, observed, legacy: [] };
@@ -165,7 +166,7 @@ test("private OpenCode creation reserves before sending and checks a lost receip
     if (mode === "create") throw Error("simulated lost response");
     return { state: "found", sessionID: "ses_New" };
   });
-  const before = s.state.store.openCode!.bindings();
+  const before = openCodeJournal(s.state.store)!.bindings();
   let pos = 20;
   const dm = async (text: string, action?: string) => {
     await s.send(++pos, text, { peerId: 42, ...(action ? { eventId: "callback:" + pos, action } : {}) });
@@ -190,7 +191,7 @@ test("private OpenCode creation reserves before sending and checks a lost receip
   assert.ok(check);
   assert.match((await dm("", check.action)).text, /ses_New/u);
   assert.deepEqual(calls, [calls[0], calls[0]!.replace("create:", "check:")]);
-  assert.deepEqual(s.state.store.openCode!.bindings(), before);
+  assert.deepEqual(openCodeJournal(s.state.store)!.bindings(), before);
   assert.equal(s.inputs.length, 0);
 });
 
@@ -235,7 +236,7 @@ test("OpenCode creation stays private, requires the current plugin and cannot co
 
 test("persistent owner can disconnect one session offline, and only a new private command resumes it", async t => {
   const s = await scenario(t, false, true, false, false, true);
-  const original = s.state.store.openCode!.bindings();
+  const original = openCodeJournal(s.state.store)!.bindings();
   const manage = async (id: number, action?: string) => {
     await s.send(id, action ? "" : "/opencode", { peerId: 42,
       ...(action ? { eventId: "callback:" + id, action } : {}) });
@@ -252,7 +253,7 @@ test("persistent owner can disconnect one session offline, and only a new privat
   s.reboot();
   await s.state.router.sync();
   assert.match(s.state.router.health().detail, /отключено владельцем/iu);
-  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+  assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), []);
   await s.send(8, "/status");
   await s.state.worker.flush();
   assert.equal(s.vk.at(-1)?.peerId, access.ownerId);
@@ -264,15 +265,15 @@ test("persistent owner can disconnect one session offline, and only a new privat
   assert.ok(on);
   s.onMembers(() => { throw Error("private diagnostic detail"); });
   assert.match((await manage(70, on.action)).text, /список участников из VK.*выключенным/iu);
-  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+  assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), []);
   s.onMembers(() => {});
   s.flags.allowed = false;
   assert.match((await manage(7, on.action)).text, /состав беседы.*выключенным/iu);
-  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+  assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), []);
   s.flags.allowed = true;
   await manage(8, on.action);
   await manage(9, off.action);
-  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), original);
+  assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), original);
   s.reboot();
   await s.send(10, "after explicit restart");
   assert.equal(s.inputs.length, 1);
@@ -306,11 +307,11 @@ test("renewing an expired OpenCode pilot fences old inputs, late replies and cal
   await s.send(11, "/status");
   await s.state.worker.flush();
   const stale = s.vk.at(-1)!.view.buttons![0]!.action;
-  const before = s.state.store.openCode!.bindings()[0]!;
+  const before = openCodeJournal(s.state.store)!.bindings()[0]!;
   const last = s.vk.length;
   s.renew(1200);
   await s.state.router.sync();
-  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 0);
   await s.send(12, "paused");
   await s.send(12, "/opencode", { peerId: 42 });
   await s.state.worker.flush();
@@ -318,7 +319,7 @@ test("renewing an expired OpenCode pilot fences old inputs, late replies and cal
   assert.equal(button.label, "Возобновить пилот");
   await s.send(13, "", { peerId: 42, eventId: "callback:resume", action: button.action });
   await s.state.worker.flush();
-  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), [before]);
+  assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), [before]);
   await s.send(14, "", { peerId: 42, eventId: "callback:again", action: button.action });
   s.reboot();
   const checks = s.flags.memberChecks;
@@ -348,7 +349,7 @@ test("silent tool steps survive restart and owner renewal without publishing pri
         state: { status: "completed", time: { start: 1, end: 3 }, input: { data: "private-input" }, output: "private-output" } },
         { ...part("step-finish"), reason: "tool-calls" }] };
   };
-  const b = s.state.store.openCode!.bindings()[0]!;
+  const b = openCodeJournal(s.state.store)!.bindings()[0]!;
   const inspect = () => inspectOpenCodeJournal(s.file, target, { ...access, source: b.source, peerId: peer });
   const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
   s.messages.push(start, work("msg_one"), work("msg_two"));
@@ -366,7 +367,7 @@ test("silent tool steps survive restart and owner renewal without publishing pri
   const action = s.vk.at(-1)!.view.buttons![0]!.action;
   await s.send(21, "", { peerId: 42, eventId: "callback:resume", action });
   await s.state.worker.flush();
-  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), [b]);
+  assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), [b]);
   s.reboot();
   await flush();
   assert.deepEqual(inspect().checkpoint, saved);
@@ -384,13 +385,13 @@ test("a renewed OpenCode pilot with a hidden VK counter requires its own receipt
   await s.state.worker.flush();
   const button = s.vk.at(-1)!.view.buttons![0]!;
   await s.send(21, "", { peerId: 42, eventId: "callback:resume", action: button.action });
-  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 0);
   await s.state.worker.flush();
   assert.ok(s.vk.at(-1)!.view.silent);
   s.messages.push(admitted(prepareText("written while paused", selection)));
   await s.state.router.sync();
   await s.send(1210, "blocked");
-  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 0);
   assert.equal(s.inputs.length, 0);
 });
 
@@ -414,7 +415,7 @@ test("a VK member lookup failure while binding or confirming the VK marker leave
     assert.equal(s.vk.at(-1)?.peerId, access.ownerId);
     assert.match(s.vk.at(-1)!.view.text, /не удалось получить список участников из VK/iu);
     assert.doesNotMatch(s.vk.at(-1)!.view.text, /private diagnostic detail|нужны только владелец/iu);
-    assert.deepEqual(s.state.store.openCode!.gatewayBindings(), []);
+    assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), []);
   }
 });
 
@@ -433,7 +434,7 @@ test("Desktop input during the last VK membership lookup cannot cross a renewed 
   await s.send(22, "", { peerId: 42, eventId: "callback:resume", action: button.action });
   await s.state.router.sync();
   await s.state.worker.flush();
-  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 0);
   assert.equal(s.vk.some(m => m.view.text === "paused reply"), false);
 });
 
@@ -447,18 +448,18 @@ test("a fresh VK marker opens exactly one OpenCode window, old permits cannot re
   await s.state.worker.flush();
   await s.state.router.sync();
   await s.state.worker.flush();
-  assert.equal(s.state.store.openCode!.gatewayBindings().length, 1);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 1);
   assert.equal(s.vk.filter(m => m.view.silent).length, 1);
   s.renew(1300);
   await s.send(23, "", { peerId: 42, eventId: "callback:old", action });
   await s.send(1301, "stale permit");
   assert.equal(s.inputs.length, 0);
-  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 0);
 });
 
 test("read-only pilot inspection checks the original route, history and receipt without exposing a prompt", async t => {
   const s = await scenario(t, false, true);
-  const b = s.state.store.openCode!.bindings()[0]!;
+  const b = openCodeJournal(s.state.store)!.bindings()[0]!;
   const expected = { ...access, source: b.source, peerId: peer };
   const inspect = () => inspectOpenCodeJournal(s.file, target, expected);
   await s.send(10, "OWNER_TEXT_MUST_STAY_LOCAL");
@@ -499,7 +500,7 @@ test("read-only pilot inspection checks the original route, history and receipt 
 
 test("read-only pilot inspection preserves unresolved inputs even when no delivery remains", async t => {
   const s = await scenario(t, false, true);
-  const b = s.state.store.openCode!.bindings()[0]!;
+  const b = openCodeJournal(s.state.store)!.bindings()[0]!;
   const inspect = () => inspectOpenCodeJournal(s.file, target, { ...access, source: b.source, peerId: peer });
   s.flags.record = false;
   await s.send(10, "test");
@@ -931,7 +932,7 @@ test("crash before dispatch reuses prepared IDs, crash after dispatch only recon
     const store = s.state.store;
     const event = { peerId: peer, senderId: 42, text: "crash " + id, eventId: "message:" + id };
     const key = JSON.stringify([peer, event.eventId]);
-    const journal = store.openCode!;
+    const journal = openCodeJournal(store)!;
     store.receiveInput(event);
     store.claimInput(key);
     store.markInputPreparing([key]);
@@ -950,7 +951,7 @@ test("crash before dispatch reuses prepared IDs, crash after dispatch only recon
   const ambiguous = crash(9, true);
   await s.state.manager.idle();
   await s.state.router.sync();
-  assert.equal(s.state.store.openCode!.operation(ambiguous.id)?.state, "still_unknown");
+  assert.equal(openCodeJournal(s.state.store)!.operation(ambiguous.id)?.state, "still_unknown");
   await s.state.router.sync();
   await s.state.worker.flush();
   const alerts = s.vk.filter(item => item.peerId === 42 && item.view.text.includes(ambiguous.id.slice(0, 8)));
@@ -959,7 +960,7 @@ test("crash before dispatch reuses prepared IDs, crash after dispatch only recon
   await s.send(10, "blocked");
   s.messages.push(admitted(textInputSchema.parse(ambiguous.input)));
   await s.state.router.sync();
-  assert.equal(s.state.store.openCode!.operation(ambiguous.id)?.state, "recorded");
+  assert.equal(openCodeJournal(s.state.store)!.operation(ambiguous.id)?.state, "recorded");
   assert.equal(s.inputs.length, 1);
   assert.equal(s.state.store.inputState(ambiguous.key), "done");
 });
@@ -1012,7 +1013,7 @@ test("late VK prompts cannot start a fresh OpenCode turn via Long Poll or histor
   for (const id of [8, 10, 11]) {
     const key = JSON.stringify([peer, "message:" + id]);
     assert.equal(store.inputState(key), "done");
-    assert.equal(store.openCode!.operation(store.inputReceipt(key)!.operationId), null);
+    assert.equal(openCodeJournal(store)!.operation(store.inputReceipt(key)!.operationId), null);
   }
   s.reboot();
   s.state.manager.recoverInputs();
@@ -1025,7 +1026,7 @@ test("late VK prompts cannot start a fresh OpenCode turn via Long Poll or histor
 test("the VK deadline can expire during the final membership check without creating an uncertain operation", async t => {
   const s = await scenario(t, false, true);
   const key = JSON.stringify([peer, "message:8"]);
-  const journal = s.state.store.openCode!;
+  const journal = openCodeJournal(s.state.store)!;
   s.onMembers(() => {
     const receipt = s.state.store.inputReceipt(key);
     if (receipt && journal.operation(receipt.operationId)?.state === "prepared") s.jump(60_000);
@@ -1094,7 +1095,7 @@ test("VK file batch is consumed once, survives a late OpenCode receipt and leave
     ["vk-2.pdf", "data:application/pdf;base64," + Buffer.from(vkPdf).toString("base64")],
   ]);
   const id = s.state.store.inputReceipt(JSON.stringify([peer, "message:15"]))!.operationId;
-  assert.equal(s.state.store.openCode!.operation(id)?.state, "still_unknown");
+  assert.equal(openCodeJournal(s.state.store)!.operation(id)?.state, "still_unknown");
   const db = new Database(s.file, { readonly: true });
   try {
     const rows = JSON.stringify([db.prepare("SELECT payload FROM bridge_inbox").all(),
@@ -1108,12 +1109,12 @@ test("VK file batch is consumed once, survives a late OpenCode receipt and leave
   s.messages.push({ ...parent, parts: parent.parts.slice(0, 2) }, { ...final, info: { ...final.info, parentID: payload.messageID } });
   await s.state.router.sync();
   await s.state.worker.flush();
-  assert.equal(s.state.store.openCode!.operation(id)?.state, "still_unknown");
+  assert.equal(openCodeJournal(s.state.store)!.operation(id)?.state, "still_unknown");
   assert.equal(s.vk.some(m => m.view.text.includes("accepted both files")), false);
   s.messages[2] = parent;
   await s.state.router.sync();
   await s.state.worker.flush();
-  assert.equal(s.state.store.openCode!.operation(id)?.state, "recorded");
+  assert.equal(openCodeJournal(s.state.store)!.operation(id)?.state, "recorded");
   assert.equal(s.vk.filter(m => m.view.text.includes("accepted both files")).length, 1);
   assert.equal(s.inputs.length, 1);
   assert.equal(fetch.mock.callCount(), 2);
@@ -1421,7 +1422,7 @@ test("a configured but unavailable OpenCode catalog still has a private status, 
     await ask(3, "/opencode");
     assert.equal(sent.length, before);
     assert.deepEqual(store.getDraft(), draft);
-    assert.equal(store.openCode, undefined);
+    assert.equal(openCodeJournal(store), undefined);
     assert.deepEqual(store.bindings(), []);
   }
 });
@@ -1820,7 +1821,7 @@ async function withOnlySecondReply(t: import("node:test").TestContext) {
 
 test("a renewal rechecks unmatched VK inputs even if the old bridge saved a healthy idle status", async t => {
   const { s } = await withOnlySecondReply(t);
-  const b = s.state.store.openCode!.bindings()[0]!;
+  const b = openCodeJournal(s.state.store)!.bindings()[0]!;
   // Earlier builds only tracked the last input and persisted this status.
   s.state.store.setValue("oc-state:" + b.id, { at: Date.now(), state: "idle" });
   s.renew(1200);
@@ -1829,7 +1830,7 @@ test("a renewal rechecks unmatched VK inputs even if the old bridge saved a heal
   const action = s.vk.at(-1)!.view.buttons![0]!.action;
   await s.send(11, "", { peerId: 42, eventId: "callback:renew", action });
   await s.state.worker.flush();
-  assert.equal(s.state.store.openCode!.gatewayBindings().length, 0);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 0);
   assert.match(s.vk.at(-1)!.view.text, /Новый допуск не включён/);
   assert.equal(s.inputs.length, 2);
 });
@@ -1941,7 +1942,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
       return [message] as never;
     });
     const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
-    const store = new BridgeStore(file, { openCode: true });
+    const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     const session = new OpenCodeSession(sdk, target, undefined, true);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       submit: (body: TextInput) => session.submit(body, () => true), close() {} };
@@ -1977,7 +1978,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   const button = JSON.parse(sent[0]!.keyboard!).buttons[0][0].action;
   await first.vk.updates.handleWebhookUpdate({ type: "message_event", group_id: 101, event_id: "cb", v: "5.199",
     object: { user_id: 42, peer_id: 42, event_id: "event-1", payload: JSON.parse(button.payload), conversation_message_id: 8 } });
-  assert.equal(first.store.openCode!.bindings().length, 1);
+  assert.equal(openCodeJournal(first.store)!.bindings().length, 1);
   assert.equal(calls.filter(c => c === "messages.getConversationsById").length, 2);
   assert.ok(!calls.includes("messages.getHistory"));
   await first.send(11, "hello");
@@ -2118,8 +2119,8 @@ test("renewal preserves verified compaction, refuses the previous menu and deliv
   const old = s.vk.at(-1)!.view.buttons?.find(button => button.action.startsWith("oc:compact:"));
   assert.ok(old);
   assert.equal(calls, 1);
-  const before = s.state.store.openCode!.bindings()[0]!;
-  const checkpoint = s.state.store.openCode!.boundary(before.id);
+  const before = openCodeJournal(s.state.store)!.bindings()[0]!;
+  const checkpoint = openCodeJournal(s.state.store)!.boundary(before.id);
   const fence = s.vk.length;
   s.renew(1200);
   await s.send(11, "/opencode", { peerId: 42 });
@@ -2127,8 +2128,8 @@ test("renewal preserves verified compaction, refuses the previous menu and deliv
   const resume = s.vk.at(-1)!.view.buttons![0]!;
   await s.send(12, "", { peerId: 42, action: resume.action, eventId: "callback:renew" });
   await s.state.worker.flush();
-  assert.deepEqual(s.state.store.openCode!.gatewayBindings(), [before]);
-  assert.deepEqual(s.state.store.openCode!.boundary(before.id), checkpoint);
+  assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), [before]);
+  assert.deepEqual(openCodeJournal(s.state.store)!.boundary(before.id), checkpoint);
   await s.send(13, "", { eventId: "callback:old-menu", action: old.action });
   await s.send(1201, "fresh");
   await s.state.router.sync();
@@ -2148,8 +2149,8 @@ test("compact survives a lost reply and a restart, refuses concurrent inputs and
   assert.equal(calls, 1);
   const key = JSON.stringify([peer, "message:9"]);
   assert.equal(s.state.store.inputState(key), "uncertain");
-  const disabled = new BridgeStore(s.file);
-  try { assert.equal(disabled.openCode!.inactiveWork()?.compactions, 1); }
+  const disabled = new BridgeStore(s.file, { applications: [openCodeStorage(false)] });
+  try { assert.equal(openCodeJournal(disabled)!.inactiveWork()?.compactions, 1); }
   finally { disabled.close(); }
   s.reboot();
   await s.send(9, "/compact");
@@ -2166,8 +2167,8 @@ test("compact survives a lost reply and a restart, refuses concurrent inputs and
   s.messages.push(summary);
   await s.state.router.sync();
   assert.equal(s.state.store.inputState(key), "done");
-  const settled = new BridgeStore(s.file);
-  try { assert.equal(settled.openCode!.inactiveWork()?.compactions ?? 0, 0); }
+  const settled = new BridgeStore(s.file, { applications: [openCodeStorage(false)] });
+  try { assert.equal(openCodeJournal(settled)!.inactiveWork()?.compactions ?? 0, 0); }
   finally { settled.close(); }
   s.reboot();
   await s.state.router.sync();

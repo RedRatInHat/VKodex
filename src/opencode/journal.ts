@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
 import path from "node:path";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput, HistoryAddress, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
+import type { StoredApplication } from "../bridge/applications.js";
 import type { ApplicationInputState, InputReceipt } from "../bridge/input-route.js";
 import { fileCount } from "./attachments.js";
 import { modelGrant, type ModelGrant } from "./models.js";
@@ -33,6 +33,24 @@ const compactAttempt = z.object({
 }).strict();
 export type CompactAttempt = z.infer<typeof compactAttempt>;
 export type Receipt = InputReceipt;
+
+const provider = "opencode";
+
+export function openCodeStorage(enabled: boolean): StoredApplication {
+  return { key: provider, storage: { enabled, open(db, store) {
+    const installed = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='opencode_sessions'").get();
+    // Do not hide damage to an existing installation behind an empty journal.
+    const reserved = !installed && db.prepare("SELECT 1 FROM bridge_bindings WHERE provider=? LIMIT 1").get(provider);
+    if (!installed && !reserved && !enabled) return;
+    return new OpenCodeJournal(db, store, enabled, !installed && !reserved);
+  } } };
+}
+
+export function openCodeJournal(store: BridgeStore) {
+  const journal = store.applicationJournal(provider);
+  if (journal !== undefined && !(journal instanceof OpenCodeJournal)) throw Error("Unexpected OpenCode journal");
+  return journal;
+}
 
 export class OpenCodeJournal {
   constructor(private readonly db: Database, private readonly store: BridgeStore, readonly enabled: boolean, installing: boolean) {
@@ -68,18 +86,13 @@ export class OpenCodeJournal {
         (value.models && (!value.ownerText || value.compact || !modelGrant.safeParse(value.models).success)) ||
         (!this.catalog && this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()))
         throw Error("OpenCode pilot already bound or unavailable");
-      const binding: OpenCodeBinding = { id: randomUUID(), revision: 1, peerId, source, target, owner, group, floor,
+      const { id } = this.store.bindApplication(provider, { peerId, sourceId: source, threadId: target.sessionID }, "OpenCode", floor);
+      const binding: OpenCodeBinding = { id, revision: 1, peerId, source, target, owner, group, floor,
         ...(value.ownerText ? { ownerText: true } : {}), ...(value.compact ? { compact: true } : {}),
         ...(value.files ? { files: true } : {}),
         ...(value.models ? { models: value.models } : {}) };
-      // attached belongs to Codex. Preserve a hard off switch even for older
-      // read-only helpers that don't know about the provider column.
-      this.db.prepare("INSERT INTO bridge_bindings(id,provider,host_id,thread_id,source_id,title,peer_id,chat_id,chat_state,attached) " +
-        "VALUES (?,'opencode','@opencode',?,?,'OpenCode',?,?,'ready',0)")
-        .run(binding.id, target.sessionID, source, peerId, peerId - 2_000_000_000);
       this.db.prepare("INSERT INTO opencode_sessions(binding_id,destination,boundary) VALUES (?,?,?)")
         .run(binding.id, JSON.stringify(binding), JSON.stringify(baseline));
-      this.store.setValue("vk-inbound-cursor:" + peerId, floor);
       return binding;
     });
   }

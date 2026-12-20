@@ -1,3 +1,4 @@
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { ApplicationRegistry, applicationChat } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
 import test, { type TestContext } from "node:test";
@@ -78,7 +79,7 @@ function fixture(t: TestContext) {
     findSent: async () => null,
   } as unknown as BridgeChat;
   function boot(entries: ReturnType<typeof endpoint>[]) {
-    const store = new BridgeStore(file, { openCode: true });
+    const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     t.after(() => store.close());
     store.recover();
     const pilots = entries.map(e => e.connect());
@@ -122,7 +123,7 @@ function fixture(t: TestContext) {
       assert.equal(card.buttons?.length, 1);
       await menu("", card.buttons![0]!.action);
     }
-    assert.equal(state.store.openCode!.bindings().length, 2);
+    assert.equal(openCodeJournal(state.store)!.bindings().length, 2);
     assert.equal(state.store.bindings().length, 0);
     return chooser;
   };
@@ -150,7 +151,7 @@ test("catalog cards distinguish matching folders and offline sessions without re
   assert.match(rejected.text, /нет связи/iu);
   assert.equal(requests, 0);
   assert.equal(f.a.flags.reads + f.b.flags.reads, 0);
-  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
   f.a.flags.offline = false;
   f.reboot([f.b, f.a]);
   assert.equal((await f.menu()).buttons![1]!.label, a.label);
@@ -217,7 +218,7 @@ test("OpenCode project picker separates same-named folders, keeps shortcuts and 
   assert.equal((await f.menu()).buttons![1]!.action, project!.action);
   assert.match((await f.menu("", project!.action)).text, /ses_Third/u);
   assert.equal(f.a.flags.reads + f.b.flags.reads + extra.flags.reads, 0);
-  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
 });
 
 test("OpenCode project picker rejects stale or revoked membership even when the last route becomes a singleton", async t => {
@@ -241,7 +242,7 @@ test("OpenCode project picker rejects stale or revoked membership even when the 
   f.reboot([f.b]);
   assert.match((await f.menu("", action)).text, /недоступен/iu);
   assert.doesNotMatch((await f.menu("/opencode project " + action.slice(11))).text, /ses_Bravo/u);
-  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
 });
 
 test("OpenCode can navigate an eleventh admission through the core without opening any client", async t => {
@@ -264,7 +265,7 @@ test("OpenCode can navigate an eleventh admission through the core without openi
   assert.equal(f.state.router.availableAction(owner, next.action), false);
   assert.match((await f.menu("", next.action)).text, /недоступен/iu);
   assert.doesNotMatch((await f.menu("/opencode page 2")).text, /ses_Large0/u);
-  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
 });
 
 test("OpenCode project picker distinguishes project IDs and fits nine sessions plus back on one keyboard", async t => {
@@ -343,7 +344,7 @@ test("a peer reserved by Codex never offers a new OpenCode binding, including a 
   assert.match(router.health().detail, /уже привязана.*Codex/iu);
   assert.equal(remoteReads, 0);
   assert.equal(f.a.flags.reads, 0);
-  assert.equal(store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(store)!.bindings().length, 0);
   assert.deepEqual(store.getBinding(codex.id), original);
   assert.ok(f.sent.every(m => m.peerId === 42));
 });
@@ -361,7 +362,7 @@ test("a missing or changed VK message boundary cancels pairing without publishin
     const answer = await f.menu("", activate.action);
     assert.match(answer.text, /бесед.*не подключена/iu);
     assert.doesNotMatch(answer.text, /private VK/u);
-    assert.equal(f.state.store.openCode!.bindings().length, 0);
+    assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
     assert.equal(f.a.inputs.length, 0);
     assert.equal(f.a.flags.reads > 0, changed);
     assert.ok(f.sent.every(m => m.peerId === 42));
@@ -376,7 +377,7 @@ test("hidden VK counters require one owner-approved marker and a positive receip
   let checked = 0;
   f.chat.verifyPilotMarker = async (handle, text, id) => {
     checked++;
-    assert.equal(store.openCode!.bindings().length, 0);
+    assert.equal(openCodeJournal(store)!.bindings().length, 0);
     assert.equal(handle.peerId, f.a.peerId);
     assert.equal(f.sent.at(-1)!.view.text, text);
     assert.equal(store.pendingDeliveries().find(d => d.peerId === f.a.peerId)?.id, id);
@@ -386,14 +387,14 @@ test("hidden VK counters require one owner-approved marker and a positive receip
   const press = { eventId: "callback:one", senderId: 42, peerId: 42, text: "", action };
   await manager.handle(press);
   await manager.handle(press);
-  assert.equal(store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(store)!.bindings().length, 0);
   assert.equal(f.sent.filter(m => m.peerId === f.a.peerId).length, 0);
   await worker.flush();
   await router.sync();
   await worker.flush();
   const floor = f.sent.findIndex(m => m.peerId === f.a.peerId) + 1001;
   assert.equal(checked, 1);
-  assert.equal(store.openCode!.byPeer(f.a.peerId)?.floor, floor);
+  assert.equal(openCodeJournal(store)!.byPeer(f.a.peerId)?.floor, floor);
   assert.equal(store.getValue("vk-inbound-cursor:" + f.a.peerId), floor);
   assert.equal(f.sent.filter(m => m.view.text.startsWith("OpenCode подключён")).length, 1);
   assert.equal(store.pendingDeliveries().length, 0);
@@ -446,7 +447,7 @@ test("a lost, disputed or stale pre-pair VK marker never binds, retries, or prob
     f.reboot([f.a]);
     await f.state.router.sync();
     await f.state.worker.flush();
-    assert.equal(f.state.store.openCode!.bindings().length, 0, mode);
+    assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0, mode);
     assert.equal(f.sent.filter(m => m.peerId === f.a.peerId).length, ["restart", "moved", "revoked"].includes(mode) ? 0 : 1, mode);
     assert.equal(f.state.store.pendingDeliveries().filter(d => d.peerId === f.a.peerId).length, 0, mode);
     if (mode.endsWith("restart"))
@@ -457,7 +458,7 @@ test("a lost, disputed or stale pre-pair VK marker never binds, retries, or prob
 });
 
 async function startupHealth(f: ReturnType<typeof fixture>, pilots: OpenCodePilot[], options: { unavailable?: number; sync?: boolean } = {}) {
-  const store = new BridgeStore(f.file, { openCode: pilots.length > 0 });
+  const store = new BridgeStore(f.file, { applications: [openCodeStorage(pilots.length > 0)] });
   try {
     store.recover();
     const fail = (): never => { throw Error("unexpected Codex call"); };
@@ -619,7 +620,7 @@ test("a duplicate identity, peer or source cannot acquire a second session", t =
   const f = fixture(t);
   const a = f.a.connect(), b = f.b.connect();
   for (const entry of [{ ...b, peerId: a.peerId }, { ...b, source: a.source }, { ...b, target: a.target }]) {
-    const store = new BridgeStore(":memory:", { openCode: true });
+    const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
     try { assert.throws(() => new OpenCodeRouter(access, store, applicationChat(f.chat), [a, entry])); }
     finally { store.close(); }
   }
@@ -705,7 +706,7 @@ test("a marker button and a marker binding cannot acquire owner-text capability 
   f.reboot();
   assert.match((await f.menu("", pick)).text, /недоступен/);
   assert.match((await f.menu("", action)).text, /недоступен/);
-  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
   f.a.flags.ownerText = false;
   f.reboot([f.a, f.b]);
   await f.link();
@@ -773,7 +774,7 @@ test("both local approval and a new manager selection are required to add compac
   f.reboot([f.a, f.b]);
   assert.match((await f.menu("", pick)).text, /недоступен/);
   assert.match((await f.menu("", old)).text, /недоступен/);
-  assert.equal(f.state.store.openCode!.bindings().length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
   f.a.flags.compact = false;
   f.reboot([f.a, f.b]);
   await f.link();
@@ -826,7 +827,7 @@ test("disabled gateway keeps the owner refusal private and ignores stale, foreig
   const f = fixture(t);
   await f.link();
   f.state.store.close();
-  const store = new BridgeStore(f.file);
+  const store = new BridgeStore(f.file, { applications: [openCodeStorage(false)] });
   t.after(() => store.close());
   const start = (groupId: number) => {
     const owner = { ...access, groupId };

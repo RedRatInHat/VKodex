@@ -1,3 +1,4 @@
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -23,8 +24,8 @@ test("explicit upgrade keeps Codex identity, unique peers and FK, including a su
   before.setChat(codex.id, peerId + 1, 6);
   const saved = before.getBinding(codex.id);
   before.close();
-  const store = new BridgeStore(file, { openCode: true });
-  const oc = store.openCode!.bind(initial);
+  const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
+  const oc = openCodeJournal(store)!.bind(initial);
   assert.deepEqual(store.bindings(), [saved]);
   assert.equal(store.getBinding(oc.id), null);
   assert.equal(store.byPeer(oc.peerId), null);
@@ -32,28 +33,28 @@ test("explicit upgrade keeps Codex identity, unique peers and FK, including a su
   assert.throws(() => store.setChat(codex.id, peerId, 5));
   assert.throws(() => store.setAttached(oc.id, true));
   assert.throws(() => store.ensureBinding({ ...legacy, hostId: "@opencode" }));
-  assert.throws(() => store.openCode!.bind({ ...initial, peerId: peerId + 2 }));
-  assert.throws(() => store.openCode!.bind({ ...initial, peerId: peerId + 2, source: randomUUID() }));
-  assert.throws(() => store.openCode!.bind({ ...initial, peerId: peerId + 1, source: randomUUID() }));
+  assert.throws(() => openCodeJournal(store)!.bind({ ...initial, peerId: peerId + 2 }));
+  assert.throws(() => openCodeJournal(store)!.bind({ ...initial, peerId: peerId + 2, source: randomUUID() }));
+  assert.throws(() => openCodeJournal(store)!.bind({ ...initial, peerId: peerId + 1, source: randomUUID() }));
   assert.equal(store.getValue("vk-inbound-cursor:" + peerId), 17);
   store.close();
   const sql = new Database(file, { readonly: true });
   assert.deepEqual(sql.pragma("foreign_key_check"), []);
   assert.deepEqual(sql.prepare("SELECT provider FROM bridge_bindings ORDER BY peer_id").all(), [{ provider: "opencode" }, { provider: "codex" }]);
   sql.close();
-  const disabled = new BridgeStore(file);
+  const disabled = new BridgeStore(file, { applications: [openCodeStorage(false)] });
   t.after(() => disabled.close());
   assert.deepEqual(disabled.bindings(), [saved]);
   assert.deepEqual(disabled.gatewayPeers().map(p => p.peerId), [peerId + 1]);
   assert.equal(disabled.getBinding(oc.id), null);
-  assert.equal(disabled.openCode?.enabled, false);
-  assert.throws(() => disabled.openCode!.bind({ ...initial, peerId: peerId + 2, source: randomUUID() }));
+  assert.equal(openCodeJournal(disabled)?.enabled, false);
+  assert.throws(() => openCodeJournal(disabled)!.bind({ ...initial, peerId: peerId + 2, source: randomUUID() }));
 });
 
 test("first receipt fixes route, operation identity, body and sender before batching or recovery", t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
   t.after(() => store.close());
-  const journal = store.openCode!;
+  const journal = openCodeJournal(store)!;
   const route = journal.bind(initial);
   assert.equal(store.receiveInput(input, 1000), true);
   const saved = store.inputReceipt(id)!;
@@ -71,10 +72,10 @@ test("first receipt fixes route, operation identity, body and sender before batc
 });
 
 test("an older unbound event and a Codex event from an earlier generation cannot move", t => {
-  const store = new BridgeStore(":memory:", { openCode: true });
+  const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
   t.after(() => store.close());
   store.receiveInput(input);
-  store.openCode!.bind(initial);
+  openCodeJournal(store)!.bind(initial);
   assert.equal(store.currentInput(input), false);
   const b = store.ensureBinding(legacy);
   store.setChat(b.id, peerId + 1, 6);
@@ -88,15 +89,15 @@ test("an older unbound event and a Codex event from an earlier generation cannot
 
 test("a malformed optional session does not disable Codex startup, ingress or history recovery", t => {
   const file = join(mkdtempSync(join(tmpdir(), "oc-")), "bridge.sqlite");
-  const before = new BridgeStore(file, { openCode: true });
+  const before = new BridgeStore(file, { applications: [openCodeStorage(true)] });
   const codex = before.ensureBinding(legacy);
   before.setChat(codex.id, peerId + 1, 6);
-  const oc = before.openCode!.bind(initial);
+  const oc = openCodeJournal(before)!.bind(initial);
   before.close();
   const sql = new Database(file);
   sql.prepare("UPDATE opencode_sessions SET destination='corrupt' WHERE binding_id=?").run(oc.id);
   sql.close();
-  const store = new BridgeStore(file, { openCode: true });
+  const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
   t.after(() => store.close());
   store.recover();
   assert.deepEqual(store.gatewayPeers().map(p => p.id), [codex.id]);
@@ -109,15 +110,15 @@ test("a malformed optional session does not disable Codex startup, ingress or hi
 
 test("an unreadable optional session table cannot block Codex restart and fail over into a Codex chat", t => {
   const file = join(mkdtempSync(join(tmpdir(), "oc-")), "store.sqlite");
-  const before = new BridgeStore(file, { openCode: true });
+  const before = new BridgeStore(file, { applications: [openCodeStorage(true)] });
   const codex = before.ensureBinding(legacy);
   before.setChat(codex.id, peerId + 1, 6);
-  before.openCode!.bind(initial);
+  openCodeJournal(before)!.bind(initial);
   before.close();
   const sqlite = new Database(file);
   sqlite.exec("ALTER TABLE opencode_sessions RENAME TO unreadable_pilot_fixture");
   sqlite.close();
-  const store = new BridgeStore(file, { openCode: true });
+  const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
   t.after(() => store.close());
   store.recover();
   assert.deepEqual(store.gatewayPeers().map(entry => entry.id), [codex.id]);

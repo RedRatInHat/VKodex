@@ -1,3 +1,4 @@
+import { openCodeStorage } from "../src/opencode/journal.js";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +22,7 @@ const input: BridgeInput = { eventId: "message:18", text: "original", peerId, se
 const key = JSON.stringify([peerId, input.eventId]);
 
 function fixture(t: TestContext, openCode = false, file = ":memory:") {
-  const store = new BridgeStore(file, { openCode });
+  const store = new BridgeStore(file, { applications: [openCodeStorage(openCode)] });
   t.after(() => store.close());
   const gate = new AccessGate(access, store);
   const attempts: string[] = [];

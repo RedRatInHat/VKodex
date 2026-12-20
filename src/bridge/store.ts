@@ -3,12 +3,12 @@ import path from "node:path";
 import { statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
-import { OpenCodeJournal } from "../opencode/journal.js";
-import { bindingColumns, hasProvider, installProviderColumn } from "./application-schema.js";
+import type { ApplicationJournal, StoredApplication } from "./applications.js";
+import { assertApplicationKey, assertProviderSupported, bindingColumns, hasProvider, installProviderColumn } from "./application-schema.js";
 import { InputJournal, installInputRoutes, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputSource } from "./input-route.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
-import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
+import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, HistoryAddress, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { diagnosticEvent } from "./diagnostics.js";
 import { comparablePath } from "../core/paths.js";
@@ -253,7 +253,8 @@ function managedBinding(row: ManagedOwnerBindingRow): ManagedOwnerBinding {
 
 export class BridgeStore {
   private readonly db: Database;
-  readonly openCode?: OpenCodeJournal;
+  private readonly enabledApplications = new Set<string>();
+  private readonly journals = new Map<string, ApplicationJournal>();
   private readonly inputs: InputJournal;
   private readonly codexRows: string;
   /** Physical-name scope for explicit maintenance coordination, never authority
@@ -264,8 +265,17 @@ export class BridgeStore {
   private static readonly MAX_STAGE_FILES_PER_OPERATION = 256;
   private static readonly MAX_STAGE_FILES_GLOBAL = 2_048;
 
-  constructor(filename = ":memory:", options: { readonly existingTransferSchemaSha256?: string; readonly openCode?: boolean } = {}) {
-    if (options.existingTransferSchemaSha256 && options.openCode) throw Error("Cannot activate OpenCode during a pinned transfer");
+  constructor(filename = ":memory:", options: { readonly existingTransferSchemaSha256?: string;
+    readonly applications?: readonly StoredApplication[] } = {}) {
+    const apps = options.applications ?? [];
+    if (options.existingTransferSchemaSha256 && apps.length) throw Error("Cannot activate applications during a pinned transfer");
+    const keys = new Set<string>();
+    for (const app of apps) {
+      assertApplicationKey(app.key);
+      if (keys.has(app.key)) throw Error("Duplicate application storage");
+      keys.add(app.key);
+      if (!app.storage || app.storage.enabled) this.enabledApplications.add(app.key);
+    }
     const pinnedSchema = options.existingTransferSchemaSha256;
     if (pinnedSchema !== undefined && (!path.isAbsolute(filename) || !/^[a-f0-9]{64}$/u.test(pinnedSchema))) {
       throw new Error("Invalid existing transfer database pin");
@@ -360,20 +370,22 @@ export class BridgeStore {
     `);
     migrateBindingSources(this.db);
     migrateInboxJournal(this.db);
-    const installed = hasProvider(this.db);
-    this.inputs = new InputJournal(this.db, this, installed || !!options.openCode);
+    this.inputs = new InputJournal(this.db, this, hasProvider(this.db) || this.enabledApplications.size > 0);
     if (this.inputs.durable) {
       try {
-        this.openCode = this.atomic(() => {
-          const installing = !hasProvider(this.db);
-          if (installing) {
-            if (!options.openCode) throw Error("Provider schema missing");
-            installProviderColumn(this.db);
+        this.atomic(() => {
+          if (!hasProvider(this.db)) {
+            if (!this.enabledApplications.size) throw Error("Provider schema missing");
+            installProviderColumn(this.db, "applications");
             installInputRoutes(this.db);
           }
-          return new OpenCodeJournal(this.db, this, options.openCode === true, installing);
+          for (const app of apps) {
+            const journal = app.storage?.open(this.db, this);
+            if (!journal) continue;
+            this.journals.set(app.key, journal);
+            if (journal.inputState) this.inputs.register(app.key, journal.inputState.bind(journal));
+          }
         });
-        this.inputs.register("opencode", (target, preparing) => this.openCode!.inputState(target, preparing));
       } catch (error) { this.db.close(); throw error; }
     }
     this.codexRows = this.inputs.durable ? "provider='codex'" : "1";
@@ -458,7 +470,7 @@ export class BridgeStore {
 
   recover(): void {
     this.atomic(() => {
-      this.openCode?.recover();
+      for (const journal of this.journals.values()) journal.recover();
       // Do not replay the former command/file summaries after an upgrade.
       this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE kind = 'technical'").run();
       // Menus are requested snapshots. Do not resurrect queued panels on restart.
@@ -490,6 +502,34 @@ export class BridgeStore {
       this.db.prepare("UPDATE bridge_operations SET state = 'uncertain' WHERE state = 'sending'").run();
       const draft = this.getDraft();
       if (draft?.stage === "creating") this.saveDraft({ ...draft, stage: "uncertain" });
+    });
+  }
+
+  applicationJournal(key: string) { return this.journals.get(key); }
+
+  applicationBindings(key: string): HistoryAddress[] {
+    assertApplicationKey(key);
+    if (!this.inputs.durable) return [];
+    return this.db.prepare("SELECT id, peer_id AS peerId, source_id AS sourceId, thread_id AS threadId " +
+      "FROM bridge_bindings WHERE provider=? AND host_id=? AND attached=0 ORDER BY id")
+      .all(key, "@" + key) as HistoryAddress[];
+  }
+
+  // The caller verifies the application's session and the VK conversation.
+  // A caller-specific checkpoint can be committed in the same outer transaction.
+  bindApplication(key: string, target: Omit<HistoryAddress, "id">, title: string, floor: number): HistoryAddress {
+    const { threadId, sourceId, peerId } = target;
+    if (!this.enabledApplications.has(key) || !Number.isSafeInteger(peerId) || peerId <= 2_000_000_000 ||
+        !Number.isSafeInteger(floor) || floor < 0 ||
+        [threadId, sourceId, title].some(v => typeof v !== "string" || !v.trim() || v.includes("\0")))
+      throw Error("Invalid or disabled application binding");
+    return this.atomic(() => {
+      assertProviderSupported(this.db, key);
+      const id = randomUUID();
+      this.db.prepare("INSERT INTO bridge_bindings(id,provider,host_id,thread_id,source_id,title,peer_id,chat_id,chat_state,attached) " +
+        "VALUES (?,?,?,?,?,?,?,?,'ready',0)").run(id, key, "@" + key, threadId, sourceId, title, peerId, peerId - 2_000_000_000);
+      this.setValue("vk-inbound-cursor:" + peerId, floor);
+      return { id, peerId, sourceId, threadId };
     });
   }
 
@@ -641,7 +681,7 @@ export class BridgeStore {
     // Standalone stores may read the original two-client schema without a registry.
     // A running registry is authoritative, even when it declines an installed client.
     const revision = access ? access.historyRevision(provider, address) :
-      provider === "opencode" ? this.openCode?.historyRevision(address) : undefined;
+      this.journals.get(provider)?.historyRevision?.(address);
     return revision ? JSON.stringify([provider, address, revision]) : undefined;
   }
 
@@ -994,6 +1034,7 @@ export class BridgeStore {
   }
 
   registerInputSource(key: string, source: InputSource) {
+    if (!this.enabledApplications.has(key)) throw Error("Inactive application input source");
     return this.inputs.register(key, target => {
       const state = source(target);
       if (!state || state.inactive || state.blocked) return;
@@ -1019,7 +1060,7 @@ export class BridgeStore {
   reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {
     const receipt = this.inputReceipt(key);
     if (!receipt || receipt.provider === "codex" || receipt.provider === "unbound") return true;
-    return receipt.provider === "opencode" && !!this.openCode?.declineInactive(input, receipt, access);
+    return this.journals.get(receipt.provider)?.declineInactive?.(input, receipt, access) ?? false;
   }
   // Persisted namespaces stay reserved after the corresponding adapter is removed.
   deliveryProvider(key: string): string | undefined {
