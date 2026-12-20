@@ -4,6 +4,7 @@ import type { SessionFileLimits, sessionFileReader } from "./session-files.js";
 import type { Availability, SessionPage, SessionRequest, sessionKeyboard } from "./session-keyboard.js";
 import { sessionPanel, type SessionPanel } from "./session-panel.js";
 
+type FileCheck = Pick<SessionFileLimits, "deadline" | "check">;
 type FileReader = ReturnType<typeof sessionFileReader>;
 export type SessionReceipt = Readonly<Omit<InputReceipt, "senderId">>;
 
@@ -18,13 +19,15 @@ export interface SessionContext {
 
 export type SessionOperationRequest =
   | Extract<SessionRequest, { kind: "model" | "compact" }>
-  | { kind: "prompt"; text: string; files?: (limits: SessionFileLimits) => ReturnType<FileReader> };
+  | { kind: "prompt"; text: string; files?: (limits: FileCheck) => ReturnType<FileReader> };
 
 export interface SessionTask {
   readonly keyboard: ReturnType<typeof sessionKeyboard>;
   readonly floor: number;
   readonly client: string;
-  readonly fileHint?: string | undefined;
+  readonly files?: { maxFiles: number; maxBytes: number; hint: string } | undefined;
+  connection?(): { epoch: string; connectedAt?: number } | undefined;
+  pending?(): string | undefined;
   create?(): string | undefined;
   panel(page: SessionPage): Promise<{ info: SessionPanel; live: Availability }>;
   reply(view: View): void;
@@ -41,6 +44,20 @@ export function sessionContext(input: BridgeInput, key: string, receipt: InputRe
   };
 }
 
+// The input receipt survives restarts. Reconnecting must never upgrade
+// an offline input or a request held for reconciliation into a new write.
+function restriction(context: SessionContext, task: SessionTask) {
+  const { receipt, sentAt } = context;
+  if (task.connection || receipt.connection !== undefined) {
+    const current = task.connection?.();
+    if (!current || !current.epoch || current.epoch !== receipt.connection ||
+        (sentAt !== undefined && (!Number.isSafeInteger(sentAt) || sentAt <= 0 ||
+          current.connectedAt === undefined || !Number.isSafeInteger(current.connectedAt) || sentAt < current.connectedAt)))
+      return "При получении сообщения связь с " + task.keyboard.application + " отсутствовала или сменилась. Запрос не отправлен.";
+  }
+  return task.pending?.() ?? (receipt.blocked ? "Прежний запрос требует сверки. Новый запрос не отправлен." : undefined);
+}
+
 /** Interpret only the original admitted VK envelope. Native code receives
  * accepted operations, never title changes, rejected commands or file URLs. */
 export async function dispatchSessionInput(input: BridgeInput, context: SessionContext, task: SessionTask, files?: FileReader) {
@@ -54,11 +71,12 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
     return reject("На вопросы и запросы разрешений отвечай в " + task.client + ". Сообщение не отправлено.");
 
   const hasFiles = !!(input.hasAttachments || input.pilotFileBatch);
-  const canRead = hasFiles && input.hasAttachments && input.pilotFileBatch && task.fileHint && files &&
+  const grant = task.files;
+  const canRead = hasFiles && input.hasAttachments && input.pilotFileBatch && grant && files &&
     input.vkSentAtMs && context.origin === "message" && input.text.trim() && !input.text.trimStart().startsWith("/");
   if ((hasFiles && !canRead) || input.attachments?.length || input.attachmentError || context.origin === "edit" || input.mergedEventIds)
-    return reject(task.fileHint
-      ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. " + task.fileHint
+    return reject(grant
+      ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. " + grant.hint
       : "Пилот " + task.keyboard.application + " принимает отдельные текстовые сообщения. Запрос не отправлен.");
 
   const request = task.keyboard.request(input, () => task.create?.());
@@ -66,13 +84,26 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
   if (request.kind === "decline") return reject(request.text);
   if (request.kind === "page") {
     const { info, live } = await task.panel(request.page);
-    if (context.current()) task.reply(sessionPanel(task.keyboard, request.page, info, live));
+    if (!context.current()) return;
+    const reason = restriction(context, task);
+    const panel: SessionPanel = reason && info.activity !== "waiting"
+      ? { ...info, activity: "held", choice: undefined, report: () => info.report() + "\n" + reason }
+      : info;
+    task.reply(sessionPanel(task.keyboard, request.page, panel, live));
     return;
   }
+  const reason = restriction(context, task);
+  if (reason) return reject(reason);
   if (request.kind !== "prompt") return task.execute(request);
   if (!input.text.trim()) return reject("Пришли текст отдельным сообщением.");
   return task.execute({
     kind: "prompt", text: input.text,
-    ...(canRead && files && { files: (limits: SessionFileLimits) => files(input, limits) }),
+    ...(canRead && files && grant && { files: ({ deadline, check }: FileCheck) => files(input, {
+      maxFiles: grant.maxFiles, maxBytes: grant.maxBytes, deadline,
+      check() {
+        if (!context.current() || restriction(context, task)) throw Error("Stale attachment request");
+        check();
+      },
+    }) }),
   });
 }

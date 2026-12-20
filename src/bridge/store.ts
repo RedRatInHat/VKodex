@@ -1070,6 +1070,7 @@ export class BridgeStore {
       // the original journal has an older on-disk address format to preserve.
       return { revision: state.revision, ...(state.window !== undefined && { window: state.window }),
         ...(state.permissionRevision !== undefined && { permissionRevision: state.permissionRevision }),
+        ...(state.connection !== undefined && { connection: state.connection }),
         ...(state.fileLimit !== undefined && { fileLimit: state.fileLimit }) };
     });
   }

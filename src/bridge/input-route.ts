@@ -87,6 +87,7 @@ export class InputJournal {
     const target = { id, peerId, sourceId: row.source_id, threadId: row.thread_id };
     const state = row.host_id === "@" + provider && row.attached === 0 ? this.sources.get(provider)?.(target, preparing) : undefined;
     if (!state || !Number.isSafeInteger(state.revision) || state.revision < 0 ||
+        (state.connection != null && (typeof state.connection !== "string" || !state.connection.trim())) ||
         (state.window !== undefined && (typeof state.window !== "string" || !state.window)) ||
         (state.permissionRevision !== undefined && (!Number.isSafeInteger(state.permissionRevision) || state.permissionRevision < 1))) {
       // Reserve a missing application's address. No later registration can
@@ -109,7 +110,7 @@ export class InputJournal {
       ...(state?.connection === undefined ? {} : { connection: state.connection }), blocked,
       peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
     return { eventId: input.eventId, receipt, ...(state
-      ? { deferredFileLimit: !blocked && Number.isSafeInteger(limit) && limit > 0 ? limit : 0 } : {}) };
+      ? { deferredFileLimit: !blocked && state.connection !== null && Number.isSafeInteger(limit) && limit > 0 ? limit : 0 } : {}) };
   }
 
   current(input: BridgeInput) {

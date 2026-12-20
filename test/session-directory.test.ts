@@ -6,6 +6,7 @@ import { sessionCatalog } from "../src/bridge/session-catalog.js";
 import { sessionKeyboard } from "../src/bridge/session-keyboard.js";
 import type { SessionOperationRequest } from "../src/bridge/session-input.js";
 import type { View } from "../src/bridge/contracts.js";
+import type { ApplicationInputState } from "../src/bridge/input-route.js";
 import { SessionDirectory, SessionLane, type ManagerNotices, type SessionEndpoint } from "../src/bridge/session-directory.js";
 
 const access = { ownerId: 42, groupId: 83 };
@@ -14,15 +15,21 @@ const picker = sessionCatalog({ prefix: "ui", name: "Lab", command: "/lab" });
 const drain = () => new Promise(resolve => setImmediate(resolve));
 const key = (peer: number, id: string) => JSON.stringify([peer, id]);
 
-function fixture(t: TestContext) {
-  const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }, { key: "other" }] });
+function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revision"> = {}) {
+  let now = 110_000, revision = 1;
+  // A durable journal can reserve a valid route for read-only navigation
+  // while a previous result is pending. A missing dynamic grant cannot.
+  const store = new BridgeStore(":memory:", { applications: [
+    { key: "lab", ...(admission.blocked && { storage: { enabled: true, open: () => ({
+      recover() {}, inputState: (_, preparing) => ({ revision, ...(preparing && admission) }),
+    }) } }) }, { key: "other" },
+  ] });
   t.after(() => store.close());
   const calls: string[] = [];
   const received: SessionOperationRequest[] = [];
   const replies: View[] = [];
-  let now = 110_000, revision = 1;
   const scoped = applicationStore(store, "lab", access, () => true, () => true, "/lab", () => now);
-  store.registerInputSource("lab", () => ({ revision }));
+  if (!admission.blocked) store.registerInputSource("lab", () => ({ ...admission, revision }));
   const session = (peer: number, source: string): SessionEndpoint => ({
     lane: new SessionLane(), code: source.repeat(16), destination: source, peerId: peer,
     source, offersCreation: false, exchanging: () => true, allowed: () => true,
@@ -181,6 +188,65 @@ test("a delayed panel must not issue controls or publish facts for a rotated ses
   await d.handle(request, key(peerId, request.eventId));
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.replies, []);
+  await d.stop();
+});
+
+for (const [reason, admission] of [
+  ["unknown previous result", { blocked: true }],
+  ["offline at ingress", { connection: null }],
+  ["reconnected", { connection: "earlier" }],
+  ["received before startup", { connection: "live" }],
+] as const) {
+  test("session admission fences new work but keeps navigation for " + reason, async t => {
+    const f = fixture(t, admission);
+    const open = f.a.session;
+    f.a.session = context => ({
+      ...open(context)!,
+      ...("connection" in admission && { connection: () => ({ epoch: "live", connectedAt: 15 }) }),
+    });
+    const d = f.directory(f.a);
+    let n = 10;
+    for (const text of ["/menu", "prompt", "/model P/m", "/compact"]) {
+      const request = { eventId: "message:" + n++, peerId, senderId: access.ownerId, text, vkSentAtMs: 14 };
+      f.store.receiveInput(request);
+      const id = key(peerId, request.eventId);
+      const receipt = f.store.inputReceipt(id)!;
+      if ("connection" in admission) assert.equal(receipt.connection, admission.connection);
+      else assert.equal(receipt.blocked, true);
+      await d.handle(request, id);
+      assert.equal(f.store.inputState(id), "done");
+    }
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.replies.length, 4);
+    assert.ok(f.replies[0]!.buttons?.some(b => b.label === "Статус"));
+    assert.doesNotMatch(JSON.stringify(f.replies[0]), /:models:|:compact:/u);
+    assert.ok(f.replies.slice(1).every(reply => /не отправлен|недоступ/u.test(reply.text)));
+    await d.stop();
+  });
+}
+
+test("a matching connection admits fresh work and fences a reconnect during a page read", async t => {
+  const f = fixture(t, { connection: "live" });
+  const d = f.directory(f.a);
+  const open = f.a.session;
+  let epoch = "live";
+  f.a.session = context => {
+    const task = open(context)!;
+    return { ...task, connection: () => ({ epoch, connectedAt: 15 }), async panel(page) {
+      const result = await task.panel(page);
+      epoch = "new";
+      return result;
+    } };
+  };
+  let n = 20;
+  for (const text of ["prompt", "/menu"]) {
+    const input = { eventId: "message:" + n++, peerId, senderId: access.ownerId, text, vkSentAtMs: 15 };
+    f.store.receiveInput(input);
+    await d.handle(input, key(peerId, input.eventId));
+  }
+  assert.deepEqual(f.calls, ["a message:20"]);
+  assert.equal(f.replies.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.replies[0]), /:models:|:compact:/u);
   await d.stop();
 });
 

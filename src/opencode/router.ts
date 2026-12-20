@@ -783,7 +783,7 @@ class SessionRoute {
     const refuse = () => this.commandReply(b, context, { text: this.now() >= deadline
       ? "Срок команды /compact истёк. Сжатие не запущено."
       : "Сжатие не запущено. Проверь свободную сессию и обнови /menu." });
-    if (r.blocked || this.blocking(b) || this.journal.compaction(b.id) || this.now() >= deadline) return refuse();
+    if (this.now() >= deadline) return refuse();
     const { client, snap } = await this.observe(b);
     const after = this.readyForCompact(b, client, snap);
     if (!after || !client.compact) return refuse();
@@ -852,7 +852,6 @@ class SessionRoute {
     if (this.now() >= deadline) return expired();
     const card = button && this.store.getValue<ModelCard>(cardKey);
     if (button && (!card || !card.actions.includes(button) || card.until <= this.now())) return stale();
-    if (r.blocked || this.blocking(b)) return unavailable();
     const requested = card ? card.ids[card.actions.indexOf(button!)] : argument || undefined;
     const id = card ? requested : grant.ids.find(value => grant.providerID + "/" + value === requested);
     if (requested && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
@@ -951,7 +950,11 @@ class SessionRoute {
     return {
       floor: window?.floor ?? b.floor, client: "OpenCode Desktop",
       keyboard: taskKeyboard(b, window?.tag),
-      fileHint: b.files ? "Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." : undefined,
+      ...(this.pilot.control && { connection: () => this.pilot.connection() }),
+      pending: () => this.journal.compaction(b.id) ? "Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь."
+        : this.blocking(b) ? "Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь." : undefined,
+      files: b.files ? { maxFiles: fileCount, maxBytes: fileBytes,
+        hint: "Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." } : undefined,
       create: () => this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
       panel: page => this.taskPanel(b, page, !!r.blocked),
       reply: view => this.decline(b, context, view),
@@ -968,18 +971,10 @@ class SessionRoute {
   private async execute(context: SessionContext, b: OpenCodeBinding, request: SessionOperationRequest) {
     const { key, receipt: r } = context;
     const refuse = (text: string) => this.decline(b, context, { text });
-    if (this.pilot.control) {
-      const current = this.pilot.connection();
-      if (!current || r.connection !== current.epoch || (context.sentAt !== undefined &&
-        (current.connectedAt === undefined || context.sentAt < current.connectedAt)))
-        return refuse("При получении сообщения связь с OpenCode отсутствовала или сменилась. Запрос не отправлен.");
-    }
     if (request.kind === "model") return this.chooseModel(context, b, request.argument, request.button);
     if (request.kind === "compact") return this.compact(context, b, request.button);
     const { text, files } = request;
     if (text.length > 8192 || this.pilot.permitsInput?.(text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
-    if (this.journal.compaction(b.id)) return refuse("Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь.");
-    if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");
     const expired = "Срок отправки истёк. Запрос не отправлен.";
     if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(expired);
     const order = b.models && this.modelOrder(b);
@@ -1009,7 +1004,7 @@ class SessionRoute {
     if (files) {
       try {
         const batch = await files({
-          maxFiles: fileCount, maxBytes: fileBytes, deadline: this.journal.dispatchDeadline(r),
+          deadline: this.journal.dispatchDeadline(r),
           check: () => this.requireLive(b, client, r),
         });
         payload = withFiles(plain, batch.map(({ bytes, image }, i) => encodeFile(bytes, i + 1, image)));
