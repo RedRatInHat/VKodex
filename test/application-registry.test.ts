@@ -685,6 +685,45 @@ test("only an original private verify command can reopen its own registered read
   assert.equal(store.readbackDenial(second, access)!.nonce, renewed);
 });
 
+test("a VK edit or deletion queued before replacement cannot touch the cancelled message", async t => {
+  for (const action of ["edit", "delete", "revision"]) {
+    const store = new BridgeStore();
+    t.after(() => store.close());
+    const peerId = 2_000_000_206;
+    const binding = store.ensureBinding({ hostId: "local", threadId: "one", title: "one", workspace: "D:/test", updatedAt: 1 });
+    store.setChat(binding.id, peerId, 206);
+    const add = (text: string) => store.enqueue("item", peerId, { text }, binding.id, action === "delete" ? "activity" : true);
+    const writes: string[] = [];
+    let waiting = true;
+    const slot = async (op: string, check?: () => Promise<void>) => {
+      if (waiting) {
+        waiting = false;
+        if (action === "revision") add("latest");
+        else store.setChat(binding.id, peerId + 1, 207);
+      }
+      await check?.();
+      writes.push(op);
+    };
+    const chat = {
+      async send() { return { peerId, conversationMessageId: 30 }; },
+      async edit(_: unknown, view: { text: string }, check?: () => Promise<void>) { await slot(view.text, check); },
+      async delete(_: unknown, check?: () => Promise<void>) { await slot("delete", check); },
+    } as unknown as BridgeChat;
+    const worker = new DeliveryWorker(chat, store, new AccessGate(access, store), 0, () => 100);
+    add("first");
+    await worker.flush();
+    if (action === "delete") store.deleteActivity("item");
+    else add("old edit");
+    await worker.flush();
+    assert.equal(waiting, false);
+    assert.deepEqual(writes, [], action);
+    await worker.flush();
+    assert.deepEqual(writes, action === "revision" ? ["latest"] : []);
+    assert.equal(store.deliveryHealth().lastFailure, null);
+    assert.equal(store.pendingDeliveries().length, 0);
+  }
+});
+
 test("the VK slot drops obsolete native panels and only an explicit refusal releases a fresh send", async t => {
   for (const key of ["manager", "application:two:reply"]) {
     const store = new BridgeStore();

@@ -2170,6 +2170,12 @@ export class BridgeStore {
     if (delivery.kind === "activity" || delivery.kind === "delete") return Boolean(this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id = ? AND revision = ? AND delivered_revision < ?").get(delivery.id, delivery.revision, delivery.revision));
     return Boolean(this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id = ? AND delivered_revision < ?").get(delivery.id, delivery.revision));
   }
+  currentMutation(d: Delivery, handle: MessageHandle): boolean {
+    return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
+      "AND kind=? AND revision=? AND delivered_revision<revision AND json_extract(handle,'$.peerId')=? " +
+      "AND json_extract(handle,'$.conversationMessageId')=?")
+      .get(d.id, d.key, d.bindingId, d.peerId, d.kind, d.revision, handle.peerId, handle.conversationMessageId);
+  }
   saveHandle(id: number, handle: MessageHandle): void {
     this.db.prepare("UPDATE bridge_delivery SET handle = ? WHERE id = ?").run(JSON.stringify(handle), id);
   }

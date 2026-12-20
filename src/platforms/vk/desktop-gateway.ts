@@ -549,13 +549,13 @@ export class DesktopVkGateway implements BridgeChat {
     return { peerId, conversationMessageId: item.conversation_message_id as number };
   }
 
-  async edit(handle: MessageHandle, view: View): Promise<void> {
+  async edit(handle: MessageHandle, view: View, authorize?: () => Promise<void>): Promise<void> {
     view = boundedInteractiveView(view);
-    await this.write(() => this.vk.api.messages.edit({ peer_id: handle.peerId, cmid: handle.conversationMessageId, message: view.text, ...(view.buttons ? { keyboard: vkKeyboard(view) } : {}), ...(view.attachments?.length ? { attachment: view.attachments.join(",") } : {}), dont_parse_links: 1, disable_mentions: 1 }));
+    await this.write(() => this.vk.api.messages.edit({ peer_id: handle.peerId, cmid: handle.conversationMessageId, message: view.text, ...(view.buttons ? { keyboard: vkKeyboard(view) } : {}), ...(view.attachments?.length ? { attachment: view.attachments.join(",") } : {}), dont_parse_links: 1, disable_mentions: 1 }), authorize);
   }
 
-  async delete(handle: MessageHandle): Promise<void> {
-    await this.write(() => this.vk.api.messages.delete({ peer_id: handle.peerId, cmids: handle.conversationMessageId, delete_for_all: 1, group_id: this.config.access.groupId }));
+  async delete(handle: MessageHandle, authorize?: () => Promise<void>): Promise<void> {
+    await this.write(() => this.vk.api.messages.delete({ peer_id: handle.peerId, cmids: handle.conversationMessageId, delete_for_all: 1, group_id: this.config.access.groupId }), authorize);
   }
 
   async uploadDocument(peerId: number, name: string, contents: string): Promise<string> {

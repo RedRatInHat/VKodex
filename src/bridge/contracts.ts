@@ -92,8 +92,9 @@ export interface BridgeChat {
   pilotFiles?(input: BridgeInput): Promise<readonly RemoteAttachment[]>;
   pilotFloor?(peerId: number): Promise<number | "hidden">;
   verifyPilotMarker?(handle: MessageHandle, text: string, randomId: number): Promise<boolean>;
-  edit(handle: MessageHandle, view: View): Promise<void>;
-  delete(handle: MessageHandle): Promise<void>;
+  /** Queued transports must check the revision and destination in the write slot. */
+  edit(handle: MessageHandle, view: View, authorize?: () => Promise<void>): Promise<void>;
+  delete(handle: MessageHandle, authorize?: () => Promise<void>): Promise<void>;
   uploadDocument(peerId: number, name: string, contents: string): Promise<string>;
   uploadFile?(peerId: number, name: string, contents: Buffer, kind: "image" | "file", traceId?: string): Promise<string>;
   /** Read-only VK API lookup for an exact document attachment. The caller

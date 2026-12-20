@@ -22,6 +22,8 @@ export class AccessGate {
   }
 }
 
+class SupersededDelivery extends Error {}
+
 export class DeliveryWorker {
   private flushing: Promise<void> | null = null;
   private readonly lastCommentaryEdit = new Map<string, number>();
@@ -65,9 +67,9 @@ export class DeliveryWorker {
   private async obtainReceipt(d: Delivery, current: (cmid?: number) => boolean,
     checkAudience: () => Promise<void>, provider?: string): Promise<MessageHandle> {
     const authorize = async () => {
-      if (!current()) throw Error("Stale delivery");
+      if (!current()) throw new SupersededDelivery();
       await checkAudience();
-      if (!current()) throw Error("Stale delivery");
+      if (!current()) throw new SupersededDelivery();
     };
     let receipt: MessageHandle | null;
     if (d.firstView) {
@@ -83,7 +85,7 @@ export class DeliveryWorker {
       const claim = async () => {
         await authorize();
         if (claimed || !current() || !(provider === undefined ? this.store.sending(d) : this.store.claimApplicationDelivery(d, provider)))
-          throw Error("Already attempted");
+          throw new SupersededDelivery();
         claimed = true;
       };
       try {
@@ -191,14 +193,18 @@ export class DeliveryWorker {
           continue;
         }
         const handle = delivery.handle ?? await this.obtainReceipt(delivery, () => this.active(delivery), async () => {
-          if (!await this.gate.check(delivery.peerId)) throw Error("Inactive VK destination");
+          if (!await this.gate.check(delivery.peerId)) throw new SupersededDelivery();
         });
         if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0)
           throw Error("Invalid message handle");
         if (!delivery.handle) this.store.saveHandle(delivery.id, handle);
         if (!this.active(delivery)) continue;
+        const authorizeChange = async () => {
+          if (!await this.gate.check(delivery.peerId) || !this.active(delivery) || !this.store.currentMutation(delivery, handle))
+            throw new SupersededDelivery();
+        };
         if (delivery.kind === "delete") {
-          await this.chat.delete(handle);
+          await this.chat.delete(handle, authorizeChange);
           this.store.delivered(delivery, handle);
           this.store.recordDeliverySuccess(this.now());
           this.retries.delete(delivery.id);
@@ -207,13 +213,18 @@ export class DeliveryWorker {
         const firstView = delivery.firstView ?? delivery.view;
         const view = JSON.stringify(delivery.view);
         const knownView = this.store.getValue<string>(`delivered-view:${delivery.key}`);
-        if ((delivery.handle || JSON.stringify(firstView) !== view) && knownView !== view) await this.chat.edit(handle, delivery.view);
+        if ((delivery.handle || JSON.stringify(firstView) !== view) && knownView !== view)
+          await this.chat.edit(handle, delivery.view, authorizeChange);
         this.store.setValue(`delivered-view:${delivery.key}`, view);
         this.store.delivered(delivery, handle);
         this.store.recordDeliverySuccess(this.now());
         this.retries.delete(delivery.id);
         if (streamed) this.lastCommentaryEdit.set(delivery.key, this.now());
       } catch (error) {
+        if (error instanceof SupersededDelivery) {
+          this.retries.delete(delivery.id);
+          continue;
+        }
         if (error instanceof ChatRateLimitError) {
           this.store.recordDeliveryFailure(delivery, "rate_limit", error.retryAfterMs, this.now());
           this.store.setValue("vk-delivery-paused-until", this.now() + error.retryAfterMs);

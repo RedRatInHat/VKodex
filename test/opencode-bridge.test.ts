@@ -1390,6 +1390,10 @@ test("VK readback needs the exact sender, peer, text and random_id; permission c
   t.mock.method(vk.api, "callWithRequest", async () => { calls++; return data as never; });
   const view = { text: receipt.text };
   await assert.rejects(gateway.sendChecked(peer, view, 122, async () => { throw Error("membership changed"); }));
+  const handle = { peerId: peer, conversationMessageId: 350 };
+  const stale = async () => { throw Error("cancelled while queued"); };
+  await assert.rejects(gateway.edit(handle, view, stale), /cancelled while queued/u);
+  await assert.rejects(gateway.delete(handle, stale), /cancelled while queued/u);
   assert.equal(calls, 0);
   data = { count: 2, items: [{ member_id: 42 }, { member_id: -101 }] };
   assert.deepEqual(await gateway.pilotMembers(peer), [42, -101]);
