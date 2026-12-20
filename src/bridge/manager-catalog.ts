@@ -60,6 +60,14 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     return route && route.allowed() ? route : undefined;
   }
 
+  // A queued command must still name the same session. A still-visible
+  // session alone says nothing about a one-shot action or creation grant.
+  permits(route: Route, request: ManagerRequest) {
+    if (request.kind === "control")
+      return this.control(request.token) === route && route.availableAction(request);
+    return route.allowed() && (request.kind !== "create" || route.offersCreation);
+  }
+
   availableAction(input: BridgeInput, action: string) {
     if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId || !standaloneManagerInput(input)) return false;
     const { picker } = this.directory;

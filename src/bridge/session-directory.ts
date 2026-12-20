@@ -153,9 +153,14 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
         }
         if (!allowed) return;
         const context = sessionContext(input, key, receipt, () =>
-          !this.stopped && this.store.currentInput(input) && (manager ? route.allowed() : route.exchanging()));
+          !this.stopped && this.store.currentInput(input) && (manager ? this.manager.permits(route, manager) : route.exchanging()));
         try {
-          if (manager) return await route.manage(context, manager);
+          if (manager) {
+            if (!this.manager.permits(route, manager)) return this.notices.owner(route.code, key, {
+              text: "Действие недоступно. Проверь " + this.options.picker.controls.command + ".",
+            });
+            return await route.manage(context, manager);
+          }
           const task = route.session(context);
           if (!task) return this.notices.inactive(input, receipt);
           await dispatchSessionInput(input, context, task, this.options.files);

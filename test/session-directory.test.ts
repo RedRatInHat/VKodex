@@ -296,6 +296,42 @@ test("a matching connection admits fresh work and fences a reconnect during a pa
   await d.stop();
 });
 
+test("a revoked private button cannot reach a still visible session after waiting in the queue", async t => {
+  const f = fixture(t);
+  let allowed = true;
+  f.a.availableAction = control => allowed && control.token === "ui:confirm";
+  const d = f.directory(f.a);
+  let release!: () => void;
+  f.a.sync = () => new Promise<void>(resolve => { release = resolve; });
+  d.tick();
+  await drain();
+  const original = { senderId: access.ownerId, peerId: access.ownerId, eventId: "callback:1", text: "", action: "ui:confirm" };
+  assert.equal(d.availableAction(original, original.action), true);
+  const typed = { senderId: access.ownerId, peerId: access.ownerId, eventId: "message:6", text: "/button ui:confirm" };
+  const queued = [original, typed].map(event => {
+    f.store.receiveInput(event);
+    return d.handle(event, key(event.peerId, event.eventId));
+  });
+  allowed = false;
+  release();
+  await Promise.all(queued);
+  assert.equal(d.availableAction(original, original.action), false);
+  assert.equal(f.a.allowed(), true);
+  assert.deepEqual(f.calls, []);
+  for (const event of [original, typed]) assert.equal(f.store.inputState(key(event.peerId, event.eventId)), "done");
+  const rejected = f.scoped.outbox.pending();
+  assert.equal(rejected.length, 2);
+  assert.ok(rejected.every(d => d.peerId === access.ownerId && /недоступно/u.test(d.view.text)));
+  allowed = true;
+  await d.handle(original, key(original.peerId, original.eventId));
+  assert.deepEqual(f.calls, []);
+  const later = { ...typed, eventId: "message:7" };
+  f.store.receiveInput(later);
+  await d.handle(later, key(later.peerId, later.eventId));
+  assert.deepEqual(f.calls, ["a message:7"]);
+  await d.stop();
+});
+
 test("a revoked manager entry cannot pass a queued command to a session", async t => {
   const f = fixture(t);
   const d = f.directory(f.a);
