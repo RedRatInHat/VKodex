@@ -57,7 +57,7 @@ let entrySha256: string | undefined;
 const events = new Set(["input.received", "input.queued", "input.associated", "input.started", "input.watchdog", "input.prepare",
   "input.journal", "input.adapter", "input.result", "input.finished", "connection.start", "connection.join",
   "connection.skip", "connection.result", "connection.lifecycle", "route.selected", "route.fallback",
-  "rpc.stage", "subscription.stage", "vk.reconciliation"]);
+  "rpc.stage", "subscription.stage", "vk.reconciliation", "vk.conversation"]);
 const words = new Set(["start", "success", "failure", "accepted", "rejected", "unknown", "not-dispatched", "finished",
   "prepare", "dispatch", "edit", "queue", "steer", "command", "observe", "passive", "profile-owner", "exclusive-owner",
   "connected-desktop", "base", "owner-conflict", "runtime-stopped", "current", "stale", "matching", "not-attached",

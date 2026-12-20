@@ -65,6 +65,8 @@ export const taskChatTitle = (title: string): string => `[VKodex] ${title}`.slic
 
 export interface BridgeChat {
   createConversation(title: string): Promise<{ readonly peerId: number; readonly chatId: number }>;
+  /** Read-only proof for a single pending creation. A chat name alone is insufficient. */
+  matchesCreatedConversation?(peerId: number, markedTitle: string, startedAt: number): Promise<boolean>;
   renameConversation(peerId: number, title: string, beforeWrite: () => Promise<void>): Promise<void>;
   inviteLink(peerId: number): Promise<string>;
   send(peerId: number, view: View, randomId: number): Promise<MessageHandle>;
