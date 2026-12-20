@@ -100,8 +100,8 @@ export class DeliveryWorker {
       }
       if (!claimed) throw Error("VK gateway skipped authorization");
     }
-    if (receipt?.peerId !== d.peerId || !Number.isSafeInteger(receipt.conversationMessageId) ||
-        receipt.conversationMessageId <= 0 || !current(receipt.conversationMessageId)) throw Error("Unconfirmed VK delivery");
+    if (!this.store.validReceipt(d, receipt) || !current(receipt.conversationMessageId))
+      throw Error("Unconfirmed VK delivery");
     return receipt;
   }
 
@@ -196,8 +196,7 @@ export class DeliveryWorker {
         const handle = delivery.handle ?? await this.obtainReceipt(delivery, () => this.active(delivery), async () => {
           if (!await this.gate.check(delivery.peerId)) throw new SupersededDelivery();
         });
-        if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0)
-          throw Error("Invalid message handle");
+        if (delivery.handle && !this.store.validReceipt(delivery, handle)) throw Error("Invalid message handle");
         if (!delivery.handle) this.store.saveHandle(delivery.id, handle);
         if (!this.active(delivery)) continue;
         const authorizeChange = async () => {

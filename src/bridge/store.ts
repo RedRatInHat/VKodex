@@ -2178,6 +2178,16 @@ export class BridgeStore {
     if (delivery.kind === "activity" || delivery.kind === "delete") return Boolean(this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id = ? AND revision = ? AND delivered_revision < ?").get(delivery.id, delivery.revision, delivery.revision));
     return Boolean(this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id = ? AND delivered_revision < ?").get(delivery.id, delivery.revision));
   }
+  /** A VK cmid belongs to one message in one peer. A stale receipt must
+   * never turn a later edit into a write to someone else's answer. */
+  validReceipt(d: Delivery, handle: MessageHandle | null): handle is MessageHandle {
+    return handle?.peerId === d.peerId && Number.isSafeInteger(handle.conversationMessageId) &&
+      handle.conversationMessageId > 0 && !this.db.prepare(`SELECT 1 FROM bridge_delivery
+        WHERE peer_id=? AND handle IS NOT NULL
+        AND CASE WHEN json_valid(handle) THEN json_extract(handle, '$.conversationMessageId') END = ?
+        AND id<>? LIMIT 1`).get(d.peerId, handle.conversationMessageId, d.id);
+  }
+
   currentMutation(d: Delivery, handle: MessageHandle): boolean {
     return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
       "AND kind=? AND revision=? AND delivered_revision<revision AND json_extract(handle,'$.peerId')=? " +

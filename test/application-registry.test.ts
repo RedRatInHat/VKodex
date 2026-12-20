@@ -685,6 +685,40 @@ test("only an original private verify command can reopen its own registered read
   assert.equal(store.readbackDenial(second, access)!.nonce, renewed);
 });
 
+test("a VK message already bound to another answer cannot become the target of a new delivery", async t => {
+  for (const key of ["manager-next", "application:two:next"]) {
+    const store = new BridgeStore();
+    t.after(() => store.close());
+    const previous = { peerId: access.ownerId, conversationMessageId: 45 };
+    store.enqueue("previous", previous.peerId, { text: "same" });
+    store.delivered(store.pendingDeliveries()[0]!, previous);
+    store.enqueue("other-peer", 2_000_000_021, { text: "same" });
+    store.delivered(store.pendingDeliveries()[0]!, { peerId: 2_000_000_021, conversationMessageId: 46 });
+    store.enqueue(key, access.ownerId, { text: "same" });
+    let writes = 0, reads = 0;
+    const chat = deliveryChat({
+      async sendChecked(_peer, _view, _id, authorize) {
+        await authorize();
+        writes++;
+        return previous;
+      },
+      async findSent(peerId) {
+        return ++reads === 1 ? previous : { peerId, conversationMessageId: 46 };
+      },
+    });
+    const registry = new ApplicationRegistry({ ...context, store, chat, applications: [fixture("two").registration] });
+    const flush = () => new DeliveryWorker(chat, store, new AccessGate(access, store), 0, Date.now, 50, registry).flush();
+    await flush();
+    assert.equal(store.deliveryHandle(key), null);
+    await flush();
+    assert.equal(store.deliveryHandle(key), null);
+    await flush();
+    assert.deepEqual([writes, reads], [1, 2]);
+    assert.deepEqual(store.deliveryHandle("previous"), previous);
+    assert.equal(store.deliveryMessageId(key), 46);
+  }
+});
+
 test("a VK edit or deletion queued before replacement cannot touch the cancelled message", async t => {
   for (const action of ["edit", "delete", "revision"]) {
     const store = new BridgeStore();
@@ -990,12 +1024,12 @@ test("disabled, unrecognized and stale deliveries stay in their own lane while o
   const chat = deliveryChat({
     async send(peerId, view) {
       sent.push(view.text);
-      return { peerId, conversationMessageId: 12 };
+      return { peerId, conversationMessageId: 10 + sent.length };
     },
     async sendChecked(peerId, view, _id, authorize) {
       await authorize();
       sent.push(view.text);
-      return { peerId, conversationMessageId: 11 };
+      return { peerId, conversationMessageId: 10 + sent.length };
     },
     findSent: unreachable,
   });
@@ -1010,6 +1044,7 @@ test("disabled, unrecognized and stale deliveries stay in their own lane while o
   await worker.flush();
   await worker.flush();
   assert.deepEqual(sent.sort(), ["application:two:id", "reply:ordinary"]);
+  assert.notEqual(store.deliveryMessageId("application:two:id"), store.deliveryMessageId("reply:ordinary"));
   assert.deepEqual(store.pendingDeliveries().map(d => d.key).sort(), blocked.sort());
   assert.equal(registry.health().find(check => check.name === "faulty")?.state, "failed");
 });
