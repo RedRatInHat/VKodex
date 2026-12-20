@@ -1,4 +1,5 @@
-import { openCodeApplication } from "./opencode/application.js";
+import { desktopOpenCode } from "./opencode/application.js";
+import { prepareDesktopApplications } from "./desktop/applications.js";
 import { mkdir, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -89,28 +90,8 @@ const diagnosticStatusTimer = setInterval(() => {
   }
 }, 60_000);
 diagnosticStatusTimer.unref();
-// A failed optional pilot must never take down the owner's Codex gateway.
-async function loadPilot() {
-  const directory = process.env.VKODEX_OPENCODE_PILOT_DIRECTORY?.trim();
-  const list = process.env.VKODEX_OPENCODE_PILOT_DIRECTORIES?.trim();
-  if ((!directory && !list) || process.env.VKODEX_PREDECESSOR_SNAPSHOT_SHA256) return;
-  if (!runtimeLease.supportsApplications) {
-    logger.warn("OpenCode disabled. Prepare a compatible runtime data directory before enabling the pilot.");
-    return { pilots: [], unavailable: 1, onChange(_wake: (source: string) => void) {}, close() {} };
-  }
-  try {
-    const { openPilotSet, pilotDirectories } = await import("./opencode/pipe.js");
-    const result = await openPilotSet(pilotDirectories(directory, list));
-    if (result.unavailable) logger.warn("One or more OpenCode pilots are unavailable. Check local pairing.");
-    return result;
-  } catch {
-    logger.warn("OpenCode catalog is unavailable. Check local pairing.");
-    return { pilots: [], unavailable: 1, onChange(_wake: (source: string) => void) {}, close() {} };
-  }
-}
-const pilot = await loadPilot();
-const applications = [openCodeApplication(pilot)];
-const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"), { applications });
+const store = new BridgeStore(path.join(config.dataDir, "vkodex.sqlite"));
+store.assertOwner(config.access.ownerId, config.access.groupId);
 store.assertPrimaryHome(config.codexHome);
 const gateway = new DesktopVkGateway(config, undefined, undefined, logger);
 const catalog = new MultiDesktopCatalog(config.codexHomes,
@@ -138,6 +119,10 @@ const desktop = new ConnectedDesktopTasks(catalog, undefined, metadata,
 const startupAdmission = await loadPredecessorMaintenance(store, config.dataDir,
   config.codexSources.flatMap((source, index) => source.owner === "app-server" ? [sourceIds[index]!.id] : []),
   process.env.VKODEX_PREDECESSOR_SNAPSHOT_SHA256);
+const applications = await prepareDesktopApplications([
+  desktopOpenCode(process.env),
+], { store, lease: runtimeLease, startupAdmission, warn: message => logger.warn(message) });
+
 const recordAppServerDiagnostic = (task: import("./core/codex-tasks.js").TaskRef, event: AppServerStreamDiagnostic): void => {
   // The transport has a task, not a VK binding. Record only for exact attached matches.
   const binding = store.bindings().find(candidate => candidate.attached && sameTask(candidate, task));
@@ -185,7 +170,6 @@ const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
       : Promise.resolve("unclaimed" as const) }, undefined,
   path.join(config.dataDir, "files"), path.join(config.dataDir, "health.json"), config.healthIntervalMs, undefined, config.projectlessRoot, config.inboundFileLimits,
   config.stagedFilePilot);
-pilot?.onChange(source => runtime.applicationChanged("opencode", source));
 const startedAt = Date.now();
 let exitReason = "process_exit";
 let stopping = false;
@@ -197,7 +181,6 @@ const shutdown = async (): Promise<void> => {
   logger.info({ reason: exitReason }, "VKodex desktop bridge is stopping");
   await gateway.stop().catch(() => {});
   await runtime.stop().catch(() => {});
-  pilot?.close();
   await companions?.close();
   await suggestionCleanup;
   await Promise.allSettled(appServerOwners.map(owner => owner.close()));

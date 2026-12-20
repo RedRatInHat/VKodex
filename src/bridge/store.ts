@@ -255,8 +255,9 @@ export class BridgeStore {
   private readonly db: Database;
   private readonly enabledApplications = new Set<string>();
   private readonly journals = new Map<string, ApplicationJournal>();
-  private readonly inputs: InputJournal;
-  private readonly codexRows: string;
+  private inputs: InputJournal;
+  private applicationsInitialized = false;
+  private get codexRows() { return this.inputs.durable ? "provider='codex'" : "1"; }
   /** Physical-name scope for explicit maintenance coordination, never authority
    * to open/replay a task or to move this database to another process. */
   readonly databasePath: string | null;
@@ -267,15 +268,8 @@ export class BridgeStore {
 
   constructor(filename = ":memory:", options: { readonly existingTransferSchemaSha256?: string;
     readonly applications?: readonly StoredApplication[] } = {}) {
-    const apps = options.applications ?? [];
-    if (options.existingTransferSchemaSha256 && apps.length) throw Error("Cannot activate applications during a pinned transfer");
-    const keys = new Set<string>();
-    for (const app of apps) {
-      assertApplicationKey(app.key);
-      if (keys.has(app.key)) throw Error("Duplicate application storage");
-      keys.add(app.key);
-      if (!app.storage || app.storage.enabled) this.enabledApplications.add(app.key);
-    }
+    if (options.existingTransferSchemaSha256 && options.applications?.length)
+      throw Error("Cannot activate applications during a pinned transfer");
     const pinnedSchema = options.existingTransferSchemaSha256;
     if (pinnedSchema !== undefined && (!path.isAbsolute(filename) || !/^[a-f0-9]{64}$/u.test(pinnedSchema))) {
       throw new Error("Invalid existing transfer database pin");
@@ -298,7 +292,7 @@ export class BridgeStore {
       const actual = createHash("sha256").update(JSON.stringify(schema)).digest("hex");
       if (actual !== pinnedSchema) { this.db.close(); throw new Error("Existing transfer database schema changed"); }
       this.inputs = new InputJournal(this.db, this, hasProvider(this.db));
-      this.codexRows = this.inputs.durable ? "provider='codex'" : "1";
+      this.applicationsInitialized = true;
       return;
     }
     this.db.pragma("journal_mode = WAL");
@@ -370,25 +364,7 @@ export class BridgeStore {
     `);
     migrateBindingSources(this.db);
     migrateInboxJournal(this.db);
-    this.inputs = new InputJournal(this.db, this, hasProvider(this.db) || this.enabledApplications.size > 0);
-    if (this.inputs.durable) {
-      try {
-        this.atomic(() => {
-          if (!hasProvider(this.db)) {
-            if (!this.enabledApplications.size) throw Error("Provider schema missing");
-            installProviderColumn(this.db, "applications");
-            installInputRoutes(this.db);
-          }
-          for (const app of apps) {
-            const journal = app.storage?.open(this.db, this);
-            if (!journal) continue;
-            this.journals.set(app.key, journal);
-            if (journal.inputState) this.inputs.register(app.key, journal.inputState.bind(journal));
-          }
-        });
-      } catch (error) { this.db.close(); throw error; }
-    }
-    this.codexRows = this.inputs.durable ? "provider='codex'" : "1";
+    this.inputs = new InputJournal(this.db, this, hasProvider(this.db));
     const operationInputColumns = new Set((this.db.prepare("PRAGMA table_info(bridge_operation_inputs)").all() as { name: string }[]).map(column => column.name));
     if (!operationInputColumns.has("inbox_keys")) this.db.exec("ALTER TABLE bridge_operation_inputs ADD COLUMN inbox_keys TEXT");
     const actionColumns = new Set((this.db.prepare("PRAGMA table_info(bridge_actions)").all() as { name: string }[]).map(column => column.name));
@@ -445,6 +421,45 @@ export class BridgeStore {
         } catch { this.stageLegacyUnaccounted = true; }
       }
     });
+    if (options.applications) {
+      try { this.initializeApplications(options.applications); }
+      catch (error) { this.db.close(); throw error; }
+    }
+  }
+
+  // Desktop first checks the owner and persistent maintenance fence on this
+  // very handle. No second open, no subscriptions before admission, no reload.
+  initializeApplications(apps: readonly StoredApplication[]) {
+    if (this.applicationsInitialized) throw Error("Application storage is already initialized");
+    const keys = new Set<string>();
+    const enabled = new Set<string>();
+    for (const app of apps) {
+      assertApplicationKey(app.key);
+      if (keys.has(app.key)) throw Error("Duplicate application storage");
+      keys.add(app.key);
+      if (!app.storage || app.storage.enabled) enabled.add(app.key);
+    }
+    if (this.inputs.durable || enabled.size) {
+      const inputs = new InputJournal(this.db, this, true);
+      const journals = new Map<string, ApplicationJournal>();
+      this.atomic(() => {
+        if (!this.inputs.durable) {
+          installProviderColumn(this.db, "applications");
+          installInputRoutes(this.db);
+        }
+        for (const app of apps) {
+          const journal = app.storage?.open(this.db, this);
+          if (!journal) continue;
+          journals.set(app.key, journal);
+          if (journal.inputState) inputs.register(app.key, journal.inputState.bind(journal));
+        }
+      });
+      // Publish only after the transaction has committed, including routes.
+      this.inputs = inputs;
+      for (const [key, journal] of journals) this.journals.set(key, journal);
+      for (const key of enabled) this.enabledApplications.add(key);
+    }
+    this.applicationsInitialized = true;
   }
 
   close(): void { this.db.close(); }
@@ -457,7 +472,7 @@ export class BridgeStore {
     this.atomic(() => {
       const saved = this.getValue<string>("identity");
       if (saved !== null && saved !== fingerprint) throw new Error("This bridge database belongs to another configured account");
-      this.setValue("identity", fingerprint);
+      if (saved === null) this.setValue("identity", fingerprint);
     });
   }
 

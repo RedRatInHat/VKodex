@@ -74,6 +74,10 @@ export interface StoredApplication {
 export interface ApplicationRegistration extends StoredApplication {
   readonly manager?: ManagerEntry;
   readonly unavailable: string;
+  /** Native notifications belong to this registration, never to another adapter. */
+  onChange?(wake: (source?: string) => void): void;
+  /** Release resources acquired before start, even if start failed. */
+  close?(): void | Promise<void>;
   /** Only for additional shortcuts. The declared home button routes in the core. */
   matchesManager?(input: BridgeInput): boolean;
   start(context: ApplicationContext): {
@@ -114,11 +118,12 @@ export class ApplicationRegistry {
       }
     }
     for (const app of this.registrations) {
-      if (this.failures.has(app.key)) continue;
+      if (this.failures.has(app.key)) { void this.disconnect(app.key); continue; }
       try {
         const { access, store, chat, now } = options;
         const started = app.start({ access, store, now, chat: applicationChat(chat) });
         this.active.set(app.key, started);
+        if (started.connection && app.storage?.enabled === false) throw Error("Inactive application");
         if (started.connection?.inputState) {
           const release = store.registerInputSource(app.key, address => {
             try { return this.connection(app.key)?.inputState?.(address); }
@@ -126,6 +131,7 @@ export class ApplicationRegistry {
           });
           this.releaseInputs.set(app.key, release);
         }
+        if (started.connection) app.onChange?.(source => this.invalidate(app.key, source));
       }
       catch { this.failures.add(app.key); void this.disconnect(app.key); }
     }
@@ -214,14 +220,18 @@ export class ApplicationRegistry {
   // must not prevent the rest of the bridge from draining during shutdown.
   disconnect(key: string): Promise<void> {
     const app = this.active.get(key);
-    if (!app) return Promise.resolve();
     const previous = this.shutdowns.get(key);
     if (previous) return previous;
+    const registrations = this.registrations.filter(item => item.key === key);
+    if (!registrations.length) return Promise.resolve();
     if (!this.closing) this.failures.add(key);
     this.releaseInputs.get(key)?.();
     this.releaseInputs.delete(key);
     const stopped = Promise.resolve().then(async () => {
-      try { await app.connection?.stop(); } catch { this.failures.add(key); }
+      try { await app?.connection?.stop(); } catch { this.failures.add(key); }
+      for (const registration of registrations) {
+        try { await registration.close?.(); } catch { this.failures.add(key); }
+      }
     });
     this.shutdowns.set(key, stopped);
     return stopped;
@@ -229,7 +239,7 @@ export class ApplicationRegistry {
 
   stop(): Promise<void> {
     return this.closing ??= Promise.resolve().then(async () => {
-      await Promise.all([...this.active.keys()].map(key => this.disconnect(key)));
+      await Promise.all(this.registrations.map(app => this.disconnect(app.key)));
     });
   }
 }

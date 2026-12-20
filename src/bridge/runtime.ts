@@ -706,7 +706,6 @@ export class BridgeRuntime {
     this.managedReceiptReconciliation = work;
   }
 
-  applicationChanged(key: string, source?: string): void { this.applications.invalidate(key, source); }
   get gatewayHistory(): Pick<ApplicationRegistry, "historyRevision"> { return this.applications; }
 
   async handle(input: BridgeInput, ingress?: IngressReceipt): Promise<void> {

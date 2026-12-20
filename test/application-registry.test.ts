@@ -133,6 +133,35 @@ test("duplicate keys or private buttons start neither factory and cannot take tr
   }
 });
 
+test("native events stay scoped to a live registration and resources close once across failures", async () => {
+  const first = fixture("one"), second = fixture("two"), failing = fixture("three");
+  const closed: string[] = [];
+  const changes: ((source?: string) => void)[] = [];
+  const active = [first, second, failing].map(({ registration }, i) => ({
+    ...registration,
+    onChange(wake: (source?: string) => void) {
+      changes.push(wake);
+      if (i === 2) throw Error("subscription failed");
+    },
+    async close() { closed.push(registration.key); if (i === 2) throw Error("close failed"); },
+  }));
+  const registry = new ApplicationRegistry({ ...context, applications: [...active,
+    { ...fixture("four").registration, start: unreachable, close() { closed.push("four"); } }] });
+  assert.equal(registry.connection("three"), undefined);
+  changes[0]!("a");
+  changes[2]!("ignored");
+  const stopped = registry.disconnect("one");
+  changes[0]!("ignored");
+  changes[1]!("b");
+  await stopped;
+  await Promise.all([registry.stop(), registry.disconnect("one"), registry.stop()]);
+  changes[1]!("ignored");
+  assert.deepEqual(first.calls, ["start", "changed a", "stop"]);
+  assert.deepEqual(second.calls, ["start", "changed b", "stop"]);
+  assert.deepEqual(failing.calls, ["start", "stop"]);
+  assert.deepEqual(closed.sort(), ["four", "one", "three", "two"]);
+});
+
 test("adapter errors never publish native exception text or stop another adapter's lifecycle", async () => {
   const failing = fixture("one", { tick: unreachable, stop: async () => unreachable() });
   const other = fixture("two");
