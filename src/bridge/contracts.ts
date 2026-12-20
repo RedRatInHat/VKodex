@@ -7,6 +7,18 @@ export interface BindingRepeaterRoute {
   readonly threadId: string;
 }
 
+/** The store selects the address. A client can only attest its own current admission. */
+export interface HistoryAddress {
+  readonly id: string;
+  readonly sourceId: string;
+  readonly threadId: string;
+  readonly peerId: number;
+}
+
+export interface HistoryAccess {
+  historyRevision(provider: string, address: HistoryAddress): string | undefined;
+}
+
 export interface MessageHandle { readonly peerId: number; readonly conversationMessageId: number }
 export interface Button { readonly label: string; readonly action: string }
 export interface View {

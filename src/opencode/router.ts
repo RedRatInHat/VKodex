@@ -7,7 +7,7 @@ import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures,
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
-import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
+import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "../bridge/contracts.js";
 import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
 import { taskCardLines } from "../bridge/interactive-view.js";
 import type { BridgeStore } from "../bridge/store.js";
@@ -1341,6 +1341,10 @@ export class OpenCodeRouter {
   }
 
   private entries() { return this.routes.filter(route => route.allowed()); }
+
+  historyRevision(address: HistoryAddress) {
+    return this.stopped ? undefined : this.store.openCode?.historyRevision(address);
+  }
 
   private control(action: string) {
     if (!/^oc:[0-9a-f-]{36}$/u.test(action)) return;

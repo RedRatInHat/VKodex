@@ -126,7 +126,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     const manager = new TaskManager(access, desktop, gateway, store, gate, undefined, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, applications);
     const worker = new DeliveryWorker(gateway, store, gate, 0, () => clock, 100, applications);
-    return { store, router, worker, manager, desktop, sdk, session };
+    return { store, router, worker, manager, desktop, sdk, session, applications };
   };
   let state = boot();
   t.after(() => state.store.close());
@@ -970,7 +970,7 @@ test("late VK prompts cannot start a fresh OpenCode turn via Long Poll or histor
   const { manager, store } = s.state;
   await gateway.start(e => manager.handle(e), store);
   try {
-    gateway.startReconciliation(store);
+    gateway.startReconciliation(store, s.state.applications);
     const cursor = "vk-inbound-cursor:" + peer;
     for (let i = 0; i < 200 && store.getValue(cursor) !== 9; ++i)
       await new Promise(resolve => setTimeout(resolve, 5));
@@ -1152,6 +1152,19 @@ test("VK file batch rejects partial downloads, revoked membership and missing gr
   assert.notEqual(s.inputs[0]?.parts[1]?.id, s.inputs[1]?.parts[1]?.id);
 });
 
+test("a registry refusal or revoked OpenCode grant blocks catch-up without falling back to the journal", async t => {
+  const s = await scenario(t);
+  const { store, applications } = s.state;
+  const [bound] = store.gatewayPeers(applications);
+  assert.ok(bound);
+  assert.ok(bound.current());
+  assert.deepEqual(store.gatewayPeers(new ApplicationRegistry()), []);
+  s.flags.authorized = false;
+  assert.equal(bound.current(), false);
+  assert.deepEqual(store.gatewayPeers(applications), []);
+  assert.deepEqual(s.inputs, []);
+});
+
 test("real VK event parser and history recovery share a single operation and ignore an untrusted sender", async t => {
   const s = await scenario(t);
   const vk = new VK({ token: "test-only" });
@@ -1174,7 +1187,7 @@ test("real VK event parser and history recovery share a single operation and ign
   const update = { type: "message_new", group_id: 101, event_id: "lp", v: "5.199",
     object: { message: incoming, client_info: {} } };
   await vk.updates.handleWebhookUpdate(update);
-  gateway.startReconciliation(store);
+  gateway.startReconciliation(store, s.state.applications);
   await vk.updates.handleWebhookUpdate(update);
   for (let i = 0; i < 100 && store.getValue("vk-inbound-cursor:" + peer) !== 10; ++i)
     await new Promise(resolve => setTimeout(resolve, 5));

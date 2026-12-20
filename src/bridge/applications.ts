@@ -1,4 +1,4 @@
-import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, MessageHandle, OwnerAccess } from "./contracts.js";
+import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, MessageHandle, OwnerAccess } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
 
 export interface ApplicationContext {
@@ -18,6 +18,8 @@ export interface ManagerEntry {
 // A connection must prove the destination again before writing or reading back.
 export interface ApplicationConnection {
   handle(input: BridgeInput, receiptId: string): Promise<void>;
+  /** Omit for live-only connections. Rotate on revoke/regrant. No I/O or new subscription. */
+  historyRevision?(address: HistoryAddress): string | undefined;
   availableAction(input: BridgeInput, action: string): boolean;
   accepts(delivery: Delivery): boolean;
   deliveryLane(delivery: Delivery): string;
@@ -77,6 +79,16 @@ export class ApplicationRegistry {
 
   connection(key: string): ApplicationConnection | undefined {
     return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.connection;
+  }
+
+  historyRevision(provider: string, address: HistoryAddress): string | undefined {
+    try {
+      const revision = this.connection(provider)?.historyRevision?.(address);
+      return typeof revision === "string" && revision.length ? revision : undefined;
+    } catch {
+      void this.disconnect(provider);
+      return undefined;
+    }
   }
 
   get entries(): readonly ManagerEntry[] {

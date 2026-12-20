@@ -4,7 +4,7 @@ import { diagnosticError, diagnosticEvent } from "../../bridge/diagnostics.js";
 import { boundedInteractiveView } from "../../bridge/interactive-view.js";
 import { diagnosticOutput } from "../../lib/console-output.js";
 import type { Logger } from "pino";
-import type { BridgeChat, BridgeInput, HealthCheckResult, MessageHandle, View } from "../../bridge/contracts.js";
+import type { BridgeChat, BridgeInput, HealthCheckResult, HistoryAccess, MessageHandle, View } from "../../bridge/contracts.js";
 import { ChatHistoryDeniedError, ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, VK_MAX_INLINE_BUTTONS, isSharedTaskCallback, suggestionCallback, type VkDocumentRecord } from "../../bridge/contracts.js";
 import type { DesktopBridgeConfig } from "../../bridge/config.js";
 import { ActionRejectedError, UncertainActionError } from "../../core/codex-tasks.js";
@@ -104,7 +104,7 @@ export async function collectVkFiles(message: unknown): Promise<RemoteAttachment
 
 export class DesktopVkGateway implements BridgeChat {
   private userVkPromise: Promise<VK> | undefined;
-  private receiveMessage?: (context: MessageContext) => Promise<void>;
+  private receiveMessage?: (context: MessageContext, current?: () => boolean) => Promise<void>;
   private reconcileTimer: ReturnType<typeof setInterval> | undefined;
   private reconcileBusy = false;
   private reconcileCheckedAt = 0;
@@ -117,16 +117,17 @@ export class DesktopVkGateway implements BridgeChat {
       updateType, groupId: this.config.access.groupId, payload });
   }
 
-  startReconciliation(store: BridgeStore): void {
+  startReconciliation(store: BridgeStore, access?: HistoryAccess): void {
     if (this.reconcileTimer) return;
     const run = async () => {
       if (this.reconcileBusy || !this.receiveMessage) return;
       this.reconcileBusy = true;
       let failed = false;
       try {
-        for (const binding of store.gatewayPeers()) {
+        for (const binding of store.gatewayPeers(access)) {
           if (this.reconcileTimer !== timer) return;
-          if (!binding.attached || binding.peerId === null) continue;
+          const current = () => this.reconcileTimer === timer && binding.current();
+          if (!current()) continue;
           const peer = binding.peerId;
           const key = `vk-inbound-cursor:${peer}`;
           const baseline = store.getValue<number>(key) ?? store.latestPeerMessage(peer);
@@ -151,11 +152,11 @@ export class DesktopVkGateway implements BridgeChat {
               if (!id || id <= cursor || message.peer_id !== peer) continue;
               // Allow in-flight Long Poll events to enter the same deduplication gate first.
               if (message.date * 1_000 > Date.now() - 5_000) break;
-              if (!store.gatewayPeerCurrent(binding.id, peer)) break;
+              if (!current()) break;
               const inboxKey = JSON.stringify([peer, `message:${id}`]);
               if (message.from_id > 0 && !message.action && !message.out && !store.hasInput(inboxKey)) {
-                await this.receiveMessage(this.historyContext(message, "message_new"));
-                if (!store.inputSettled(inboxKey)) break;
+                await this.receiveMessage(this.historyContext(message, "message_new"), current);
+                if (!current() || !store.inputSettled(inboxKey)) break;
                 this.recoveredAt = Date.now();
                 this.logger?.warn({ peerId: peer, messageId: id }, "Recovered missing VK incoming message");
               }
@@ -164,7 +165,7 @@ export class DesktopVkGateway implements BridgeChat {
               if (message.from_id > 0 && !message.action && !message.out && !store.inputSettled(inboxKey)) break;
               store.setValue(key, id);
             }
-            if (!target || this.reconcileTimer !== timer || result.items.some(m => m.peer_id === peer &&
+            if (!target || !current() || result.items.some(m => m.peer_id === peer &&
               m.conversation_message_id > cursor && m.from_id > 0 && !m.out)) continue;
             stage = "edit";
             const matches = result.items.filter(m => m.conversation_message_id === target.messageId);
@@ -176,16 +177,16 @@ export class DesktopVkGateway implements BridgeChat {
             const updated = message.update_time;
             if (!updated || !Number.isSafeInteger(updated) || updated <= Math.max(message.date, target.vkEditedAt ?? 0)
               || updated * 1_000 > Date.now() - 5_000) continue;
-            const current = store.reconcilableEdit(binding.id, peer, cursor);
-            if (current?.operationId !== target.operationId || current.turnId !== target.turnId
-              || current.vkEditedAt !== target.vkEditedAt) continue;
+            const edit = store.reconcilableEdit(binding.id, peer, cursor);
+            if (edit?.operationId !== target.operationId || edit.turnId !== target.turnId
+              || edit.vkEditedAt !== target.vkEditedAt) continue;
             const context = this.historyContext(message, "message_edit");
             const eventId = editEventId(target.messageId, updated, context.text ?? "");
             if (!store.hasInput(JSON.stringify([peer, eventId]))) {
               // Only the input handler can attest whether the edit was actually applied.
               diagnosticEvent("vk.reconciliation", { stage, outcome: "start", reason: "revision-recovery",
                 bindingId: binding.id, eventId, operationId: target.operationId, turnId: target.turnId! });
-              await this.receiveMessage(context);
+              await this.receiveMessage(context, current);
             }
           } catch (error) {
             failed = true;
@@ -300,13 +301,16 @@ export class DesktopVkGateway implements BridgeChat {
   async start(onInput: (input: BridgeInput) => Promise<void>, actions?: Pick<BridgeStore, "scopedAction" | "openCode">): Promise<void> {
     // Membership service messages are irrelevant: a linked task chat accepts
     // prompts from every sender except the community itself.
-    this.receiveMessage = async (context: MessageContext) => {
+    this.receiveMessage = async (context: MessageContext, current?: () => boolean) => {
+      // History reads may outlive the binding while VK resolves names or files.
+      // The final check and entry into the durable inbox must be synchronous.
+      const dispatch = (input: BridgeInput) => !current || current() ? onInput(input) : Promise.resolve();
       if (context.eventType === "chat_title_update") {
         const title = context.eventText?.replace(/[\x00-\x1f]+/gu, " ").replace(/\s+/gu, " ").trim();
         if (!title) return;
         const eventId = context.conversationMessageId ?? context.id ?? 0;
         const digest = createHash("sha256").update(JSON.stringify([eventId, context.updatedAt ?? 0, title])).digest("hex").slice(0, 16);
-        await onInput({ eventId: `chat-title:${context.peerId}:${eventId}:${digest}`, peerId: context.peerId, senderId: context.senderId, text: "", conversationTitle: title });
+        await dispatch({ eventId: `chat-title:${context.peerId}:${eventId}:${digest}`, peerId: context.peerId, senderId: context.senderId, text: "", conversationTitle: title });
         return;
       }
       if (context.eventType) return;
@@ -330,22 +334,23 @@ export class DesktopVkGateway implements BridgeChat {
         if (missing || input.senderId !== this.config.access.ownerId || context.forwards.length || context.replyMessage ||
             !count || count > fileCount || !context.attachments.every(a => ["photo", "doc", "document"].includes(a.type)) ||
             !input.text.trim() || input.text.trimStart().startsWith("/") || !actions?.openCode?.byPeer(context.peerId)?.files)
-          return onInput(input);
+          return dispatch(input);
         const key = randomUUID();
         this.pilotBatches.set(key, { input, load: async () => {
           const files = await collectVkFiles(context);
           if (files.length !== count) throw Error("Incomplete VK batch");
           return files;
         } });
-        try { await onInput({ ...input, pilotFileBatch: key }); }
+        try { await dispatch({ ...input, pilotFileBatch: key }); }
         finally { this.pilotBatches.delete(key); }
         return;
       }
       const senderName = await this.senderName(context.senderId);
+      if (current && !current()) return;
       if (edited) {
         const text = context.text ?? "";
         const updated = context.updatedAt ?? 0;
-        await onInput({ eventId: editEventId(id, updated, text), peerId: context.peerId, senderId: context.senderId, senderName, text,
+        await dispatch({ eventId: editEventId(id, updated, text), peerId: context.peerId, senderId: context.senderId, senderName, text,
           ...(Number.isSafeInteger(updated) && updated > 0 ? { vkEditedAt: updated } : {}),
           ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
           editOfMessageId: id, ...(hasVkAttachments(context) ? { hasAttachments: true } : {}) });
@@ -359,12 +364,13 @@ export class DesktopVkGateway implements BridgeChat {
         && Number.isSafeInteger(context.createdAt) && context.createdAt > 0
         ? { vkSentAtMs: context.createdAt * 1_000, ...(context.updatedAt ? { vkEditedAt: context.updatedAt } : {}) }
         : undefined;
-      await onInput({ ...timing, ...version, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
+      await dispatch({ ...timing, ...version, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
         ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
         ...(attachmentError ? { hasAttachments: true, attachmentError } : {}) });
       this.logger?.info({ peerId: context.peerId, messageId: id }, "VK ingress handler completed");
     };
-    this.vk.updates.on("message", this.receiveMessage);
+    const receive = this.receiveMessage;
+    this.vk.updates.on("message", context => receive(context));
     this.vk.updates.on("message_event", async (context: MessageEventContext) => {
       const payload: unknown = context.eventPayload;
       if (!isObject(payload) || typeof payload.action !== "string" || payload.action.length > 100) return;

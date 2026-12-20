@@ -232,7 +232,7 @@ process.once("unhandledRejection", reason => fatalShutdown("unhandled_rejection"
 try {
   logger.info("VKodex desktop bridge is starting");
   await gateway.start(input => runtime.handle(input), store);
-  gateway.startReconciliation(store);
+  gateway.startReconciliation(store, runtime.gatewayHistory);
   runtime.start();
   if (!startupAdmission) {
     recoverSuggestionCopies();

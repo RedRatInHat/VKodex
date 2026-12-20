@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
-import type { BridgeInput, OwnerAccess } from "../bridge/contracts.js";
+import type { BridgeInput, HistoryAddress, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
 import { hasProvider, installProviderColumn } from "../bridge/application-schema.js";
 import { modelGrant, type ModelGrant } from "./models.js";
@@ -128,6 +128,16 @@ export class OpenCodeJournal {
     if (!this.enabled) return [];
     try { return this.bindings().filter(b => this.admitted(b)); }
     catch { return []; }
+  }
+
+  historyRevision(address: HistoryAddress): string | undefined {
+    if (!this.enabled) return undefined;
+    try {
+      const b = this.byPeer(address.peerId);
+      if (!b || b.id !== address.id || b.source !== address.sourceId || b.target.sessionID !== address.threadId ||
+          !this.admitted(b)) return undefined;
+      return JSON.stringify([b.revision, this.window(b)?.tag]);
+    } catch { return undefined; }
   }
 
   // Routes can disappear between launches. Keep their outstanding work visible

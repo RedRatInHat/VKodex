@@ -4,6 +4,7 @@ import { ApplicationRegistry, type ApplicationConnection, type ApplicationRegist
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import { migrateBindingProviders } from "../src/bridge/application-schema.js";
 
 const access = { ownerId: 99, groupId: 23 };
 const context = { access, chat: {} as BridgeChat, store: {} as BridgeStore, now: Date.now };
@@ -111,4 +112,63 @@ test("disabled, unrecognized and stale deliveries stay in their own lane while o
   assert.deepEqual(sent.sort(), ["application:two:id", "reply:ordinary"]);
   assert.deepEqual(store.pendingDeliveries().map(d => d.key).sort(), blocked.sort());
   assert.equal(registry.health().find(check => check.name === "faulty")?.state, "failed");
+});
+
+test("history recovery requires the registered source and its original admission, even for matching native IDs", async t => {
+  const store = new BridgeStore(":memory:", { openCode: true });
+  t.after(() => store.close());
+  const db = store["db"];
+  migrateBindingProviders(db, "applications");
+  const peer = 2_000_000_221;
+  for (const [i, key] of ["one", "two", "offline", "broken", "unknown"].entries()) {
+    db.prepare(`INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached)
+      VALUES (?, ?, ?, 'root', 'session', 'Fixture', ?, 0)`).run("id-" + key, key, "@" + key, peer + i);
+  }
+  const task = store.ensureBinding({ hostId: "local", sourceId: "root", threadId: "session",
+    title: "Fixture", workspace: process.cwd(), updatedAt: 1 });
+  store.setChat(task.id, peer + 5, 226);
+  let revision = "v1";
+  const registry = new ApplicationRegistry({ ...context, store, applications: [
+    fixture("one", { historyRevision: address => address.id === "id-one" && address.sourceId === "root" &&
+      address.threadId === "session" ? revision : undefined }).registration,
+    fixture("two", { historyRevision: () => undefined }).registration,
+    fixture("offline").registration,
+    fixture("broken", { historyRevision: unreachable }).registration,
+  ] });
+  const available = store.gatewayPeers(registry);
+  assert.deepEqual(available.map(b => b.peerId).sort(), [peer, peer + 5]);
+  const application = available.find(b => b.peerId === peer)!;
+  const native = available.find(b => b.id === task.id)!;
+  assert.equal(application.current(), true);
+  assert.equal(native.current(), true);
+  assert.equal(registry.health().find(c => c.name === "broken")?.state, "failed");
+  revision = "v2";
+  assert.equal(application.current(), false);
+  const fresh = store.gatewayPeers(registry).find(b => b.peerId === peer)!;
+  assert.equal(fresh.current(), true);
+  await registry.disconnect("one");
+  assert.equal(fresh.current(), false);
+  assert.equal(native.current(), true);
+  store.stopStreaming(task.id);
+  store.setAttached(task.id, true);
+  assert.equal(native.current(), false);
+  await registry.stop();
+});
+
+test("a malformed stream generation cannot suppress unrelated VK history or authorize its own recovery", t => {
+  const store = new BridgeStore();
+  t.after(() => store.close());
+  const peer = 2_000_000_224;
+  const task = (i: number) => store.ensureBinding({ hostId: "local", threadId: String(i),
+    title: "Fixture", workspace: process.cwd(), updatedAt: 1 });
+  const a = task(1), b = task(2);
+  store.setChat(a.id, peer, 224);
+  store.setChat(b.id, peer + 1, 225);
+  const key = "stream-generation:" + a.id;
+  const first = store.gatewayPeers().find(p => p.id === a.id)!;
+  for (const malformed of ["{", "-1", "\"42\""]) {
+    store["db"].prepare("INSERT OR REPLACE INTO bridge_values(key, value) VALUES (?, ?)").run(key, malformed);
+    assert.deepEqual(store.gatewayPeers().map(p => p.id), [b.id]);
+    assert.equal(first.current(), false);
+  }
 });

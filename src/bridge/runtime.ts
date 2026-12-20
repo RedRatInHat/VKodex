@@ -706,6 +706,7 @@ export class BridgeRuntime {
   }
 
   applicationChanged(key: string, source?: string): void { this.applications.invalidate(key, source); }
+  get gatewayHistory(): Pick<ApplicationRegistry, "historyRevision"> { return this.applications; }
 
   async handle(input: BridgeInput): Promise<void> {
     if (this.stopped) return;

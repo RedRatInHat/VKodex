@@ -7,8 +7,9 @@ import { OpenCodeJournal } from "../opencode/journal.js";
 import { bindingColumns, hasProvider } from "./application-schema.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
-import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
+import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
+import { diagnosticEvent } from "./diagnostics.js";
 import { comparablePath } from "../core/paths.js";
 import type { LocalInputFile } from "../domain/models.js";
 import type { TaskObservationCheckpoint } from "../core/task-observation.js";
@@ -176,6 +177,10 @@ function binding(row: BindingRow): Binding {
 const managedOwnerStates = new Set<ManagedOwnerBindingState>(["registering", "ready", "unavailable", "handoff_pending", "retired"]);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const endpointRef = uuid;
+
+function validRepeaterRoute(route: BindingRepeaterRoute | null): boolean {
+  return route === null || (route.hostId === "durable" && typeof route.threadId === "string" && uuid.test(route.threadId));
+}
 
 function managedText(value: unknown, name: string, maximum = 256): string {
   if (typeof value !== "string" || !value || value.length > maximum || value.trim() !== value || /[\u0000-\u001f\u007f]/u.test(value))
@@ -595,14 +600,49 @@ export class BridgeStore {
   }
 
   bindings(): Binding[] { return (this.db.prepare("SELECT * FROM bridge_bindings WHERE " + this.codexRows + " ORDER BY id").all() as BindingRow[]).map(binding); }
-  gatewayPeers(): Pick<Binding, "id" | "peerId" | "attached">[] {
-    const peers = this.openCode?.gatewayBindings().map(({ id, peerId }) => ({ id, peerId, attached: true })) ?? [];
-    return [...this.bindings(), ...peers];
+  private historyRevision(row: BindingRow & { provider?: string }, access?: HistoryAccess): string | undefined {
+    const peerId = row.peer_id;
+    if (peerId === null) return undefined;
+    const address = { id: row.id, peerId, sourceId: row.source_id, threadId: row.thread_id };
+    const provider = row.provider === undefined ? "codex" : row.provider;
+    if (!provider) return undefined;
+    if (provider === "codex") {
+      if (row.attached !== 1) return undefined;
+      try {
+        const generation = this.streamGeneration(row.id);
+        const route = this.bindingRepeaterRoute(row.id);
+        if (Number.isSafeInteger(generation) && generation >= 0 && validRepeaterRoute(route))
+          return JSON.stringify([provider, row.host_id, address, generation, route]);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+      diagnosticEvent("vk.reconciliation", { stage: "prepare", outcome: "failure", bindingId: row.id, reason: "invalid-route" });
+      return undefined;
+    }
+    if (row.attached !== 0 || row.host_id !== "@" + provider) return undefined;
+    // Standalone stores may read the original two-client schema without a registry.
+    // A running registry is authoritative, even when it declines an installed client.
+    const revision = access ? access.historyRevision(provider, address) :
+      provider === "opencode" ? this.openCode?.historyRevision(address) : undefined;
+    return revision ? JSON.stringify([provider, address, revision]) : undefined;
   }
-  gatewayPeerCurrent(id: string, peer: number): boolean {
-    const b = this.getBinding(id);
-    if (b) return b.attached && b.peerId === peer;
-    return !!this.openCode?.gatewayBindings().some(x => x.id === id && x.peerId === peer);
+
+  gatewayPeers(access?: HistoryAccess) {
+    const rows = this.db.prepare("SELECT * FROM bridge_bindings WHERE peer_id IS NOT NULL ORDER BY id").all() as BindingRow[];
+    return rows.flatMap(row => {
+      const revision = this.historyRevision(row, access);
+      const peerId = row.peer_id;
+      if (revision === undefined || peerId === null) return [];
+      return [{ id: row.id, peerId, attached: true,
+        current: () => this.gatewayPeerCurrent(row.id, peerId, access, revision) }];
+    });
+  }
+
+  gatewayPeerCurrent(id: string, peer: number, access?: HistoryAccess, expected?: string): boolean {
+    const row = this.db.prepare("SELECT * FROM bridge_bindings WHERE id=? AND peer_id=?").get(id, peer) as BindingRow | undefined;
+    if (!row) return false;
+    const revision = this.historyRevision(row, access);
+    return revision !== undefined && (expected === undefined || revision === expected);
   }
   setChatState(id: string, state: Binding["chatState"]): void { this.db.prepare("UPDATE bridge_bindings SET chat_state = ? WHERE id = ?").run(state, id); }
   claimChat(id: string): boolean { return this.db.prepare("UPDATE bridge_bindings SET chat_state = 'creating' WHERE id = ? AND chat_state = 'planned'").run(id).changes === 1; }
@@ -635,8 +675,7 @@ export class BridgeStore {
   /** Explicit per-binding configuration; messages never select a destination. */
   setBindingRepeaterRoute(id: string, route: BindingRepeaterRoute | null): void {
     if (!this.getBinding(id)) throw new TypeError("Unknown binding");
-    if (route !== null && (route.hostId !== "durable" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(route.threadId)))
-      throw new TypeError("Invalid repeater route");
+    if (!validRepeaterRoute(route)) throw new TypeError("Invalid repeater route");
     this.setValue(`binding-repeater-route:${id}`, route === null ? null : { hostId: route.hostId, threadId: route.threadId });
   }
 
