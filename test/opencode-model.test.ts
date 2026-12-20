@@ -4,7 +4,7 @@ import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -103,7 +103,7 @@ async function scenario(t: TestContext, approved = true) {
     const manager = new TaskManager(access, {} as CodexTasks, chat, store, gate, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, undefined, applications);
     const worker = new DeliveryWorker(chat, store, gate, 0, () => clock, 100, applications);
-    return { manager, store, router, worker };
+    return { manager, store, router, worker, session };
   }
   let state = boot();
   t.after(() => state.store.close());
@@ -174,6 +174,51 @@ test("model permissions on a renewed text session preserve its window, history a
     ["reply 1", "reply 2", "reply 3", "reply 4"]);
   const latest = journal().boundary(b.id);
   assert.deepEqual({ ...latest, observed: latest.observed.slice(0, oldHistory.observed.length) }, oldHistory);
+});
+
+test("model permissions on a renewed text session retain historical proofs for previously answered prompts", async t => {
+  const f = await scenario(t, false);
+  const journal = () => openCodeJournal(f.state.store)!;
+  const b = journal().byPeer(peerId)!;
+  for (let i = 0; i < 3; i++) f.desktop();
+  const saved = (await f.state.session.read()).checkpoint;
+  assert.equal(saved.ids.length, 2);
+  assert.equal(saved.observed.length, 6);
+  // Older releases settled these replies before recording their parents.
+  // Only the separate renewal evidence authenticates those two prompts.
+  const missing = [0, 4];
+  const legacy = missing.map(i => {
+    const id = saved.observed[i]!.id;
+    saved.observed[i] = { id };
+    return { id, partId: "prt_" + id, sha256: createHash("sha256").update("manual").digest("hex") };
+  });
+  assert.equal(saved.observed.filter(m => m.settled).length, 4);
+  journal().advance(b.id, saved);
+  const checkpoint = checkpointDigest(saved);
+  const renewal = { bindingId: b.id, checkpoint, previous: null, observed: saved.observed.length, legacy };
+  const window = renewalForPin(f.pin(renewal))!;
+  journal().renew(b, window, 30);
+  replaceModelAccess(f.state.store["db"], { expected: b, window: window.tag, checkpoint, models: grant });
+  f.flags.renewal = renewal;
+  f.flags.approved = true;
+  f.restart();
+  await f.state.router.sync();
+  assert.deepEqual(journal().boundary(b.id), saved);
+  assert.equal(journal().admission(journal().byPeer(peerId)!).legacyTextCount, 8);
+  const menu = await f.send("/menu", { eventId: "message:40" });
+  const action = menu.buttons!.find(button => button.label === "Модель")!.action;
+  const models = await f.send("", { eventId: "callback:renewed-model", action });
+  const choice = models.buttons!.find(button => button.label.includes("org/v2"))!.action;
+  await f.send("", { eventId: "callback:renewed-select", action: choice });
+  await f.send("first new prompt");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2"]);
+  assert.deepEqual(f.published.map(m => m.view.text).filter(text => /^(on PC|reply )/.test(text)), ["reply 1"]);
+  const latest = journal().boundary(b.id);
+  assert.deepEqual(latest.observed.slice(0, saved.observed.length), saved.observed);
+  (f.events[6] as { parts: { text: string }[] }).parts[0]!.text = "edited";
+  f.restart();
+  await assert.rejects(f.state.session.attach(latest, undefined, 8), /history gap/);
+  assert.equal(f.calls.length, 1);
 });
 
 test("shared model controls on OpenCode", async t => {
