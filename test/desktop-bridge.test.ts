@@ -975,6 +975,94 @@ test("task limits keep the VK menu within ten buttons during transfer recovery",
   }
 });
 
+for (const change of ["generation", "revoke", "screen", "catalog"] as const) {
+  test("limits discard stale data after a change of " + change, async t => {
+    const s = setup(t); const binding = s.attach();
+    await s.handle("/menu", peerId);
+    const button = panelView(s).buttons!.find(b => b.label === "Лимиты Codex")!;
+    const key = "panel:" + peerId;
+    const read = s.desktop.accountUsage.bind(s.desktop);
+    s.desktop.accountUsage = async ref => {
+      const [usage] = await read(ref);
+      if (change === "generation") {
+        s.store.stopStreaming(binding.id);
+        s.store.setAttached(binding.id, true);
+      }
+      if (change === "revoke") s.desktop.capabilities.accountUsage = false;
+      if (change === "screen") s.store.setValue(key, { ...s.store.getValue<object>(key), id: "newer" });
+      return [{ ...usage!, accountLabel: "stale-account", sourceId: change === "catalog" ? "other" : "" }];
+    };
+    if (change === "generation") await s.handle("/limits", peerId);
+    else if (change === "screen") await s.handle("/button " + button.action, peerId);
+    else await clickPanel(s, "Лимиты Codex");
+    assert.equal(s.desktop.usageReads, 1);
+    assert.doesNotMatch(JSON.stringify([...s.chat.sent, ...s.chat.edits]), /stale-account/u);
+    if (change === "screen") {
+      assert.equal(s.store.getValue<{ id: string }>(key)?.id, "newer");
+      assert.equal(s.chat.edits.length, 0);
+    }
+    assert.match(s.chat.sent.at(-1)!.view.text, /заново|изменил|недоступ|устарел|каталог/u);
+    assert.equal(s.desktop.usageResets.length, 0);
+    assert.equal(s.desktop.submissions.length, 0);
+  });
+}
+
+for (const change of ["generation", "revoke", "source", "manager"] as const) {
+  test("limits reset cannot offer a stale confirmation after a change of " + change, async t => {
+    const s = setup(t); const binding = s.attach();
+    const peer = change === "manager" ? access.ownerId : peerId;
+    s.desktop.capabilities.usageReset = true;
+    s.desktop.usage = { ...s.desktop.usage, resetCredits: 1 };
+    if (change === "revoke") await s.handle("/limits", peer);
+    const read = s.desktop.accountUsage.bind(s.desktop);
+    s.desktop.accountUsage = async ref => {
+      const [usage] = await read(ref);
+      if (change === "generation") {
+        s.store.stopStreaming(binding.id);
+        s.store.setAttached(binding.id, true);
+      }
+      if (change === "revoke") s.desktop.capabilities.usageReset = false;
+      if (change === "manager") s.desktop.sources = [];
+      return [{ ...usage!, accountLabel: "stale-account", sourceId: change === "source" ? "other" : "" }];
+    };
+    if (change === "revoke") await clickPanel(s, "Сбросить лимит");
+    else await s.handle("/limits reset .codex", peer);
+    assert.equal(s.desktop.usageReads, change === "revoke" ? 2 : 1);
+    assert.notEqual(s.store.getValue<{ view: string }>("panel:" + peer)?.view, "limitsReset");
+    assert.doesNotMatch(JSON.stringify([...s.chat.sent, ...s.chat.edits]), /stale-account|Использовать один кредит/u);
+    assert.equal(s.desktop.usageResets.length, 0);
+    assert.equal(s.desktop.submissions.length, 0);
+  });
+}
+
+for (const result of ["confirmed", "refresh", "unknown"] as const) {
+  test("limits keep a " + result + " result scoped when the screen changes after dispatch", async t => {
+    const s = setup(t); s.attach();
+    s.desktop.capabilities.usageReset = true;
+    s.desktop.usage = { ...s.desktop.usage, resetCredits: 1 };
+    await s.handle("/limits reset .codex", peerId);
+    const key = "panel:" + peerId;
+    const replace = () => s.store.setValue(key, { ...s.store.getValue<object>(key), id: "newer", view: "home" });
+    const apply = s.desktop.consumeUsageReset.bind(s.desktop);
+    s.desktop.consumeUsageReset = async (...args) => {
+      if (result !== "refresh") replace();
+      return apply(...args);
+    };
+    if (result === "refresh") s.desktop.accountUsage = async () => { replace(); return [s.desktop.usage]; };
+    if (result === "unknown") s.desktop.usageResetError = new UncertainActionError();
+    const edits = s.chat.edits.length;
+    await clickPanel(s, "Сбросить лимит");
+    assert.equal(s.desktop.usageResets.length, 1);
+    assert.equal(s.desktop.usageReads, 1);
+    assert.equal(s.store.getValue<{ id: string }>(key)?.id, "newer");
+    assert.equal(s.chat.edits.length, edits);
+    const receipt = s.chat.sent.at(-1)!.view;
+    assert.match(receipt.text, result === "unknown" ? /неизвестен/u : /Использован один кредит/u);
+    assert.doesNotMatch(receipt.text, /owner@example|Проверить тот же запрос/u);
+    assert.equal(receipt.buttons?.length ?? 0, 0);
+  });
+}
+
 test("an unavailable limits read settles the VK command and Refresh recovers without consuming credit", async t => {
   const s = setup(t); s.attach();
   s.desktop.capabilities.usageReset = true;

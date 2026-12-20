@@ -242,7 +242,7 @@ export class TaskManager {
     const mergedKeys = (input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]));
     for (const key of mergedKeys) this.store.claimInput(key);
     const finish = (uncertain = false) => this.store.finishInputs([inboxKey, ...mergedKeys], uncertain);
-    let panelAction = false;
+    let panelScreen: string | undefined;
     let taskInputScope: TaskInputScope | undefined;
     let preparedTask: { binding: Binding; generation: number } | undefined;
     let preparationRefused = false;
@@ -400,7 +400,7 @@ export class TaskManager {
         const action = this.store.scopedAction(input.action, input.peerId, managerPeer);
         if (!action) throw new ActionRejectedError("Кнопка устарела или относится к другой беседе. Открой /menu заново.");
         if (action.type === "question") await this.questions.action(input, action);
-        else if (action.type === "panel") { panelAction = true; await this.panels.action(input, action); }
+        else if (action.type === "panel") { panelScreen = action.screenId; await this.panels.action(input, action); }
         else if (managerPeer) await this.handleAction(input, action);
         else throw new ActionRejectedError("Эта кнопка доступна только в менеджере.");
       } else if (!managerPeer && input.senderId !== this.access.ownerId) {
@@ -418,7 +418,7 @@ export class TaskManager {
       // ambiguous mutation. Keep the durable inbox retry-safe without asking
       // health reconciliation to search for an input that was never sent.
       finish(!(error instanceof ActionRejectedError || error instanceof TaskNotOpenError));
-      if (panelAction) this.panels.failure(input.peerId, error);
+      if (panelScreen) this.panels.failure(input.peerId, panelScreen, error);
       const view = { text: input.editOfMessageId !== undefined && error instanceof TaskNotOpenError
         ? "Для замены запроса нет активного подключения к открытому чату Desktop. Правка осталась только в VK."
         : error instanceof ActionRejectedError || error instanceof DesktopUnavailableError || error instanceof UncertainActionError

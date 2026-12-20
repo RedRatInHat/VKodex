@@ -1,6 +1,6 @@
 import { ApplicationRegistry } from "./applications.js";
 import { sessionModelPage } from "./session-models.js";
-import { sessionControls, type SessionControl } from "./session-controls.js";
+import { sessionControls, sessionVerb, type SessionControl } from "./session-controls.js";
 import { createHash, randomUUID } from "node:crypto";
 import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
@@ -332,10 +332,11 @@ export class TaskPanels {
   async text(input: BridgeInput): Promise<boolean> {
     const text = input.text.trim();
     const healthRequested = input.peerId === this.access.ownerId && text === "/health";
-    if (input.senderId === this.access.ownerId && text === "/limits") {
+    if (input.senderId === this.access.ownerId && text === sessionVerb("limits")) {
+      this.checkLimitsAccess();
       const binding = this.store.byPeer(input.peerId);
       const state = this.newState(input.peerId, binding?.id ?? null, "home", true);
-      await this.renderLimits(input.peerId, state);
+      await this.runAction(input, { type: "panel", screenId: state.id, command: "limits" }, state);
       return true;
     }
     if (["/menu", "/status", "Меню"].includes(text) || (input.peerId === this.access.ownerId && ["/start", "/health"].includes(text))) {
@@ -406,8 +407,7 @@ export class TaskPanels {
       throw new ActionRejectedError("Список приложений изменился. Открой /apps.");
     if (action.command === "health" && !this.healthCheck)
       throw new ActionRejectedError("Активная health-проверка недоступна в этом запуске.");
-    if (action.command === "limits" && !this.managerOptions.limits)
-      throw new ActionRejectedError("Данные о лимитах недоступны в этом подключении.");
+    if (action.command === "limits") this.checkLimitsAccess();
     if (action.command === "limitsReset" || action.command === "limitsResetApply") this.checkResetAccess(input);
     return state;
   }
@@ -449,7 +449,7 @@ export class TaskPanels {
     const raw = text.slice((verb ?? "").length).trimStart();
     const [first, second, third] = words;
     const state: PanelState = { id: "", messageKey: "", bindingId: binding?.id ?? null, view: "home", page: 0, expiresAt: 0, tokens: {} };
-    if (verb === "/limits" && first === "reset") {
+    if (verb === sessionVerb("limits") && first === "reset") {
       if (words.length > 2 || !second && !binding) throw new ActionRejectedError("Формат: /limits reset <каталог из /sources>.");
       const sourceId = second ? commandSource(this.desktop.listSources?.() ?? [], second).id : binding!.sourceId ?? "";
       await this.runAction(input, { type: "panel", screenId: state.id, command: "limitsReset", sourceId }, state);
@@ -459,7 +459,7 @@ export class TaskPanels {
     const generation = this.store.streamGeneration(binding.id);
     const action = { type: "panel" as const, screenId: "", bindingId: binding.id };
     const run = (command: PanelAction["command"], args?: Partial<PanelAction>, projectSelector?: string): Promise<void> => {
-      this.assertShortcutBinding(input, binding, generation);
+      this.assertShortcutBinding(input.peerId, binding, generation);
       return this.runAction(input, { ...action, command, ...args }, state, projectSelector);
     };
     const control = this.taskControls(binding).resolve(input);
@@ -558,11 +558,33 @@ export class TaskPanels {
       throw new ActionRejectedError("Привязка задачи изменилась. Открой /menu заново.");
   }
 
-  private assertShortcutBinding(input: BridgeInput, binding: Binding, generation: number): void {
-    const current = this.bound(input.peerId, binding.id);
+  private assertShortcutBinding(peerId: number, binding: Binding, generation: number): void {
+    const current = this.bound(peerId, binding.id);
     if (!sameTask(current, binding) || this.store.streamGeneration(current.id) !== generation) {
       throw new ActionRejectedError("Привязка задачи изменилась. Обнови /menu и повтори команду.");
     }
+  }
+
+  // A command may start before a screen exists. Capture the prior screen
+  // too, so a slow response cannot overwrite a newer menu in that peer.
+  private panelScope(peerId: number, state: PanelState) {
+    const screen = state.id || this.state(peerId)?.id;
+    const binding = state.bindingId ? this.bound(peerId, state.bindingId) : undefined;
+    const generation = binding && !state.id ? this.store.streamGeneration(binding.id) : state.generation ?? 0;
+    const check = () => {
+      const current = this.state(peerId);
+      if (screen !== current?.id || state.id && current && current.expiresAt <= Date.now())
+        throw new ActionRejectedError("Это меню устарело. Открой /menu заново.");
+      if (binding) this.assertShortcutBinding(peerId, binding, generation);
+      else if (peerId !== this.access.ownerId) throw new ActionRejectedError("Привязка задачи изменилась. Открой /menu заново.");
+    };
+    check();
+    return { binding, check };
+  }
+
+  private checkLimitsAccess() {
+    if (!this.managerOptions.limits)
+      throw new ActionRejectedError("Данные о лимитах недоступны в этом подключении.");
   }
 
   private checkResetAccess(input: BridgeInput) {
@@ -592,11 +614,17 @@ export class TaskPanels {
     if (action.command === "limits" && input.senderId === this.access.ownerId) { await this.renderLimits(input.peerId, state); return; }
     if (action.command === "limitsReset" || action.command === "limitsResetApply") {
       this.checkResetAccess(input);
+      const scope = this.panelScope(input.peerId, state);
       if (action.command === "limitsReset") {
         if (action.sourceId === undefined) throw new ActionRejectedError("Каталог для сброса лимита не определён.");
         const task = this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
         const usages = await this.desktop.accountUsage!(state.bindingId ? task : undefined);
-        const usage = usages.find(item => item.sourceId === action.sourceId) ?? (usages.length === 1 ? usages[0] : undefined);
+        scope.check();
+        this.checkResetAccess(input);
+        this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
+        const matches = usages.filter(item => item.sourceId === action.sourceId);
+        if (matches.length !== 1) throw new ActionRejectedError("Не удалось подтвердить каталог для сброса. Обнови /limits.");
+        const usage = matches[0];
         if (!usage || !usage.resetCredits) throw new ActionRejectedError("Для этого аккаунта нет доступного кредита сброса.");
         const next = this.newState(input.peerId, state.bindingId, "limitsReset");
         next.resetSourceId = action.sourceId; next.resetSourceLabel = usage.sourceLabel ?? "не указан";
@@ -611,8 +639,8 @@ export class TaskPanels {
       if (state.view !== "limitsReset" || action.sourceId === undefined || action.sourceId !== state.resetSourceId || !state.resetOperationId) {
         throw new ActionRejectedError("Подтверждение сброса устарело. Открой /limits заново.");
       }
-      this.consume(input);
       const task = this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
+      this.consume(input);
       try {
         const outcome = await this.desktop.consumeUsageReset!(task, state.resetOperationId);
         const notes: Record<typeof outcome, string> = {
@@ -621,10 +649,28 @@ export class TaskPanels {
           nothingToReset: "Codex не нашёл окна лимита, которое сейчас можно сбросить. Кредит не списан.",
           noCredit: "У аккаунта больше нет доступного кредита сброса.",
         };
-        const next = this.newState(input.peerId, state.bindingId, "home");
-        await this.renderLimits(input.peerId, next, notes[outcome]);
+        try {
+          scope.check();
+          this.checkLimitsAccess();
+          this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
+          const next = this.newState(input.peerId, state.bindingId, "home");
+          await this.renderLimits(input.peerId, next, notes[outcome]);
+        } catch (error) {
+          if (!(error instanceof ActionRejectedError)) throw error;
+          // Preserve an acknowledged result without transferring the old
+          // account name, credit count or keyboard to a new context.
+          this.reply(input, { text: outcome === "reset" ? "Сброс подтверждён. Использован один кредит." : notes[outcome] });
+        }
       } catch (error) {
         if (!(error instanceof UncertainActionError)) throw error;
+        try {
+          scope.check();
+          this.checkResetAccess(input);
+          this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
+        } catch (changed) {
+          if (!(changed instanceof ActionRejectedError)) throw changed;
+          throw error; // Still uncertain. Never issue a retry button to another context.
+        }
         const retry = this.newState(input.peerId, state.bindingId, "limitsReset");
         retry.resetSourceId = action.sourceId; retry.resetOperationId = state.resetOperationId;
         if (state.resetSourceLabel !== undefined) retry.resetSourceLabel = state.resetSourceLabel;
@@ -646,7 +692,7 @@ export class TaskPanels {
     const required = panelControl(action.command);
     const controls = this.taskControls(binding, state.view);
     const assertReady = (): void => {
-      this.assertShortcutBinding(input, binding, generation);
+      this.assertShortcutBinding(input.peerId, binding, generation);
       if (required && !controls.permitted(required, !!input.action)) this.unavailableAction(required);
       this.checkTransfer(binding, action.command);
     };
@@ -1619,16 +1665,21 @@ export class TaskPanels {
     return { hostId: "local", threadId: "", ...(sourceId ? { sourceId } : {}) };
   }
   private async renderLimits(peerId: number, state: PanelState, note?: string): Promise<void> {
-    if (!this.desktop.capabilities.accountUsage || !this.desktop.accountUsage) throw new ActionRejectedError("Данные о лимитах недоступны в этом подключении.");
-    const task = state.bindingId ? this.bound(peerId, state.bindingId) : undefined;
+    this.checkLimitsAccess();
+    const scope = this.panelScope(peerId, state);
     let usages: readonly AccountUsage[] = [];
     let failure: string | undefined;
-    try { usages = await this.desktop.accountUsage(task); }
+    try { usages = await this.desktop.accountUsage!(scope.binding); }
     catch (error) {
       const reason = error instanceof DesktopUnavailableError || error instanceof ActionRejectedError
         ? error.message : "Не удалось получить свежие данные о лимитах.";
       failure = `Лимиты Codex\n\n${reason}`;
     }
+    scope.check();
+    this.checkLimitsAccess();
+    const task = scope.binding;
+    if (task && usages.some(usage => (usage.sourceId ?? "") !== (task.sourceId ?? "")))
+      throw new ActionRejectedError("Данные относятся к другому каталогу Codex. Обнови /limits.");
     const resettable = this.desktop.capabilities.usageReset && this.desktop.consumeUsageReset
       ? usages.filter(usage => (usage.resetCredits ?? 0) > 0 && usage.sourceId !== undefined).slice(0, 8) : [];
     const buttons = resettable.map(usage => this.button(peerId, state, usages.length === 1 ? "Сбросить лимит" : `Сбросить · ${usage.sourceLabel ?? "каталог"}`, "limitsReset", { sourceId: usage.sourceId! }));
@@ -1648,9 +1699,10 @@ export class TaskPanels {
     else { this.lastCatalogAt = 0; await this.tick(); this.renderManager(state); }
   }
 
-  failure(peerId: number, error: unknown): void {
+  failure(peerId: number, screenId: string, error: unknown): void {
     const state = this.state(peerId); const binding = this.store.byPeer(peerId);
-    if (state?.view !== "home" || !binding || !binding.attached) return;
+    if (state?.view !== "home" || state.id !== screenId || !binding?.attached || binding.id !== state.bindingId ||
+        (state.generation ?? 0) !== this.store.streamGeneration(binding.id)) return;
     state.note = error instanceof ActionRejectedError || error instanceof DesktopUnavailableError || error instanceof UncertainActionError ? error.message : "Операция не подтверждена. Проверь результат в Codex; автоматического повтора не будет.";
     this.renderTask(binding, state);
   }
