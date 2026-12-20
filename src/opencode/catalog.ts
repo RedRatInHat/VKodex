@@ -66,7 +66,7 @@ export function sessionEntry({ pilot, code, status }: Entry & { status?: string 
   };
 }
 
-export const picker = sessionCatalog({ name: "OpenCode", command: "/opencode", prefix: "oc" });
+export const picker = sessionCatalog({ name: "OpenCode", command: "/opencode", prefix: "oc", newSession: true });
 
 export function catalogView(entries: readonly (Entry & { status: string })[], projectCode?: string): View {
   return picker.render(entries.map(sessionEntry), projectCode);

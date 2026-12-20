@@ -19,7 +19,7 @@ import { ChatHistoryDeniedError, type BridgeChat, type BridgeInput, type View } 
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
-import { OpenCodeRouter, pilotCommand, type OpenCodePilot } from "../src/opencode/router.js";
+import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
 import { OpenCodeSession, prepareText, textInputSchema, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
@@ -196,7 +196,13 @@ test("private OpenCode creation reserves before sending and checks a lost receip
 });
 
 test("OpenCode creation stays private, requires the current plugin and cannot consume a Codex /new command", async t => {
-  const command = (text: string) => pilotCommand({ text, peerId: 42, senderId: 42, eventId: "message:13" });
+  const store = new BridgeStore();
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ access: { ownerId: 42, groupId: 1 }, chat: {} as BridgeChat, store,
+    now: Date.now, applications: [openCodeApplication()] });
+  t.after(() => registry.stop());
+  const command = (text: string) => registry.route({ text, peerId: 42, senderId: 42, eventId: "message:13" },
+    true, "unbound").kind === "declined";
   assert.equal(command("/new"), false);
   assert.equal(command("/new opencode none local qa high\nName\nhello"), false);
   assert.equal(command("/new opencode"), true);

@@ -4,7 +4,11 @@ import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, Hist
 import type { BridgeStore } from "./store.js";
 import type { ApplicationInputState, InputReceipt, InputSource } from "./input-route.js";
 import { assertApplicationKey } from "./application-schema.js";
-import { typedButton } from "./contracts.js";
+import { catalogButton, catalogRequest, validCatalog, type CatalogControls } from "./session-catalog.js";
+import { sessionCommands } from "./session-controls.js";
+
+const managerCommands = new Set(["/apps", "/button", "/buttons", "/start", "/health", "/load", "/pc", "/list",
+  "/sources", "/projects", "/attach", "/resume", "/detach", "/new", "/cancel", "/rename-vk"]);
 
 // Give factories the reads needed for admission and input preparation.
 // Only the gateway can issue a write or decide how to recover its receipt.
@@ -31,7 +35,6 @@ export interface ApplicationContext {
 }
 
 export interface ManagerEntry {
-  readonly button: Button;
   readonly hint: string;
   readonly help: string;
 }
@@ -73,14 +76,14 @@ export interface StoredApplication {
 }
 
 export interface ApplicationRegistration extends StoredApplication {
+  /** Reserve command and callback addresses even while the client is unavailable. */
+  readonly catalog?: CatalogControls;
   readonly manager?: ManagerEntry;
   readonly unavailable: string;
   /** Native notifications belong to this registration, never to another adapter. */
   onChange?(wake: (source?: string) => void): void;
   /** Release resources acquired before start, even if start failed. */
   close?(): void | Promise<void>;
-  /** Only for additional shortcuts. The declared home button routes in the core. */
-  matchesManager?(input: BridgeInput): boolean;
   start(context: ApplicationContext): {
     readonly connection?: ApplicationConnection;
     health(): HealthCheckResult | undefined;
@@ -95,6 +98,7 @@ export class ApplicationRegistry {
   private readonly ownerId: number | undefined;
   private readonly active = new Map<string, { app: Started; currentInput: ApplicationStore["currentInput"] }>();
   private readonly registrations: readonly ApplicationRegistration[];
+  private readonly addresses = new Map<string, ApplicationRegistration>();
   private readonly failures = new Set<string>();
   private readonly releaseInputs = new Map<string, () => void>();
   private readonly managerInputs = new Map<string, string>();
@@ -107,16 +111,24 @@ export class ApplicationRegistry {
     if (!options) return;
     // Validate the entire manifest before a factory can register a subscription.
     const keys = new Set<string>();
-    const buttons = new Map<string, string>();
     for (const app of this.registrations) {
       assertApplicationKey(app.key);
       if (keys.has(app.key)) this.failures.add(app.key);
       keys.add(app.key);
-      const action = app.manager?.button.action;
-      if (action) {
-        const previous = buttons.get(action);
-        if (previous) { this.failures.add(previous); this.failures.add(app.key); }
-        buttons.set(action, app.key);
+      const catalog = app.catalog;
+      if (!catalog) {
+        if (app.manager) this.failures.add(app.key);
+        continue;
+      }
+      if (!validCatalog(catalog) || managerCommands.has(catalog.command) || sessionCommands.has(catalog.command)
+          || ["suggest-show", "suggest-send"].includes(catalog.prefix)) {
+        this.failures.add(app.key);
+        continue;
+      }
+      for (const address of [catalog.command, catalog.prefix]) {
+        const previous = this.addresses.get(address);
+        if (previous) { this.failures.add(previous.key); this.failures.add(app.key); }
+        this.addresses.set(address, app);
       }
     }
     for (const app of this.registrations) {
@@ -158,9 +170,9 @@ export class ApplicationRegistry {
     }
   }
 
-  get entries(): readonly (ManagerEntry & { key: string })[] {
-    return this.registrations.flatMap(app => app.manager && !this.closing && !this.failures.has(app.key)
-      ? [{ ...app.manager, key: app.key }] : []);
+  get entries(): readonly (ManagerEntry & { key: string; button: Button })[] {
+    return this.registrations.flatMap(app => app.manager && app.catalog && !this.closing && !this.failures.has(app.key)
+      ? [{ ...app.manager, key: app.key, button: catalogButton(app.catalog) }] : []);
   }
 
   route(input: BridgeInput, manager: boolean, provider: string | undefined): Route {
@@ -177,19 +189,14 @@ export class ApplicationRegistry {
     if (!manager) return { kind: "native" };
     if (this.ownerId !== undefined && (input.peerId !== this.ownerId || input.senderId !== this.ownerId))
       return { kind: "declined" };
-    const typed = input.action === undefined ? typedButton(input.text) : undefined;
-    const token = input.action ?? typed;
-    if (!token && /^\/apps(?:\s|$)/u.test(input.text.trim())) return { kind: "native" };
-    let matches: ApplicationRegistration[];
-    try { matches = this.registrations.filter(app => (token && app.manager?.button.action === token) || app.matchesManager?.(input)); }
-    catch { return { kind: "declined" }; }
-    if (!matches.length) return { kind: "native" };
-    const app = matches[0]!;
-    if (matches.length > 1 || this.failures.has(app.key)) return { kind: "declined" };
-    const connection = this.connection(app.key);
-    if (!connection) return { kind: "declined", reason: app.unavailable };
-    return typed && typed === app.manager?.button.action
-      ? { kind: "connected", key: app.key, managerAction: typed } : { kind: "connected", key: app.key };
+    const request = catalogRequest(input.text, input.action);
+    if (!request) return { kind: "native" };
+    const app = this.addresses.get(request.prefix ?? request.command);
+    if (!app || (request.create?.alias && !app.catalog?.newSession)) return { kind: "native" };
+    if (this.failures.has(app.key)) return { kind: "declined" };
+    if (!this.connection(app.key)) return { kind: "declined", reason: app.unavailable };
+    return request.action && input.action === undefined
+      ? { kind: "connected", key: app.key, managerAction: request.action } : { kind: "connected", key: app.key };
   }
 
   // The private manager has no persistent application binding. Only lend its
@@ -199,7 +206,12 @@ export class ApplicationRegistry {
     const manager = input.peerId === this.ownerId;
     if (!connection || input.senderId !== this.ownerId || id !== JSON.stringify([input.peerId, input.eventId]) ||
         this.managerInputs.has(id) || (!manager && route.managerAction)) throw Error("Invalid application dispatch");
-    if (manager) this.managerInputs.set(id, route.key);
+    if (manager) {
+      const selected = this.route(input, true, "unbound");
+      if (selected.kind !== "connected" || selected.key !== route.key || selected.managerAction !== route.managerAction)
+        throw Error("Stale manager selection");
+      this.managerInputs.set(id, route.key);
+    }
     try {
       if (!this.active.get(route.key)?.currentInput(input)) throw Error("Stale application dispatch");
       await connection.handle(route.managerAction ? { ...input, action: route.managerAction } : input, id);
@@ -207,11 +219,15 @@ export class ApplicationRegistry {
   }
 
   availableAction(input: BridgeInput, action: string): boolean {
-    return !this.closing && input.peerId === this.ownerId && input.senderId === this.ownerId && this.registrations.some(app => {
-      if (this.failures.has(app.key)) return false;
-      try { return app.manager?.button.action === action || this.connection(app.key)?.availableAction(input, action); }
-      catch { void this.disconnect(app.key); return false; }
-    });
+    if (this.closing || input.peerId !== this.ownerId || input.senderId !== this.ownerId) return false;
+    const prefix = catalogRequest("", action)?.prefix;
+    const app = prefix && this.addresses.get(prefix);
+    if (!app || this.failures.has(app.key)) return false;
+    if (app.manager && catalogButton(app.catalog!).action === action) return true;
+    // /buttons is a reply. Check the standalone /button it would advertise.
+    const { peerId, senderId, eventId } = input;
+    try { return !!this.connection(app.key)?.availableAction({ peerId, senderId, eventId, text: "", action }, action); }
+    catch { void this.disconnect(app.key); return false; }
   }
 
   health(): HealthCheckResult[] {

@@ -23,7 +23,7 @@ function fixture(t: { after(fn: () => void): void }, filename?: string) {
   const calls: string[] = [];
   function definition(key: string): DesktopApplication {
     const registration: ApplicationRegistration = {
-      key, matchesManager: input => input.text === "/" + key, unavailable: "offline " + key,
+      key, catalog: { name: key, command: "/" + key, prefix: key }, unavailable: "offline " + key,
       start: () => ({ health: () => undefined }),
     };
     return {

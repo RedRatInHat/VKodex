@@ -29,8 +29,7 @@ function fixture(key: string, overrides: Partial<ApplicationConnection> = {}) {
     async stop() { calls.push("stop"); }, ...overrides,
   };
   const registration: ApplicationRegistration = {
-    key, manager: { button: { label: key, action: key + ":menu" }, hint: key, help: "/" + key },
-    matchesManager: i => i.text === "/pick" || i.text === "/" + key,
+    key, catalog: { name: key, command: "/" + key, prefix: key }, manager: { hint: key, help: "/" + key },
     unavailable: "offline",
     start() {
       calls.push("start");
@@ -43,7 +42,7 @@ function fixture(key: string, overrides: Partial<ApplicationConnection> = {}) {
 test("a registered manager entry handles its own keyboard and typed token only for the private owner", () => {
   const item = fixture("other");
   const registry = new ApplicationRegistry({ ...context, applications: [item.registration] });
-  const click = { ...input, text: "", action: item.registration.manager!.button.action };
+  const click = { ...input, text: "", action: registry.entries[0]!.button.action };
   const typed = { ...input, text: "/button " + click.action };
   for (const request of [typed, click]) {
     const route = registry.route(request, true, "unbound");
@@ -55,6 +54,49 @@ test("a registered manager entry handles its own keyboard and typed token only f
   }
   assert.equal(registry.availableAction({ ...input, senderId: 22 }, click.action), false);
   assert.deepEqual(item.calls, ["start"]);
+});
+
+test("private controls ask only their issuer about a standalone click, including commands copied from /buttons", async t => {
+  const checks: string[] = [];
+  const a = fixture("one", { availableAction(i, token) {
+    checks.push("one");
+    return i.action === token && !i.text && i.replyToMessageId === undefined && token === "one:ok";
+  } });
+  const b = fixture("two", { availableAction() { checks.push("two"); return true; } });
+  const registry = new ApplicationRegistry({ ...context, applications: [a.registration, b.registration] });
+  t.after(() => registry.stop());
+  const help = { ...input, text: "/buttons", replyToMessageId: 11 };
+  assert.equal(registry.availableAction(help, "one:revoked"), false);
+  assert.equal(registry.availableAction(help, "missing:ok"), false);
+  assert.equal(registry.availableAction(help, "one:ok"), true);
+  assert.deepEqual(checks, ["one", "one"]);
+  const typed = { ...input, text: "/button one:ok" };
+  assert.deepEqual(registry.route(typed, true, "unbound"), { kind: "connected", key: "one", managerAction: "one:ok" });
+  assert.deepEqual(registry.route({ ...input, text: "/two", action: "one:ok" }, true, "unbound"),
+    { kind: "connected", key: "one" });
+  await registry.disconnect("one");
+  assert.equal(registry.availableAction(help, "one:ok"), false);
+  assert.equal(registry.route(typed, true, "unbound").kind, "declined");
+  assert.deepEqual(checks, ["one", "one"]);
+});
+
+test("a manager receipt cannot be redirected to a different registered adapter after selection", async t => {
+  const calls: string[] = [];
+  const applications = ["one", "two"].map(key => fixture(key, { async handle() { calls.push(key); } }).registration);
+  const store = new BridgeStore(":memory:", { applications });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications });
+  t.after(() => registry.stop());
+  const request = { ...input, text: "/one" };
+  const id = JSON.stringify([request.peerId, request.eventId]);
+  store.receiveInput(request);
+  const route = registry.route(request, true, "unbound");
+  assert.ok(route.kind === "connected");
+  await assert.rejects(registry.dispatch({ ...route, key: "two" }, request, id));
+  await assert.rejects(registry.dispatch({ ...route, managerAction: "two:menu" }, request, id));
+  assert.deepEqual(calls, []);
+  await registry.dispatch(route, request, id);
+  assert.deepEqual(calls, ["one"]);
 });
 
 test("the manager pages registered applications within one keyboard and retires stale pages without dispatch", async t => {
@@ -98,12 +140,12 @@ test("the manager pages registered applications within one keyboard and retires 
   assert.ok(fixtures.every(f => f.calls.every(c => c === "start" || c === "stop")));
 });
 
-test("receipts override command text, an ambiguous private selection and unknown addresses never fall back", () => {
+test("receipts override command text and unknown task addresses never fall back", () => {
   const a = fixture("one"), b = fixture("two");
   const registry = new ApplicationRegistry({ ...context, applications: [a.registration, b.registration] });
   assert.deepEqual(registry.route(input, false, "one"), { kind: "connected", key: "one" });
   assert.deepEqual(registry.route(input, false, "two"), { kind: "connected", key: "two" });
-  assert.equal(registry.route(input, true, "unbound").kind, "declined");
+  assert.equal(registry.route(input, true, "unbound").kind, "native");
   assert.equal(registry.route(input, true, "one").kind, "declined");
   assert.equal(registry.route(input, false, "unknown").kind, "declined");
   assert.equal(registry.route(input, false, "").kind, "declined");
@@ -115,15 +157,15 @@ test("receipts override command text, an ambiguous private selection and unknown
   assert.deepEqual(b.calls, ["start"]);
 });
 
-test("duplicate keys or private buttons start neither factory and cannot take traffic from a valid registration", () => {
-  for (const collision of ["key", "button"]) {
+test("duplicate keys, commands or callback prefixes start neither factory and cannot take traffic from a valid registration", () => {
+  for (const collision of ["key", "prefix", "command"]) {
     const a = fixture("one"), b = fixture("two"), c = fixture("three");
     const other = collision === "key" ? { ...b.registration, key: "one" } :
-      { ...b.registration, manager: a.registration.manager! };
+      { ...b.registration, catalog: { ...b.registration.catalog!, [collision]: collision === "command" ? "/one" : "one" } };
     const registry = new ApplicationRegistry({ ...context, applications: [a.registration, other, c.registration] });
     assert.deepEqual(registry.entries.map(entry => entry.button.label), ["three"]);
     assert.equal(registry.route(input, false, "one").kind, "declined");
-    assert.equal(registry.route({ ...input, text: "/two" }, true, undefined).kind, "declined");
+    assert.equal(registry.route({ ...input, text: other.catalog!.command }, true, undefined).kind, "declined");
     assert.equal(registry.route(input, false, "three").kind, "connected");
     assert.equal(registry.health().find(check => check.name === "one")?.state, "failed");
     assert.deepEqual([...a.calls, ...b.calls], []);
@@ -133,6 +175,20 @@ test("duplicate keys or private buttons start neither factory and cannot take tr
     assert.throws(() => new ApplicationRegistry({ ...context, applications: [ok.registration, fixture(key).registration] }));
     assert.deepEqual(ok.calls, []);
   }
+});
+
+test("a declared catalog cannot intercept native manager commands, aliases or suggestion buttons", async () => {
+  const native = ["/apps", "/menu", "/button", "/buttons", "/limits", "/new", "/model", "/sources", "/resume", "/goal"];
+  const broken = native.map(command => fixture(command.slice(1)));
+  const occupied = fixture("suggest-send");
+  const other = fixture("other");
+  const registry = new ApplicationRegistry({ ...context,
+    applications: [...broken, occupied, other].map(f => f.registration) });
+  for (const text of [...native, "/apps 2", "/new other", "/button suggest-send:test", "/new other none local qa high\nTask\nPrompt"])
+    assert.equal(registry.route({ ...input, text }, true, undefined).kind, "native", text);
+  assert.deepEqual(registry.entries.map(item => item.key), ["other"]);
+  assert.ok([...broken, occupied].every(f => !f.calls.length));
+  await registry.stop();
 });
 
 test("native events stay scoped to a live registration and resources close once across failures", async () => {

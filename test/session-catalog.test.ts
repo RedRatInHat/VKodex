@@ -5,6 +5,18 @@ import { sessionCatalog, type CatalogEntry } from "../src/bridge/session-catalog
 const picker = sessionCatalog({ name: "One", command: "/one", prefix: "a" });
 const second = sessionCatalog({ name: "Two", command: "/two", prefix: "b" });
 
+test("the creation shortcut selects only the declared catalog with an optional current session code", () => {
+  const selected = sessionCatalog({ ...picker.controls, newSession: true });
+  assert.equal(selected.creation("/one new")?.alias, false);
+  assert.equal(selected.creation("/new ONE ABCDEF1200000000")?.code, "abcdef1200000000");
+  assert.equal(selected.creation("/one new ABCDEF1200000000")?.code, "abcdef1200000000");
+  assert.equal(picker.creation("/new one"), undefined);
+  assert.equal(selected.creation("/new one", "a:menu"), undefined);
+  for (const text of ["/new one none local qa high\nTask\nPrompt", "/one new 3", "/new two", "/new one extra"]) {
+    assert.equal(selected.creation(text), undefined);
+  }
+});
+
 function entry(n: number, project = 1): CatalogEntry {
   return { projectKey: "private-" + project, projectLabel: "Project", title: "Session " + n,
     shortId: "same", code: n.toString(16).padStart(16, "0"), status: "idle" };

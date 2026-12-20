@@ -133,17 +133,6 @@ function publicParts(text: string): string[] {
   return parts.length > maxParts || parts.some(p => !p.trim()) ? [] : parts;
 }
 
-function buttonCommand(input: BridgeInput) {
-  if (input.action !== undefined) return input.action;
-  const action = typedButton(input.text);
-  return action && (picker.selection("", action) || /^oc:[0-9a-f-]{36}$/u.test(action)) ? action : undefined;
-}
-
-const newSessionCommand = /^\/(?:opencode new|new opencode)(?: ([0-9a-f]{16}))?$/iu;
-export function pilotCommand(input: BridgeInput): boolean {
-  return /^\/opencode(?:\s|$)/iu.test(input.text.trim()) || newSessionCommand.test(input.text.trim()) || !!buttonCommand(input)?.startsWith("oc:");
-}
-
 // One dedicated owner-only peer per pilot. All SDK operations (including
 // event-driven resync) share a lane, independent of every Codex conversation.
 class SessionRoute {
@@ -634,10 +623,10 @@ class SessionRoute {
     const reserved = this.store.peerReserved(this.pilot.peerId);
     if (reserved) return this.manager(key, reservationNotice(reserved));
     const b = this.binding();
-    const code = buttonCommand(input);
-    if (!code && newSessionCommand.test(input.text.trim())) return this.newSession(input, key, b);
-    if (!code || code === "oc:menu") {
-      if (!code && input.text.trim() !== "/opencode") return this.manager(key, "Для управления пилотом отправь /opencode.");
+    const code = input.action ?? typedButton(input.text);
+    if (picker.creation(input.text, code)) return this.newSession(input, key, b);
+    if (!code || code === picker.home) {
+      if (!code && picker.selection(input.text)?.kind !== "home") return this.manager(key, "Для управления пилотом отправь /opencode.");
       const target = this.pilot.target;
       const project = projectLabel(this.pilot);
       const card = this.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
@@ -1428,14 +1417,14 @@ export class OpenCodeRouter {
       return route ? route.handle(input, key) : this.finish(input, key);
     }
     if (input.senderId !== this.access.ownerId) return this.finish(input, key);
-    const action = buttonCommand(input);
-    const create = !action && newSessionCommand.exec(input.text.trim());
+    const action = input.action ?? typedButton(input.text);
+    const create = picker.creation(input.text, action);
     if (create) {
       const entries = this.entries().filter(r => r.pilot.ownerText?.createSession);
-      const selected = create[1] ? entries.find(r => r.code === create[1]!.toLowerCase()) :
+      const selected = create.code ? entries.find(r => r.code === create.code) :
         entries.length === 1 ? entries[0] : undefined;
       if (selected) return selected.handle(input, key);
-      if (!create[1] && entries.length > 1)
+      if (!create.code && entries.length > 1)
         return this.finish(input, key, { text: "Выбери проект в /opencode и нажми «Новая сессия»." });
       return this.finish(input, key, { text: "Создание сессии OpenCode для этого проекта недоступно." });
     }

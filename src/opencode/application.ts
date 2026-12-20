@@ -2,10 +2,9 @@ import type { ApplicationRegistration, ManagerEntry } from "../bridge/applicatio
 import type { DesktopApplication } from "../desktop/applications.js";
 import { picker } from "./catalog.js";
 import { openCodeJournal, openCodeStorage } from "./journal.js";
-import { openCodeHealth, OpenCodeRouter, pilotCommand, type OpenCodePilot } from "./router.js";
+import { openCodeHealth, OpenCodeRouter, type OpenCodePilot } from "./router.js";
 
 const manager: ManagerEntry = {
-  button: { label: "OpenCode", action: picker.home },
   hint: "Сессии и статус OpenCode — кнопка «OpenCode» или /opencode.",
   help: "/opencode — подключение и статус пилота OpenCode",
 };
@@ -40,7 +39,7 @@ export function openCodeApplication(options: {
     ...openCodeStorage(pilots.length > 0),
     ...(pilots.length || unavailable ? { manager } : {}),
     unavailable: "OpenCode недоступен. Проверь плагин в OpenCode Desktop и подключение к мосту. Запросы в сессии не отправлены.",
-    matchesManager: pilotCommand,
+    catalog: picker.controls,
     start({ access, store, chat, now }) {
       const connection = pilots.length ? new OpenCodeRouter(access, store, chat, pilots, now) : undefined;
       return {

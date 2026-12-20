@@ -18,6 +18,32 @@ export interface CatalogControls {
   readonly name: string;
   readonly command: string;
   readonly prefix: string;
+  readonly newSession?: boolean;
+}
+
+// Resolve the address before exposing any private input to an application.
+// Slash commands and callback prefixes have distinct namespaces.
+export function catalogRequest(text: string, action?: string) {
+  action ??= typedButton(text);
+  if (action !== undefined) {
+    const prefix = /^([a-z][a-z0-9_-]{0,47}):/u.exec(action)?.[1];
+    return prefix ? { prefix, action } : undefined;
+  }
+  const value = text.trim();
+  // A full /new <source> <project> ... belongs to the native task manager.
+  const create = /^\/(?:new ([a-z][a-z0-9_-]{0,47})|([a-z][a-z0-9_-]{0,47}) new)(?: ([a-f0-9]{16}))?$/iu.exec(value);
+  if (create) return { command: "/" + (create[1] ?? create[2])!.toLowerCase(),
+    create: { alias: !!create[1], code: create[3]?.toLowerCase() } };
+  const command = /^(\/[a-z][a-z0-9_-]{0,47})(?:\s|$)/iu.exec(value)?.[1];
+  return command ? { command: command.toLowerCase() } : undefined;
+}
+
+export function catalogButton({ name, prefix }: CatalogControls): Button {
+  return { label: name, action: prefix + ":menu" };
+}
+
+export function validCatalog({ command, prefix }: CatalogControls) {
+  return /^\/[a-z][a-z0-9_-]{0,47}$/u.test(command) && /^[a-z][a-z0-9_-]{0,47}$/u.test(prefix);
 }
 
 export type CatalogSelection =
@@ -60,10 +86,10 @@ function duplicates(values: readonly string[]) {
   return repeated;
 }
 
-export function sessionCatalog({ name, command, prefix }: CatalogControls) {
-  if (!/^\/[a-z][a-z0-9_-]{0,47}$/u.test(command) || !/^[a-z][a-z0-9_-]{0,47}$/u.test(prefix))
-    throw Error("Invalid catalog controls");
-  const home = prefix + ":menu";
+export function sessionCatalog(controls: CatalogControls) {
+  if (!validCatalog(controls)) throw Error("Invalid catalog controls");
+  const { name, command, prefix } = controls;
+  const home = catalogButton(controls).action;
   const choice = new RegExp("^" + prefix + ":(pick|project):([a-f0-9]{16})$", "u");
   const direct = new RegExp("^" + command + "\\s+(?:(project)\\s+)?([a-f0-9]{16})$", "iu");
   const pageAction = new RegExp("^" + prefix + ":page:(root|[a-f0-9]{16}):([a-f0-9]{16}):([1-9][0-9]{0,7})$", "u");
@@ -83,7 +109,7 @@ export function sessionCatalog({ name, command, prefix }: CatalogControls) {
     const match = action === undefined ? direct.exec(text.trim()) : choice.exec(action);
     if (match) return { kind: match[1]?.toLowerCase() === "project" ? "project" : "session",
       code: match[2]!.toLowerCase() };
-    if (action === home || (action === undefined && text.trim() === command)) return { kind: "home" };
+    if (action === home || (action === undefined && text.trim().toLowerCase() === command)) return { kind: "home" };
     return undefined;
   }
 
@@ -167,5 +193,10 @@ export function sessionCatalog({ name, command, prefix }: CatalogControls) {
     return navigate(entries, projectCode === undefined ? { kind: "home" } : { kind: "project", code: projectCode });
   }
 
-  return { render, navigate, hasProject, selection, home };
+  function creation(text: string, action?: string) {
+    const request = catalogRequest(text, action);
+    return controls.newSession && request?.command === command ? request.create : undefined;
+  }
+
+  return { render, navigate, hasProject, selection, creation, home, controls };
 }

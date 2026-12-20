@@ -38,6 +38,10 @@ function controls(view: Presentation) {
   } satisfies Record<string, ControlDefinition>;
 }
 
+export const sessionCommands: ReadonlySet<string> = new Set([
+  ...Object.values(controls({ application: "" })).map(control => control.command), "/model",
+]);
+
 type Control = keyof ReturnType<typeof controls>;
 export type SessionControl = Control | "select";
 type Access = SessionAction<string>["available"];
