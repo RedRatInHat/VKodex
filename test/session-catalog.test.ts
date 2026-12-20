@@ -2,9 +2,46 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { managerButtons, managerControl } from "../src/bridge/manager-buttons.js";
 import { sessionCatalog, type CatalogEntry } from "../src/bridge/session-catalog.js";
+import { sessionManager } from "../src/bridge/session-manager.js";
 
 const picker = sessionCatalog({ name: "One", command: "/one", prefix: "a" });
 const second = sessionCatalog({ name: "Two", command: "/two", prefix: "b" });
+
+test("the shared session manager separates recovery, creation and connection controls by current evidence", () => {
+  const values = new Map<string, unknown>();
+  const access = { ownerId: 42, groupId: 1 };
+  const build = () => sessionManager(picker.controls, {
+    getValue: <T>(key: string) => values.get(key) as T ?? null,
+    setValue(key, value) { values.set(key, value); },
+  }, access, () => 5);
+  const controls = build();
+  const binding = { id: "session", revision: 4, internal: "private" };
+  const op = { bindingId: binding.id, generation: 4, revision: 7, id: "request", prompt: "private" };
+  const creation = { epoch: "epoch", previous: "old", pending: true, preview: true };
+  const scope = { destination: "one", bindingId: binding.id, generation: 4, controlRevision: "rev" };
+  const resolve = (action: string) => build().resolve(managerControl({
+    peerId: 42, senderId: 42, eventId: "callback:test", action, text: "",
+  }, access), scope);
+  const home = controls.view("home", {
+    kind: "active", binding, recovery: { kind: "delivery", op }, creation, disconnect: true,
+  }, "one", "rev");
+  const receipts = home.buttons!.map(button => resolve(button.action));
+  assert.deepEqual(receipts.map(r => r.kind), ["check", "wait", "warn", "new-check", "disconnect"]);
+  assert.deepEqual(receipts[3]!.creation, { epoch: "epoch", previous: "old" });
+  assert.equal(receipts[0]!.operation, op.id);
+  assert.equal(receipts[0]!.revision, 7);
+  assert.doesNotMatch(JSON.stringify([home, ...values.values()]), /private/u);
+  const issued = values.size;
+  assert.throws(() => controls.view("stale", { kind: "active", binding, disconnect: true, creation,
+    recovery: { kind: "compact", op: { ...op, generation: 3 } } }, "one", "rev"));
+  assert.equal(values.size, issued);
+
+  const compact = controls.view("confirm", { kind: "review", recovery: { kind: "compact", op }, confirm: true }, "one", "rev");
+  assert.deepEqual(compact.buttons!.map(button => resolve(button.action).kind), ["compact-release"]);
+  const create = controls.view("confirm", { kind: "active", binding, creation: { ...creation, pending: false } }, "one", "rev");
+  assert.deepEqual(create.buttons!.map(button => resolve(button.action).kind), ["new-confirm"]);
+  assert.deepEqual(controls.view("no rights", { kind: "active", binding }, "one"), { text: "no rights" });
+});
 
 test("private controls keep flat receipts and require the current owner, application, address and revisions", () => {
   const values = new Map<string, unknown>();

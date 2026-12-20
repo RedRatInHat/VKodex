@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
 import { membershipIssues, MembershipUnavailable } from "../bridge/session-audience.js";
 import { SessionDirectory, SessionLane, type ManagerNotices } from "../bridge/session-directory.js";
-import { managerButtons, type ManagerControl, type ManagerRequest, type ManagerReceipt } from "../bridge/manager-buttons.js";
+import type { ManagerControl, ManagerRequest } from "../bridge/manager-buttons.js";
+import { sessionManager, type SessionManagerState, type SessionDecision as Decision,
+  type SessionDecisionReceipt as Action } from "../bridge/session-manager.js";
 import { sessionOutput } from "../bridge/session-output.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
@@ -15,7 +17,7 @@ import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ApplicationChat } from "../bridge/applications.js";
-import type { Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
+import type { Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import type { SessionContext, SessionOperationRequest, SessionReceipt, SessionTask } from "../bridge/session-input.js";
 import type { ApplicationStore } from "../bridge/application-store.js";
 import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Renewal } from "./journal.js";
@@ -44,16 +46,7 @@ function deliveryKey(b: OpenCodeBinding, key: string) {
   return ["oc", b.id, b.revision, key].join(":");
 }
 
-const managerLabels = {
-  "compact-warn": "Сверить сжатие", "compact-release": "Закрыть без повтора",
-  bind: "Подключить", check: "Проверить доставку", wait: "Ждать", warn: "Закрыть без повтора",
-  release: "Закрыть без повтора", disconnect: "Отключить", reconnect: "Подключить снова",
-  "new-ask": "Новая сессия", "new-confirm": "Создать", "new-check": "Проверить создание",
-};
-type Decision = keyof typeof managerLabels;
-type Proof = { creation?: { epoch: string; previous: string | null }; operation?: string; revision?: number };
-type Action = ManagerReceipt<Decision, Proof>;
-type Buttons = ReturnType<typeof managerButtons<Decision, Proof>>;
+type Controls = ReturnType<typeof sessionManager>;
 class ChatBoundaryUnavailable extends Error {}
 const offlinePilot = "Нет связи с плагином OpenCode. Подключение не выполнено. После восстановления связи открой /opencode.";
 const checkingMarker = "Сверка служебной отметки VK занимает до 90 секунд. Состояние подключения — /opencode.";
@@ -108,7 +101,7 @@ class SessionRoute {
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, private readonly chat: ApplicationChat,
-    readonly pilot: OpenCodePilot, private readonly notices: ManagerNotices, private readonly buttons: Buttons,
+    readonly pilot: OpenCodePilot, private readonly notices: ManagerNotices, private readonly controls: Controls,
     private readonly now: () => number = Date.now) {
     const journal = openCodeJournal(store);
     if (!journal?.enabled || !chat.checkAudience || !chat.pilotFloor || !chat.checkedDelivery ||
@@ -185,8 +178,9 @@ class SessionRoute {
     if (!this.allowed()) throw new MembershipUnavailable("audience");
   }
 
-  private manager(key: string, text: string, buttons?: Button[]) {
-    this.notices.owner(this.code, key, { text, ...(buttons ? { buttons } : {}) });
+  private manager(key: string, text: string, state?: SessionManagerState) {
+    const view = state ? this.controls.view(text, state, this.destination, this.pilot.control?.state().revision) : { text };
+    this.notices.owner(this.code, key, view);
   }
 
   private queue(b: OpenCodeBinding, key: string, view: View, parent?: string) {
@@ -195,26 +189,6 @@ class SessionRoute {
       this.store.outbox.session(id, b.id, view);
       if (parent) this.store.setValue("oc-parent:" + id, parent);
     });
-  }
-
-  private button(kind: Decision, { op, binding, creation, label }: {
-    op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">;
-    binding?: OpenCodeBinding;
-    creation?: NonNullable<Action["creation"]>;
-    label?: string;
-  } = {}): Button {
-    const control = this.pilot.control?.state();
-    const scope = op ? { bindingId: op.bindingId, generation: op.generation } :
-      binding ? { bindingId: binding.id, generation: binding.revision } :
-      kind === "bind" && this.pilot.renewal ? { bindingId: this.pilot.renewal.bindingId, generation: 1 } : {};
-    return this.buttons.issue(kind, {
-      destination: this.destination, ...scope, ...(control ? { controlRevision: control.revision } : {}),
-    }, { ...(creation ? { creation } : {}), ...(op ? { operation: op.id, revision: op.revision } : {}) }, label);
-  }
-
-  private options(op: Operation) {
-    return [this.button("check", { op }), this.button("wait", { op }),
-      this.button("warn", { op })];
   }
 
   // Report the oldest unmatched VK input. Tool steps, manual turns and
@@ -454,7 +428,7 @@ class SessionRoute {
 
   private decision(input: ManagerControl, b?: OpenCodeBinding) {
     const control = this.pilot.control?.state();
-    const action = this.buttons.resolve(input, {
+    const action = this.controls.resolve(input, {
       destination: this.destination,
       ...(b ? { bindingId: b.id, generation: b.revision } : {}),
       ...(control ? { controlRevision: control.revision } : {}),
@@ -495,10 +469,9 @@ class SessionRoute {
       this.exchanging() && this.pilot.connection()?.createSession);
   }
 
-  private creationButton(b: OpenCodeBinding, op: CreationRecord | null, preview = false) {
-    const creation = { epoch: this.pilot.connection()!.epoch, previous: op?.ticket.id ?? null };
-    const kind = op?.result.state === "unknown" ? "new-check" : preview ? "new-confirm" : "new-ask";
-    return this.button(kind, { binding: b, creation });
+  private creationState(op: CreationRecord | null, preview = false) {
+    return { epoch: this.pilot.connection()!.epoch, previous: op?.ticket.id ?? null,
+      pending: op?.result.state === "unknown", preview };
   }
 
   private creationReport(op: CreationRecord) {
@@ -523,7 +496,7 @@ class SessionRoute {
       const prior = last ? this.creationReport(last) + "\n\n" : "";
       const question = last?.result.state === "unknown" ? "" :
         "Создать пустую сессию в этом проекте? Модель не запустится. Привязка VK не изменится.";
-      return this.manager(key, project + prior + question, [this.creationButton(b, last, true)]);
+      return this.manager(key, project + prior + question, { kind: "active", binding: b, creation: this.creationState(last, true) });
     }
     const { input, action } = confirmation;
     const check = action.kind === "new-check";
@@ -541,8 +514,8 @@ class SessionRoute {
       this.requireLive(b, client);
       if (!check || result.state === "found") updated = journal.finish(op, result);
     } catch { /* The durable unknown receipt remains available in /opencode. */ }
-    const buttons = this.creationEnabled(b) ? [this.creationButton(b, updated)] : undefined;
-    return this.manager(key, project + this.creationReport(updated), buttons);
+    return this.manager(key, project + this.creationReport(updated), this.creationEnabled(b)
+      ? { kind: "active", binding: b, creation: this.creationState(updated) } : undefined);
   }
 
   async manage(context: SessionContext, input: ManagerRequest) {
@@ -557,10 +530,10 @@ class SessionRoute {
       const card = this.notices.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       if (this.pairing) return this.manager(key, card + checkingMarker);
       if (this.pilot.conflicting?.()) return this.manager(key, card + conflicting, b?.ownerText && this.active(b) && this.pilot.control
-        ? [this.button("disconnect", { binding: b })] : undefined);
+        ? { kind: "active", binding: b, disconnect: true } : undefined);
       if (b?.ownerText && this.active(b) && this.pilot.control && !this.pilot.control.state().enabled)
         return this.manager(key, card + disconnected + " После подключения сверю пропущенные ответы. Ввод из VK за паузу не отправится.",
-          [this.button("reconnect", { binding: b })]);
+          { kind: "reconnect", binding: b });
       if ((!b || !this.active(b)) && !this.readyToBind()) return this.manager(key, card + offlinePilot);
       const models = b ? b.models : this.pilot.ownerText?.models;
       const mode = this.pilot.ownerText
@@ -575,19 +548,19 @@ class SessionRoute {
         : "Разрешены только контрольные сообщения пилота.";
       if (b && !this.active(b)) return this.manager(key, card + mode +
         "\nВозобновить доступ к прежней сессии? Сообщения за паузу не отправятся. До подтверждения не пиши в беседу. Возможна проверочная отметка VK.",
-        [this.button("bind", { label: "Возобновить пилот" })]);
+        { kind: "bind", previous: b });
       if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? При необходимости бот пришлёт служебную отметку. Старые сообщения останутся в приложении.",
-        [this.button("bind", { label: this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" :
-          this.pilot.ownerText?.files ? "Текст и файлы" : this.pilot.ownerText ? "Подключить обычный текст" : managerLabels.bind })]);
+        { kind: "bind", ...(this.pilot.ownerText && { features: { models: !!this.pilot.ownerText.models,
+          compact: !!this.pilot.ownerText.compact, files: !!this.pilot.ownerText.files } }) });
       const op = this.blocking(b);
       const compact = this.journal.compaction(b.id);
-      const options = compact && this.now() >= compact.at + 150_000
-        ? [this.button("compact-warn", { op: { ...compact, revision: 1 } })]
-        : op ? this.options(op) : undefined;
-      const buttons = options ?? [];
-      if (this.creationEnabled(b)) buttons.push(this.creationButton(b, new CreationJournal(this.store, this.access, b.target).current()));
-      if (b.ownerText && this.pilot.control) buttons.push(this.button("disconnect", { binding: b }));
-      return this.manager(key, card + mode + "\n" + this.report(b), buttons.length ? buttons : undefined);
+      return this.manager(key, card + mode + "\n" + this.report(b), {
+        kind: "active", binding: b, disconnect: !!(b.ownerText && this.pilot.control),
+        recovery: compact && this.now() >= compact.at + 150_000 ? { kind: "compact", op: compact }
+          : op ? { kind: "delivery", op } : undefined,
+        creation: this.creationEnabled(b)
+          ? this.creationState(new CreationJournal(this.store, this.access, b.target).current()) : undefined,
+      });
     }
     const code = input.token;
     const { action, op, compact } = this.decision(input, b);
@@ -637,11 +610,11 @@ class SessionRoute {
     if (action.kind === "check") {
       await this.observe(b);
       const current = this.blocking(b);
-      return this.manager(key, this.report(b), current ? this.options(current) : undefined);
+      return this.manager(key, this.report(b), current ? { kind: "review", recovery: { kind: "delivery", op: current } } : undefined);
     }
     if (action.kind === "warn") return this.manager(key,
       "OpenCode ещё может выполнить прежний запрос. Закрыть ожидание без отмены и повторной отправки?",
-      [this.button("release", { op })]);
+      { kind: "review", recovery: { kind: "delivery", op }, confirm: true });
     this.store.atomic(() => {
       const current = this.decision(input, this.binding()).op!;
       if (action.kind === "release") {
@@ -757,7 +730,7 @@ class SessionRoute {
       return this.manager(key, "Сессия ещё занята или требует сверки. Ожидание продолжается.");
     if (kind === "compact-warn") return this.manager(key,
       "Сжатие могло начаться. Проверь сессию в OpenCode. Закрыть ожидание без повторного запуска? Это не отменяет сжатие.",
-      [this.button("compact-release", { op: { ...op, revision: 1 } })]);
+      { kind: "review", recovery: { kind: "compact", op }, confirm: true });
     this.store.atomic(() => {
       if (kind !== "compact-release" || !context.current() || this.decision(input, this.binding()).compact?.id !== op.id) throw Error("Stale compact");
       this.journal.finishCompact(op, "released");
@@ -1027,7 +1000,7 @@ class SessionRoute {
     if (op.state !== "still_unknown" || this.store.getValue<boolean>("oc-alert:" + key)) return;
     this.store.atomic(() => {
       this.manager(key, "Запись запроса OpenCode №" + op.id.slice(0, 8) +
-        " не подтверждена. Повторная отправка отключена.", this.options(op));
+        " не подтверждена. Повторная отправка отключена.", { kind: "review", recovery: { kind: "delivery", op } });
       this.store.setValue("oc-alert:" + key, true);
     });
   }
@@ -1111,10 +1084,10 @@ export class OpenCodeRouter extends SessionDirectory<SessionRoute> {
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
-    const buttons = managerButtons<Decision, Proof>(picker.controls, managerLabels, store, access, now);
+    const controls = sessionManager(picker.controls, store, access, now);
     super(access, store, {
-      picker, files: chat.readFiles, destination: buttons.destination, inactive: [notAdmitted, disconnected, conflicting],
-      sessions: notices => pilots.map(pilot => new SessionRoute(access, store, chat, pilot, notices, buttons, now)),
+      picker, files: chat.readFiles, destination: controls.destination, inactive: [notAdmitted, disconnected, conflicting],
+      sessions: notices => pilots.map(pilot => new SessionRoute(access, store, chat, pilot, notices, controls, now)),
     }, now);
     openCodeJournal(store)!.scopeToCatalog(destination => {
       const route = this.route(destination.peerId);
