@@ -92,7 +92,9 @@ test("the same VK group cannot start a second gateway through a different data r
   const scope = await mkdtemp(path.join(tmpdir(), "oc-scope-"));
   const first = path.join(scope, "first");
   const second = path.join(scope, "second");
+  const independent = path.join(scope, "independent");
   leases.prepareProviderDataDirectory(second);
+  leases.prepareProviderDataDirectory(independent);
   function start(dataDir: string, group: number, desktop: boolean, hold = false) {
     const url = (name: string) => JSON.stringify(pathToFileURL(path.resolve("src/" + name + ".ts")).href);
     const init = desktop ?
@@ -128,8 +130,12 @@ test("the same VK group cannot start a second gateway through a different data r
   assert.equal(denied.code, 1, denied.output);
   assert.match(denied.output, /already holds this VK group/);
   assert.ok(!(await readdir(second)).includes("vkodex.sqlite"));
-  assert.equal((await start(second, 457, true).exit).code, 42);
+  // Desktop persists the group in its database before assertPrimaryHome.
+  // Keep the independent group out of the profile we retry after release.
+  const other = await start(independent, 457, true).exit;
+  assert.equal(other.code, 42, other.output);
   assert.equal(holder.child.kill(), true);
   await holder.exit;
-  assert.equal((await start(second, 456, true).exit).code, 42);
+  const acquired = await start(second, 456, true).exit;
+  assert.equal(acquired.code, 42, acquired.output);
 });

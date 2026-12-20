@@ -904,6 +904,18 @@ export class BridgeStore {
     this.setValue(`observation-handoff:${id}`, null);
     // Retain delivery IDs and handles, but never retry a cancelled send or edit.
     this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE binding_id = ? OR peer_id = ?").run(id, peerId);
+    // A passive observation can close before the first VK chat exists.
+    // Only an actual destination has receipts to retire from future streams.
+    if (peerId !== null) this.retireDestinationReceipts(binding);
+    this.setValue(`file-terminal-turns:${id}`, null);
+    this.setValue(`projection:${id}`, null);
+    this.setValue(`task-stream-mode:${id}`, null);
+    this.setValue(`task-lease:${id}`, null);
+    this.setValue(`stream-generation:${id}`, generation + 1);
+  }
+
+  private retireDestinationReceipts(binding: Binding): void {
+    const { id } = binding;
     // These receipts still block a transfer until Codex confirms completion.
     // A later VK stream may verify them but cannot recover the old answer.
     for (const turn of this.acceptedTurns(id)) this.rememberRetiredTurn(binding, turn.turnId);
@@ -920,11 +932,6 @@ export class BridgeStore {
       if (Array.isArray(receipts) && receipts.length)
         this.setValue(key, receipts.map(item => ({ ...item, nativeOnly: true })));
     }
-    this.setValue(`file-terminal-turns:${id}`, null);
-    this.setValue(`projection:${id}`, null);
-    this.setValue(`task-stream-mode:${id}`, null);
-    this.setValue(`task-lease:${id}`, null);
-    this.setValue(`stream-generation:${id}`, generation + 1);
   }
 
   transfer(id: string): TaskTransferRecord | null { return this.getValue<TaskTransferRecord>(`transfer:${id}`); }

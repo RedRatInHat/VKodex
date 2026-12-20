@@ -352,6 +352,14 @@ const runtimeAdapters = (states: TaskStateTransport) => ({
   history: new RolloutTaskHistoryRecovery(),
 });
 
+// Ticks schedule delivery without waiting for VK. When the assertion is about
+// sent messages, observe the current worker through its receipt commit. Don't
+// kick another flush here: missing production dispatches must still fail.
+async function tickAndObserveDelivery(runtime: DesktopBridgeRuntime, waitForConnections = true) {
+  await runtime.tick(waitForConnections);
+  await runtime["delivery"].idle();
+}
+
 function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => Promise<import("../src/bridge/contracts.js").BridgeHealthSnapshot>,
   streamTransport?: TaskStateTransport,
   inspectExternalOwner?: (task: import("../src/core/codex-tasks.js").TaskRef) => Promise<"idle" | "active" | "systemError" | null>,
@@ -687,14 +695,14 @@ test("predecessor maintenance mirrors proven passive progress without settling o
   Object.assign(s.desktop, { getGoal: async () => { probes++; return null; },
     checkCompatibility: async () => { probes++; throw new Error("forbidden cold probe"); },
     ownerAdapterStatus: async () => { probes++; return "ready"; } });
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.equal(starts, 1);
   publish(state([{ type: "agentMessage", id: "passive-fresh", phase: "commentary", text: "Synthetic native progress" }]), false);
   s.advance(3_000);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   publish(state([{ type: "userMessage", id: "native-old-ack", clientId: "old-ack", content: [{ type: "inputText", text: "synthetic" }] },
     { type: "agentMessage", id: "passive-final", phase: "final_answer", text: "Synthetic native final" }], "completed"), false);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   const health = await (s.runtime as unknown as { checkHealth(force: boolean): Promise<import("../src/bridge/contracts.js").BridgeHealthSnapshot> })
     .checkHealth(true);
   assert.equal(probes, 0);
@@ -1740,11 +1748,11 @@ test("bridge publishes agent-initiated commentary without a user item or goal lo
     close() {},
   };
   const s = runtimeSetup(t, undefined, transport);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   publish(state([{ type: "functionCallOutput", id: "agent-signal" },
     { type: "agentMessage", id: "signal-progress", phase: "commentary", text: "Agent-triggered progress" }]), false);
   s.advance(3_000);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.ok(s.sent.some(item => item.view.text === "Agent-triggered progress"));
   assert.equal(s.sent.some(item => item.view.text.startsWith("## user request")), false);
 });
@@ -2148,7 +2156,7 @@ test("detached idle observation rebases after the existing catalog refresh disco
   // Warm the panel catalog at the old path. The regular tick waits for its
   // scheduled catalog read; yielding to the event loop does not guarantee
   // that filesystem work has finished under a loaded CI runner.
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   const warmedCatalogReads = catalogReads;
   assert.ok(warmedCatalogReads > 0);
   const beforeSent = s.sent.length;
@@ -2156,11 +2164,11 @@ test("detached idle observation rebases after the existing catalog refresh disco
   // Force the existing panel refresh interval to elapse without sleeping.
   (s.runtime as unknown as { manager: { panels: { lastCatalogAt: number } } }).manager.panels.lastCatalogAt = 0;
   const beforeWire = s.server.received.length;
-  await s.runtime.tick(); // Catalog records the replacement rollout path.
+  await tickAndObserveDelivery(s.runtime); // Catalog records the replacement rollout path.
   assert.equal(catalogReads, warmedCatalogReads + 1);
   assert.equal(s.store.getBinding(s.binding.id)?.rolloutPath, newPath);
   s.advance(1_001);
-  await s.runtime.tick(); // History observer reads the updated binding.
+  await tickAndObserveDelivery(s.runtime); // History observer reads the updated binding.
   assert.equal(s.store.getBinding(s.binding.id)?.rolloutPath, newPath);
   assert.equal(s.store.getValue<{ rolloutPath?: string }>(`projection:${s.binding.id}`)?.rolloutPath, comparablePath(newPath));
   const deliveries = [...s.store.pendingDeliveries().map(item => item.view.text), ...s.sent.slice(beforeSent).map(item => item.view.text)];
@@ -2866,7 +2874,7 @@ test("a Desktop adapter without a native history scanner cannot invent a negativ
 test("bridge core consumes task state through a transport without Desktop IPC", async t => {
   const transport = new FakeStateTransport(state([{ id: "progress", type: "agentMessage", phase: "commentary", text: "Working" }]));
   const s = runtimeSetup(t, undefined, transport);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.equal(transport.subscriptions, 1);
   assert.equal(s.server.received.length, 0);
   assert.match(s.sent.at(-1)!.view.text, /^думаю\.\.\. · обновлено/u);
@@ -3906,7 +3914,7 @@ test("runtime connects a large task and mirrors progress without forwarding tool
     { id: "command", type: "commandExecution", output: "x".repeat(24 * 1024 * 1024) },
     { id: "old-progress", type: "agentMessage", phase: "commentary", text: "Progress before connecting" },
   ]);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.deepEqual(s.follows(), [true]);
   assert.equal(s.server.destroyed, false);
   assert.match(s.sent[0]!.view.text, /^думаю\.\.\. · обновлено \d{2}:\d{2}:\d{2}$/u);
@@ -3916,7 +3924,7 @@ test("runtime connects a large task and mirrors progress without forwarding tool
     ] },
   } });
   await new Promise(resolve => setImmediate(resolve));
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.equal(s.sent.at(-2)!.view.text, "Progress after connecting");
   assert.match(s.sent.at(-1)!.view.text, /^думаю\.\.\. · обновлено \d{2}:\d{2}:\d{2}$/u);
 });
@@ -3925,7 +3933,7 @@ test("runtime reports the actual connection failure without leaking malformed IP
   const s = runtimeSetup(t);
   const oversized = Buffer.alloc(4); oversized.writeUInt32LE(256 * 1024 * 1024 + 1);
   s.server.onFollow = () => s.server.push(oversized);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.equal(s.sent.length, 1);
   assert.match(s.sent[0]!.view.text, /256 МиБ/u);
   assert.doesNotMatch(s.sent[0]!.view.text, /Открой её/u);
@@ -3979,13 +3987,13 @@ test("runtime silently retries desktop discovery while a task owner is loading",
 });
 
 test("runtime animates an active task between desktop events and stops when its turn completes", async t => {
-  const s = runtimeSetup(t); await s.runtime.tick();
-  s.advance(20_000); await s.runtime.tick();
+  const s = runtimeSetup(t); await tickAndObserveDelivery(s.runtime);
+  s.advance(20_000); await tickAndObserveDelivery(s.runtime);
   assert.match(s.edits.at(-1)!.view.text, /^думаю\.\. · обновлено \d{2}:\d{2}:\d{2}$/u);
   s.server.dataState = state([], "completed"); s.server.snapshot();
-  await new Promise(resolve => setImmediate(resolve)); s.advance(3_000); await s.runtime.tick();
+  await new Promise(resolve => setImmediate(resolve)); s.advance(3_000); await tickAndObserveDelivery(s.runtime);
   assert.equal(s.edits.at(-1)!.view.text, "Готово.");
-  const count = s.edits.length; s.advance(); await s.runtime.tick(); assert.equal(s.edits.length, count);
+  const count = s.edits.length; s.advance(); await tickAndObserveDelivery(s.runtime); assert.equal(s.edits.length, count);
 });
 
 test("revision patches apply atomically and reject gaps, invalid paths, and prototype pollution", () => {
@@ -4051,16 +4059,16 @@ test("subscription diagnostics keep their initiating scope for later wire callba
 test("runtime rediscovers a replaced owner on a surviving IPC broker and recovers only its final", async t => {
   const s = runtimeSetup(t);
   s.server.dataState = state([{ id: "old-progress", type: "agentMessage", phase: "commentary", text: "Old progress" }]);
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   s.server.ownerId = "replacement-owner";
   s.server.dataState = state([
     { id: "old-progress", type: "agentMessage", phase: "commentary", text: "Old progress" },
     { id: "final", type: "agentMessage", phase: "final_answer", text: "Recovered final" },
   ], "completed");
-  s.advance(); await s.runtime.tick();
+  s.advance(); await tickAndObserveDelivery(s.runtime);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(s.server.destroyed, false);
-  s.advance(5_001); await s.runtime.tick();
+  s.advance(5_001); await tickAndObserveDelivery(s.runtime);
   assert.equal(s.store.getValue<{ status: string }>(`task-details:${s.binding.id}`)?.status, "idle");
   assert.equal(s.sent.filter(message => message.view.text.startsWith("Recovered final")).length, 1);
   assert.equal(s.sent.some(message => message.view.text === "Old progress"), false);
@@ -4119,7 +4127,7 @@ test("systemError overrides orphaned history, reports usage limits once and perm
 test("runtime waits for a delayed owner user item before mirroring its answer", async t => {
   const s = runtimeSetup(t);
   s.server.dataState = state();
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   s.server.send({ type: "broadcast", method: "thread-stream-state-changed", version: 11,
     sourceClientId: "owner", targetClientIds: ["bridge-client"], params: {
       hostId: ref.hostId, conversationId: ref.threadId,
@@ -4129,7 +4137,7 @@ test("runtime waits for a delayed owner user item before mirroring its answer", 
       ] },
     } });
   await new Promise(resolve => setImmediate(resolve));
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.equal(s.sent.some(item => item.view.text === "Answer first in snapshot"), false);
 
   s.server.send({ type: "broadcast", method: "thread-stream-state-changed", version: 11,
@@ -4141,7 +4149,7 @@ test("runtime waits for a delayed owner user item before mirroring its answer", 
       ] },
     } });
   await new Promise(resolve => setImmediate(resolve));
-  await s.runtime.tick();
+  await tickAndObserveDelivery(s.runtime);
   assert.deepEqual(s.sent.map(item => item.view.text).filter(text => text.includes("Original request") || text.includes("Answer first")), [
     "## user request\n\nOriginal request", "Answer first in snapshot",
   ]);
@@ -4194,7 +4202,7 @@ test("first-turn creation output survives a runtime restart before its VK bindin
   const runtime2 = new DesktopBridgeRuntime(access, desktop, chat, store,
     runtimeAdapters(new DesktopTaskStateTransport(new DesktopIpcClient(() => server, 100))));
   try {
-    await runtime2.tick();
+    await tickAndObserveDelivery(runtime2);
     assert.ok(sent.some(view => view.text.includes("Durable first answer")));
     assert.equal(store.pendingCreation(task).length, 0);
   } finally {
@@ -7382,7 +7390,7 @@ test("a Desktop async notification reaches VK during the turn without question c
   const mirror = new TaskMirror(s.store);
   mirror.acceptObservation(s.binding.id, observed.events, observed.inputTurnIds);
   mirror.acceptObservation(s.binding.id, observed.events, observed.inputTurnIds);
-  await s.runtime.tick(false);
+  await tickAndObserveDelivery(s.runtime, false);
   assert.deepEqual(s.sent.filter(item => item.peerId === s.peerId), [{ peerId: s.peerId, view: { text: live.text } }]);
   assert.deepEqual(s.store.finalDeliveries(s.binding.id, "fixture-turn"), []);
 });
