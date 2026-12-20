@@ -4,6 +4,7 @@ import { sessionActions } from "../src/bridge/session-actions.js";
 import { inlineMenu } from "../src/bridge/interactive-view.js";
 import { queuedPrompt, sessionControls } from "../src/bridge/session-controls.js";
 import { sessionModelPage } from "../src/bridge/session-models.js";
+import { sessionModelName } from "../src/bridge/command-selectors.js";
 
 const button = (label: string, action: string) => ({ label, action });
 
@@ -45,6 +46,22 @@ test("model pages issue only visible choices, keep stable IDs and reserve naviga
   assert.doesNotMatch(JSON.stringify(middle.view), /id12|id5|hidden/u);
   assert.equal(show(-1).page, 0);
   assert.deepEqual(show(50).view.buttons.map(b => b.action), ["id12", "page1", "back"]);
+});
+
+test("short model names must be unambiguous across the full grant", () => {
+  const models = ["Qwen/Qwen3-Next-80B-A3B-Instruct-FP8", "deepseek-ai/DeepSeek-V4.1-Flash-1017"];
+  const names = sessionModelName("deeppavlov", models);
+  assert.equal(names.resolve("qwen"), models[0]);
+  assert.equal(names.resolve("DeepSeek"), models[1]);
+  assert.equal(names.resolve("wrong/" + models[0]), undefined);
+  assert.equal(names.resolve("qw"), undefined);
+  assert.equal(names.resolve("deeppavlov/" + models[0]), models[0]);
+  assert.equal(names.alias(models[0]!), "qwen");
+  const expanded = sessionModelName("p", [...models, "Qwen/Qwen3-Other"]);
+  assert.equal(expanded.resolve("qwen"), undefined);
+  assert.equal(expanded.alias(models[0]!), undefined);
+  assert.equal(expanded.resolve("p/" + models[0]), models[0]);
+  assert.equal(sessionModelName("p", ["gpt-6.3-astra"]).resolve("astra6.3"), "gpt-6.3-astra");
 });
 
 test("the one-message model list keeps exact command case and never silently drops choices", () => {

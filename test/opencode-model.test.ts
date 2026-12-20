@@ -584,6 +584,18 @@ test("task help and buttons follow the same busy state and available model list"
   assert.equal(f.calls.length, 0);
 });
 
+test("short model selection follows the same one-use grant and reports unsupported effort", async t => {
+  const f = await scenario(t);
+  const menu = await f.send("/models");
+  assert.match(menu.text, /\/model v2\b/u);
+  assert.match(menu.text, /уровень рассуждения недоступен/iu);
+  assert.match((await f.send("/model v2 max")).text, /уровень рассуждения недоступен/iu);
+  assert.equal(f.calls.length, 0);
+  assert.match((await f.send("/model V2")).text, /выбрана qa\/org\/v2/u);
+  await f.send("run chosen");
+  assert.deepEqual(f.calls.map(c => c.model), [{ providerID, modelID: "org/v2" }]);
+});
+
 test("the shared /models command lists an admitted catalog and can never apply a selection", async t => {
   const f = await scenario(t);
   const help = await f.send("/help");

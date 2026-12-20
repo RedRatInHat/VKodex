@@ -132,10 +132,10 @@ export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection,
     },
     refresh: (text: string, page: SessionPage): View => ({ text, buttons: [{ label: "Обновить", action: action(page) }] }),
     back: (text: string): View => ({ text, buttons: [back] }),
-    models(provider: string, current: string, models: readonly string[]) {
+    models(provider: string, current: string, models: readonly string[], alias?: (id: string) => string | undefined) {
       if (!menu.models) throw Error("Model selection unavailable");
       const actions: string[] = [];
-      const { view } = sessionModelPage(menu.application, { kind: "nextMessage", provider, current, models }, label => {
+      const { view } = sessionModelPage(menu.application, { kind: "nextMessage", provider, current, models, ...(alias && { alias }) }, label => {
         const token = prefix + "model:" + randomUUID();
         actions.push(token);
         return { label, action: token };

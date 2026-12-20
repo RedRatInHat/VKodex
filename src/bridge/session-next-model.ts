@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { sessionModelName } from "./command-selectors.js";
 import type { PermissionSelection } from "./application-access.js";
 import type { ApplicationStore } from "./application-store.js";
 import type { View } from "./contracts.js";
@@ -74,9 +75,12 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
     const card = button ? readCard() : null;
     const index = button && card ? card.actions.indexOf(button) : -1;
     if (button && (!card || !currentGrant(card) || index < 0 || !card.ids[index] || card.until <= now())) return stale();
-    const id = card ? card.ids[index] : grant.ids.find(value => grant.providerID + "/" + value === argument);
+    if (!card && /\s/u.test(argument))
+      return reply("Уровень рассуждения недоступен в этом подключении. Модель не выбрана. Пришли /model <модель> без уровня. Список — /models.");
+    const names = sessionModelName(grant.providerID, grant.ids);
+    const id = card ? card.ids[index] : names.resolve(argument);
     if (card && (!id || !grant.ids.includes(id))) return stale();
-    if (argument && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
+    if (argument && !id) return reply("Модель недоступна или имя неоднозначно. Выбери точный идентификатор из /models.");
     const live = await menu.observe();
     if (!live || !live.ids.length || live.ids.some(value => !grant.ids.includes(value)) ||
         (id && !live.ids.includes(id))) return unavailable();
@@ -110,7 +114,7 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
         return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
           ". Отправь его в течение двух минут. Сверю модель по ответу " + keyboard.application + ".");
       }
-      const { view, actions } = keyboard.models(grant.providerID, live.current, live.ids);
+      const { view, actions } = keyboard.models(grant.providerID, live.current, live.ids, names.alias);
       const delivery = store.outbox.sessionKey(menu.delivery);
       store.setValue(cardKey, { ...stamp, delivery, ids: live.ids, actions } satisfies ModelCard);
       menu.reply(view);
