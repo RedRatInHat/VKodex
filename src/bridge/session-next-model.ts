@@ -5,7 +5,7 @@ import type { View } from "./contracts.js";
 import type { SessionContext } from "./session-input.js";
 import { inputKeyboard, type SessionMenu, type SessionRequest } from "./session-keyboard.js";
 
-type Stamp = { after: string; epoch: string; until: number };
+type Stamp = Pick<PermissionSelection, "revision" | "permissionRevision"> & { after: string; epoch: string; until: number };
 export type ModelChoice = Stamp & { id: string };
 type ModelCard = Stamp & { delivery: string; ids: readonly string[]; actions: readonly string[] };
 type ModelOrder = { chosen: number; submitted: number };
@@ -15,6 +15,7 @@ interface NextModelMenu {
   readonly controls: SessionMenu;
   readonly grant: { providerID: string; ids: readonly string[] };
   readonly deadline: number;
+  /** Local key passed to outbox.session, before the gateway scopes it. */
   readonly delivery: string;
   readonly floor: number;
   reply(view: View): void;
@@ -35,7 +36,13 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
   const choiceKey = prefix + "model-choice:" + binding.id;
   const orderKey = prefix + "model-order:" + binding.id;
   const order = () => store.getValue<ModelOrder>(orderKey) ?? { chosen: binding.floor, submitted: binding.floor };
-  const choice = () => store.getValue<ModelChoice>(choiceKey);
+  const currentGrant = (stamp: Stamp) => stamp.revision === binding.revision &&
+    stamp.permissionRevision === binding.permissionRevision;
+  const choice = () => {
+    const saved = store.getValue<ModelChoice>(choiceKey);
+    // As with an expired choice, don't silently send with the default model.
+    return saved && !currentGrant(saved) ? { ...saved, until: 0 } : saved;
+  };
   const readCard = () => store.getValue<ModelCard>(cardKey);
 
   async function choose(context: SessionContext, request: ModelRequest, menu: NextModelMenu) {
@@ -55,7 +62,7 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
     if (now() >= deadline) return expired();
     const card = button ? readCard() : null;
     const index = button && card ? card.actions.indexOf(button) : -1;
-    if (button && (!card || index < 0 || !card.ids[index] || card.until <= now())) return stale();
+    if (button && (!card || !currentGrant(card) || index < 0 || !card.ids[index] || card.until <= now())) return stale();
     const id = card ? card.ids[index] : grant.ids.find(value => grant.providerID + "/" + value === argument);
     if (card && (!id || !grant.ids.includes(id))) return stale();
     if (argument && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
@@ -81,7 +88,8 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
             handle.conversationMessageId <= menu.floor || handle.conversationMessageId > position ||
             (context.origin !== "button" && handle.conversationMessageId === position)) return stale();
       }
-      const stamp = { after: live.after, epoch: live.epoch, until: now() + 120_000 };
+      const stamp = { after: live.after, epoch: live.epoch, until: now() + 120_000, revision: binding.revision,
+        ...(binding.permissionRevision !== undefined && { permissionRevision: binding.permissionRevision }) };
       if (id) {
         store.setValue(orderKey, { ...current, chosen: position } satisfies ModelOrder);
         store.setValue(cardKey, null);
@@ -90,7 +98,8 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
           ". Отправь его в течение двух минут. Сверю модель по ответу " + keyboard.application + ".");
       }
       const { view, actions } = keyboard.models(grant.providerID, live.current, live.ids);
-      store.setValue(cardKey, { ...stamp, delivery: menu.delivery, ids: live.ids, actions } satisfies ModelCard);
+      const delivery = store.outbox.sessionKey(menu.delivery);
+      store.setValue(cardKey, { ...stamp, delivery, ids: live.ids, actions } satisfies ModelCard);
       menu.reply(view);
     });
   }

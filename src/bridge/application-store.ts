@@ -41,6 +41,7 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
       }
     },
     ownerKey: (key: string) => deliveryKey("owner", key),
+    sessionKey: (key: string) => deliveryKey("session", key),
     owner: (key: string, view: View) =>
       store.enqueueApplication(provider, access, deliveryKey("owner", key), view, { kind: "owner" }),
     session: (key: string, bindingId: string, view: View) => store.atomic(() => {

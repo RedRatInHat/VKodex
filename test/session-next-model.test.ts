@@ -35,6 +35,76 @@ function fixture(t: TestContext, route: Partial<SessionReceipt> = {}) {
   return { create, models, views, select, reads: () => reads };
 }
 
+function deliveredMenu(t: TestContext, provider: string) {
+  const db = new BridgeStore(":memory:", { applications: [{ key: provider }] });
+  t.after(() => db.close());
+  const store = applicationStore(db, provider, { ownerId: 3, groupId: 4 }, () => true);
+  const target = store.bind({ sourceId: "src", threadId: "one", peerId: 2_000_000_011 }, "Example", 0);
+  let reads = 0;
+  const session = (revision = 1, permissionRevision = 1) => {
+    const binding = { ...target, revision, permissionRevision, floor: 0 };
+    const models = nextMessageModels(store, binding, () => 100);
+    const request = (position: number, argument: string, button?: string) => {
+      const key = "oc:" + position;
+      const context: SessionContext = {
+        origin: button ? "button" : "message", position, key, sentAt: 1, current: () => true,
+        receipt: { peerId: target.peerId, provider, bindingId: target.id, revision, permissionRevision,
+          address: "test", operationId: key, at: 1, blocked: false },
+      };
+      return models.choose(context, { kind: "model", argument, button }, {
+        controls: { prefix: "example", application: "Example", models: true, compact: false },
+        delivery: key, floor: 0, deadline: 200, grant: { providerID: "p", ids: ["a", "b"] },
+        position: async () => position,
+        reply(view) { store.outbox.session(key, target.id, view); },
+        async observe() {
+          reads++;
+          return { after: "msg", epoch: "unchanged", current: "a", ids: ["a", "b"], valid: () => true };
+        },
+      });
+    };
+    return { models, request };
+  };
+  async function display() {
+    await session().request(5, "");
+    const [d] = store.outbox.pending();
+    assert.ok(d);
+    db.delivered(d, { peerId: target.peerId, conversationMessageId: 6 });
+    return d.view.buttons!.find(b => b.label === "2. b")!.action;
+  }
+  return { session, display, reads: () => reads };
+}
+
+for (const provider of ["demo", "opencode"]) {
+  test("model buttons verify the delivered card in the " + provider + " namespace", async t => {
+    const { session, display } = deliveredMenu(t, provider);
+    const button = await display();
+    await session().request(8, "", button);
+    assert.equal(session().models.choice()?.id, "b");
+  });
+}
+
+for (const [reason, revision, grant] of [["renewal", 2, 1], ["regrant", 1, 3]] as const) {
+  test("a model button cannot survive " + reason + " on the same client", async t => {
+    const { session, display, reads } = deliveredMenu(t, "opencode");
+    const button = await display();
+    const later = session(revision, grant);
+    await later.request(8, "", button);
+    assert.equal(later.models.choice(), null);
+    assert.equal(reads(), 1);
+  });
+
+  test("a one-use model choice cannot survive " + reason + " on the same client", async t => {
+    const { session } = deliveredMenu(t, "demo");
+    await session().request(9, "p/a");
+    const previous = session().models.choice();
+    assert.equal(previous?.id, "a");
+    const { models } = session(revision, grant);
+    assert.equal(models.submit(12, previous), false);
+    assert.equal(models.submit(12, models.choice()), false);
+    assert.equal(models.submit(12, null), false);
+  });
+}
+
 test("a foreign receipt cannot open a model card or make a selection", async t => {
   for (const route of [{ provider: "second" }, { bindingId: "other" }, { peerId: 2_000_000_099 },
     { revision: 2 }, { permissionRevision: 1 }]) {
