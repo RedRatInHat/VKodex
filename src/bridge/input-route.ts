@@ -6,6 +6,7 @@ export type InputRoute = {
   provider: string;
   bindingId: string | null;
   revision: number;
+  permissionRevision?: number;
   address: string;
   window?: string;
   detached?: true;
@@ -51,6 +52,6 @@ export function matchesInputRoute(input: BridgeInput, current: InputRoute, recei
     const r = receipt(JSON.stringify([input.peerId, event]));
     return !!r && r.peerId === input.peerId && r.senderId === input.senderId && r.provider === current.provider &&
       r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address &&
-      r.window === current.window && r.detached === current.detached;
+      r.permissionRevision === current.permissionRevision && r.window === current.window && r.detached === current.detached;
   });
 }

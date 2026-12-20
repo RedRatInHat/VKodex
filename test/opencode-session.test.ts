@@ -493,6 +493,49 @@ function pilot() {
   return { ...f, host, pin, frames, link };
 }
 
+test("model access preserves text-era seals through IPC and never downgrades later proof on revocation", async t => {
+  const f = pilot();
+  const addModel = <T extends { info: object }>(m: T) => ({ ...m, info: { ...m.info, ...model } });
+  f.messages[1] = addModel({ ...assistant("msg_control"), info: { ...assistant("msg_control").info, parentID: "msg_base" } });
+  const text = new OpenCodeSession(f.client, target, f.pin.witness, true);
+  await text.attach();
+  f.messages.push(user(), addModel(silentStep()), addModel(assistant("msg_done")));
+  const original = (await text.read()).checkpoint;
+  assert.ok(original.observed.every(m => m.settled));
+  const count = original.ids.length + original.observed.length;
+  const grant = { providerID: model.providerID, ids: [model.modelID] };
+  const provider = { list: async () => ({ data: { connected: [], all: [] } }) };
+  const pin = { ...f.pin, texts: [], expires: null, ownerText: { source: crypto.randomUUID(),
+    peerId: 2_000_000_001, ownerId: 42, groupId: 101, models: grant } };
+  const host = { ...f.host, client: { ...f.host.client, provider } };
+  const peer = connectPilot(host, pin, f.link);
+  t.after(peer.dispose);
+  const client = new PilotClient(peer.hello, req => {
+    void peer.receive(req).then(() => {
+      for (const frame of f.frames.splice(0)) client.receive(frame);
+      if (!f.link.available()) client.close();
+    });
+  }, () => {}, 2000, process.pid);
+  assert.deepEqual(await client.attach(original, undefined, count), original);
+  assert.deepEqual((await client.read()).checkpoint, original);
+  const next = addModel(assistant("msg_next"));
+  next.info.parentID = "msg_user2";
+  f.messages.push(user("msg_user2", "second", "prt_user2"), next);
+  const expanded = (await client.read()).checkpoint;
+  assert.equal(expanded.observed.length, original.observed.length + 2);
+  assert.deepEqual(expanded.observed.slice(0, original.observed.length), original.observed);
+  assert.ok(expanded.observed.at(-1)?.settled);
+  const reconnect = (n: number) => new OpenCodeSession(f.client, target, f.pin.witness, true).attach(expanded, undefined, n);
+  assert.deepEqual(await reconnect(count), expanded);
+  for (const bad of [-1, 0, 1, count + 2, count + 3]) await assert.rejects(reconnect(bad), HistoryGap);
+  next.info.modelID = "other";
+  await assert.rejects(reconnect(count), HistoryGap);
+  next.info.modelID = model.modelID;
+  f.messages[4] = addModel(assistant("msg_done", "stop", "changed"));
+  await assert.rejects(reconnect(count), HistoryGap);
+  assert.equal(f.sent(), 0);
+});
+
 test("only a granted private OpenCode plugin advertises root creation and rechecks publication on use", async t => {
   const f = pilot();
   const policy = creationPolicy();

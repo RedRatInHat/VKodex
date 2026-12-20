@@ -1,17 +1,19 @@
 import { isTaskMenuRequest, type BridgeInput } from "../bridge/contracts.js";
 import { sessionControls } from "../bridge/session-controls.js";
+import { permissionTag } from "../bridge/application-access.js";
 import type { OpenCodeBinding } from "./journal.js";
 
 const pages = ["home", "status", "session", "help"] as const;
 export type TaskPage = typeof pages[number];
 
 export function modelMenuAction(b: OpenCodeBinding, tag?: string) {
-  return "oc:models:" + (tag?.slice(0, 36) ?? b.id);
+  return "oc:models:" + (permissionTag(b, tag)?.slice(0, 36) ?? b.id);
 }
 
 export function taskAction(b: OpenCodeBinding, tag: string | undefined, page: TaskPage) {
   // Retain the wire format of existing keyboards and their admission scope.
-  return "oc:" + page + ":" + (tag ? tag.slice(0, 32) : b.id + ":" + b.revision);
+  const scope = permissionTag(b, tag);
+  return "oc:" + page + ":" + (scope ? scope.slice(0, 32) : b.id + ":" + b.revision);
 }
 
 interface LiveMenu {

@@ -71,6 +71,7 @@ export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), 
 const header = { ...identity, seq: z.number().int().positive(), until: z.number().int().positive() };
 const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("attach"), saved: boundarySchema.optional(),
+    legacyTextCount: z.number().int().min(0).max(sessionHistoryLimit).optional(),
     uncertain: inputProofSchema.optional() }).strict(),
   z.object({ ...header, kind: z.literal("read"), checks: recoveryChecks.optional(), models: z.literal(true).optional() }).strict(),
   z.object({ ...header, kind: z.literal("compact"), after: z.string().startsWith("msg_").max(128) }).strict(),
@@ -194,7 +195,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         if (attached || (op.uncertain && (!permitsInput(pin, op.uncertain.parts[0].text) ||
           (op.uncertain.parts.length > 1 && !pin.ownerText?.files)))) return dispose();
         dirty = false;
-        const boundary = await session.attach(op.saved, op.uncertain);
+        const boundary = await session.attach(op.saved, op.uncertain, op.legacyTextCount);
         if (!authorized() || (dirty && !op.saved)) return dispose();
         attached = true;
         link.post({ ...id, kind: "attached", boundary });

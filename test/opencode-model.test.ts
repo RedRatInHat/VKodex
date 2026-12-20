@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { availableModels, modelGrant } from "../src/opencode/models.js";
-import { OpenCodeSession, type TextInput } from "../src/opencode/session.js";
+import { replaceModelAccess } from "../src/opencode/model-access.js";
+import { checkpointDigest, OpenCodeSession, type TextInput } from "../src/opencode/session.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
@@ -21,14 +22,14 @@ const providerID = "qa", sessionID = "ses_Selection", peerId = 2_000_000_090;
 const grant = { providerID, ids: ["v1", "org/v2"] };
 const initial = { agent: "build", model: { providerID, modelID: "v1" } };
 
-async function scenario(t: TestContext) {
+async function scenario(t: TestContext, approved = true) {
   const file = join(mkdtempSync(join(tmpdir(), "oc-choice-")), "bridge.sqlite");
   const source = randomUUID();
   const target = { directory: process.cwd(), version: "1.18.21", projectID: "global", sessionID };
   const calls: TextInput[] = [];
   const events: unknown[] = [];
   const flags = { busy: false, connected: true, otherModel: false, list: 0, disappear: false, manual: false,
-    concurrent: false, approved: true, floor: undefined as number | "hidden" | undefined };
+    concurrent: false, approved, floor: undefined as number | "hidden" | undefined };
   const pair = (id: string, text: string, reply: string, modelID: string, partID = "prt_" + id) => {
     events.push({ info: { role: "user", sessionID, id, agent: initial.agent, model: { providerID, modelID } },
       parts: [{ id: partID, messageID: id, sessionID, type: "text", text }] },
@@ -101,6 +102,80 @@ async function scenario(t: TestContext) {
   return { send, flags, calls, published, desktop, file, events, get state() { return state; },
     restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
 }
+
+test("revoked selectors stay unusable after a fresh pin, a restart and an identical grant", async t => {
+  const f = await scenario(t);
+  const old = (await f.send("/menu")).buttons!.find(b => b.label === "Модель")!.action;
+  const oldChoice = (await f.send("/models")).buttons![1]!.action;
+  const change = (models: typeof grant | null) => {
+    const journal = f.state.store.openCode!;
+    const b = journal.byPeer(peerId)!;
+    return replaceModelAccess(f.state.store["db"], {
+      expected: b, checkpoint: checkpointDigest(journal.boundary(b.id)), window: null, models,
+    });
+  };
+  const first = change(null);
+  assert.equal(f.state.store.openCode!.gatewayBindings().length, 0);
+  f.flags.approved = false;
+  f.restart();
+  assert.equal((await f.send("/menu")).buttons?.some(b => b.label === "Модель"), false);
+  const calls = f.flags.list;
+  assert.match((await f.send("", { action: old, eventId: "callback:denied" })).text, /недоступна/u);
+  await f.send("text only", { eventId: "message:50" });
+  assert.equal(f.flags.list, calls);
+  const again = change(grant);
+  assert.equal(first.id, again.id);
+  assert.equal(again.permissionRevision, 2);
+  assert.equal(f.state.store.openCode!.gatewayBindings().length, 0);
+  f.flags.approved = true;
+  f.restart();
+  await f.state.router.sync();
+  await f.state.worker.flush();
+  assert.match((await f.send("", { action: old, eventId: "callback:expired" })).text, /недоступна/u);
+  assert.match((await f.send("", { action: oldChoice, eventId: "callback:choice" })).text, /устарел/u);
+  assert.equal(f.flags.list, calls);
+  const fresh = (await f.send("/menu")).buttons!.find(b => b.label === "Модель")!.action;
+  assert.notEqual(fresh, old);
+  const picker = await f.send("", { action: fresh, eventId: "callback:new" });
+  await f.send("", { action: picker.buttons![1]!.action, eventId: "callback:apply" });
+  await f.send("chosen");
+  assert.deepEqual(f.calls.map(c => [c.parts[0].text, c.model.modelID]), [["text only", "v1"], ["chosen", "org/v2"]]);
+  assert.equal(f.published.filter(m => m.view.text === "reply 1").length, 1);
+});
+
+test("a text-only chat can gain, lose and regain model access without rewriting history or repeating replies", async t => {
+  const f = await scenario(t, false);
+  await f.send("first");
+  const original = f.state.store.openCode!.byPeer(peerId)!;
+  const saved = f.state.store.openCode!.boundary(original.id);
+  const update = async (enable: boolean) => {
+    const journal = f.state.store.openCode!;
+    const expected = journal.byPeer(peerId)!;
+    const checkpoint = journal.boundary(expected.id);
+    replaceModelAccess(f.state.store["db"], { expected, checkpoint: checkpointDigest(checkpoint), window: null,
+      models: enable ? grant : null });
+    f.flags.approved = enable;
+    f.restart();
+    await f.state.router.sync();
+    await f.state.worker.flush();
+    const current = f.state.store.openCode!;
+    assert.deepEqual(current.boundary(original.id), checkpoint);
+    assert.equal(current.admission(current.byPeer(peerId)!).legacyTextCount, 4);
+    assert.equal((await f.send("/menu")).buttons?.some(b => b.label === "Модель"), enable);
+  };
+  await update(true);
+  await f.send("/model qa/v1");
+  await f.send("second");
+  await update(false);
+  await f.send("third");
+  await update(true);
+  await f.send("/model qa/org/v2");
+  await f.send("fourth");
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["v1", "v1", "v1", "org/v2"]);
+  const latest = f.state.store.openCode!.boundary(original.id);
+  assert.deepEqual({ ...latest, observed: latest.observed.slice(0, saved.observed.length) }, saved);
+  assert.deepEqual(f.published.map(m => m.view.text).filter(s => s.startsWith("reply ")), ["reply 1", "reply 2", "reply 3", "reply 4"]);
+});
 
 test("a delayed VK model command cannot arm the next prompt or extend its own deadline", async t => {
   const s = await scenario(t);

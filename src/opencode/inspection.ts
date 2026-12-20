@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { checkCatalog, entryCode } from "./catalog.js";
-import type { OpenCodeBinding } from "./journal.js";
+import { readOpenCodeAccess } from "./access.js";
 import type { OwnerText } from "./pilot.js";
 import { boundarySchema, checkpointDigest, sessionHistoryLimit, type SessionTarget } from "./session.js";
 
@@ -24,7 +24,6 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
   checkCatalog([{ peerId, source, target }]);
   if (!Number.isSafeInteger(ownerId) || ownerId <= 0 || ownerId >= 2_000_000_000 ||
       !Number.isSafeInteger(groupId) || groupId <= 0) throw Error("Invalid pilot inspection");
-  const code = entryCode({ peerId, source, target, ownerText: grant }, grant);
   const rows = db.prepare(`SELECT b.id,b.source_id,b.thread_id,s.destination,s.boundary
     FROM bridge_bindings b LEFT JOIN opencode_sessions s ON b.id=s.binding_id
     WHERE b.provider='opencode' AND b.peer_id=? AND b.host_id='@opencode' AND b.attached=0`)
@@ -33,16 +32,20 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
   if (rows.length !== 1 || !row || row.source_id !== source || row.thread_id !== target.sessionID)
     throw Error("Wrong OpenCode route");
   const id = z.string().uuid().parse(row.id);
-  const binding = JSON.parse(row.destination) as OpenCodeBinding;
+  const { binding, window, legacyTextCount } = readOpenCodeAccess(db, id, row.destination);
+  const code = entryCode({ peerId, source, target, ownerText: grant }, grant, binding.permissionRevision);
   const expected = { id, revision: 1, peerId, source, target, owner: ownerId, group: groupId, floor: binding.floor,
     ownerText: true, ...(grant.compact ? { compact: true } : {}), ...(grant.models ? { models: grant.models } : {}),
-    ...(grant.files ? { files: true } : {}) };
+    ...(grant.files ? { files: true } : {}),
+    ...(binding.permissionRevision ? { permissionRevision: binding.permissionRevision } : {}) };
   if (!Number.isSafeInteger(binding.floor) || binding.floor < 1 || !isDeepStrictEqual(binding, expected))
     throw Error("Pilot address or scope changed");
   const checkpoint = boundarySchema.parse(JSON.parse(row.boundary));
   const ids = [...checkpoint.ids, ...checkpoint.observed.map(m => m.id)];
   if (checkpoint.ids.length !== prefix.length + 2 || prefix.some((value, i) => value !== checkpoint.ids[i]) ||
-      ids.length > sessionHistoryLimit || new Set(ids).size !== ids.length) throw Error("Inconsistent pilot checkpoint");
+      ids.length > sessionHistoryLimit || new Set(ids).size !== ids.length ||
+      (legacyTextCount && (legacyTextCount < checkpoint.ids.length || legacyTextCount > ids.length)))
+    throw Error("Inconsistent pilot checkpoint");
   const count = (sql: string, ...params: (string | number)[]) => db.prepare(sql).pluck().get(...params) as number;
   const operations = db.prepare(`SELECT count(*) FILTER (WHERE o.state='recorded') recorded,
     count(*) FILTER (WHERE o.state NOT IN ('recorded','cancelled')) unresolved,
@@ -84,7 +87,7 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
     lastObservedIdle: status?.state === "idle" && status.issue === null,
   };
   const last = count("SELECT coalesce(max(json_extract(handle,'$.conversationMessageId')),0) FROM bridge_delivery WHERE peer_id=? AND handle IS NOT NULL", peerId);
-  return { summary, id, checkpoint, last };
+  return { summary, id, checkpoint, last, binding, address: row.destination, window, legacyTextCount };
 }
 
 export function requireIdle(report: ReturnType<typeof inspectBinding>["summary"]) {

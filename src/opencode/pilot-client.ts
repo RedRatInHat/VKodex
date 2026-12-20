@@ -71,8 +71,9 @@ export class PilotClient {
     return reply as Extract<Reply, { kind: T }>;
   }
 
-  async attach(saved?: SessionBoundary, uncertain?: InputProof): Promise<SessionBoundary> {
-    const reply = await this.call({ kind: "attach", saved, uncertain }, "attached");
+  async attach(saved?: SessionBoundary, uncertain?: InputProof, legacyTextCount?: number): Promise<SessionBoundary> {
+    const reply = await this.call({ kind: "attach", saved, uncertain,
+      ...(legacyTextCount !== undefined ? { legacyTextCount } : {}) }, "attached");
     return boundarySchema.parse(reply.boundary);
   }
 

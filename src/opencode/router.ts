@@ -144,6 +144,7 @@ class SessionRoute {
   readonly code: string;
   private readonly journal: OpenCodeJournal;
   private readonly destination: string;
+  private readonly permissionRevision: number | undefined;
   private tail = Promise.resolve();
   private attached?: Link;
   private pairing?: { key: string; text: string; client: Link; boundary: SessionBoundary; until: number; failed?: true };
@@ -160,9 +161,14 @@ class SessionRoute {
     if (!store.openCode?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.sendChecked || !chat.findSent ||
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
     this.journal = store.openCode;
-    this.code = entryCode(pilot, access);
+    // The catalog is fixed for the lifetime of this connection. A changed
+    // permission record requires a fresh, independently approved route.
+    try { this.permissionRevision = this.journal.byPeer(pilot.peerId)?.permissionRevision; }
+    catch { /* A damaged optional peer must not prevent loading its neighbours. */ }
+    this.code = entryCode(pilot, access, this.permissionRevision);
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId,
       ...ownerFeatures(pilot),
+      ...(this.permissionRevision ? ["permissions", this.permissionRevision] : []),
       ...(pilot.renewal ? ["window", pilot.renewal.tag] : [])]);
   }
 
@@ -178,7 +184,8 @@ class SessionRoute {
   }
 
   matches(b: Destination) {
-    return b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
+    return ("permissionRevision" in b ? b.permissionRevision : undefined) === this.permissionRevision &&
+      b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
       b.source === this.pilot.source && !!b.ownerText === !!this.pilot.ownerText &&
       !!b.files === !!this.pilot.ownerText?.files &&
       !!b.compact === !!this.pilot.ownerText?.compact && isDeepStrictEqual(b.models, this.pilot.ownerText?.models) &&
@@ -415,7 +422,7 @@ class SessionRoute {
     if (!client || this.observedEpochs.has(client.epoch)) throw Error("Missing paired plugin");
     this.observedEpochs.add(client.epoch);
     try {
-      const boundary = await client.attach(prior);
+      const boundary = await client.attach(prior, undefined, b && this.journal.admission(b).legacyTextCount);
       if (prior && !isDeepStrictEqual(boundary, prior)) throw new HistoryGap("Changed checkpoint");
       await this.members();
       if (floor !== await this.chatBoundary()) throw new ChatBoundaryUnavailable();
@@ -725,6 +732,7 @@ class SessionRoute {
   private requireLive(b: OpenCodeBinding, client: Link, receipt?: Receipt) {
     const current = this.binding();
     if (!this.exchanging() || !this.active(b) || client !== this.pilot.connection() || current?.id !== b.id || current.revision !== b.revision ||
+        current.permissionRevision !== b.permissionRevision || (receipt && receipt.permissionRevision !== b.permissionRevision) ||
         (receipt && this.pilot.control && receipt.connection !== client.epoch))
       throw Error("Stale pilot link");
   }
@@ -739,7 +747,8 @@ class SessionRoute {
       if (this.observedEpochs.has(client.epoch)) throw Error("Repeated connection");
       this.observedEpochs.add(client.epoch);
       const saved = this.journal.boundary(b.id);
-      if (!isDeepStrictEqual(await client.attach(saved), saved)) throw new HistoryGap("Changed checkpoint");
+      const attached = await client.attach(saved, undefined, this.journal.admission(b).legacyTextCount);
+      if (!isDeepStrictEqual(attached, saved)) throw new HistoryGap("Changed checkpoint");
       this.requireLive(b, client);
       this.attached = client;
     }

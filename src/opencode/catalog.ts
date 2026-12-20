@@ -37,10 +37,11 @@ export function ownerFeatures({ ownerText }: Pick<OpenCodePilot, "ownerText">) {
     ...(ownerText?.createSession ? ["new-session"] : [])];
 }
 
-export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText">, access: OwnerAccess) {
+export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText">, access: OwnerAccess,
+  permissionRevision?: number) {
   const { directory, projectID, sessionID, version } = pilot.target;
   const identity = [access.ownerId, access.groupId, pilot.peerId, pilot.source, directory, projectID, sessionID, version,
-    ...ownerFeatures(pilot)];
+    ...ownerFeatures(pilot), ...(permissionRevision ? ["permissions", permissionRevision] : [])];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16);
 }
 

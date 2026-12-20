@@ -9,16 +9,15 @@ import { fileCount } from "./attachments.js";
 import { hasProvider, installProviderColumn } from "../bridge/application-schema.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { inspectBinding, requireIdle } from "./inspection.js";
+import { admissionRecord, readAdmission, readOpenCodeAccess } from "./access.js";
 import { HistoryGap, boundarySchema, inputProof, type InputProof, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
 export type Destination = {
   peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true; models?: ModelGrant; files?: true;
 };
-export type OpenCodeBinding = Destination & { id: string; revision: number };
+export type OpenCodeBinding = Destination & { id: string; revision: number; permissionRevision?: number };
 export type Renewal = { bindingId: string; checkpoint: string; previous: string | null; tag: string;
   prefixIds?: readonly string[] | undefined };
-const admission = z.object({ tag: z.string().regex(/^[a-f0-9]{64}$/u), floor: z.number().int().safe().positive(),
-  observed: z.number().int().nonnegative() }).strict();
 export type Operation = {
   id: string; key: string; bindingId: string; generation: number; revision: number;
   state: "prepared" | "dispatching" | "still_unknown" | "recorded" | "abandoned_unresolved" | "cancelled";
@@ -134,7 +133,7 @@ export class OpenCodeJournal {
       const b = this.byPeer(address.peerId);
       if (!b || b.id !== address.id || b.source !== address.sourceId || b.target.sessionID !== address.threadId ||
           !this.admitted(b)) return undefined;
-      return JSON.stringify([b.revision, this.window(b)?.tag]);
+      return JSON.stringify([b.revision, this.window(b)?.tag, ...(b.permissionRevision ? [b.permissionRevision] : [])]);
     } catch { return undefined; }
   }
 
@@ -161,15 +160,20 @@ export class OpenCodeJournal {
   }
 
   bindings(): OpenCodeBinding[] {
+    return this.readBindings();
+  }
+
+  private readBindings(peer?: number): OpenCodeBinding[] {
     if (this.recoveryFailed) throw Error("OpenCode recovery unavailable");
     const rows = this.db.prepare("SELECT s.destination, b.id, b.peer_id, b.source_id, b.thread_id FROM opencode_sessions s " +
-      "JOIN bridge_bindings b ON b.id=s.binding_id WHERE b.provider='opencode'").all() as {
+      "JOIN bridge_bindings b ON b.id=s.binding_id WHERE b.provider='opencode'" + (peer === undefined ? "" : " AND b.peer_id=?"))
+      .all(...(peer === undefined ? [] : [peer])) as {
         destination: string; id: string; peer_id: number; source_id: string; thread_id: string }[];
     const valid: OpenCodeBinding[] = [];
     for (const row of rows) {
       if (this.quarantined.has(row.id)) continue;
       try {
-        const b = JSON.parse(row.destination) as OpenCodeBinding;
+        const { binding: b } = readOpenCodeAccess(this.db, row.id, row.destination);
         if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id ||
           (b.compact !== undefined && (b.compact !== true || !b.ownerText)) ||
           (b.files !== undefined && (b.files !== true || !b.ownerText || b.models || b.compact)) ||
@@ -182,7 +186,7 @@ export class OpenCodeJournal {
   }
 
   byPeer(peer: number) {
-    const current = this.bindings().find(b => b.peerId === peer);
+    const current = this.readBindings(peer)[0];
     if (!current && this.ownsPeer(peer)) throw Error("OpenCode destination quarantined");
     return current;
   }
@@ -193,7 +197,10 @@ export class OpenCodeJournal {
       const b = this.byPeer(peer);
       if (!b || b.id !== id) throw Error("Pilot destination missing");
       const window = this.window(b)?.tag;
-      return { provider, bindingId: id, revision: b.revision, address: JSON.stringify(b),
+      // The audit address stays byte-for-byte identical after a rights change.
+      const address = this.db.prepare("SELECT destination FROM opencode_sessions WHERE binding_id=?").pluck().get(id) as string;
+      return { provider, bindingId: id, revision: b.revision, address,
+        ...(b.permissionRevision ? { permissionRevision: b.permissionRevision } : {}),
         ...(window ? { window } : {}) };
     });
   }
@@ -251,13 +258,11 @@ export class OpenCodeJournal {
 
   // A grant may end while the address and all previous receipts remain
   // immutable. Never rewrite the binding, its original floor or its history.
-  window(b: OpenCodeBinding) {
-    const value = this.store.getValue<unknown>("oc-window:" + b.id);
-    if (value === null) return null;
-    const window = admission.parse(value);
-    if (window.floor <= b.floor) throw Error("Invalid OpenCode window");
-    return window;
+  admission(b: OpenCodeBinding) {
+    return readAdmission(this.store.getValue("oc-window:" + b.id), b);
   }
+
+  window(b: OpenCodeBinding) { return this.admission(b).window; }
 
   checkRenewal(b: OpenCodeBinding, grant: Renewal, floor?: number) {
     const previous = this.window(b);
@@ -276,7 +281,8 @@ export class OpenCodeJournal {
   renew(b: OpenCodeBinding, grant: Renewal, floor: number) {
     this.store.atomic(() => {
       const checkpoint = this.checkRenewal(b, grant, floor);
-      this.store.setValue("oc-window:" + b.id, admission.parse({ tag: grant.tag, floor, observed: checkpoint.observed.length }));
+      this.store.setValue("oc-window:" + b.id, admissionRecord({ tag: grant.tag, floor, observed: checkpoint.observed.length },
+        b.permissionRevision, this.admission(b).legacyTextCount));
       this.store.setValue("vk-inbound-cursor:" + b.peerId, floor);
     });
   }
@@ -378,7 +384,8 @@ export class OpenCodeJournal {
 
   prepare(key: string, r: Receipt, input: TextInput): Operation {
     const binding = this.byPeer(r.peerId);
-    if (!binding || binding.id !== r.bindingId || (input.parts.length > 1 && !binding.files)) throw Error("Invalid input grant");
+    if (!binding || binding.id !== r.bindingId || binding.permissionRevision !== r.permissionRevision ||
+        (input.parts.length > 1 && !binding.files)) throw Error("Invalid input grant");
     const op: Operation = { id: r.operationId, key, bindingId: r.bindingId!, generation: r.revision, revision: 1,
       state: "prepared", input: inputProof(input, binding.target.sessionID), expires: this.dispatchDeadline(r) };
     this.db.prepare("INSERT INTO opencode_operations(id,inbox_id,binding_id,message_id,part_id,revision,state,data) VALUES(?,?,?,?,?,?,?,?)")

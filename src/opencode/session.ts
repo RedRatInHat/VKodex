@@ -69,6 +69,15 @@ const compactMessage = message.extend({
 const modelMessage = compactMessage.extend({ info: compactMessage.shape.info.extend({ variant: z.string().optional() }) });
 type Parsed = z.infer<typeof modelMessage>;
 type Message = Omit<Parsed, "parts"> & { parts: (Parsed["parts"][number] & { fileDigest?: string })[] };
+
+// A text-only client did not seal the extra model and compaction fields.
+// Project only its pre-existing IDs for proof comparison. Never fall back
+// to a weaker projection on a mismatch or change the live model selection.
+function historyEvidence(m: Message, legacyText?: ReadonlySet<string>): Message {
+  if (!legacyText?.has(m.info.id)) return m;
+  const { providerID: _provider, modelID: _model, variant: _variant, ...info } = m.info;
+  return { info, parts: m.parts.map(({ auto: _auto, ...part }) => part) };
+}
 export class HistoryGap extends Error {
   override readonly name = "HistoryGap";
 }
@@ -318,7 +327,7 @@ export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 
 // The 1.18.21 V1 SDK passes "before" through to its messages endpoint.
 // The server returns each page oldest first, starting with the newest page.
-async function readPages(client: SessionClient, query: Query, schema: typeof message) {
+async function readPages(client: SessionClient, query: Query, schema: typeof message, legacyText?: ReadonlySet<string>) {
   const messages: Message[] = [];
   const silent = new Map<string, string>();
   const running: LiveTool[] = [];
@@ -359,7 +368,7 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
           if (tool) running.push(tool);
         }
       }
-      const hash = silentToolHash(m, source);
+      const hash = silentToolHash(historyEvidence(m, legacyText), source);
       if (hash) silent.set(m.info.id, hash);
     }
     messages.unshift(...page);
@@ -422,6 +431,7 @@ export class OpenCodeSession {
   private readonly attempted = new Set<string>();
   private inFlight = false;
   private ready?: { after: string; fingerprint: string };
+  private legacyText?: ReadonlySet<string>;
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
     private readonly witness?: DesktopWitness, private readonly shareProgress = false,
     private readonly allowCompact = false, private readonly models?: ModelAccess,
@@ -446,7 +456,8 @@ export class OpenCodeSession {
     const signal = AbortSignal.timeout(5000);
     const query = { path: { id: sessionID }, signal };
     const before = await this.sessionTime(query);
-    const { messages, bytes, silent, running } = await readPages(this.client, query, this.models ? modelMessage : this.allowCompact ? compactMessage : message);
+    const schema = this.models || this.legacyText ? modelMessage : this.allowCompact ? compactMessage : message;
+    const { messages, bytes, silent, running } = await readPages(this.client, query, schema, this.legacyText);
     const ids = new Set<string>();
     for (const m of messages) {
       if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
@@ -503,12 +514,20 @@ export class OpenCodeSession {
     return { messages, bytes, silent, selection, status, changed };
   }
 
-  async attach(saved?: SessionBoundary, uncertain?: InputProof): Promise<SessionBoundary> {
+  async attach(saved?: SessionBoundary, uncertain?: InputProof, legacyTextCount?: number): Promise<SessionBoundary> {
     if (this.boundary) throw Error("already attached");
-    if (this.renewal && !saved) throw new HistoryGap("history gap");
+    if ((this.renewal || legacyTextCount !== undefined) && !saved) throw new HistoryGap("history gap");
+    delete this.legacyText;
     const expected = this.witness ? (this.witness.prefixIds?.length ?? 0) + 2 : undefined;
     if (saved) {
       const base = boundarySchema.parse(saved);
+      if (legacyTextCount !== undefined) {
+        const ids = [...base.ids, ...base.observed.map(m => m.id)];
+        if (this.allowCompact || this.fileProvider || !this.shareProgress || !Number.isSafeInteger(legacyTextCount) ||
+            (legacyTextCount !== 0 && legacyTextCount < base.ids.length) || legacyTextCount > ids.length)
+          throw new HistoryGap("invalid history format boundary");
+        this.legacyText = new Set(ids.slice(0, legacyTextCount));
+      }
       if (expected !== undefined && base.ids.length !== expected) throw new HistoryGap("witness boundary mismatch");
       const history = await this.history();
       this.validate(history, base);
@@ -537,9 +556,10 @@ export class OpenCodeSession {
   }
 
   private validate({ messages, silent }: { messages: Message[]; silent: ReadonlyMap<string, string> }, base = this.boundary) {
-    if (!base || !base.ids.length || this.fingerprint(messages.slice(0, base.ids.length)) !== base.fingerprint ||
+    const evidence = this.legacyText?.size ? messages.map(m => historyEvidence(m, this.legacyText)) : messages;
+    if (!base || !base.ids.length || this.fingerprint(evidence.slice(0, base.ids.length)) !== base.fingerprint ||
       base.ids.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("history gap");
-    const fresh = messages.slice(base.ids.length);
+    const fresh = evidence.slice(base.ids.length);
     for (const [i, entry] of base.observed.entries()) {
       const item = fresh[i];
       if (item?.info.id !== entry.id || (entry.settled && (silent.get(entry.id) ?? digest(item)) !== entry.settled))

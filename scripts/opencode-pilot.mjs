@@ -149,11 +149,10 @@ async function pairRenewal(directory, peer, previous, file, evidence) {
   let renewal;
   try {
     renewal = db.transaction(() => {
-      const { summary, id, checkpoint } = inspectBinding(db, old.target, old.ownerText, old.witness.prefixIds);
+      const { summary, id, checkpoint, window } = inspectBinding(db, old.target, old.ownerText, old.witness.prefixIds);
       requireIdle(summary);
       const priorTag = old.renewal ? pinHash(old) : null;
-      const active = db.prepare("SELECT json_extract(value,'$.tag') FROM bridge_values WHERE key=?").pluck().get("oc-window:" + id);
-      check((active ?? null) === priorTag && (!old.renewal || old.renewal.bindingId === id));
+      check(window !== undefined && (window?.tag ?? null) === priorTag && (!old.renewal || old.renewal.bindingId === id));
       const unpinned = checkpoint.observed.filter(item => !item.settled);
       check(unpinned.length === legacy.length && unpinned.every((item, i) => item.id === legacy[i].id));
       return { bindingId: id, previous: priorTag, checkpoint: summary.checkpoint.digest,
