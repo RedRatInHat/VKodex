@@ -1,6 +1,7 @@
 import { ActionRejectedError, TaskNotOpenError, UncertainActionError, sameTask,
   type CodexTasks, type QueuedSubmissionOutcome, type SubmitTaskReceipt, type SubmitTaskRequest } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
+import type { TaskObservation } from "../core/task-observation.js";
 import type { Binding } from "./contracts.js";
 import { diagnosticError, diagnosticEvent } from "./diagnostics.js";
 import type { TaskFiles } from "./files.js";
@@ -120,4 +121,33 @@ export function trackCodexTurn(store: BridgeStore, binding: Binding, turnId: str
   }
   store.rememberAcceptedTurn(binding.id, turnId, operationId);
   return true;
+}
+
+// A queue receipt gains a turn ID only in a later client snapshot. Identify
+// retired turns before exposing the snapshot, even in observation-only mode.
+export function observeCodexInputs(store: BridgeStore, binding: Binding, observation: TaskObservation,
+  options: { observeOnly: true } | { observeOnly: false; files: TaskFiles | undefined }) {
+  const pendingFiles = !options.observeOnly ? options.files?.pendingQueuedOperations(binding.id) : undefined;
+  const pendingQueue = new Map(store.queuedInputs(binding.id).map(item => [item.operationId, item]));
+  const retired = new Set(store.acceptedTurns(binding.id).filter(item => item.nativeOnly).map(item => item.turnId));
+  for (const id of retired) store.rememberRetiredTurn(binding, id); // Includes pre-existing nativeOnly receipts.
+  if (!pendingFiles?.size && !pendingQueue.size && !retired.size) return;
+  for (const input of observation.inputs) {
+    const terminal = ["completed", "failed", "interrupted"].includes(input.status);
+    if (!options.observeOnly && terminal && retired.has(input.turnId)) store.settleAcceptedTurn(binding.id, input.turnId);
+    for (const operationId of input.operationIds) {
+      const queued = pendingQueue.get(operationId);
+      if (queued?.nativeOnly) store.rememberRetiredTurn(binding, input.turnId);
+      if (options.observeOnly) continue;
+      if (pendingFiles?.has(operationId)) {
+        options.files?.associateTurn(binding.id, operationId, input.turnId);
+        if (terminal) options.files?.observe(binding.id, "idle", input.turnId);
+      }
+      if (!queued || (queued.nativeOnly && !terminal)) continue;
+      store.settleQueuedInput(binding.id, operationId);
+      store.setValue(`queue-history:${binding.id}:${operationId}`, null);
+      if (!queued.nativeOnly) trackCodexTurn(store, binding, input.turnId, operationId);
+      pendingQueue.delete(operationId);
+    }
+  }
 }

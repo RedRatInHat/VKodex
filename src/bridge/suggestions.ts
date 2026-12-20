@@ -31,7 +31,7 @@ export class TaskSuggestions {
   private current(binding: Binding): SavedSuggestion | null {
     const saved = this.store.getValue<SavedSuggestion>(`suggestion:${binding.id}`);
     return saved && binding.attached && saved.peerId === binding.peerId && saved.task === taskKey(binding)
-      && saved.generation === this.store.streamGeneration(binding.id)
+      && saved.generation === this.store.streamGeneration(binding.id) && !this.store.isRetiredTurn(binding, saved.turnId)
       && saved.rollout === (binding.rolloutPath ? comparablePath(binding.rolloutPath) : null) ? saved : null;
   }
 
@@ -48,6 +48,8 @@ export class TaskSuggestions {
 
   observe(binding: Binding, head: PredictionHead, completed = false): void {
     const saved = this.current(binding);
+    if (this.store.isRetiredTurn(binding, head.latestTurnId) ||
+      (head.activeTurnId && this.store.isRetiredTurn(binding, head.activeTurnId))) return;
     const update = head.prediction?.sourceTurnId === head.latestTurnId ? head.prediction : undefined;
     const same = saved?.turnId === head.latestTurnId ? saved : null;
     let next = same;

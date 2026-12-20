@@ -46,6 +46,13 @@ export class TaskMirror {
     head?: Pick<TaskObservation, "latestTurnId" | "activeTurnId" | "prediction"> & Partial<Pick<TaskObservation, "details">>): void {
     const binding = this.store.getBinding(bindingId);
     if (!binding?.attached || binding.peerId === null) return;
+    // History recovery can publish the input and answer in a single batch,
+    // including in reverse order. Resolve their ownership before any delivery.
+    if (events.some(event => event.type === "user" && event.operationId)) {
+      const retired = new Set(this.store.queuedInputs(binding.id).filter(item => item.nativeOnly).map(item => item.operationId));
+      for (const event of events) if (event.type === "user" && event.operationId && retired.has(event.operationId))
+        this.store.rememberRetiredTurn(binding, event.turnId);
+    }
     if (head) this.suggestions.observe(binding, head, head.latestTurnId !== "runtime" &&
       (head.details?.status === "idle" || events.some(event => event.type === "final" && event.showMenu !== false && event.turnId === head.latestTurnId)));
     else {
@@ -70,7 +77,7 @@ export class TaskMirror {
       if (event.type === "user") knownInputs.add(event.turnId);
     }
     for (const [turnId, group] of byTurn) {
-      if (this.store.isReplacedTurn(binding, turnId)) continue;
+      if (this.store.isRetiredTurn(binding, turnId) || this.store.isReplacedTurn(binding, turnId)) continue;
       for (const event of group) if (event.type === "user") this.accept(bindingId, event);
       const terminal = group.some(event => event.type === "final" || event.type === "status"
         && ["completed", "failed", "interrupted"].includes(event.status));
@@ -165,7 +172,8 @@ export class TaskMirror {
 
   accept(bindingId: string, event: TaskEvent): void {
     const binding = this.store.getBinding(bindingId);
-    if (!binding?.attached || binding.peerId === null || this.store.isReplacedTurn(binding, event.turnId)) return;
+    if (!binding?.attached || binding.peerId === null || this.store.isRetiredTurn(binding, event.turnId)
+      || this.store.isReplacedTurn(binding, event.turnId)) return;
     if (event.type === "status") {
       if (event.status !== "running") this.store.retireTurnCommentary(bindingId, event.turnId);
       return;

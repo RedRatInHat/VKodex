@@ -78,12 +78,13 @@ export class TaskQuestions {
   }
 
   observeQuestions(binding: Binding, questions: readonly CodexQuestions[], activeTurnId?: string | null): void {
-    const current = questions.filter(q => q.kind !== "async" || activeTurnId === undefined || q.turnId === activeTurnId);
+    const current = questions.filter(q => !this.store.isRetiredTurn(binding, q.turnId) &&
+      (q.kind !== "async" || activeTurnId === undefined || q.turnId === activeTurnId));
     this.reconcile(binding, current, false, activeTurnId);
   }
 
   private current(binding: Binding, card: QuestionCard, scope: string): boolean {
-    if (card.scope !== scope) return false;
+    if (card.scope !== scope || this.store.isRetiredTurn(binding, card.question.turnId)) return false;
     const peer = card.peerId ?? this.store.deliveryHandle(this.deliveryKey(binding, card, 0))?.peerId;
     return peer === undefined || peer === binding.peerId;
   }
@@ -130,7 +131,7 @@ export class TaskQuestions {
     const current = this.store.getBinding(binding.id);
     if (!current?.attached || current.peerId !== binding.peerId || this.scope(current) !== scope || this.store.transferBlocksInput(binding.id))
       throw new ActionRejectedError("Подключение изменилось. Обнови /questions.");
-    return pending;
+    return pending.filter(q => !this.store.isRetiredTurn(current, q.turnId));
   }
 
   async text(input: BridgeInput): Promise<boolean> {

@@ -2523,6 +2523,90 @@ test("runtime follows a native queued request into its actual Codex turn", async
   assert.deepEqual(s.store.acceptedTurns(s.binding.id), [{ turnId: "fixture-turn", operationId }]);
 });
 
+test("Codex queue observation never reopens a final delivered before its matching input", async t => {
+  const s = runtimeSetup(t);
+  const operationId = "late-queue-input";
+  s.store.recordOperation(operationId, s.binding, "original", s.binding.id);
+  s.store.finishOperation(operationId, "accepted");
+  s.store.rememberQueuedInput(s.binding.id, operationId, "queue-id");
+  await s.runtime.tick();
+  new TaskMirror(s.store).acceptObservation(s.binding.id,
+    [{ type: "final", id: "early", turnId: "fixture-turn", text: "Result already here" }], []);
+  s.server.dataState = state([{ type: "userMessage", id: "lagged", clientId: operationId,
+    content: [{ type: "text", text: "Pending input" }] }]);
+  s.server.snapshot();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(s.store.queuedInputs(s.binding.id), []);
+  assert.deepEqual(s.store.acceptedTurns(s.binding.id), []);
+  assert.equal(s.store.finalDeliveries(s.binding.id, "fixture-turn").length, 1);
+});
+
+for (const source of ["turn", "queue"] as const) {
+  test("Codex retired stream excludes later VK events from an active " + source, async t => {
+    const s = runtimeSetup(t);
+    const operationId = "old-operation";
+    s.store.recordOperation(operationId, s.binding, "old-input", s.binding.id);
+    s.store.finishOperation(operationId, "accepted");
+    if (source === "queue") s.store.rememberQueuedInput(s.binding.id, operationId, "old-queue");
+    else s.store.rememberAcceptedTurn(s.binding.id, "fixture-turn", operationId);
+    s.store.setChat(s.binding.id, s.peerId + 1, 18);
+    const input = { type: "userMessage", id: "old", clientId: operationId,
+      content: [{ type: "text", text: "Former input" }] };
+    s.server.dataState = state([input]);
+    await s.runtime.tick();
+    const progress = { type: "agentMessage", id: "old-p", phase: "commentary", text: "Former progress" };
+    s.server.dataState = { ...state([input, progress]), requests: [questionRequest] };
+    s.server.snapshot();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    s.desktop.pendingQuestions = async () => pendingCodexQuestions(s.server.dataState);
+    await s.runtime.handle({ peerId: s.peerId + 1, senderId: s.access.ownerId, eventId: "refresh", text: "/questions" });
+    s.server.dataState = state([input, progress,
+      { type: "agentMessage", id: "old-f", phase: "final_answer", text: "Former answer" }], "completed");
+    s.server.snapshot();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(s.store.queuedInputs(s.binding.id), []);
+    assert.deepEqual(s.store.acceptedTurns(s.binding.id), []);
+    const views = () => [...s.sent, ...s.edits, ...s.store.pendingDeliveries()].map(item => item.view.text);
+    assert.ok(!views().some(text => text.includes("Former")), "the new VK conversation received a former turn");
+    assert.ok(!views().some(text => text.includes("Which option?")), "a former question was published");
+    assert.equal(s.store.finalDeliveries(s.binding.id, "fixture-turn").length, 0);
+
+    // Only the previous operation is private. The new conversation stays connected.
+    const fresh = state([{ ...input, id: "fresh", clientId: "fresh-op", content: [{ type: "text", text: "New input" }] },
+      { ...progress, id: "new-p", text: "New progress" }]);
+    const turns = ((fresh.turnHistory as IpcObject).history as IpcObject).entitiesByKey as IpcObject;
+    turns.tail = { ...(turns.tail as IpcObject), turnId: "fresh-turn", turnStartedAtMs: 101_000 };
+    s.advance(1_000);
+    s.server.dataState = fresh;
+    s.server.snapshot();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.ok(views().some(text => text.includes("New progress")));
+  });
+}
+
+test("Codex retired stream resolves a queued input before a reversed history batch and later replay", t => {
+  const s = runtimeSetup(t);
+  const id = "retired-input";
+  s.store.recordOperation(id, s.binding, "old", s.binding.id);
+  s.store.finishOperation(id, "accepted");
+  s.store.rememberQueuedInput(s.binding.id, id, "old-queue");
+  s.store.setChat(s.binding.id, s.peerId + 1, 18);
+  const turnId = "retired-turn";
+  const mirror = new TaskMirror(s.store);
+  mirror.acceptObservation(s.binding.id, [
+    { type: "final", id: "former", turnId, text: "Old answer" },
+    { type: "user", id: "old-input", operationId: id, turnId, text: "Old input" },
+  ], [turnId]);
+  s.store.settleQueuedInput(s.binding.id, id);
+  new TaskMirror(s.store).accept(s.binding.id, { type: "message", id: "replayed", turnId, text: "Old replay" });
+  assert.deepEqual(s.store.pendingDeliveries(), []);
+  const current = s.store.getBinding(s.binding.id)!;
+  assert.equal(s.store.isRetiredTurn(current, turnId), true);
+  assert.equal(s.store.isRetiredTurn({ ...current, threadId: "different" }, turnId), false);
+  mirror.accept(s.binding.id, { type: "message", id: "fresh", turnId: "fresh", text: "Current" });
+  assert.ok(s.store.pendingDeliveries().some(item => item.view.text.includes("Current")));
+});
+
 test("a retired VK turn settles on a fresh snapshot without delivering the former answer", async t => {
   const s = runtimeSetup(t);
   for (const id of ["accepted", "queued"]) {

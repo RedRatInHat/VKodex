@@ -24,7 +24,7 @@ import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type
 import { comparablePath } from "../core/paths.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { MutableQueuedInputTurnError, QueueHistoryReadError } from "../desktop/input-reconciliation.js";
-import { currentCodexStream, queuedCodexResult, readCodexReceipt, settleCodexPrompt } from "./codex-receipt.js";
+import { currentCodexStream, observeCodexInputs, queuedCodexResult, readCodexReceipt, settleCodexPrompt } from "./codex-receipt.js";
 import { ApplicationRegistry, type ApplicationRegistration } from "./applications.js";
 
 /** Windows may add the extended-path prefix on native resume. Not a new file. */
@@ -603,9 +603,10 @@ export class BridgeRuntime {
             pages: Math.min(5_000, Math.max(0, result.cursor.pages)), lastAttemptAt: attemptAt,
             lastFailure: null, ...observation, lastCompletedNoTerminalProofAt, nextAt: this.now() + 30_000 } satisfies QueueHistoryProgress);
         } else if (result.turnId) {
+          if (operation.nativeOnly) this.store.rememberRetiredTurn(binding, result.turnId);
           this.store.settleQueuedInput(binding.id, operation.operationId);
           this.store.setValue(checkpointKey, null);
-          this.files?.associateTurn(binding.id, operation.operationId, result.turnId, true);
+          if (!operation.nativeOnly) this.files?.associateTurn(binding.id, operation.operationId, result.turnId, true);
         } else {
           this.store.setValue(checkpointKey, { taskKey: key, cursor: null,
             pages, lastAttemptAt: attemptAt, lastFailure: null,
@@ -1620,6 +1621,7 @@ export class BridgeRuntime {
                 rebaseline: initial && previous === null,
                 finalRecorded: eventId => this.store.hasEvent(binding.id, eventId),
               });
+              observeCodexInputs(this.store, current, observation, { observeOnly: true });
               this.mirror.acceptObservation(binding.id, observation.events, observation.inputTurnIds,
                 observation.activeTurnId ? [observation.activeTurnId] : [], observation);
               this.store.setValue(checkpointKey, observation.checkpoint);
@@ -1632,14 +1634,9 @@ export class BridgeRuntime {
             this.store.setValue(`route-failure:${binding.id}`, null);
             this.disableRolloutFallback(current);
             this.store.markDesktopHandoff(binding.id, task, "live", this.now());
-            // Native queued submissions acquire a turn later, including while the bridge is offline.
-            const pendingFiles = this.files?.pendingQueuedOperations(binding.id);
-            const pendingQueue = new Map(this.store.queuedInputs(binding.id).map(item => [item.operationId, item]));
             const editable = this.store.editableRequest(binding.id);
             if (editable?.turnId) this.files?.associateTurn(binding.id, editable.operationId, editable.turnId);
-            const accepted = this.store.acceptedTurns(binding.id);
-            const recoverFinalTurnIds = new Set(accepted.filter(turn => !turn.nativeOnly).map(turn => turn.turnId));
-            const nativeOnly = new Set(accepted.filter(turn => turn.nativeOnly).map(turn => turn.turnId));
+            const recoverFinalTurnIds = new Set(this.store.deliveryTurns(binding.id).map(turn => turn.turnId));
             if (editable?.turnId) recoverFinalTurnIds.add(editable.turnId);
             const previous = this.store.getValue<TaskObservationCheckpoint>(checkpointKey);
             const reconnectingOnDemand = this.demanded.has(binding.id) || this.releasedIdle.has(binding.id)
@@ -1652,22 +1649,7 @@ export class BridgeRuntime {
               recoverFinalTurnIds: [...recoverFinalTurnIds],
               finalRecorded: eventId => this.store.hasEvent(binding.id, eventId),
             });
-            if (pendingFiles?.size || pendingQueue.size || nativeOnly.size) for (const input of observation.inputs) {
-              const terminal = ["completed", "failed", "interrupted"].includes(input.status);
-              if (terminal && nativeOnly.has(input.turnId)) this.store.settleAcceptedTurn(binding.id, input.turnId);
-              for (const operationId of input.operationIds) {
-                if (pendingFiles?.has(operationId)) {
-                  this.files?.associateTurn(binding.id, operationId, input.turnId);
-                  if (terminal) this.files?.observe(binding.id, "idle", input.turnId);
-                }
-                const queued = pendingQueue.get(operationId);
-                if (queued && (!queued.nativeOnly || terminal)) {
-                  this.store.settleQueuedInput(binding.id, operationId);
-                  this.store.setValue(`queue-history:${binding.id}:${operationId}`, null);
-                  if (!queued.nativeOnly) this.store.rememberAcceptedTurn(binding.id, input.turnId, operationId);
-                }
-              }
-            }
+            observeCodexInputs(this.store, current, observation, { observeOnly: false, files: this.files });
             this.mirror.acceptObservation(binding.id, observation.events, [
               ...observation.inputTurnIds,
               ...this.store.deliveryTurns(binding.id).map(turn => turn.turnId),
@@ -1685,7 +1667,7 @@ export class BridgeRuntime {
             const details = observation.details;
             this.manager.questions.observeQuestions(current, observation.questions, observation.activeTurnId);
             this.manager.panels.observe(binding.id, details);
-            const failure = taskFailureText(details.failure);
+            const failure = !this.store.isRetiredTurn(current, observation.latestTurnId) && taskFailureText(details.failure);
             if (failure) {
               this.store.enqueue(`task-failure:${binding.id}:${observation.latestTurnId}`, current.peerId!, { text: failure, buttons: [MENU_BUTTON] }, binding.id);
             }

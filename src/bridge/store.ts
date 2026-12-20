@@ -902,6 +902,7 @@ export class BridgeStore {
     this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE binding_id = ? OR peer_id = ?").run(id, peerId);
     // These receipts still block a transfer until Codex confirms completion.
     // A later VK stream may verify them but cannot recover the old answer.
+    for (const turn of this.acceptedTurns(id)) this.rememberRetiredTurn(binding, turn.turnId);
     for (const key of [`accepted-turns:${id}`, `queued-inputs:${id}`]) {
       const receipts = this.getValue<unknown>(key);
       if (Array.isArray(receipts) && receipts.length)
@@ -2012,6 +2013,14 @@ export class BridgeStore {
     } else this.db.prepare("INSERT OR IGNORE INTO bridge_delivery(key, binding_id, peer_id, kind, view, turn_id) VALUES (?, ?, ?, 'send', ?, ?)").run(key, bindingId, peerId, serialized, turnId);
   }
 
+  // Turn privacy survives the terminal event that clears its active receipt.
+  // A different task in the same binding may reuse the native turn ID.
+  rememberRetiredTurn(binding: Binding, turnId: string): void {
+    this.rememberEvent(binding.id, "retired-turn:" + JSON.stringify([taskKey(binding), turnId]));
+  }
+  isRetiredTurn(binding: Binding, turnId: string): boolean {
+    return this.hasEvent(binding.id, "retired-turn:" + JSON.stringify([taskKey(binding), turnId]));
+  }
   isReplacedTurn(binding: Binding, turnId: string): boolean {
     return this.hasEvent(binding.id, `edit-replaced:${taskKey(binding)}:${turnId}`);
   }
