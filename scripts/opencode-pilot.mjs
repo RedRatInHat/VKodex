@@ -128,6 +128,24 @@ async function inspect(file, directory, peer) {
   return inspectOpenCodeJournal(file, target, ownerText, witness.prefixIds);
 }
 
+async function verifyStageFiles(root, stage) {
+  const entry = path.join(root, entryName(stage.pluginSha256));
+  const stat = await lstat(entry);
+  check(stat.isFile() && stat.nlink === 1 &&
+    sha(await readFile(entry)) === stage.pluginSha256 &&
+    await relayDigest(path.join(root, "runtime/relay.mjs")) === stage.relaySha256);
+  return pathToFileURL(entry).href;
+}
+
+async function verifyProjectEntry(root, stage) {
+  const expected = await verifyStageFiles(root, stage);
+  const config = path.join(stage.existing.directory, "opencode.json");
+  const stat = await lstat(config);
+  check(stat.isFile() && stat.nlink === 1 && stat.size <= 1_048_576);
+  const { plugin } = JSON.parse(await readFile(config, "utf8"));
+  check(Array.isArray(plugin) && plugin.filter(item => item === expected).length === 1);
+}
+
 // A journal preflight only. Never open the private pairing, start a listener,
 // write a grant, or imply that Desktop currently offers the requested models.
 async function inspectModels(file, directory, peer, providerID, ids) {
@@ -135,6 +153,7 @@ async function inspectModels(file, directory, peer, providerID, ids) {
   const { pin, root, stage } = await priorApproval(directory, peer);
   check(stage.protocol === pilotProtocol && !await exists(path.join(root, "stopped")));
   check(stage.existing && directoryId(pin.target.directory) === stage.existing.directoryId);
+  await verifyProjectEntry(root, stage);
   const { planRenewedModelAccess } = await import("../dist/src/opencode/model-access.js");
   const { default: Database } = await import("better-sqlite3");
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
@@ -249,17 +268,10 @@ async function armRenewal(directory, hostId, appId) {
     .parse(JSON.parse(Buffer.from(await fs.readProtectedFile(file("next-start.json"))).toString("utf8")));
   const { programs, ...prior } = pending;
   check(prior.renewalOf && prior.existing && path.basename(root) === safeName(prior.source) &&
-    directoryId(prior.existing.directory) === prior.existing.directoryId &&
-    sha(await readFile(file(entryName(prior.pluginSha256)))) === prior.pluginSha256 &&
-    await relayDigest(file("runtime/relay.mjs")) === prior.relaySha256);
+    directoryId(prior.existing.directory) === prior.existing.directoryId);
   const original = await readWindowsProcessIdentityAsync(prior.host.pid);
   check(!original || original.birthTicks !== prior.host.birthTicks);
-  const config = path.join(prior.existing.directory, "opencode.json");
-  const stat = await lstat(config);
-  check(stat.isFile() && stat.nlink === 1 && stat.size <= 1_048_576);
-  const expected = pathToFileURL(file(entryName(prior.pluginSha256))).href;
-  const { plugin } = JSON.parse(await readFile(config, "utf8"));
-  check(Array.isArray(plugin) && plugin.filter(item => item === expected).length === 1);
+  await verifyProjectEntry(root, prior);
   const fresh = await inspectPilotHost(Number(hostId));
   check(fresh.app.pid === Number(appId) && BigInt(fresh.host.birthTicks) > BigInt(prior.host.birthTicks) &&
     fresh.programs.host === programs.host && fresh.programs.app === programs.app);
@@ -290,8 +302,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const running = async () => !await exists(file("stopped"));
   check(await running() && /^[1-9]\d{9}$/.test(peer));
   const token = z.string().uuid().parse(await read("detected"));
-  check(await relayDigest(file("runtime/relay.mjs")) === stage.relaySha256 &&
-    sha(await readFile(file(entryName(stage.pluginSha256)))) === stage.pluginSha256);
+  await verifyStageFiles(root, stage);
   const { prompt, answer, inputs, replies, manual } = markers(stage.source);
   const resume = command === "pair-renewal" ? options[0] : undefined;
   const compact = resume ? !!resume.old.ownerText.compact : command === "pair-owner-compact";
