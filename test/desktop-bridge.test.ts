@@ -1701,6 +1701,51 @@ test("an online task keeps its explicit open action in Share without adding it t
   assert.equal(s.desktop.opened.length, 1);
 });
 
+test("button discovery follows the current panel and capability without running actions", async t => {
+  const s = setup(t); s.attach();
+  await s.handle("/menu", peerId);
+  const panel = s.chat.sent.at(-1)!;
+  const list = async () => {
+    await s.manager.handle({ ...s.input("/buttons", peerId), replyToMessageId: panel.handle.conversationMessageId });
+    await s.worker.flush();
+    return s.chat.sent.at(-1)!.view.text;
+  };
+  const token = panel.view.buttons!.find(b => b.label === "Модель / рассуждение")!.action;
+  let reads = 0;
+  s.desktop.listModels = async () => { reads++; return []; };
+  assert.ok((await list()).includes("/button " + token));
+  s.desktop.capabilities.selectModel = false;
+  const filtered = await list();
+  assert.equal(filtered.includes(token), false);
+  assert.match(filtered, /Обновить/u);
+  s.desktop.capabilities.selectModel = true;
+  await s.handle("/menu", peerId);
+  assert.match(await list(), /Нет доступных кнопок/u);
+  assert.equal(reads, 0);
+  assert.equal(s.desktop.selections.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("button discovery after rebinding offers goal refresh without the old resume confirmation", async t => {
+  const s = setup(t); const binding = s.attach();
+  s.desktop.capabilities.goals = true;
+  s.desktop.goal = { threadId: task.threadId, objective: "Continue work", status: "paused",
+    tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 };
+  await s.handle("/goal", peerId);
+  const panel = s.chat.sent.at(-1)!;
+  const resume = panel.view.buttons!.find(b => b.label === "Возобновить")!.action;
+  const refresh = panel.view.buttons!.find(b => b.label === "Обновить")!.action;
+  s.store.stopStreaming(binding.id);
+  s.store.setAttached(binding.id, true);
+  await s.manager.handle({ ...s.input("/buttons", peerId), replyToMessageId: panel.handle.conversationMessageId });
+  await s.worker.flush();
+  const hints = s.chat.sent.at(-1)!.view.text;
+  assert.ok(hints.includes("/button " + refresh));
+  assert.equal(hints.includes(resume), false);
+  assert.deepEqual(s.desktop.goalUpdates, []);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
 test("revoking model access rejects a displayed button and /models before reading the catalog", async t => {
   const s = setup(t); s.attach();
   await s.handle("/menu", peerId);

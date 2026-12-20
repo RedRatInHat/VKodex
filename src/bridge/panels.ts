@@ -380,7 +380,9 @@ export class TaskPanels {
     return true;
   }
 
-  async action(input: BridgeInput, action: PanelAction): Promise<void> {
+  // Preview and execution share the local admission check. Listing buttons
+  // must neither consume confirmations nor make a request to the client.
+  private checkedPanel(input: BridgeInput, action: PanelAction) {
     const state = this.state(input.peerId);
     if (!state || state.id !== action.screenId || state.expiresAt <= Date.now()) throw new ActionRejectedError("Это меню устарело. Открой /menu заново.");
     if ((action.bindingId ?? null) !== state.bindingId) throw new ActionRejectedError("Кнопка относится к другой задаче.");
@@ -395,8 +397,29 @@ export class TaskPanels {
         const control = this.taskControls(task, state.view).resolve(input, () => key);
         if (control?.status !== "ready" || control.key !== key) this.unavailableAction(key);
       }
+      this.checkTransfer(task, action.command);
     }
-    await this.runAction(input, action, state);
+    if (action.command === "applications" && (state.bindingId || input.peerId !== this.access.ownerId ||
+        input.senderId !== this.access.ownerId || !state.applicationIndex || state.applicationIndex !== this.applicationIndex()))
+      throw new ActionRejectedError("Список приложений изменился. Открой /apps.");
+    if (action.command === "health" && !this.healthCheck)
+      throw new ActionRejectedError("Активная health-проверка недоступна в этом запуске.");
+    if (action.command === "limits" && !this.managerOptions.limits)
+      throw new ActionRejectedError("Данные о лимитах недоступны в этом подключении.");
+    if (action.command === "limitsReset" || action.command === "limitsResetApply") this.checkResetAccess(input);
+    return state;
+  }
+
+  availableAction(input: BridgeInput, action: PanelAction): boolean {
+    try { this.checkedPanel(input, action); return true; }
+    catch (error) {
+      if (error instanceof ActionRejectedError) return false;
+      throw error;
+    }
+  }
+
+  async action(input: BridgeInput, action: PanelAction): Promise<void> {
+    await this.runAction(input, action, this.checkedPanel(input, action));
   }
 
   private async shortcut(input: BridgeInput, text: string): Promise<boolean> {
@@ -540,11 +563,20 @@ export class TaskPanels {
     }
   }
 
+  private checkResetAccess(input: BridgeInput) {
+    if (input.senderId !== this.access.ownerId || !this.managerOptions.limits ||
+        !this.desktop.capabilities.usageReset || !this.desktop.consumeUsageReset)
+      throw new ActionRejectedError("Сброс лимита недоступен в этом подключении.");
+  }
+
+  private checkTransfer(binding: Binding, command: PanelAction["command"]) {
+    if (["moveProjectApply", "select", "renameApply", "archiveApply", "goalApply", "goalPause", "goalResume", "goalClearApply"].includes(command)
+        && this.store.transferBlocksInput(binding.id))
+      throw new ActionRejectedError("Перенос ещё выполняется. Изменения задачи доступны после его завершения; /menu показывает этап.");
+  }
+
   private async runAction(input: BridgeInput, action: PanelAction, state: PanelState, projectSelector?: string): Promise<void> {
     if (action.command === "applications") {
-      if (state.bindingId || input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId ||
-          !state.applicationIndex || state.applicationIndex !== this.applicationIndex())
-        throw new ActionRejectedError("Список приложений изменился. Открой /apps.");
       this.renderApplications(action.page ?? 0, false);
       return;
     }
@@ -557,10 +589,7 @@ export class TaskPanels {
     }
     if (action.command === "limits" && input.senderId === this.access.ownerId) { await this.renderLimits(input.peerId, state); return; }
     if (action.command === "limitsReset" || action.command === "limitsResetApply") {
-      if (input.senderId !== this.access.ownerId || !this.desktop.capabilities.accountUsage || !this.desktop.accountUsage
-        || !this.desktop.capabilities.usageReset || !this.desktop.consumeUsageReset) {
-        throw new ActionRejectedError("Сброс лимита недоступен в этом подключении.");
-      }
+      this.checkResetAccess(input);
       if (action.command === "limitsReset") {
         if (action.sourceId === undefined) throw new ActionRejectedError("Каталог для сброса лимита не определён.");
         const task = this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
@@ -583,7 +612,7 @@ export class TaskPanels {
       this.consume(input);
       const task = this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
       try {
-        const outcome = await this.desktop.consumeUsageReset(task, state.resetOperationId);
+        const outcome = await this.desktop.consumeUsageReset!(task, state.resetOperationId);
         const notes: Record<typeof outcome, string> = {
           reset: `Лимит аккаунта ${state.resetAccountLabel ?? "Codex"} сброшен. Использован один кредит.`,
           alreadyRedeemed: "Этот запрос уже был успешно выполнен ранее; второй кредит не списан.",
@@ -612,15 +641,12 @@ export class TaskPanels {
     }
     const binding = this.bound(input.peerId, state.bindingId);
     const generation = this.store.streamGeneration(binding.id);
-    const changesTask = ["moveProjectApply", "select", "renameApply", "archiveApply", "goalApply", "goalPause", "goalResume", "goalClearApply"].includes(action.command);
     const required = panelControl(action.command);
     const controls = this.taskControls(binding, state.view);
     const assertReady = (): void => {
       this.assertShortcutBinding(input, binding, generation);
       if (required && !controls.permitted(required, !!input.action)) this.unavailableAction(required);
-      if (changesTask && this.store.transferBlocksInput(binding.id)) {
-        throw new ActionRejectedError("Перенос ещё выполняется. Изменения задачи доступны после его завершения; /menu показывает этап.");
-      }
+      this.checkTransfer(binding, action.command);
     };
     const consume = (): void => { assertReady(); if (input.action) this.consume(input); };
     assertReady();

@@ -438,9 +438,10 @@ export class TaskManager {
     const keyboard = this.store.deliveredKeyboard(input.peerId, input.replyToMessageId);
     const buttons = keyboard?.buttons.filter(({ action }) => {
       if (keyboard.provider !== undefined) return this.applications.availableAction(input, action, keyboard.provider);
-      return action === MENU_BUTTON.action || this.applications.availableAction(input, action) ||
-        (available && suggestionCallback(action)?.id === available) ||
-        this.store.scopedAction(action, input.peerId, input.peerId === this.access.ownerId);
+      if (action === MENU_BUTTON.action || this.applications.availableAction(input, action) ||
+          (available && suggestionCallback(action)?.id === available)) return true;
+      const saved = this.store.scopedAction(action, input.peerId, input.peerId === this.access.ownerId);
+      return saved?.type === "panel" ? this.panels.availableAction({ ...input, text: "", action }, saved) : !!saved;
     }) ?? [];
     if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
