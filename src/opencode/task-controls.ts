@@ -17,26 +17,26 @@ export function taskAction(b: OpenCodeBinding, tag: string | undefined, page: Ta
 }
 
 interface LiveMenu {
-  readonly page: "home" | "status" | "session";
+  readonly page: TaskPage;
   readonly selectable: boolean;
   readonly compact: boolean;
 }
 
-export function taskControls(b: OpenCodeBinding, live?: LiveMenu) {
+export function taskControls(b: OpenCodeBinding, live: LiveMenu | "admission") {
   return sessionControls({
-    models: () => !!b.models && (!live || live.selectable),
+    models: () => !!b.models && (live === "admission" || live.selectable),
     home: () => true,
     status: () => true,
     session: () => true,
     help: () => true,
-    compact: () => !!b.compact && (!live || live.compact),
-  }, { application: "OpenCode", page: live?.page ?? "home", modelListAlias: true });
+    compact: () => !!b.compact && (live === "admission" || live.compact),
+  }, { application: "OpenCode", page: live === "admission" ? "home" : live.page, modelListAlias: true });
 }
 
 // Native selection and compaction proofs are checked again by their handlers
 // against an observed, current session just before the operation is reserved.
 export function taskControl(input: BridgeInput, b: OpenCodeBinding, tag?: string) {
-  return taskControls(b).resolve(input, token => {
+  return taskControls(b, "admission").resolve(input, token => {
     for (const page of pages) if (token === taskAction(b, tag, page)) return page;
     if (token === modelMenuAction(b, tag)) return "models";
     if (/^oc:model:[0-9a-f-]{36}$/u.test(token)) return "select";

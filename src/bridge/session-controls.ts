@@ -6,7 +6,7 @@ type ControlDefinition = Omit<SessionAction<string>, "key" | "available">;
 
 interface Presentation {
   readonly application: string;
-  readonly page?: "home" | "status" | "session" | "share";
+  readonly page?: "home" | "status" | "session" | "help" | "share";
   readonly modelEffort?: boolean;
   readonly modelPages?: boolean;
   /** Keep clients where /model without a value has always shown the list. */
@@ -20,7 +20,7 @@ function controls(view: Presentation) {
     models: { command: "/models", label: view.modelEffort ? "Модель / рассуждение" : "Модель",
       description: "доступные модели", ...(view.modelPages ? { arguments: "optional" as const, usage: "[страница]" } : {}) },
     home: { command: "/menu", label: view.page === "share" ? "Назад" :
-      view.page === "status" || view.page === "session" ? "Меню задачи" : "Обновить", description: "меню задачи" },
+      view.page === "status" || view.page === "session" || view.page === "help" ? "Меню задачи" : "Обновить", description: "меню задачи" },
     status: { command: "/status", label: view.page === "status" ? "Обновить" : "Статус", description: "состояние связи и доставки" },
     session: { command: "/session", label: view.page === "session" ? "Обновить" : "О сессии", description: "сведения о сессии" },
     help: { command: "/help", label: "Команды", description: "эта справка" },
@@ -50,6 +50,7 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
   const menu = sessionActions<K>(keys.map(key => ({ ...catalog[key], key, available: grants[key] })));
   const layout: Control[] = view.page === "status" ? ["status", "models", "compact", "home"]
     : view.page === "session" ? ["session", "home"]
+    : view.page === "help" ? ["home"]
     : view.page === "share" ? ["openDesktop", "link", "export", "home"] : keys;
 
   // Selection needs a value from a command or a bound option token. Never

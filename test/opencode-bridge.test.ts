@@ -2181,6 +2181,27 @@ test("compact survives a lost reply and a restart, refuses concurrent inputs and
   assert.equal(s.vk.filter(m => m.view.text === "Ответ 1").length, 1);
 });
 
+test("task help withholds compaction while busy and restores it when idle", async t => {
+  const s = await scenario(t, false, true, true);
+  let calls = 0;
+  s.state.sdk.summarize = async () => { calls++; return { data: true }; };
+  const help = async (id: number) => {
+    await s.send(id, "/help");
+    await s.state.worker.flush();
+    const view = s.vk.at(-1)!.view;
+    assert.match(view.text, /^\/menu\b/mu);
+    assert.deepEqual(view.buttons?.map(b => b.label), ["Меню задачи"]);
+    return view.text;
+  };
+  assert.match(await help(9), /^\/compact\b/mu);
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  assert.doesNotMatch(await help(10), /^\/compact\b/mu);
+  s.state.sdk.status = async () => ({ data: {} });
+  assert.match(await help(11), /^\/compact\b/mu);
+  assert.equal(calls, 0);
+  assert.equal(s.inputs.length, 0);
+});
+
 test("compact button and command enforce the same owner, feature gate, history, idle and time constraints", async t => {
   for (const enabled of [false, true]) {
     const s = await scenario(t, false, true, enabled);

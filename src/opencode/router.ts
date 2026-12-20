@@ -1009,21 +1009,12 @@ class SessionRoute {
 
   private async taskMenu(b: OpenCodeBinding, tag: string | undefined, page: TaskPage, blocked: boolean): Promise<View> {
     const button = (label: string, target: TaskPage): Button => ({ label, action: taskAction(b, tag, target) });
-    const back = button("Меню задачи", "home");
-    const refresh = button("Обновить", page);
-    if (page === "help") {
-      const commands = ["OpenCode · Команды", ...taskControls(b).help()];
-      if (b.files) commands.push("К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ.");
-      commands.push(b.ownerText ? "Обычное сообщение продолжает сессию. Во время работы оно передаётся как уточнение."
-        : "В этой беседе принимаются только контрольные сообщения.");
-      commands.push("Управление подключением — /opencode в личном чате с ботом.");
-      if (this.creationEnabled(b)) commands.push("Новая сессия — /opencode new " + this.code + " в личном чате с ботом.");
-      return { text: commands.join("\n"), buttons: [back] };
-    }
-
-    const current = await this.observe(b, !!b.models && page !== "session").catch(error => this.lost(b, error));
-    if (current && (current.snap.status === "question" || current.snap.status === "permission"))
-      return { text: this.report(b) + "\nПосле ответа обнови состояние.", buttons: [refresh] };
+    // Help needs a fresh observation only for commands that depend on session state.
+    const staticHelp = page === "help" && (blocked || (!b.models && !b.compact));
+    const current = staticHelp ? undefined
+      : await this.observe(b, !!b.models && page !== "session").catch(error => this.lost(b, error));
+    if (page !== "help" && current && (current.snap.status === "question" || current.snap.status === "permission"))
+      return { text: this.report(b) + "\nПосле ответа обнови состояние.", buttons: [button("Обновить", page)] };
     const snap = current?.snap;
     const { state, text, last } = this.currentStatus(b);
     const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
@@ -1040,6 +1031,15 @@ class SessionRoute {
         until: this.now() + 120_000 } satisfies CompactButton);
       return { label, action };
     });
+    if (page === "help") {
+      const commands = ["OpenCode · Команды", ...actions.help()];
+      if (b.files) commands.push("К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ.");
+      commands.push(b.ownerText ? "Обычное сообщение продолжает сессию. Во время работы оно передаётся как уточнение."
+        : "В этой беседе принимаются только контрольные сообщения.");
+      commands.push("Управление подключением — /opencode в личном чате с ботом.");
+      if (this.creationEnabled(b)) commands.push("Новая сессия — /opencode new " + this.code + " в личном чате с ботом.");
+      return render(commands.join("\n"));
+    }
     if (page === "status") return render(this.report(b));
 
     const project = projectLabel(this.pilot);

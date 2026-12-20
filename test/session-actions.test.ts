@@ -37,6 +37,18 @@ test("menu reserves recovery and navigation before issuing tokens and never sugg
   assert.throws(() => inlineMenu("no truncation", [...required, ...required]), /mandatory/u);
 });
 
+test("help lists admitted commands but issues only the back button, never mutation tokens", () => {
+  const controls = sessionControls({ home: () => true, help: () => true, models: () => false, compact: () => true },
+    { application: "Example", page: "help" });
+  const view = controls.render(controls.help().join("\n"), (label, key) => {
+    assert.equal(key, "home");
+    return button(label, key);
+  });
+  assert.deepEqual(view.buttons, [button("Меню задачи", "home")]);
+  assert.match(view.text, /^\/compact\b/mu);
+  assert.doesNotMatch(view.text, /^\/models?\b/mu);
+});
+
 test("session controls share model access across a direct choice, a list, help and options", () => {
   let approved = true;
   const controls = sessionControls({ status: () => true, home: () => true, models: () => approved },

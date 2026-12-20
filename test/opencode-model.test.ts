@@ -375,6 +375,31 @@ test("OpenCode menu hides stale or unavailable model choices after a changed ses
   }
 });
 
+test("task help and buttons follow the same busy state and available model list", async t => {
+  const f = await scenario(t);
+  const home = await f.send("/menu");
+  const commands = home.buttons!.find(b => b.label === "Команды")!.action;
+  const models = home.buttons!.find(b => b.label === "Модель")!.action;
+  assert.match((await f.send("/help")).text, /^\/models\b/mu);
+  f.flags.busy = true;
+  const busy = await f.send("", { action: commands, eventId: "callback:busy-help" });
+  assert.match(busy.text, /^\/menu\b/mu);
+  assert.doesNotMatch(busy.text, /^\/models?\b/mu);
+  assert.equal(busy.text, (await f.send("/help")).text);
+  assert.equal((await f.send("/menu")).buttons?.some(b => b.label === "Модель"), false);
+  const stale = await f.send("", { action: models, eventId: "callback:busy-list" });
+  assert.doesNotMatch(stale.text, /qa\/org\/v2/u);
+  f.flags.busy = false;
+  f.flags.connected = false;
+  assert.doesNotMatch((await f.send("/help")).text, /^\/models?\b/mu);
+  f.flags.connected = true;
+  const restored = await f.send("/help");
+  assert.match(restored.text, /^\/model\b/mu);
+  assert.match(restored.text, /^\/models\b/mu);
+  assert.doesNotMatch(JSON.stringify(restored), /not public|options/u);
+  assert.equal(f.calls.length, 0);
+});
+
 test("the shared /models command lists an admitted catalog and can never apply a selection", async t => {
   const f = await scenario(t);
   const help = await f.send("/help");
