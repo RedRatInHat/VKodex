@@ -3,6 +3,7 @@ export interface SessionAction<Key extends string> {
   readonly label: string;
   readonly command: string;
   readonly arguments?: "optional" | "required";
+  readonly usage?: string;
   readonly description?: string;
   /** Evaluate against current permissions, never a cached button snapshot.
    * "command" deliberately keeps a valid shortcut out of the keyboard. */
@@ -49,7 +50,8 @@ export function sessionActions<const Key extends string>(definitions: readonly S
     return items.filter(item => permitted(item.key, true)).map(item => issue(item.label, item.key, item.command));
   }
   function help(): string[] {
-    return definitions.flatMap(item => item.description && permitted(item.key, false) ? [item.command + " — " + item.description] : []);
+    return definitions.flatMap(item => item.description && permitted(item.key, false)
+      ? [[item.command, item.usage].filter(Boolean).join(" ") + " — " + item.description] : []);
   }
   return { buttons, command, callback, permitted, help };
 }

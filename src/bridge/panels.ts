@@ -69,6 +69,17 @@ function panelControl(command: PanelAction["command"]): SessionControl | undefin
   }
 }
 
+function transferRecovery(transfer: TaskTransferRecord | null | undefined) {
+  if (!transfer || ["complete", "cancelled"].includes(transfer.phase)) return [];
+  if (transfer.phase === "switched") return [transfer.blockedReason === "sourceChanged"
+    ? { label: "Разрешить конфликт", command: "moveSourceConflict" as const, argument: "conflict" }
+    : { label: "Повторить архивацию", command: "moveSourceResume" as const, argument: "resume" }];
+  return [
+    { label: "Продолжить перенос", command: "moveSourceResume" as const, argument: "resume" },
+    { label: "Отменить перенос", command: "moveSourceCancel" as const, argument: "cancel" },
+  ];
+}
+
 interface RenameState {
   title: string;
   liveTitleUpdated: boolean;
@@ -500,7 +511,7 @@ export class TaskPanels {
         if (first === "source" && words.length <= 3) {
           if (!second) await run("moveSource");
           else {
-            if (!this.desktop.capabilities.transferTask || !this.desktop.transferTask) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
+            if (!this.canTransfer) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
             const source = commandSource(this.desktop.listSources?.() ?? [], second);
             state.view = "moveSource";
             await run("moveSourceSelect", { sourceId: source.id }, third);
@@ -631,7 +642,7 @@ export class TaskPanels {
         const next = this.newState(input.peerId, binding.id, "move");
         const buttons: Button[] = [];
         if (this.desktop.capabilities.moveTask) buttons.push(this.button(input.peerId, next, "В проект", "moveProject"));
-        if (this.desktop.capabilities.transferTask && this.desktop.transferTask) buttons.push(this.button(input.peerId, next, "В другой каталог", "moveSource"));
+        if (this.canTransfer) buttons.push(this.button(input.peerId, next, "В другой каталог", "moveSource"));
         buttons.push(this.button(input.peerId, next, "Назад", "home"));
         this.show(input.peerId, next, { text: `Переместить «${short(binding.title)}»\n\nПроект — меняет только группировку внутри текущего каталога.\nДругой каталог — создаёт native fork истории в другом CODEX_HOME, переключает эту VK-беседу и архивирует исходную задачу.`, buttons });
         break;
@@ -668,7 +679,7 @@ export class TaskPanels {
         break;
       }
       case "moveSource": {
-        if (!this.desktop.capabilities.transferTask || !this.desktop.transferTask) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
+        if (!this.canTransfer) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
         const sources = (this.desktop.listSources?.() ?? []).filter(source => source.id !== (binding.sourceId ?? ""));
         if (!sources.length) throw new ActionRejectedError("Других каталогов Codex в конфигурации нет.");
         const next = this.newState(input.peerId, binding.id, "moveSource");
@@ -1427,17 +1438,47 @@ export class TaskPanels {
     const text = textConfirmation ? `${view.text}\n\nПодтвердить командой: /button ${textConfirmation.action}` : view.text;
     this.store.enqueue(state.messageKey, peerId, boundedInteractiveView({ ...view, text, silent: true }), state.bindingId, "panel");
   }
+  get managerOptions() {
+    return {
+      create: !!this.desktop.capabilities.createTask,
+      limits: !!this.desktop.capabilities.accountUsage && !!this.desktop.accountUsage,
+      health: !!this.healthCheck,
+    };
+  }
+
+  private get canTransfer() {
+    return !!this.desktop.capabilities.transferTask && !!this.desktop.transferTask;
+  }
+
+  taskCommands(binding: Binding) {
+    const commands = this.taskControls(binding);
+    const lines = [...commands.help(), "/status — карточка задачи"];
+    if (commands.permitted("select", false)) lines.push("Пример выбора модели — /model sol6.1 high");
+    if (commands.permitted("limits", false) && this.desktop.capabilities.usageReset && this.desktop.consumeUsageReset)
+      lines.push("/limits reset [каталог] — открыть подтверждение сброса");
+    if (commands.permitted("goal", false))
+      lines.push("/goal pause, /goal resume, /goal clear, /goal set <keep|none|число> <текст>");
+    if (this.renameState(binding)?.vkTitleUpdated === false) lines.push("/rename-vk — повторить синхронизацию имени VK");
+    if (commands.permitted("move", false)) {
+      if (this.desktop.capabilities.moveTask) lines.push("/move project <ID|none> — изменить проект");
+      if (this.canTransfer) lines.push("/move source <каталог> [ID проекта|none] — перенести задачу");
+      for (const item of transferRecovery(this.store.transfer(binding.id)))
+        lines.push("/move " + item.argument + " — " + item.label);
+    }
+    return lines;
+  }
+
   private taskControls(binding: Binding, view: PanelState["view"] = "home") {
     const desktop = this.desktop;
     const share = view === "share";
     return sessionControls({
       models: () => !!desktop.capabilities.selectModel,
       home: () => true,
-      limits: () => !!desktop.capabilities.accountUsage && !!desktop.accountUsage,
+      limits: () => this.managerOptions.limits,
       goal: () => !!desktop.capabilities.goals && !!desktop.getGoal && !!desktop.setGoal && !!desktop.clearGoal,
       rename: () => !!desktop.capabilities.renameTask,
       archive: () => !!desktop.capabilities.archiveTask,
-      move: () => !!desktop.capabilities.moveTask || !!desktop.capabilities.transferTask,
+      move: () => !!desktop.capabilities.moveTask || this.canTransfer,
       share: () => true,
       path: () => true,
       openDesktop: () => !desktop.revealTask && !desktop.ensureOpen ? false
@@ -1458,14 +1499,7 @@ export class TaskPanels {
     const button = (label: string, command: PanelAction["command"]) => this.button(binding.peerId!, state, label, command);
     const extra: MenuItem[] = [];
     const transfer = this.store.transfer(binding.id);
-    if (transfer && !["complete", "cancelled"].includes(transfer.phase)) {
-      if (transfer.phase === "switched" && transfer.blockedReason === "sourceChanged") {
-        extra.push(button("Разрешить конфликт", "moveSourceConflict"));
-      } else {
-        extra.push(button(transfer.phase === "switched" ? "Повторить архивацию" : "Продолжить перенос", "moveSourceResume"));
-      }
-      if (transfer.phase !== "switched") extra.push(button("Отменить перенос", "moveSourceCancel"));
-    }
+    for (const item of transferRecovery(transfer)) extra.push(button(item.label, item.command));
     const rename = this.renameState(binding);
     if (rename && !rename.vkTitleUpdated) {
       extra.push(this.button(binding.peerId, state, "Повторить для VK", "renameVk", { title: rename.title }));
@@ -1525,7 +1559,10 @@ export class TaskPanels {
       "Комментарии — тихо; готовые ответы — с уведомлением.", "Команды и изменения файлов не пересылаются.", "",
       "Выбери проект, затем задачу, чтобы открыть связанную VK-беседу. /menu — открыть меню снова.",
     ];
-    const buttons: MenuItem[] = [this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 }), this.token(this.access.ownerId, state, "Новая задача", { type: "new" }), this.button(this.access.ownerId, state, "Проекты", "projects")];
+    const options = this.managerOptions;
+    const buttons: MenuItem[] = [this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 })];
+    if (options.create) buttons.push(this.token(this.access.ownerId, state, "Новая задача", { type: "new" }));
+    buttons.push(this.button(this.access.ownerId, state, "Проекты", "projects"));
     const entries = this.applications.entries;
     if (entries.length) buttons.push({
       choices: entries.map(entry => () => entry.button),
@@ -1536,8 +1573,8 @@ export class TaskPanels {
         return this.button(this.access.ownerId, state, "Приложения", "applications", { page: 0 });
       },
     });
-    if (this.desktop.capabilities.accountUsage && this.desktop.accountUsage) buttons.push(this.button(this.access.ownerId, state, "Лимиты Codex", "limits"));
-    if (this.healthCheck) buttons.push(this.button(this.access.ownerId, state, "Проверить здоровье", "health"));
+    if (options.limits) buttons.push(this.button(this.access.ownerId, state, "Лимиты Codex", "limits"));
+    if (options.health) buttons.push(this.button(this.access.ownerId, state, "Проверить здоровье", "health"));
     buttons.push(this.button(this.access.ownerId, state, "Обновить", "home"));
     this.show(this.access.ownerId, state, inlineMenu(text.join("\n"), buttons));
   }

@@ -49,6 +49,8 @@ test("session controls share model access across a direct choice, a list, help a
   assert.equal(command("/models Vendor/CaseSensitive")?.status, "invalid");
   assert.deepEqual(command("/MODEL Vendor/CaseSensitive"), { key: "select", argument: "Vendor/CaseSensitive", status: "ready" });
   assert.equal(controls.help().filter(line => line.startsWith("/model")).length, 2);
+  assert.match(controls.help().join("\n"), /\/model <модель> —/u);
+  assert.doesNotMatch(controls.help().join("\n"), /уровень|страница/u);
   approved = false;
   assert.deepEqual(controls.render("home", button).buttons.map(b => b.action), ["home", "status"]);
   assert.equal(controls.help().some(line => line.startsWith("/model")), false);

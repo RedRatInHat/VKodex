@@ -620,6 +620,42 @@ test("help is chat-specific and unknown owner commands redirect to it without re
   assert.equal(s.desktop.submissions[0]!.text, "/still-a-prompt");
 });
 
+test("task help follows live grants, the route and the real command syntax without submitting a prompt", async t => {
+  const s = setup(t); const binding = s.attach();
+  const ask = async (text = "/help", peer = peerId) => {
+    await s.handle(text, peer);
+    return s.chat.sent.at(-1)!.view.text;
+  };
+  const capabilities = s.desktop.capabilities;
+  const initial = await ask();
+  assert.match(initial, /\/models \[страница\]/u);
+  assert.match(initial, /\/model <модель> \[уровень\]/u);
+  assert.match(initial, /\/move project/u);
+  assert.match(initial, /\/queue /u);
+  assert.match(initial, /\/stop /u);
+  assert.doesNotMatch(initial, /\/goal|\/move source|\/limits reset|\/files verify|\/rename-vk/u);
+  Object.assign(capabilities, { goals: true, usageReset: true, moveTask: false, transferTask: true });
+  const changed = await ask();
+  assert.match(changed, /\/goal resume/u);
+  assert.match(changed, /\/limits reset/u);
+  assert.match(changed, /\/move source/u);
+  assert.doesNotMatch(changed, /\/move project/u);
+  Object.assign(capabilities, { createTask: false, selectModel: false, goals: false, transferTask: false,
+    accountUsage: false, archiveTask: false, exportMarkdown: false, renameTask: false, interruptTurn: false });
+  s.store.setBindingRepeaterRoute(binding.id, repeaterTarget);
+  const limited = await ask();
+  assert.match(limited, /\/menu[\s\S]*\/questions[\s\S]*\/detach/u);
+  assert.doesNotMatch(limited, /\/model|\/goal|\/move|\/limits|\/archive|\/export|\/rename|\/stop|\/queue|Правка|фотографии/u);
+  assert.equal(await ask("/wrong-task"), "Команда не найдена.\n\n" + limited);
+  await s.handle("/menu");
+  assert.ok(!s.chat.sent.at(-1)!.view.buttons!.some(b => ["Новая задача", "Лимиты Codex"].includes(b.label)));
+  const manager = await ask("/help", access.ownerId);
+  assert.match(manager, /\/health — последнее известное состояние/u);
+  assert.doesNotMatch(manager, /\/new|\/limits/u);
+  assert.equal(await ask("/wrong-manager", access.ownerId), "Команда не найдена.\n\n" + manager);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
 test("help and unknown commands cannot become a pending rename value", async t => {
   const s = setup(t); s.attach(); await s.handle("/menu", peerId); await clickPanel(s, "Переименовать");
   await s.handle("/help", peerId);

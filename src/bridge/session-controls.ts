@@ -18,17 +18,17 @@ interface Presentation {
 function controls(view: Presentation) {
   return {
     models: { command: "/models", label: view.modelEffort ? "Модель / рассуждение" : "Модель",
-      description: "доступные модели", ...(view.modelPages ? { arguments: "optional" as const } : {}) },
+      description: "доступные модели", ...(view.modelPages ? { arguments: "optional" as const, usage: "[страница]" } : {}) },
     home: { command: "/menu", label: view.page === "share" ? "Назад" :
       view.page === "status" || view.page === "session" ? "Меню задачи" : "Обновить", description: "меню задачи" },
     status: { command: "/status", label: view.page === "status" ? "Обновить" : "Статус", description: "состояние связи и доставки" },
     session: { command: "/session", label: view.page === "session" ? "Обновить" : "О сессии", description: "сведения о сессии" },
-    help: { command: "/help", label: "Команды" },
+    help: { command: "/help", label: "Команды", description: "эта справка" },
     compact: { command: "/compact", label: "Сжать контекст", description: "сжать контекст свободной сессии" },
     limits: { command: "/limits", label: "Лимиты " + view.application, arguments: "optional", description: "лимиты аккаунта" },
     goal: { command: "/goal", label: "Цель", arguments: "optional", description: "показать цель и управление" },
-    rename: { command: "/rename", label: "Переименовать", arguments: "optional", description: "переименовать задачу" },
-    archive: { command: "/archive", label: "Архивировать", description: "архивировать задачу" },
+    rename: { command: "/rename", label: "Переименовать", arguments: "optional", usage: "[название]", description: "переименовать задачу" },
+    archive: { command: "/archive", label: "Архивировать", description: "открыть подтверждение архивации" },
     move: { command: "/move", label: "Переместить", arguments: "optional", description: "переместить задачу" },
     share: { command: "/share", label: "Поделиться", description: "варианты доступа к задаче" },
     path: { command: "/path", label: "Рабочая директория", description: "показать рабочую папку" },
@@ -57,7 +57,9 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
   const modelKey = keys.find(key => key === "models");
   const select = modelKey ? sessionActions([{
     key: "select", command: "/model", arguments: "required", label: "Выбрать модель",
-    description: "выбрать модель для следующего сообщения", available: grants[modelKey],
+    usage: view.modelEffort ? "<модель> [уровень]" : "<модель>",
+    description: view.modelEffort ? "выбрать модель и уровень рассуждения" : "выбрать модель для следующего сообщения",
+    available: grants[modelKey],
   }]) : undefined;
   const byKey = (key: string) => key === "select" ? select : menu;
   function command(text: string) {

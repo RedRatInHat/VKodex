@@ -61,7 +61,7 @@ test("the manager pages registered applications within one keyboard and retires 
   t.after(() => store.close());
   const fixtures = Array.from({ length: 13 }, (_, n) => fixture("app" + n));
   const registry = new ApplicationRegistry({ ...context, store, applications: fixtures.map(f => f.registration) });
-  const desktop = { capabilities: { accountUsage: true }, accountUsage: unreachable, listTasks: async () => [] } as unknown as CodexTasks;
+  const desktop = { capabilities: { createTask: true, accountUsage: true }, accountUsage: unreachable, listTasks: async () => [] } as unknown as CodexTasks;
   const panels = new TaskPanels(access, desktop, context.chat, store, new AccessGate(access, store),
     unreachable, undefined, undefined, registry);
   const view = () => store.pendingDeliveries().at(-1)!.view;

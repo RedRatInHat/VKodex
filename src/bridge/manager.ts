@@ -30,56 +30,8 @@ const NEW_WORKSPACE_PAGE_SIZE = 5;
 
 interface WorkspaceChoice { readonly workspace: string; readonly label: string; readonly updatedAt: number }
 
-const managerHelp = [
-  "VKodex · команды менеджера",
-  "",
-  "/menu, /start, /status — меню и состояние моста",
-  "/help — эта справка",
-  "/health — полная проверка моста",
-  "/load, /pc — текущая нагрузка компьютера",
-  "/limits — лимиты аккаунта Codex",
-  "/list — задачи по проектам",
-  "/list <projects|all|none|ID проекта> [страница]",
-  "/sources, /projects [страница] — каталоги и ID проектов",
-  "/attach <ID задачи> [каталог] — получить ссылку на VK-беседу",
-  "/resume <ID задачи> [каталог], /detach <ID задачи> [каталог] — включить или отключить трансляцию",
-  "/new — создать новую задачу",
-  "/new <каталог> <ID проекта|none> <local|worktree> <модель> <уровень> — затем название и промпт с новой строки",
-  "/cancel — отменить мастер создания",
-  "",
-  "Ответь /buttons на сообщение с кнопками, чтобы получить их текстовые команды.",
-].join("\n");
-
-const taskHelp = [
-  "VKodex · команды задачи",
-  "",
-  "/menu, /status — карточка задачи",
-  "/suggest — получить подсказку для следующего сообщения",
-  "/help — эта справка",
-  "/limits — лимиты аккаунта Codex",
-  "/limits reset [каталог] — открыть подтверждение сброса",
-  "/goal — цель задачи, бюджет и управление продолжением",
-  "/goal pause, /goal resume, /goal clear, /goal set <keep|none|число> <текст>",
-  "/models [страница], /model <модель> [уровень] — например /model sol6.1 high",
-  "/rename <название>, /rename-vk — имя задачи и повтор синхронизации VK",
-  "/move project <ID|none>, /move source <каталог> [ID проекта|none], /move resume|cancel|conflict",
-  "/archive — открыть подтверждение архивации",
-  "/link, /path, /export — ссылка, рабочая папка и видимая переписка",
-  "/files — проверить готовые исходящие файлы",
-  "/files unknown — показать неподтверждённые загрузки документов",
-  "/files verify <операция> <ключ файла> <doc...> — сверить документ VK без повторной загрузки",
-  "/open — явно открыть эту задачу в настроенном Codex",
-  "/sources, /projects [страница] — каталоги и ID проектов",
-  "/stop — остановить текущий ход",
-  "/queue <промпт> — добавить запрос с текстом и/или вложениями в штатную очередь Codex",
-  "/questions — показать открытые вопросы Codex и обновить кнопки",
-  "/detach — отключить трансляцию, не останавливая задачу",
-  "Ответь /buttons на сообщение с кнопками, чтобы получить их текстовые команды.",
-  "",
-  "Обычный текст, фотографии и документы продолжают эту задачу.",
-  "Правка последнего сообщения VK заменяет отдельный live-ход; уточнения внутри идущего хода не переписываются.",
-].join("\n");
-
+const sourcesHelp = "/sources, /projects [страница] — каталоги и ID проектов";
+const buttonHelp = "Ответь /buttons на сообщение с кнопками, чтобы получить их текстовые команды.";
 const unknownCommand = (help: string): string => `Команда не найдена.\n\n${help}`;
 
 function shortTitle(title: string, maxLength: number): string {
@@ -484,12 +436,58 @@ export class TaskManager {
       { text: buttons.map(button => `${button.label}\n/button ${button.action}`).join("\n\n"), silent: true }, binding?.id ?? null);
   }
 
+  private managerHelp(unknown = false): string {
+    const options = this.panels.managerOptions;
+    const lines = [
+      "VKodex · команды менеджера", "",
+      "/menu, /start, /status — меню и состояние моста",
+      "/help — эта справка",
+      options.health ? "/health — полная проверка моста" : "/health — последнее известное состояние моста",
+      "/load, /pc — текущая нагрузка компьютера",
+      ...(options.limits ? ["/limits — лимиты аккаунта Codex"] : []),
+      "/list — задачи по проектам",
+      "/list <projects|all|none|ID проекта> [страница]",
+      sourcesHelp,
+      "/attach <ID задачи> [каталог] — получить ссылку на VK-беседу",
+      "/resume <ID задачи> [каталог], /detach <ID задачи> [каталог] — включить или отключить трансляцию",
+    ];
+    if (options.create) lines.push("/new — создать новую задачу",
+      "/new <каталог> <ID проекта|none> <local|worktree> <модель> <уровень> — затем название и промпт с новой строки");
+    lines.push("/cancel — отменить мастер создания", "", buttonHelp);
+    const entries = this.applications.entries;
+    if (entries.length) lines.push("/apps [страница] — приложения и команды");
+    const base = unknown ? unknownCommand(lines.join("\n")) : lines.join("\n");
+    const full = [base, ...entries.map(entry => entry.help)].join("\n");
+    return full.length <= VK_INTERACTIVE_TEXT_BUDGET ? full : base;
+  }
+
+  private taskHelp(binding: Binding): string {
+    const repeater = this.store.bindingRepeaterRoute(binding.id);
+    const lines = ["VKodex · команды задачи", "", ...this.panels.taskCommands(binding),
+      "/help — эта справка", "/suggest — получить подсказку для следующего сообщения"];
+    if (this.files) lines.push("/files — проверить готовые исходящие файлы",
+      "/files unknown [страница] — показать неподтверждённые загрузки документов",
+      "/files verify <операция> <ключ файла> <doc...> — сверить документ VK без повторной загрузки");
+    else lines.push("/files — выдача файлов не настроена");
+    lines.push(sourcesHelp);
+    if (this.desktop.capabilities.interruptTurn) lines.push("/stop — остановить текущий ход");
+    if (!repeater) lines.push(this.files ? "/queue <промпт> — добавить текст или вложения в очередь Codex"
+      : "/queue <промпт> — добавить текст в очередь Codex");
+    lines.push("/questions — показать открытые вопросы Codex и обновить кнопки",
+      "/detach — отключить трансляцию, не останавливая задачу", buttonHelp, "");
+    if (repeater) lines.push("Ретранслятор принимает только обычный текст.");
+    else {
+      lines.push(this.files ? "Обычный текст, фотографии и документы продолжают эту задачу." : "Обычный текст продолжает эту задачу.");
+      if (this.desktop.capabilities.editLastUserTurn && this.desktop.editLastUserTurn)
+        lines.push("Правка последнего сообщения VK заменяет отдельный ход. Уточнения внутри идущего хода не переписываются.");
+    }
+    return lines.join("\n");
+  }
+
   private async handleManager(input: BridgeInput): Promise<void> {
     const text = input.text.trim();
     if (text === "/help") {
-      const entries = this.applications.entries;
-      const help = [managerHelp, ...(entries.length ? ["/apps [страница] — приложения", ...entries.map(entry => entry.help)] : [])].join("\n");
-      this.reply(input, { text: help.length <= VK_INTERACTIVE_TEXT_BUDGET ? help : managerHelp + "\n/apps [страница] — приложения и команды" });
+      this.reply(input, { text: this.managerHelp() });
       return;
     }
     if (["/load", "/pc"].includes(text)) { this.reply(input, { text: await this.loadReport() }); return; }
@@ -516,7 +514,7 @@ export class TaskManager {
     // An absolute POSIX workspace path also starts with "/". Do not treat it
     // as an unknown manager command while the wizard is waiting for a path.
     if (text.startsWith("/") && !(draft?.stage === "workspace" && path.isAbsolute(text))) {
-      this.reply(input, { text: unknownCommand(managerHelp) });
+      this.reply(input, { text: this.managerHelp(true) });
       return;
     }
     if (draft?.stage === "workspace") {
@@ -984,7 +982,7 @@ export class TaskManager {
       throw new ActionRejectedError("Сообщение не отправлено: задача переносится между каталогами. /menu покажет текущий этап. Повтори запрос после завершения переноса.");
     }
     if (!queued && ownerCommand && text === "/help") {
-      this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: taskHelp, buttons: [MENU_BUTTON] }, binding.id);
+      this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: this.taskHelp(binding), buttons: [MENU_BUTTON] }, binding.id);
       return;
     }
     if (!queued && ownerCommand && text === "/detach") {
@@ -1062,7 +1060,7 @@ export class TaskManager {
     if (!text && !input.attachments?.length) throw new ActionRejectedError("Пришли текст или вложение для этой задачи.");
     if (text.length > (input.mergedEventIds ? 64_000 : 16_000)) throw new ActionRejectedError("Превышен лимит текста запроса.");
     if (!queued && ownerCommand && text.startsWith("/")) {
-      this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: unknownCommand(taskHelp), buttons: [MENU_BUTTON] }, binding.id);
+      this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: unknownCommand(this.taskHelp(binding)), buttons: [MENU_BUTTON] }, binding.id);
       return;
     }
     const mode = queued ? nativeQueue ? "native-queue" : "queue" : "send";
