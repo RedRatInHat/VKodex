@@ -1,8 +1,33 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { dispatchOperation, reconcileOperation } from "../src/bridge/session-operation.js";
+import { attemptOperation, dispatchOperation, reconcileOperation } from "../src/bridge/session-operation.js";
 
 const operation = { bindingId: "scope", id: "attempt" };
+
+test("only an explicit check can read after a write and it never converts read errors into refusals", async () => {
+  const lost = Error("missing receipt");
+  let writes = 0, reads = 0;
+  const reconcile = async (): Promise<never> => { reads++; throw Error("read denied"); };
+  assert.deepEqual(await attemptOperation({
+    async submit() { writes++; throw lost; }, reconcile,
+  }), { kind: "unknown", error: lost });
+  assert.equal(reads, 0);
+  assert.deepEqual(await attemptOperation({
+    async submit() { writes++; return { kind: "check", error: lost }; }, reconcile,
+  }), { kind: "unknown", error: lost });
+  assert.equal(reads, 1);
+  assert.equal(writes, 2);
+});
+
+test("an explicit lookup can confirm typed evidence or a proven refusal from the adapter", async () => {
+  for (const result of [{ kind: "confirmed", ticket: 123 }, { kind: "refused", reason: "cancelled" }] as const) {
+    const actual = await attemptOperation<string, { ticket: number }>({
+      async submit() { return { kind: "check", error: Error("timeout") }; },
+      async reconcile() { return result; },
+    });
+    assert.deepEqual(actual, result);
+  }
+});
 
 test("preflight refusal and a precise native receipt need no extra history call", async () => {
   const reconcile = async (): Promise<never> => { throw Error("unexpected read"); };

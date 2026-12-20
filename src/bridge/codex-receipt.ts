@@ -1,35 +1,63 @@
-import { ActionRejectedError, TaskNotOpenError, sameTask, type CodexTasks, type SubmitTaskReceipt, type SubmitTaskRequest } from "../core/codex-tasks.js";
+import { ActionRejectedError, TaskNotOpenError, UncertainActionError, sameTask,
+  type CodexTasks, type QueuedSubmissionOutcome, type SubmitTaskReceipt, type SubmitTaskRequest } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding } from "./contracts.js";
 import { diagnosticError, diagnosticEvent } from "./diagnostics.js";
 import type { TaskFiles } from "./files.js";
 import { observedTerminal } from "./mirror.js";
-import type { OperationResult } from "./session-operation.js";
+import { attemptOperation, type OperationResult } from "./session-operation.js";
 import type { BridgeStore } from "./store.js";
 
 type Lookup = Pick<CodexTasks, "findAcceptedInput" | "findQueuedSubmissionOutcome" | "findQueuedSubmission">;
-type CodexResult = OperationResult<"queue", { turnId: string } | { submissionId: string }>;
+type QueuedReceipt = { submissionId: string };
+type Evidence = { turnId: string } | QueuedReceipt;
+type CodexResult = OperationResult<"queue", Evidence>;
 type Submission = Lookup & Pick<CodexTasks, "submitWithReceipt" | "submit" | "queue">;
-type PromptResult = CodexResult | OperationResult<ActionRejectedError | TaskNotOpenError, { receipt: SubmitTaskReceipt | null }>;
+type Reason = ActionRejectedError | TaskNotOpenError | "queue";
+type Proof = Evidence | { receipt: SubmitTaskReceipt | null };
+type PromptResult = OperationResult<Reason, Proof>;
+
+function validId(id: unknown): id is string {
+  return typeof id === "string" && id.trim().length > 0;
+}
+
+export function queuedCodexResult(outcome: QueuedSubmissionOutcome): OperationResult<"queue", QueuedReceipt> {
+  if (outcome.state === "rejected") return { kind: "refused", reason: "queue" };
+  return outcome.state === "accepted" && validId(outcome.submissionId)
+    ? { kind: "confirmed", submissionId: outcome.submissionId } : { kind: "unknown" };
+}
 
 /** Only failures of the native call can require a history read. A successful
  * legacy call has no turn proof and cannot be used to enable editing. */
-export async function submitCodexPrompt(client: Submission, request: SubmitTaskRequest & { task: Binding },
+export function submitCodexPrompt(client: Submission, request: SubmitTaskRequest & { task: Binding },
   queued: boolean, current: () => boolean): Promise<PromptResult> {
   diagnosticEvent("input.adapter", { stage: queued ? "queue" : "dispatch", outcome: "start" });
-  try {
-    if (queued) {
-      if (!client.queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
-      return { kind: "confirmed", receipt: { mode: "queue", submissionId: await client.queue(request) } };
-    }
-    const receipt = client.submitWithReceipt ? await client.submitWithReceipt(request) : (await client.submit(request), null);
-    return { kind: "confirmed", receipt };
-  } catch (error) {
-    diagnosticEvent("input.adapter", { outcome: "failure", ...diagnosticError(error) });
-    if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError) return { kind: "refused", reason: error };
-    const evidence = await readCodexReceipt(client, request.task, request.operationId, current);
-    return evidence.kind === "unknown" ? { kind: "unknown", error } : evidence;
-  }
+  return attemptOperation<Reason, Proof>({
+    async submit() {
+      try {
+        let receipt: SubmitTaskReceipt | null;
+        if (queued) {
+          if (!client.queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
+          receipt = { mode: "queue", submissionId: await client.queue(request) };
+        } else if (client.submitWithReceipt) {
+          receipt = await client.submitWithReceipt(request);
+          if (!receipt) throw new UncertainActionError();
+        } else {
+          await client.submit(request);
+          receipt = null;
+        }
+        if (receipt?.mode === "queue" && !validId(receipt.submissionId)) throw new UncertainActionError();
+        if (receipt && receipt.mode !== "queue" && receipt.turnId !== null && !validId(receipt.turnId))
+          throw new UncertainActionError();
+        return { kind: "confirmed", receipt };
+      } catch (error) {
+        diagnosticEvent("input.adapter", { outcome: "failure", ...diagnosticError(error) });
+        return error instanceof ActionRejectedError || error instanceof TaskNotOpenError
+          ? { kind: "refused", reason: error } : { kind: "check", error };
+      }
+    },
+    reconcile: () => readCodexReceipt(client, request.task, request.operationId, current),
+  });
 }
 
 // A read is never a claim. Capture the epoch before starting the first
@@ -48,16 +76,20 @@ export async function readCodexReceipt(client: Lookup, binding: Binding, operati
   current: () => boolean): Promise<CodexResult> {
   const unknown = { kind: "unknown" } as const;
   if (!current()) return unknown;
-  const turnId = await client.findAcceptedInput?.(binding, operationId).catch(() => null);
+  let turnId: string | null | undefined;
+  try { turnId = await client.findAcceptedInput?.(binding, operationId); }
+  catch { /* Queue evidence is independent of the turn history. */ }
   if (!current()) return unknown;
-  if (turnId) return { kind: "confirmed", turnId };
-  const outcome = await client.findQueuedSubmissionOutcome?.(binding, operationId).catch(() => null);
-  if (!current()) return unknown;
-  if (outcome?.state === "rejected") return { kind: "refused", reason: "queue" };
-  if (outcome?.state === "unknown") return unknown;
-  const submissionId = outcome?.state === "accepted" ? outcome.submissionId :
-    await client.findQueuedSubmission?.(binding, operationId).catch(() => null);
-  return submissionId && current() ? { kind: "confirmed", submissionId } : unknown;
+  if (validId(turnId)) return { kind: "confirmed", turnId };
+  try {
+    const outcome = await client.findQueuedSubmissionOutcome?.(binding, operationId);
+    if (!current()) return unknown;
+    // Only absence of a result permits the older API. A failed status check
+    // must not be downgraded to a less precise queue lookup.
+    if (outcome) return queuedCodexResult(outcome);
+    const submissionId = await client.findQueuedSubmission?.(binding, operationId);
+    return validId(submissionId) && current() ? { kind: "confirmed", submissionId } : unknown;
+  } catch { return unknown; }
 }
 
 // Inside the caller's transaction, record the same evidence whether it came
