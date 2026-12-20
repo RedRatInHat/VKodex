@@ -6,6 +6,7 @@ import { ApplicationRegistry, applicationChat, type ApplicationConnection, type 
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { ChatRateLimitError } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
+import { BridgeRuntime } from "../src/bridge/runtime.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { applicationStore, type ApplicationStore } from "../src/bridge/application-store.js";
 import { TaskPanels } from "../src/bridge/panels.js";
@@ -84,6 +85,65 @@ function fixture(key: string, overrides: Partial<ApplicationConnection> = {}) {
     },
   };
   return { registration, calls, connection };
+}
+
+for (const timing of ["catalog", "subscribed", "shutdown"]) {
+  test("native observation retirement keeps the shared bridge independent during " + timing, async t => {
+    const other = fixture("other");
+    const store = new BridgeStore(":memory:", { applications: [other.registration] });
+    const original = { hostId: "local", threadId: "native", title: "Native", workspace: "/fixture", updatedAt: 1 };
+    const b = store.ensureBinding(original);
+    store.setChat(b.id, 2_000_000_014, 14);
+    let reads = 0, subscriptions = 0, releases = 0, transportStops = 0, unsubscribes = 0;
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const desktop = {
+      capabilities: {},
+      async listTasks() { reads++; if (timing === "catalog") await wait; return [original]; },
+      onCreationUpdate() { return () => { unsubscribes++; }; },
+    } as unknown as CodexTasks;
+    const runtime = new BridgeRuntime(access, desktop, context.chat, store, {
+      applications: [other.registration],
+      states: { readOnly: true, close() { transportStops++; }, subscribe(task) {
+        subscriptions++;
+        return { task, readOnly: true, async start() {}, async verifyOwner() {}, close() { releases++; } };
+      } },
+      observe: unreachable, history: { enable: unreachable, disable() {}, poll: unreachable },
+    }, () => 100);
+    const registry = (runtime as unknown as { applications: ApplicationRegistry }).applications;
+    t.after(async () => { release(); await runtime.stop(); store.close(); });
+    const initial = runtime.tick();
+    await new Promise(resolve => setImmediate(resolve));
+    const baseline = reads; // Both panel refresh and observation may read the catalog.
+    assert.ok(baseline > 0);
+    if (timing === "catalog") {
+      const retiring = registry.disconnect("codex");
+      release();
+      await Promise.all([retiring, initial]);
+      assert.equal(subscriptions, 0);
+    } else {
+      await initial;
+      assert.equal(subscriptions, 1);
+      if (timing === "subscribed") await registry.disconnect("codex");
+    }
+    if (timing !== "shutdown") {
+      assert.equal(unsubscribes, 1);
+      assert.equal(releases, subscriptions);
+      await registry.disconnect("codex");
+      registry.tick();
+      await runtime.tick();
+      assert.equal(reads, baseline);
+      assert.equal(subscriptions, timing === "catalog" ? 0 : 1);
+      assert.deepEqual(other.calls, ["start", "tick"]);
+      assert.equal(registry.health().find(c => c.name === "codex")?.state, "failed");
+    }
+    await runtime.stop();
+    assert.equal(releases, subscriptions);
+    assert.equal(transportStops, 1);
+    assert.equal(unsubscribes, 1);
+    assert.equal(store.byPeer(2_000_000_014)?.id, b.id);
+    assert.equal(other.calls.filter(call => call === "stop").length, 1);
+  });
 }
 
 test("a registered manager entry handles its own keyboard and typed token only for the private owner", () => {

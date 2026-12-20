@@ -113,6 +113,7 @@ export interface ApplicationRegistration extends StoredApplication {
   };
 }
 
+type Lifecycle = Pick<ApplicationConnection, "tick" | "stop">;
 type Started = ReturnType<ApplicationRegistration["start"]>;
 type Route = { kind: "denied" } | { kind: "declined"; reason?: string } |
   { kind: "connected"; key: string; managerAction?: string };
@@ -122,6 +123,7 @@ export class ApplicationRegistry {
   private store: BridgeStore | undefined;
   private readonly active = new Map<string, {
     app?: Started;
+    lifecycle: Lifecycle | undefined;
     input: ApplicationInput | undefined;
     scheduling?: InputScheduling;
     currentInput: ApplicationStore["currentInput"];
@@ -134,7 +136,8 @@ export class ApplicationRegistry {
   private readonly shutdowns = new Map<string, Promise<void>>();
   private closing?: Promise<void>;
 
-  constructor(options?: Omit<ApplicationContext, "chat" | "store"> & { readonly store: BridgeStore; readonly chat: BridgeChat; readonly applications: readonly ApplicationRegistration[] }) {
+  constructor(options?: Omit<ApplicationContext, "chat" | "store"> & { readonly store: BridgeStore; readonly chat: BridgeChat; readonly applications: readonly ApplicationRegistration[] },
+    private readonly codexLifecycle?: Lifecycle) {
     this.ownerId = options?.access.ownerId;
     this.store = options?.store;
     this.registrations = options ? [...options.applications] : [];
@@ -171,7 +174,7 @@ export class ApplicationRegistry {
           id => this.managerInputs.get(id) === app.key, app.catalog?.command, now);
         const { currentInput } = scoped;
         const started = app.start({ access, store: scoped, now, chat: applicationChat(chat, access, scoped, now) });
-        this.active.set(app.key, { app: started, input: started.connection, currentInput });
+        this.active.set(app.key, { app: started, input: started.connection, lifecycle: started.connection, currentInput });
         if (started.connection && app.storage?.enabled === false) throw Error("Inactive application");
         if (started.connection?.inputState) {
           const release = store.registerInputSource(app.key, address => {
@@ -193,7 +196,8 @@ export class ApplicationRegistry {
         this.ownerId !== undefined && this.ownerId !== access.ownerId) throw Error("Invalid Codex input registration");
     this.store = store;
     this.ownerId = access.ownerId;
-    this.active.set("codex", { input: handler, scheduling: handler, currentInput: event => store.currentInput(event) });
+    this.active.set("codex", { input: handler, scheduling: handler, lifecycle: this.codexLifecycle,
+      currentInput: event => store.currentInput(event) });
   }
 
   connection(key: string): ApplicationConnection | undefined {
@@ -330,8 +334,9 @@ export class ApplicationRegistry {
   }
 
   tick(): void {
-    for (const key of this.active.keys()) {
-      try { this.connection(key)?.tick(); } catch { void this.disconnect(key); }
+    for (const [key, { lifecycle }] of this.active) {
+      if (this.closing || this.failures.has(key)) continue;
+      try { lifecycle?.tick(); } catch { void this.disconnect(key); }
     }
   }
 
@@ -342,7 +347,7 @@ export class ApplicationRegistry {
   // Retire a failed adapter synchronously. Its cleanup may finish later and
   // must not prevent the rest of the bridge from draining during shutdown.
   disconnect(key: string): Promise<void> {
-    const app = this.active.get(key)?.app;
+    const lifecycle = this.active.get(key)?.lifecycle;
     const previous = this.shutdowns.get(key);
     if (previous) return previous;
     const registrations = this.registrations.filter(item => item.key === key);
@@ -351,7 +356,10 @@ export class ApplicationRegistry {
     this.releaseInputs.get(key)?.();
     this.releaseInputs.delete(key);
     const stopped = Promise.resolve().then(async () => {
-      try { await app?.connection?.stop(); } catch { this.failures.add(key); }
+      try { await lifecycle?.stop(); } catch (error) {
+        this.failures.add(key);
+        if (this.closing && key === "codex") throw error;
+      }
       for (const registration of registrations) {
         try { await registration.close?.(); } catch { this.failures.add(key); }
       }
@@ -363,6 +371,9 @@ export class ApplicationRegistry {
   stop(): Promise<void> {
     return this.closing ??= Promise.resolve().then(async () => {
       await Promise.all(this.registrations.map(app => this.disconnect(app.key)));
+      // Native shutdown drains the shared inbox after the other participants
+      // have released it. A previous explicit disconnect is joined only once.
+      if (this.codexLifecycle) await this.disconnect("codex");
     });
   }
 }

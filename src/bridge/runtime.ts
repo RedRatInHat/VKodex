@@ -75,6 +75,7 @@ export class BridgeRuntime {
   private readonly maintenance = new Map<string, MaintenanceJob>();
   private catalogRead: Promise<Awaited<ReturnType<CodexTasks["listTasks"]>>> | null = null;
   private stopped = false;
+  private get codexStopped(): boolean { return this.stopped || this.applications.codexDisconnected; }
   private unsubscribeCreation: (() => void) | null = null;
   private readonly startedAt: number;
   private lastTickAt: number;
@@ -178,7 +179,7 @@ export class BridgeRuntime {
       stage: "native-observation-recovery", outcome: "success", reason: "passive-snapshot", ready: true });
   }
   private scheduleNativeObservationRecovery(binding: Binding, generation: number): void {
-    if (this.stopped || this.startupAdmission || !this.passiveStates || !this.desktop.openNativeObservation
+    if (this.codexStopped || this.startupAdmission || !this.passiveStates || !this.desktop.openNativeObservation
       || binding.hostId !== "local" || (binding.sourceId ?? "") !== ""
       || !binding.attached || binding.peerId === null || this.connections.connected(binding.id)
       || this.desktop.isCreationActive?.(binding) || this.store.managedOwner(binding)
@@ -209,7 +210,7 @@ export class BridgeRuntime {
     const current = (): boolean => {
       const latest = this.store.getBinding(original.id);
       const activeTransfer = this.store.transfer(original.id);
-      return !this.stopped && !this.startupAdmission && !!latest?.attached && latest.peerId === original.peerId
+      return !this.codexStopped && !this.startupAdmission && !!latest?.attached && latest.peerId === original.peerId
         && sameTask(latest, original) && sameRolloutPath(latest.rolloutPath ?? "", original.rolloutPath ?? "")
         && this.store.streamGeneration(original.id) === generation
         && !this.connections.connected(original.id) && !this.desktop.isCreationActive?.(latest)
@@ -356,7 +357,10 @@ export class BridgeRuntime {
     this.gate = new AccessGate(access, store);
     this.files = fileRoot ? new TaskFiles(fileRoot, store, chat, this.gate, inboundFileLimits, stagedFilePilot) : undefined;
     this.applications = new ApplicationRegistry({ access, store, chat, now,
-      applications: this.startupAdmission ? [] : adapters.applications ?? [] });
+      applications: this.startupAdmission ? [] : adapters.applications ?? [] }, {
+      tick: () => this.serviceCodex(),
+      stop: () => this.stopCodex(),
+    });
     this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now, undefined, this.applications);
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
     const suggestions = new TaskSuggestions(store, adapters.suggestionSampling);
@@ -369,6 +373,7 @@ export class BridgeRuntime {
   }
 
   private acceptCreation(update: TaskCreationUpdate): void {
+    if (this.applications.codexDisconnected) return;
     const binding = this.store.bindings().find(candidate => sameTask(candidate, update.task));
     if (!binding?.attached || binding.peerId === null) {
       // New-task creation starts before the VK conversation necessarily exists.
@@ -416,20 +421,24 @@ export class BridgeRuntime {
     this.lastStageMaintenanceAt = this.now();
     this.timer = setInterval(() => {
       this.lastTickAt = this.now();
-      try { this.mirror.tick(); } catch { /* Health reports an overdue mirror buffer. */ }
-      try { this.activity.tick(); } catch { /* Retry next tick without interrupting delivery. */ }
-      // A slow/offline task must not hold up delivery from other subscriptions.
       void this.delivery.flush().catch(() => {});
-      void this.files?.tick().catch(() => {});
       try { this.manager.replaySavedInputs(); } catch { /* Health reports a broken journal. */ }
+      this.pollHealth();
       this.applications.tick();
-      this.reconcileUncertainOperation();
-      this.reconcileHistoricalQueuedInput();
-      void this.tick(false).catch(() => {});
     }, 1_000);
     // Establish subscriptions before the first report so a healthy restart does
     // not look degraded merely because its first one-second tick has not run.
     void this.tick(false).then(() => this.checkHealth(true), () => this.checkHealth(true)).catch(() => {});
+  }
+
+  private serviceCodex(): void {
+    if (this.codexStopped || this.startupAdmission) return;
+    try { this.mirror.tick(); } catch { /* Health reports an overdue mirror buffer. */ }
+    try { this.activity.tick(); } catch { /* Retry next tick without interrupting delivery. */ }
+    void this.files?.tick().catch(() => {});
+    this.reconcileUncertainOperation();
+    this.reconcileHistoricalQueuedInput();
+    void this.updateCodex(false).catch(() => {});
   }
 
   private runtimeHealth(): RuntimeHealthState {
@@ -485,7 +494,7 @@ export class BridgeRuntime {
   }
 
   private reconcileUncertainOperation(): void {
-    if (this.stopped || (!this.desktop.findAcceptedInput && !this.desktop.findQueuedSubmission &&
+    if (this.codexStopped || (!this.desktop.findAcceptedInput && !this.desktop.findQueuedSubmission &&
       !this.desktop.findQueuedSubmissionOutcome) || this.operationReconciliation
       || !intervalElapsed(this.now(), this.lastOperationReconciliationAt, 30_000)) return;
     this.lastOperationReconciliationAt = this.now();
@@ -500,7 +509,7 @@ export class BridgeRuntime {
         original.taskKey !== operation.taskKey) return;
       const captured = original;
       const work = Promise.resolve().then(() => this.desktop.findQueuedSubmissionOutcome!(captured.claim, operation.id)).then(outcome => {
-        if (this.stopped || !outcome) return;
+        if (this.codexStopped || !outcome) return;
         const result = queuedCodexResult(outcome);
         if (result.kind === "unknown") return;
         this.store.atomic(() => {
@@ -519,7 +528,7 @@ export class BridgeRuntime {
     const binding = this.store.getBinding(operation.bindingId);
     if (!binding || !binding.attached || binding.peerId === null || taskKey(binding) !== operation.taskKey) return;
     const generation = this.store.streamGeneration(binding.id);
-    const current = () => !this.stopped && currentCodexStream(this.store, binding, generation)
+    const current = () => !this.codexStopped && currentCodexStream(this.store, binding, generation)
       && this.store.matchesPromptStream(operation.id, operation.inboxKey, binding)
       && this.store.operationState(operation.id) === "uncertain";
     const work = (async () => {
@@ -542,7 +551,7 @@ export class BridgeRuntime {
   }
 
   private reconcileHistoricalQueuedInput(): void {
-    if (this.stopped || !this.desktop.scanTerminalQueuedInput || this.queueReconciliation ||
+    if (this.codexStopped || !this.desktop.scanTerminalQueuedInput || this.queueReconciliation ||
       !intervalElapsed(this.now(), this.lastQueueReconciliationAt, 30_000)) return;
     const now = this.now();
     const pending = this.store.bindings().filter(candidate => candidate.attached && candidate.peerId !== null)
@@ -571,7 +580,7 @@ export class BridgeRuntime {
     this.lastQueueReconciliationAt = this.now();
     const currentOperation = (): boolean => {
       const current = this.store.getBinding(binding.id);
-      return !this.stopped && !!current?.attached && current.peerId === binding.peerId && taskKey(current) === key
+      return !this.codexStopped && !!current?.attached && current.peerId === binding.peerId && taskKey(current) === key
         && this.store.streamGeneration(binding.id) === generation
         && this.store.queuedInputs(binding.id).some(item => item.operationId === operation.operationId);
     };
@@ -632,7 +641,7 @@ export class BridgeRuntime {
    * rebound before the ACK arrived. Current queued-input markers cannot enumerate
    * that debt; never acquire the current owner or replay a write to resolve it. */
   private reconcileManagedQueueReceipt(): void {
-    if (this.stopped || !this.desktop.scanTerminalQueuedInput || this.managedReceiptReconciliation ||
+    if (this.codexStopped || !this.desktop.scanTerminalQueuedInput || this.managedReceiptReconciliation ||
       !intervalElapsed(this.now(), this.lastManagedReceiptReconciliationAt, 30_000)) return;
     let selected: { authority: import('./store.js').ManagedOperationAuthority; submissionId: string;
       checkpointKey: string; checkpoint: QueueHistoryProgress | null } | null = null;
@@ -659,7 +668,7 @@ export class BridgeRuntime {
       lastCompletedNoTerminalProofAt, nextAt: attemptAt });
     const work = Promise.resolve().then(() => this.desktop.scanTerminalQueuedInput!(authority.claim,
       authority.operationId, checkpoint?.cursor ?? null)).then(result => {
-      if (this.stopped) return;
+      if (this.codexStopped) return;
       this.store.atomic(() => {
         const receipt = this.store.managedQueueReceipt(authority.operationId);
         if (receipt?.state !== 'accepted' || receipt.submissionId !== submissionId) return;
@@ -679,7 +688,7 @@ export class BridgeRuntime {
           lastCompletedNoTerminalProofAt: this.now(), nextAt: this.now() + 60 * 60_000 });
       });
     }).catch(error => {
-      if (this.stopped || this.store.managedQueueReceipt(authority.operationId)?.state !== 'accepted') return;
+      if (this.codexStopped || this.store.managedQueueReceipt(authority.operationId)?.state !== 'accepted') return;
       save({ cursor: null, pages, lastFailure: error instanceof MutableQueuedInputTurnError ? 'active_turn'
         : error instanceof QueueHistoryReadError ? `history_${error.reason}`
           : error instanceof DesktopUnavailableError ? 'history_unavailable' : 'scan_error',
@@ -701,13 +710,13 @@ export class BridgeRuntime {
       return;
     }
     await this.manager.handle(input, ingress);
-    this.closeInactiveSubscriptions();
+    if (!this.codexStopped) this.closeInactiveSubscriptions();
     if (!this.stopped) await this.delivery.flush();
   }
 
   /** Runs inside the manager's durable inbox and per-peer dispatch scope. */
   private async prepareTaskInput(binding: Binding, mode: TaskInputMode): Promise<TaskInputScope> {
-    if (this.stopped) throw new TaskNotOpenError();
+    if (this.codexStopped) throw new TaskNotOpenError();
     const lifecycle = this.executionLifecycle(binding);
     const nativeOnly = this.nativeExecutionRequired(binding) || !!this.store.observationHandoff(binding)
       || !!lifecycle && lifecycle.state !== "blocked";
@@ -722,7 +731,7 @@ export class BridgeRuntime {
     };
     const nativeQueueScope = (): TaskInputScope => ({
       nativeQueue: true, close() {}, assertReady: () => {
-        if (this.stopped || !matches() || !this.desktop.canQueueWithoutLiveConnection?.(binding))
+        if (this.codexStopped || !matches() || !this.desktop.canQueueWithoutLiveConnection?.(binding))
           throw new ActionRejectedError("Привязка или исполнитель задачи изменились. Запрос в очередь не отправлен.");
       },
     });
@@ -756,7 +765,7 @@ export class BridgeRuntime {
         }
         if (mode === "prompt" && this.desktop.preparePairedInput && !this.connections.connected(binding.id, Infinity)) {
           const guard = () => {
-            if (this.stopped || !matches() || this.store.transferBlocksInput(binding.id) || this.desktop.isCreationActive?.(binding))
+            if (this.codexStopped || !matches() || this.store.transferBlocksInput(binding.id) || this.desktop.isCreationActive?.(binding))
               throw new ActionRejectedError("Подключение задачи изменилось. Сообщение не отправлено.");
           };
           await this.desktop.preparePairedInput(binding, guard);
@@ -783,24 +792,24 @@ export class BridgeRuntime {
           this.requireNativeExecution(binding, generation);
         }
       }
-      if (this.stopped) throw new TaskNotOpenError();
+      if (this.codexStopped) throw new TaskNotOpenError();
       if (!matches()) throw new ActionRejectedError("Привязка задачи изменилась во время подключения. Сообщение не отправлено; проверь /menu и повтори запрос.");
       const attempt = this.connectionAttempts.get(binding.id);
       return { close: finish, assertReady: () => {
-        if (this.stopped || !matches()) throw new ActionRejectedError("Привязка задачи изменилась. Сообщение не отправлено; проверь /menu.");
+        if (this.codexStopped || !matches()) throw new ActionRejectedError("Привязка задачи изменилась. Сообщение не отправлено; проверь /menu.");
         if (creator ? !this.desktop.isCreationActive?.(binding)
           : !this.matchesConnection(binding) || !this.connections.connected(binding.id, Infinity)
             || this.connectionAttempts.get(binding.id) !== attempt) throw new TaskNotOpenError();
       } };
     } catch (error) {
       finish();
-      if (error instanceof TaskNotOpenError && mode === "queue" && !this.stopped && matches()
+      if (error instanceof TaskNotOpenError && mode === "queue" && !this.codexStopped && matches()
         && this.desktop.canQueueWithoutLiveConnection?.(binding)) return nativeQueueScope();
-      if (error instanceof TaskNotOpenError && this.inspectExternalOwner && !this.stopped && matches()) {
+      if (error instanceof TaskNotOpenError && this.inspectExternalOwner && !this.codexStopped && matches()) {
         // An observer can read history even if the owning client has no command channel.
         // Preserve the pre-dispatch rejection. Never silently queue a steer or start.
         const state = await this.inspectExternalOwner(binding).catch(() => null);
-        if ((state === "active" || state === "idle") && !this.stopped && matches()) {
+        if ((state === "active" || state === "idle") && !this.codexStopped && matches()) {
           const hint = this.desktop.canQueueWithoutLiveConnection?.(binding)
             ? " Для отдельного хода можно попробовать /queue и текст запроса." : "";
           throw new TaskNotOpenError("Задача уже открыта в Codex. VKodex видит её состояние, но канал ввода недоступен. "
@@ -816,7 +825,7 @@ export class BridgeRuntime {
   /** V1 retains the explicitly requested continuation behavior. V2 only
    * reconciles exact managed turns, never authorizing profile acquisition or input. */
   recoverRestartIntent(dataDir: string): Promise<void> {
-    if (this.startupAdmission) return Promise.resolve();
+    if (this.startupAdmission || this.codexStopped) return Promise.resolve();
     if (this.restartRecovery) return this.restartRecovery;
     const work = this.recoverRestartIntentOnce(dataDir);
     this.restartRecovery = work;
@@ -831,7 +840,7 @@ export class BridgeRuntime {
     const matches = (snapshot: RestartTaskSnapshot, peerId: number): boolean => {
       const binding = this.store.getBinding(snapshot.bindingId);
       const claim = binding && this.store.managedOwner(binding);
-      return !this.stopped && !!binding && binding.attached && binding.peerId === peerId &&
+      return !this.codexStopped && !!binding && binding.attached && binding.peerId === peerId &&
         sameTask(binding, snapshot) && this.store.streamGeneration(binding.id) === snapshot.generation &&
         claim?.state === "ready" && claim.ownerEpoch === snapshot.ownerEpoch &&
         claim.id === snapshot.ownerClaimId && claim.revision === snapshot.ownerClaimRevision;
@@ -866,7 +875,7 @@ export class BridgeRuntime {
 
   private async recoverRestartIntentOnce(dataDir: string): Promise<void> {
     const intent = await readRestartIntent(dataDir);
-    if (!intent || this.stopped) return;
+    if (!intent || this.codexStopped) return;
     // This branch precedes recovery's tick/profile inspection. Runtime startup
     // has its own maintenance; this is not a whole-process ingress fence.
     if (intent.version === 2) return this.reconcileRestartIntent(dataDir, intent);
@@ -909,11 +918,11 @@ export class BridgeRuntime {
       try { if (await this.inspectExternalOwner?.(binding) === "active") continue; }
       catch { pending.push(snapshot); continue; }
       let details: TaskDetails | null = null;
-      for (let attempt = 0; attempt < 30; attempt++) {
+      for (let attempt = 0; attempt < 30 && !this.codexStopped; attempt++) {
         try { details = await this.desktop.inspectTask(binding); break; }
         catch { await new Promise(resolve => setTimeout(resolve, 1_000)); }
       }
-      if (!details) { pending.push(snapshot); continue; }
+      if (!details || this.codexStopped) { pending.push(snapshot); continue; }
       // Only a confirmed interrupted turn needs a synthetic continuation.
       // An idle/failed task may have completed during the restart; replaying
       // its old prompt would create an unrelated duplicate turn.
@@ -980,7 +989,7 @@ export class BridgeRuntime {
     const streamGeneration = this.store.streamGeneration(binding.id);
     const currentPoll = (): boolean => {
       const current = this.store.getBinding(binding.id);
-      return !this.stopped && this.fallbackGenerations.get(binding.id) === fallbackGeneration
+      return !this.codexStopped && this.fallbackGenerations.get(binding.id) === fallbackGeneration
         && this.store.streamGeneration(binding.id) === streamGeneration && !!current && sameRollout(current);
     };
     // A rewritten branch may assign new item IDs to answers from the old
@@ -1006,7 +1015,7 @@ export class BridgeRuntime {
       this.store.setValue(`rollout-failure:${binding.id}`, null);
     }
     else if (this.store.getValue(`rollout-failure:${binding.id}`) !== null) this.store.setValue(`rollout-failure:${binding.id}`, null);
-    if (!events.length || this.stopped) {
+    if (!events.length || this.codexStopped) {
       if (result.checkpoint) this.store.setValue(`projection:${binding.id}`, result.checkpoint);
       return;
     }
@@ -1050,7 +1059,7 @@ export class BridgeRuntime {
 
   private subscriptionFailed(bindingId: string, failure: TaskStateConnectionFailure): void {
     const binding = this.store.getBinding(bindingId);
-    if (this.stopped || !binding?.attached || !sameTask(binding, failure.task)) return;
+    if (this.codexStopped || !binding?.attached || !sameTask(binding, failure.task)) return;
     this.manager.panels.disconnected(bindingId);
     this.activity.disconnected(bindingId);
     this.files?.observe(bindingId, "unavailable");
@@ -1128,7 +1137,7 @@ export class BridgeRuntime {
       const generation = this.store.streamGeneration(binding.id);
       const matches = (): boolean => {
         const current = this.store.getBinding(binding.id);
-        return !this.stopped && !!current?.attached && sameTask(current, binding)
+        return !this.codexStopped && !!current?.attached && sameTask(current, binding)
           && this.store.streamGeneration(binding.id) === generation;
       };
       await this.maintainExecutionLifecycle(binding, matches);
@@ -1256,13 +1265,21 @@ export class BridgeRuntime {
     } catch { if (matches()) writeFact("unavailable"); }
   }
 
-  tick(waitForConnections = true, bindingId?: string): Promise<void> {
+  private pollHealth(): void {
     // Health must keep running while a previous update waits for an unavailable
     // client. Otherwise its stale pre-restart report can mask that very stall.
     const now = this.now();
     if (!this.stopped && intervalElapsed(now, this.lastHealthAt, this.healthIntervalMs))
       void this.checkHealth().catch(() => {});
-    if (this.stopped) return Promise.resolve();
+  }
+
+  tick(waitForConnections = true, bindingId?: string): Promise<void> {
+    this.pollHealth();
+    return this.updateCodex(waitForConnections, bindingId);
+  }
+
+  private updateCodex(waitForConnections: boolean, bindingId?: string): Promise<void> {
+    if (this.codexStopped) return Promise.resolve();
     if (this.startupAdmission) return this.maintenanceObservation(waitForConnections, bindingId);
     try { this.reconcileManagedQueueReceipt(); } catch { /* Preserve original debt on unavailable journal. */ }
     this.updateStartedAt = this.now();
@@ -1311,7 +1328,7 @@ export class BridgeRuntime {
   /** Audit abandoned writer reservations away from the delivery tick. Automatic
    * Recycle Bin moves remain off until pathname substitution is eliminated. */
   private scheduleStageMaintenance(): void {
-    if (this.stopped || !this.files || this.stageMaintenance
+    if (this.codexStopped || !this.files || this.stageMaintenance
       || !intervalElapsed(this.now(), this.lastStageMaintenanceAt, 5 * 60_000)) return;
     this.lastStageMaintenanceAt = this.now();
     this.stageMaintenanceStartedAt = this.now();
@@ -1337,8 +1354,8 @@ export class BridgeRuntime {
   }
 
   private background(key: string, phase: string, work: (setPhase: (phase: string) => void) => Promise<void>, bindingId?: string): void {
-    if (this.stopped || this.maintenance.has(key)) return;
-    const pending = Promise.resolve().then(async () => { if (!this.stopped) await work(phase => { job.phase = phase; }); });
+    if (this.codexStopped || this.maintenance.has(key)) return;
+    const pending = Promise.resolve().then(async () => { if (!this.codexStopped) await work(phase => { job.phase = phase; }); });
     const job: MaintenanceJob = { phase, ...(bindingId ? { bindingId } : {}), startedAt: this.now(), work: pending };
     this.maintenance.set(key, job);
     const settled = () => { if (this.maintenance.get(key) === job) this.maintenance.delete(key); };
@@ -1401,7 +1418,7 @@ export class BridgeRuntime {
     const checkpoint = this.store.getValue<AgentMessageCheckpoint>(key);
     if (!checkpoint || checkpoint.scope !== this.agentMessageScope(binding)) return;
     const result = await this.historyRecovery.pollAgentMessages(binding.id, binding, checkpoint, this.now());
-    if (!result || this.stopped) return;
+    if (!result || this.codexStopped) return;
     const readPath = binding.rolloutPath;
     this.store.atomic(() => {
       const current = this.store.getBinding(binding.id);
@@ -1425,7 +1442,7 @@ export class BridgeRuntime {
   }
 
   private update(): void {
-    if (this.stopped) return;
+    if (this.codexStopped) return;
     this.mirror.tick();
     this.manager.panels.transfers.tick();
     this.closeInactiveSubscriptions();
@@ -1486,7 +1503,7 @@ export class BridgeRuntime {
     if (recovery) await recovery.work;
     const matches = (): boolean => {
       const current = this.store.getBinding(listed.id);
-      return !this.stopped && !!current?.attached && sameTask(current, listed)
+      return !this.codexStopped && !!current?.attached && sameTask(current, listed)
         && this.store.streamGeneration(listed.id) === generation;
     };
     if (!matches()) return;
@@ -1572,9 +1589,9 @@ export class BridgeRuntime {
       return pending;
     }
     const current = this.store.getBinding(binding.id);
-    if (this.stopped || !current?.attached || !sameTask(current, task)) {
+    if (this.codexStopped || !current?.attached || !sameTask(current, task)) {
       diagnosticEvent("connection.skip", { bindingId: binding.id, threadId: task.threadId, intent,
-        reason: this.stopped ? "runtime-stopped" : !current?.attached ? "not-attached" : "stale" });
+        reason: this.codexStopped ? "runtime-stopped" : !current?.attached ? "not-attached" : "stale" });
       return Promise.resolve();
     }
     const lifecycle = this.executionLifecycle(current);
@@ -1597,7 +1614,7 @@ export class BridgeRuntime {
     this.connectionAttempts.set(binding.id, Symbol("task-connection"));
     const connectionAttemptId = randomUUID();
     this.diagnosticConnectionIds.set(binding.id, connectionAttemptId);
-    const currentGeneration = (): boolean => this.store.streamGeneration(binding.id) === generation;
+    const currentGeneration = (): boolean => !this.applications.codexDisconnected && this.store.streamGeneration(binding.id) === generation;
     const checkpointKey = `projection:${binding.id}`;
     let passiveSnapshotObserved = false;
     const start = diagnosticScope({ connectionAttemptId, bindingId: binding.id, threadId: task.threadId,
@@ -1696,7 +1713,7 @@ export class BridgeRuntime {
           trace("connection.result", { outcome: "failure", stage: "notification", ...diagnosticError(failure.error) });
           if (currentGeneration()) this.subscriptionFailed(binding.id, failure);
         }, undefined, transport);
-        if (this.stopped || !currentGeneration() || !this.connections.matches(binding.id, task)) {
+        if (this.codexStopped || !currentGeneration() || !this.connections.matches(binding.id, task)) {
           trace("connection.result", { outcome: "failure", reason: "stale", elapsedMs: this.now() - connectStartedAt });
           return;
         }
@@ -1713,7 +1730,7 @@ export class BridgeRuntime {
         trace("connection.result", { outcome: "failure", stage: "subscribe", elapsedMs: this.now() - connectStartedAt,
           ...diagnosticError(error) });
         const current = this.store.getBinding(binding.id);
-        if (this.stopped || !currentGeneration() || !current?.attached || !sameTask(current, task)) return;
+        if (this.codexStopped || !currentGeneration() || !current?.attached || !sameTask(current, task)) return;
         if (transport === this.passiveStates && error instanceof TaskNotOpenError) {
           const activeTurn = this.isObservingActiveTurn(binding.id);
           if (activeTurn || this.nativeExecutionRequired(current) || this.store.observationHandoff(current)) {
@@ -1743,16 +1760,13 @@ export class BridgeRuntime {
     return start;
   }
 
-  async stop(): Promise<void> {
-    this.stopped = true;
-    await this.applications.stop();
+  private async stopCodex(): Promise<void> {
     this.files?.haltStagedMaintenance();
     const transfersStopped = this.manager.panels.transfers.stop();
     this.activity.stop();
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    // Deliver buffered incoming text before closing its native connection.
-    await this.manager.idle();
+    // A full stop drains accepted inputs first. An explicit disconnect must
+    // not wait for unrelated peers or for its own in-flight command.
+    if (this.stopped) await this.manager.idle();
     await this.operationReconciliation?.catch(() => {});
     await this.queueReconciliation?.catch(() => {});
     await this.managedReceiptReconciliation?.catch(() => {});
@@ -1761,9 +1775,16 @@ export class BridgeRuntime {
     this.unsubscribeCreation?.(); this.unsubscribeCreation = null;
     await Promise.allSettled([...this.maintenance.values()].map(job => job.work));
     await this.stageMaintenance?.catch(() => {});
-    await this.manager.idle();
     await transfersStopped;
     await this.files?.stop();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    await this.applications.stop();
+    await this.manager.idle();
     await this.delivery.idle();
   }
 }

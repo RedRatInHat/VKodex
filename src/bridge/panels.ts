@@ -282,15 +282,19 @@ export class TaskPanels {
   }
 
   async tick(): Promise<void> {
+    if (this.applications.codexDisconnected) return;
     this.transfers.tick();
     if (this.desktop.goalResumeResult && Date.now() - this.lastGoalReadback >= 15_000) {
       this.lastGoalReadback = Date.now();
       await this.reconcileGoalResumes();
+      if (this.applications.codexDisconnected) return;
     }
     if (Date.now() - this.lastCatalogAt > 30_000) {
       this.lastCatalogAt = Date.now();
       try {
-        const tasks = await this.desktop.listTasks(); this.catalogCount = tasks.length;
+        const tasks = await this.desktop.listTasks();
+        if (this.applications.codexDisconnected) return;
+        this.catalogCount = tasks.length;
         for (const binding of this.store.bindings()) {
           const task = tasks.find(task => sameTask(task, binding));
           if (!task) continue;
@@ -309,7 +313,7 @@ export class TaskPanels {
         }
       } catch { this.catalogCount = null; }
     }
-    this.scheduleAutomaticRename();
+    if (!this.applications.codexDisconnected) this.scheduleAutomaticRename();
     for (const binding of this.store.bindings()) {
       if (!binding.attached || binding.peerId === null) this.live.delete(binding.id);
     }
@@ -1487,6 +1491,7 @@ export class TaskPanels {
       }
       const currentBinding = this.bound(binding.peerId!, binding.id);
       const currentRename = this.store.getValue<RenameState>(`rename:${binding.id}`);
+      this.applications.requireCodex();
       if (currentBinding.title !== title || currentRename?.title !== title) throw new ActionRejectedError("Имя задачи изменилось во время синхронизации. Старое название не отправлено в VK.");
       if (generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Трансляция отключена во время переименования. VK-беседа не изменена.");
     };
