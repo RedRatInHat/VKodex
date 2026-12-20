@@ -1,6 +1,6 @@
 import type { CodexQuestions } from "./codex-questions.js";
 import { diagnosticEvent } from "../bridge/diagnostics.js";
-import { ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedError, NativeGoalReceiptUnavailableError, TaskOwnedByClientError, sameTask, type AccountUsage, type CodexTasks, type CreateTaskRequest, type DesktopCompatibility,
+import { ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedError, NativeGoalReceiptUnavailableError, TaskOwnedByClientError, sameTask, type AccountUsage, type CodexTasks, type CreateTaskRequest, type DesktopCompatibility, type TaskControlRestrictions,
   type DesktopModel, type DesktopProject, type DesktopSource, type DesktopTask, type EditLastUserTurnRequest,
   type EditLastUserTurnResult, type QueuedSubmissionOutcome, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskCreationUpdate,
   type TaskDetails, type TaskGoal, type TaskGoalUpdate, type TaskRef, type TaskRenameResult,
@@ -11,6 +11,7 @@ import { ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedErro
 export interface CodexTaskOwner {
   /** An exclusive claim is independent of transient adapter readiness. */
   readonly routingPolicy?: "exclusive";
+  readonly controlRestrictions?: TaskControlRestrictions;
   /** Health evidence only; never used to select or authorize a command route. */
   isReady?(task: TaskRef): boolean;
   ownerAdapterStatus?(task: TaskRef): Promise<"ready" | "missing" | "unknown">;
@@ -90,6 +91,14 @@ export class RoutedCodexTasks implements CodexTasks {
     throw new ActionRejectedError("Этот маршрут пока не поддерживается исключительным владельцем задачи.");
   }
   get capabilities() { return this.base.capabilities; }
+  controlRestrictions(task: TaskRef): TaskControlRestrictions | undefined {
+    // Rendering a menu must not trigger the drain/restore path in owner().
+    const owner = this.configuredOwner(task);
+    const base = this.base.controlRestrictions?.(task);
+    if (owner?.routingPolicy !== "exclusive") return base;
+    return { ...base, openDesktop: false, exportMarkdown: false, transferTask: false,
+      editLastUserTurn: false, ...owner.controlRestrictions };
+  }
   listTasks(): Promise<readonly DesktopTask[]> { return this.base.listTasks(); }
   listSources(): readonly DesktopSource[] { return this.base.listSources?.() ?? []; }
   listProjects(sourceId?: string): Promise<readonly DesktopProject[]> { return this.base.listProjects(sourceId); }

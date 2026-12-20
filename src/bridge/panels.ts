@@ -6,7 +6,7 @@ import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
 import { goalUuid, isGoalResumeProof, sameGoalProof } from "../core/goal-resume.js";
 import path from "node:path";
-import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskKey, type AccountUsage, type CodexTasks, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
+import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, taskKey, type AccountUsage, type CodexTasks, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, OwnerAccess, PanelAction, TaskTransferRecord, View } from "./contracts.js";
 import { MENU_BUTTON, taskChatTitle } from "./contracts.js";
@@ -526,6 +526,7 @@ export class TaskPanels {
       case "move":
         if (!first) { await run("move"); return true; }
         if (first === "project") {
+          if (!this.taskOptions(binding).moveTask) throw new ActionRejectedError("Перенос между проектами недоступен в текущем подключении.");
           const selector = raw.slice(first.length).trim();
           if (!selector) await run("moveProject");
           else {
@@ -538,7 +539,7 @@ export class TaskPanels {
         if (first === "source" && words.length <= 3) {
           if (!second) await run("moveSource");
           else {
-            if (!this.canTransfer) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
+            if (!this.taskOptions(binding).transferTask) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
             const source = commandSource(this.desktop.listSources?.() ?? [], second);
             state.view = "moveSource";
             await run("moveSourceSelect", { sourceId: source.id }, third);
@@ -691,10 +692,10 @@ export class TaskPanels {
     const binding = this.bound(input.peerId, state.bindingId);
     const generation = this.store.streamGeneration(binding.id);
     const required = panelControl(action.command);
-    const controls = this.taskControls(binding, state.view);
     const assertReady = (): void => {
       this.assertShortcutBinding(input.peerId, binding, generation);
-      if (required && !controls.permitted(required, !!input.action)) this.unavailableAction(required);
+      if (required && !this.taskControls(binding, state.view).permitted(required, !!input.action))
+        this.unavailableAction(required);
       this.checkTransfer(binding, action.command);
     };
     const consume = (): void => { assertReady(); if (input.action) this.consume(input); };
@@ -717,14 +718,15 @@ export class TaskPanels {
       case "move": {
         const next = this.newState(input.peerId, binding.id, "move");
         const buttons: Button[] = [];
-        if (this.desktop.capabilities.moveTask) buttons.push(this.button(input.peerId, next, "В проект", "moveProject"));
-        if (this.canTransfer) buttons.push(this.button(input.peerId, next, "В другой каталог", "moveSource"));
+        const options = this.taskOptions(binding);
+        if (options.moveTask) buttons.push(this.button(input.peerId, next, "В проект", "moveProject"));
+        if (options.transferTask) buttons.push(this.button(input.peerId, next, "В другой каталог", "moveSource"));
         buttons.push(this.button(input.peerId, next, "Назад", "home"));
         this.show(input.peerId, next, { text: `Переместить «${short(binding.title)}»\n\nПроект — меняет только группировку внутри текущего каталога.\nДругой каталог — создаёт native fork истории в другом CODEX_HOME, переключает эту VK-беседу и архивирует исходную задачу.`, buttons });
         break;
       }
       case "moveProject": {
-        if (!this.desktop.capabilities.moveTask) throw new ActionRejectedError("Перенос между проектами недоступен в текущем подключении.");
+        if (!this.taskOptions(binding).moveTask) throw new ActionRejectedError("Перенос между проектами недоступен в текущем подключении.");
         const projects = await this.desktop.listProjects(binding.sourceId ?? "");
         const page = Math.max(0, Math.min(Math.floor(action.page ?? 0), Math.max(0, Math.ceil(projects.length / 6) - 1)));
         const visible = projects.slice(page * 6, page * 6 + 6);
@@ -741,7 +743,7 @@ export class TaskPanels {
         }); break;
       }
       case "moveProjectApply": {
-        if (!this.desktop.capabilities.moveTask || state.view !== "moveProject" || action.projectId === undefined) throw new ActionRejectedError("Выбор проекта устарел.");
+        if (!this.taskOptions(binding).moveTask || state.view !== "moveProject" || action.projectId === undefined) throw new ActionRejectedError("Выбор проекта устарел.");
         consume(); this.waiting(binding, "Проверяю перенос задачи в Codex…");
         await this.desktop.moveTask(binding, action.projectId);
         const moved = (await this.desktop.listTasks()).find(task => sameTask(task, binding));
@@ -755,7 +757,7 @@ export class TaskPanels {
         break;
       }
       case "moveSource": {
-        if (!this.canTransfer) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
+        if (!this.taskOptions(binding).transferTask) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
         const sources = (this.desktop.listSources?.() ?? []).filter(source => source.id !== (binding.sourceId ?? ""));
         if (!sources.length) throw new ActionRejectedError("Других каталогов Codex в конфигурации нет.");
         const next = this.newState(input.peerId, binding.id, "moveSource");
@@ -887,7 +889,7 @@ export class TaskPanels {
         this.show(input.peerId, next, { text: `${model.title}\nВыбери уровень рассуждения. Настройки применятся со следующего хода; текущий ход не прерывается.\nПо умолчанию: ${model.defaultEffort}`, buttons: model.efforts.slice(0, 8).map(effort => this.button(input.peerId, next, effort, "select", { model: model.id, effort })).concat(this.button(input.peerId, next, "Модели", "models"), this.button(input.peerId, next, "Отмена", "home")) }); break;
       }
       case "select": {
-        if (!this.desktop.capabilities.selectModel || !action.model || !action.effort || state.model !== action.model) throw new ActionRejectedError("Выбор модели недоступен.");
+        if (!this.taskOptions(binding).selectModel || !action.model || !action.effort || state.model !== action.model) throw new ActionRejectedError("Выбор модели недоступен.");
         consume();
         await this.desktop.selectModel(binding, action.model, action.effort, assertReady);
         assertReady();
@@ -902,7 +904,7 @@ export class TaskPanels {
         break;
       }
       case "goalObjective": {
-        if (!this.desktop.capabilities.goals || !this.desktop.getGoal || state.goalBaselineKey === undefined) throw new ActionRejectedError("Цели недоступны в текущем подключении.");
+        if (!this.taskOptions(binding).goals || !this.desktop.getGoal || state.goalBaselineKey === undefined) throw new ActionRejectedError("Цели недоступны в текущем подключении.");
         const current = await this.goal(binding);
         if (goalIntentKey(current) !== state.goalBaselineKey)
           throw new ActionRejectedError("Цель изменилась после открытия меню. Обнови /goal.");
@@ -1006,7 +1008,7 @@ export class TaskPanels {
         break;
       }
       case "rename": {
-        if (!this.desktop.capabilities.renameTask) throw new ActionRejectedError("Переименование недоступно в текущем подключении.");
+        if (!this.taskOptions(binding).renameTask) throw new ActionRejectedError("Переименование недоступно в текущем подключении.");
         const next = this.newState(input.peerId, binding.id, "rename");
         this.show(input.peerId, next, { text: `Текущее название: ${short(binding.title)}\n\nПришли новое название одной строкой (до 120 символов). Этот текст не будет передан агенту. /cancel — отмена.`, buttons: [this.button(input.peerId, next, "Отмена", "home")] }); break;
       }
@@ -1036,7 +1038,7 @@ export class TaskPanels {
         await this.home(input.peerId); break;
       }
       case "archive": {
-        if (!this.desktop.capabilities.archiveTask) throw new ActionRejectedError("Архивирование недоступно в текущем подключении.");
+        if (!this.taskOptions(binding).archiveTask) throw new ActionRejectedError("Архивирование недоступно в текущем подключении.");
         await this.refresh(binding); this.canArchive(binding);
         const next = this.newState(input.peerId, binding.id, "archive");
         const confirm = this.button(input.peerId, next, "Архивировать", "archiveApply");
@@ -1064,7 +1066,7 @@ export class TaskPanels {
       }
       case "link": this.reply(input, { text: `Локальная ссылка на задачу:\n${taskDeepLink(binding.threadId)}\n\nОткрывается в Codex на устройстве с этой задачей. Это не публичная ссылка.` }); break;
       case "export": {
-        if (!this.desktop.capabilities.exportMarkdown) throw new ActionRejectedError("Экспорт недоступен в этом подключении.");
+        if (!this.taskOptions(binding).exportMarkdown) throw new ActionRejectedError("Экспорт недоступен в этом подключении.");
         consume();
         if (input.action) this.waiting(binding, "Готовлю Markdown-файл видимой переписки…");
         const markdown = await this.desktop.exportMarkdown(binding);
@@ -1080,7 +1082,7 @@ export class TaskPanels {
   }
 
   private async goal(binding: Binding): Promise<TaskGoal | null> {
-    if (!this.desktop.capabilities.goals || !this.desktop.getGoal || !this.desktop.setGoal || !this.desktop.clearGoal) {
+    if (!this.taskOptions(binding).goals || !this.desktop.getGoal || !this.desktop.setGoal || !this.desktop.clearGoal) {
       throw new ActionRejectedError("Цели недоступны в текущем подключении.");
     }
     return this.desktop.getGoal(binding);
@@ -1522,12 +1524,14 @@ export class TaskPanels {
     };
   }
 
-  private get canTransfer() {
-    return !!this.desktop.capabilities.transferTask && !!this.desktop.transferTask;
+  private taskOptions(binding: Binding) {
+    const capabilities = taskCapabilities(this.desktop, binding);
+    return { ...capabilities, transferTask: !!capabilities.transferTask && !!this.desktop.transferTask };
   }
 
   taskCommands(binding: Binding) {
-    const commands = this.taskControls(binding);
+    const options = this.taskOptions(binding);
+    const commands = this.taskControls(binding, "home", options);
     const lines = [...commands.help(), "/status — карточка задачи"];
     if (commands.permitted("select", false)) lines.push("Пример выбора модели — /model sol6.1 high");
     if (commands.permitted("limits", false) && this.desktop.capabilities.usageReset && this.desktop.consumeUsageReset)
@@ -1536,31 +1540,31 @@ export class TaskPanels {
       lines.push("/goal pause, /goal resume, /goal clear, /goal set <keep|none|число> <текст>");
     if (this.renameState(binding)?.vkTitleUpdated === false) lines.push("/rename-vk — повторить синхронизацию имени VK");
     if (commands.permitted("move", false)) {
-      if (this.desktop.capabilities.moveTask) lines.push("/move project <ID|none> — изменить проект");
-      if (this.canTransfer) lines.push("/move source <каталог> [ID проекта|none] — перенести задачу");
+      if (options.moveTask) lines.push("/move project <ID|none> — изменить проект");
+      if (options.transferTask) lines.push("/move source <каталог> [ID проекта|none] — перенести задачу");
       for (const item of transferRecovery(this.store.transfer(binding.id)))
         lines.push("/move " + item.argument + " — " + item.label);
     }
     return lines;
   }
 
-  private taskControls(binding: Binding, view: PanelState["view"] = "home") {
+  private taskControls(binding: Binding, view: PanelState["view"] = "home", options = this.taskOptions(binding)) {
     const desktop = this.desktop;
     const share = view === "share";
     return sessionControls({
-      models: () => !!desktop.capabilities.selectModel,
+      models: () => !!options.selectModel,
       home: () => true,
       limits: () => this.managerOptions.limits,
-      goal: () => !!desktop.capabilities.goals && !!desktop.getGoal && !!desktop.setGoal && !!desktop.clearGoal,
-      rename: () => !!desktop.capabilities.renameTask,
-      archive: () => !!desktop.capabilities.archiveTask,
-      move: () => !!desktop.capabilities.moveTask || this.canTransfer,
+      goal: () => !!options.goals && !!desktop.getGoal && !!desktop.setGoal && !!desktop.clearGoal,
+      rename: () => !!options.renameTask,
+      archive: () => !!options.archiveTask,
+      move: () => !!options.moveTask || options.transferTask,
       share: () => true,
       path: () => true,
-      openDesktop: () => !desktop.revealTask && !desktop.ensureOpen ? false
+      openDesktop: () => !options.openDesktop ? false
         : share || this.details(binding.id).status === "unavailable" || "command",
       link: () => share || "command",
-      export: () => !!desktop.capabilities.exportMarkdown && (share || "command"),
+      export: () => !!options.exportMarkdown && (share || "command"),
     }, { application: "Codex", page: share ? "share" : "home", modelEffort: true, modelPages: true });
   }
 

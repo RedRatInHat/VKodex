@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { withDiagnosticSink, type DiagnosticRecord } from "../src/bridge/diagnostics.js";
 import { RoutedCodexTasks, type CodexTaskOwner } from "../src/core/codex-task-router.js";
-import { ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedError, TaskOwnedByClientError, UncertainActionError, type CodexTasks, type EditLastUserTurnRequest, type TaskRef } from "../src/core/codex-tasks.js";
+import { taskCapabilities, ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedError, TaskOwnedByClientError, UncertainActionError, type CodexTasks, type EditLastUserTurnRequest, type TaskRef } from "../src/core/codex-tasks.js";
 import { PassiveTaskStateTransport, RoutedTaskStateTransport, TaskStateConnections, type TaskStateStream, type TaskStateTransport } from "../src/core/task-state.js";
 
 const primary = { hostId: "local", threadId: "primary" };
@@ -72,6 +72,27 @@ test("a native handoff routes fresh commands to the connected client while prese
   s.base.submitConnectedWithReceipt = async () => { throw new DesktopUnavailableError("native offline"); };
   await assert.rejects(routed.submitWithReceipt({ task: work, text: "offline input", operationId: "offline-operation" }), DesktopUnavailableError);
   assert.ok(!s.calls.includes("owner:submit"), "a lost client does not authorize legacy recapture");
+});
+
+test("task controls preserve profile actions, respect native-only exclusions and never change the writer", () => {
+  const s = fixture();
+  const base = { ...s.base, capabilities: { ...s.base.capabilities, goals: true,
+    moveTask: true, transferTask: true, exportMarkdown: true, editLastUserTurn: true } };
+  const profile = { ...s.owner, routingPolicy: "exclusive" as const };
+  const routed = new RoutedCodexTasks(base, [profile]);
+  const options = taskCapabilities(routed, work);
+  assert.equal(options.goals, true);
+  assert.equal(options.selectModel, true);
+  assert.equal(options.moveTask, true);
+  assert.equal(options.interruptTurn, true);
+  assert.equal(options.openDesktop, false);
+  assert.equal(options.transferTask, false);
+  assert.equal(options.editLastUserTurn, false);
+  assert.equal(options.exportMarkdown, false);
+  assert.equal(taskCapabilities(routed, primary).transferTask, true);
+  s.owner.restoreExecutionDrain = () => { s.calls.push("restore"); };
+  taskCapabilities(new RoutedCodexTasks(base, [s.owner], undefined, () => true), work);
+  assert.deepEqual(s.calls, []);
 });
 
 test("native handoff policy never bypasses an exclusive claim", async () => {

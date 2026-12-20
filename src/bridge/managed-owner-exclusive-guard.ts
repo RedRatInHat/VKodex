@@ -26,6 +26,10 @@ export interface ManagedOwnerIngress {
  * to register before a worker exists: every operation remains unavailable. */
 export class ManagedOwnerExclusiveRouteGuard implements CodexTaskOwner, TaskStateOwnerRoute {
   readonly routingPolicy = 'exclusive' as const;
+  readonly controlRestrictions = {
+    interruptTurn: false, selectModel: false, renameTask: false, moveTask: false,
+    goals: false, archiveTask: false,
+  } as const;
   readonly states: TaskStateTransport;
 
   constructor(private readonly store: Pick<BridgeStore, 'managedOwner'>,

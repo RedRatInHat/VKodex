@@ -302,6 +302,14 @@ export interface DesktopCapabilities {
   readonly editLastUserTurn?: boolean;
 }
 
+/** A route may narrow, but never grant, a client action. */
+export type TaskControlRestrictions = Partial<Record<keyof DesktopCapabilities | "openDesktop", false>>;
+
+export function taskCapabilities(desktop: CodexTasks, task: TaskRef) {
+  return { ...desktop.capabilities, openDesktop: !!(desktop.revealTask || desktop.ensureOpen),
+    ...desktop.controlRestrictions?.(task) };
+}
+
 export interface DesktopTaskCreator {
   createTask(request: CreateTaskRequest): Promise<DesktopTask>;
   interrupt(task: TaskRef): Promise<boolean>;
@@ -366,6 +374,7 @@ export interface CodexTasks {
   /** Explicit queue writes can use a local durable queue without attaching to a turn owner. */
   canQueueWithoutLiveConnection?(task: TaskRef): boolean;
   readonly capabilities: DesktopCapabilities;
+  controlRestrictions?(task: TaskRef): TaskControlRestrictions | undefined;
   listTasks(): Promise<readonly DesktopTask[]>;
   listSources?(): readonly DesktopSource[];
   listProjects(sourceId?: string): Promise<readonly DesktopProject[]>;

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { acceptsSender, BridgeInbox, replyToManager } from "./inbox.js";
 import { ApplicationRegistry, type ApplicationInput, type InputScheduling } from "./applications.js";
-import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
+import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
 import { TaskSuggestions } from "./suggestions.js";
@@ -406,7 +406,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
   private messageControls(binding: Binding) {
     return sessionControls({
       help: () => "command",
-      stop: () => this.desktop.capabilities.interruptTurn && "command",
+      stop: () => taskCapabilities(this.desktop, binding).interruptTurn && "command",
       queue: () => !this.store.bindingRepeaterRoute(binding.id) && "command",
       suggest: () => "command",
       questions: () => "command",
@@ -425,7 +425,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
     if (repeater) lines.push("Ретранслятор принимает только обычный текст.");
     else {
       lines.push(this.files ? "Обычный текст, фотографии и документы продолжают эту задачу." : "Обычный текст продолжает эту задачу.");
-      if (this.desktop.capabilities.editLastUserTurn && this.desktop.editLastUserTurn)
+      if (taskCapabilities(this.desktop, binding).editLastUserTurn && this.desktop.editLastUserTurn)
         lines.push("Правка последнего сообщения VK заменяет отдельный ход. Уточнения внутри идущего хода не переписываются.");
     }
     return lines.join("\n");
@@ -1174,7 +1174,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
     if (previous.mode !== "start" || !previous.turnId || !previous.operationId) {
       throw new ActionRejectedError("Для этого сообщения нет подтверждённого отдельного хода Codex. Изменение осталось только в VK.");
     }
-    if (!this.desktop.capabilities.editLastUserTurn || !this.desktop.editLastUserTurn)
+    if (!taskCapabilities(this.desktop, binding).editLastUserTurn || !this.desktop.editLastUserTurn)
       throw new ActionRejectedError("Этот клиент Codex не поддерживает замену хода. Правка осталась только в VK.");
     return { ...previous, turnId: previous.turnId, ...(input.vkEditedAt ? { vkEditedAt: input.vkEditedAt } : {}) };
   }

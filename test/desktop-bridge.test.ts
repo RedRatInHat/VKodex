@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { createDesktopRouting } from "../src/desktop/desktop-routing.js";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import test from "node:test";
@@ -1847,6 +1848,60 @@ test("button discovery after rebinding offers goal refresh without the old resum
   assert.ok(hints.includes("/button " + refresh));
   assert.equal(hints.includes(resume), false);
   assert.deepEqual(s.desktop.goalUpdates, []);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+function managedControls(t: Parameters<typeof setup>[0]) {
+  const s = setup(t);
+  const binding = s.attach();
+  Object.assign(s.desktop.capabilities, { goals: true, transferTask: true });
+  const { tasks } = createDesktopRouting(s.desktop, {
+    readOnly: true, subscribe() { throw Error("unexpected subscription"); }, close() {},
+  }, [], s.store);
+  const manager = new TaskManager(access, tasks, s.chat, s.store, s.gate);
+  const handle = async (text: string, peer = peerId, action?: string) => {
+    await manager.handle(s.input(text, peer, action));
+    await s.worker.flush();
+  };
+  const claim = () => s.store.claimManagedOwner(binding.id, { ownerEpoch: randomUUID(),
+    canonicalHome: "C:\\Fixture", familyRoot: task.threadId });
+  return { ...s, handle, claim };
+}
+
+test("task controls narrow to the managed route without disabling a neighbouring Codex session", async t => {
+  const s = managedControls(t);
+  await s.handle("/menu");
+  const old = panelView(s).buttons!.find(b => b.label === "Модель / рассуждение")!.action;
+  s.claim();
+  await s.handle("", peerId, old);
+  await s.handle("/models");
+  await s.handle("/model model-b high");
+  assert.equal(s.desktop.modelSources.length, 0);
+  assert.equal(s.desktop.selections.length, 0);
+  await s.handle("/help");
+  const help = s.chat.sent.at(-1)!.view.text;
+  assert.doesNotMatch(help, /\/(?:models?|rename|move|archive|goal|export|open|stop)\b|Правка последнего/u);
+  assert.match(help, /\/menu[\s\S]*\/queue[\s\S]*\/detach/u);
+  await s.handle("/menu");
+  const labels = panelView(s).buttons!.map(b => b.label);
+  assert.ok(labels.includes("Обновить"));
+  assert.doesNotMatch(labels.join("\n"), /Модель|Переместить|Архивировать|Цель|Переименовать|Открыть в Codex/u);
+  const other = s.store.ensureBinding({ ...task, sourceId: "work" });
+  s.store.setChat(other.id, peerId + 1, 18);
+  await s.handle("/help", peerId + 1);
+  assert.match(s.chat.sent.at(-1)!.view.text, /\/models /u);
+  await s.handle("/model model-b high", peerId + 1);
+  assert.equal(s.desktop.selections.length, 1);
+  assert.equal(s.desktop.modelSources[0]?.sourceId, "work");
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("task controls recheck the owner after loading the model catalog", async t => {
+  const s = managedControls(t);
+  s.desktop.listModels = async () => { s.claim(); return s.desktop.models; };
+  await s.handle("/models");
+  assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
+  assert.equal(s.desktop.selections.length, 0);
   assert.equal(s.desktop.submissions.length, 0);
 });
 
