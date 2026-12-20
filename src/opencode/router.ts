@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
-import { sessionModelPage } from "../bridge/session-models.js";
+import type { SessionPage } from "../bridge/session-keyboard.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
-import { modelMenuAction, taskAction, taskControl, taskControls, type TaskPage } from "./task-controls.js";
+import { taskKeyboard } from "./task-controls.js";
 import { checkCatalog, entryCode, ownerFeatures, picker, projectLabel, sessionEntry } from "./catalog.js";
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
@@ -826,10 +826,8 @@ class SessionRoute {
           "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
         const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(text);
         if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." }, parent);
-        parts.forEach((text, i) => this.queue(b, id + ":final:" + i, {
-          text, ...(b.ownerText && i === parts.length - 1
-            ? { buttons: [{ label: "Меню", action: taskAction(b, window?.tag, "home") }] } : {}),
-        }, parent));
+        parts.forEach((text, i) => this.queue(b, id + ":final:" + i,
+          b.ownerText && i === parts.length - 1 ? taskKeyboard(b, window?.tag).final(text) : { text }, parent));
       },
       outcome: (id, state, parent) => this.queue(b, id + ":" + state, { text: outcomeText[state] }, parent),
     });
@@ -918,17 +916,16 @@ class SessionRoute {
 
   // One short-lived choice for the next VK prompt. Never change Desktop
   // defaults. Refreshing the card invalidates its old single-use buttons.
-  private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, argument: string, action?: string) {
+  private async chooseModel(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding, argument: string, button?: string) {
     const grant = b.models!;
     const cardKey = "oc-model-card:" + b.id;
-    const back = { label: "Меню задачи", action: taskAction(b, this.journal.window(b)?.tag, "home") };
-    const reply = (text: string) => this.commandReply(b, input, key, r, { text, buttons: [back] });
+    const keyboard = taskKeyboard(b, this.journal.window(b)?.tag);
+    const reply = (text: string) => this.commandReply(b, input, key, r, keyboard.back(text));
     const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
     const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в OpenCode.");
     const deadline = this.journal.dispatchDeadline(r);
     const expired = () => reply("Срок команды /model истёк. Выбор модели не изменён.");
     if (this.now() >= deadline) return expired();
-    const button = action?.startsWith("oc:model:") ? action : undefined;
     const card = button && this.store.getValue<ModelCard>(cardKey);
     if (button && (!card || !card.actions.includes(button) || card.until <= this.now())) return stale();
     if (r.blocked || this.blocking(b)) return unavailable();
@@ -965,14 +962,7 @@ class SessionRoute {
         return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
           ". Отправь его в течение двух минут. Сверю модель по ответу OpenCode.");
       }
-      const actions: string[] = [];
-      const { view } = sessionModelPage("OpenCode", {
-        kind: "nextMessage", provider: grant.providerID, current: snap.selection.model.modelID, models: list.ids,
-      }, label => {
-        const action = "oc:model:" + randomUUID();
-        actions.push(action);
-        return { label, action };
-      }, back);
+      const { view, actions } = keyboard.models(grant.providerID, snap.selection.model.modelID, list.ids);
       this.store.setValue(cardKey, { ...stamp, delivery: deliveryKey(b, r.operationId), ids: list.ids, actions } satisfies ModelCard);
       this.commandReply(b, input, key, r, view);
     });
@@ -1010,32 +1000,28 @@ class SessionRoute {
     return files;
   }
 
-  private async taskMenu(b: OpenCodeBinding, tag: string | undefined, page: TaskPage, blocked: boolean): Promise<View> {
-    const button = (label: string, target: TaskPage): Button => ({ label, action: taskAction(b, tag, target) });
+  private async taskMenu(b: OpenCodeBinding, tag: string | undefined, page: SessionPage, blocked: boolean): Promise<View> {
+    const keyboard = taskKeyboard(b, tag);
     // Help needs a fresh observation only for commands that depend on session state.
     const staticHelp = page === "help" && (blocked || (!b.models && !b.compact));
     const current = staticHelp ? undefined
       : await this.observe(b, !!b.models && page !== "session").catch(error => this.lost(b, error));
     if (page !== "help" && current && (current.snap.status === "question" || current.snap.status === "permission"))
-      return { text: this.report(b) + "\nПосле ответа обнови состояние.", buttons: [button("Обновить", page)] };
+      return keyboard.refresh(this.report(b) + "\nПосле ответа обнови состояние.", page);
     const snap = current?.snap;
     const { state, text, last } = this.currentStatus(b);
     const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
     const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
     const selectable = idle && this.selectableModels(b, snap);
     const after = page !== "session" && current && !held && this.readyForCompact(b, current.client, current.snap);
-    const actions = taskControls(b, { page, selectable: !!selectable, compact: !!after });
-    const render = (content: string) => actions.render(content, (label, target) => {
-      if (target === "models") return { label, action: modelMenuAction(b, tag) };
-      if (target !== "compact") return button(label, target);
-      if (!current || !after) throw Error("Missing compaction proof");
-      const action = "oc:compact:" + randomUUID();
-      this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
-        until: this.now() + 120_000 } satisfies CompactButton);
-      return { label, action };
+    const { render, help } = keyboard.page(page, {
+      selectable: !!selectable,
+      compact: current && after ? token => this.store.setValue(token, {
+        bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch, until: this.now() + 120_000,
+      } satisfies CompactButton) : undefined,
     });
     if (page === "help") {
-      const commands = ["OpenCode · Команды", ...actions.help()];
+      const commands = ["OpenCode · Команды", ...help()];
       if (b.files) commands.push("К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ.");
       commands.push(b.ownerText ? "Обычное сообщение продолжает сессию. Во время работы оно передаётся как уточнение."
         : "В этой беседе принимаются только контрольные сообщения.");
@@ -1100,7 +1086,7 @@ class SessionRoute {
       return refuse(b.files ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." :
         "Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
-    const control = taskControl(input, b, tag);
+    const control = taskKeyboard(b, tag).resolve(input);
     if (control?.status === "stale" || (control?.status === "unavailable" && "token" in control))
       return refuse("Кнопка недоступна. Открой /menu в этой беседе.");
     if (control?.status === "invalid" && control.key === "models") return refuse("Пришли /models без параметров. Для выбора используй /model <модель>.");
@@ -1117,7 +1103,8 @@ class SessionRoute {
     const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
     if (control?.status === "ready") {
       const token = "token" in control ? control.token : undefined;
-      if (control.key === "models" || control.key === "select") return this.chooseModel(input, key, r, b, control.argument, token);
+      if (control.key === "models" || control.key === "select")
+        return this.chooseModel(input, key, r, b, control.argument, control.key === "select" ? token : undefined);
       if (control.key === "compact") return this.compact(input, key, r, b, token);
     }
     if (b.compact && !input.action && command === "/compact") return refuse("Пришли /compact отдельно, без параметров.");

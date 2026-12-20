@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { matchesInputRoute } from "../src/bridge/input-route.js";
-import { taskControl, taskAction, modelMenuAction } from "../src/opencode/task-controls.js";
+import { taskKeyboard } from "../src/opencode/task-controls.js";
+import { sessionKeyboard } from "../src/bridge/session-keyboard.js";
 import { entryCode } from "../src/opencode/catalog.js";
 
 const peerId = 2_000_000_051, senderId = 42;
@@ -29,13 +30,59 @@ test("a permission revision invalidates existing task, model and private session
   const current = { ...binding, permissionRevision: 2 };
   const pilot = { ...binding, ownerText: { source: binding.source, peerId, ownerId: senderId, groupId: binding.group, models: binding.models } };
   for (const tag of [undefined, "a".repeat(64)]) {
+    const keyboard = taskKeyboard(current, tag);
+    const controls = { selectable: true, compact: undefined };
     for (const previous of [binding, { ...binding, permissionRevision: 1 }]) {
-      for (const action of [modelMenuAction(previous, tag), taskAction(previous, tag, "home")]) {
-        assert.equal(taskControl({ ...input, action }, current, tag)?.status, "stale");
-        assert.equal(taskControl({ ...input, text: "/button " + action }, current, tag)?.status, "stale");
+      const old = taskKeyboard(previous, tag).page("home", controls).render("Old").buttons;
+      assert.ok(old.some(b => b.label === "Модель"));
+      for (const { action } of old) {
+        assert.equal(keyboard.resolve({ ...input, action })?.status, "stale");
+        assert.equal(keyboard.resolve({ ...input, text: "/button " + action })?.status, "stale");
       }
     }
-    assert.equal(taskControl({ ...input, action: modelMenuAction(current, tag) }, current, tag)?.status, "ready");
+    const { action } = keyboard.page("home", controls).render("New").buttons.find(b => b.label === "Модель")!;
+    assert.equal(keyboard.resolve({ ...input, action })?.status, "ready");
   }
   assert.notEqual(entryCode(pilot, pilot.ownerText), entryCode(pilot, pilot.ownerText, current));
+});
+
+test("existing session navigation keeps its exact wire values across the keyboard move", () => {
+  for (const tag of [undefined, "b".repeat(64)]) {
+    const keyboard = taskKeyboard(binding, tag);
+    const buttons = keyboard.page("home", { selectable: true, compact: undefined }).render("Home").buttons;
+    const suffix = tag ? "b".repeat(32) : binding.id + ":1";
+    const actions = ["oc:models:" + (tag ? "b".repeat(36) : binding.id),
+      ...["home", "status", "session", "help"].map(key => "oc:" + key + ":" + suffix)];
+    assert.deepEqual(buttons.map(b => b.action), actions);
+    for (const action of actions) {
+      const clicked = keyboard.resolve({ text: "", action });
+      assert.equal(clicked?.status, "ready");
+      assert.deepEqual(keyboard.resolve({ text: "/button " + action }), clicked);
+      assert.equal(taskKeyboard(binding, "c".repeat(64)).resolve({ text: "", action })?.status, "stale");
+    }
+  }
+});
+
+test("scoped keyboards never mint a one-shot action on help or accept another prefix", () => {
+  const menu = { application: "Example", prefix: "alpha", compact: true, models: true };
+  const current = sessionKeyboard(menu, binding);
+  const other = sessionKeyboard({ ...menu, prefix: "beta" }, binding);
+  const tokens: string[] = [];
+  const live = { selectable: true, compact: (token: string) => { tokens.push(token); } };
+  const help = current.page("help", live);
+  assert.match(help.render(help.help().join("\n")).text, /^\/compact\b/mu);
+  assert.deepEqual(tokens, []);
+  const home = current.page("home", live).render("Home");
+  assert.deepEqual(tokens, [home.buttons.find(b => b.label === "Сжать контекст")!.action]);
+  const { view, actions } = current.models("P", "V1", ["V1", "org/V2"]);
+  assert.deepEqual(actions, view.buttons.slice(0, 2).map(b => b.action));
+  assert.equal(new Set(actions).size, 2);
+  for (const { action } of [...home.buttons, ...view.buttons]) {
+    assert.equal(current.resolve({ text: "", action })?.status, "ready");
+    assert.equal(other.resolve({ text: "/button " + action })?.status, "stale");
+  }
+  const revoked = sessionKeyboard({ ...menu, compact: false, models: false }, binding);
+  for (const action of [...tokens, ...actions]) assert.equal(revoked.resolve({ text: "", action })?.status, "unavailable");
+  assert.throws(() => revoked.models("P", "V1", ["V1"]), /unavailable/u);
+  assert.throws(() => sessionKeyboard({ ...menu, prefix: "alpha:home" }, binding), /prefix/u);
 });

@@ -3,7 +3,7 @@ import type { Database } from "better-sqlite3";
 import { z } from "zod";
 
 type Scope = { provider: string; id: string; address: string };
-type Selection = { id: string; revision: number; permissionRevision?: number };
+export type PermissionSelection = { id: string; revision: number; permissionRevision?: number };
 const digest = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const key = (s: Scope) => "application-access:" + JSON.stringify([s.provider, s.id]);
 const scopeHash = (s: Scope) => digest([s.provider, s.id, s.address]);
@@ -37,6 +37,6 @@ export function replacePermissions(db: Database, scope: Scope, expected: number 
   return next.revision;
 }
 
-export function permissionTag(b: Selection, window?: string) {
+export function permissionTag(b: PermissionSelection, window?: string) {
   return b.permissionRevision === undefined ? window : digest([b.id, b.revision, window, b.permissionRevision]);
 }
