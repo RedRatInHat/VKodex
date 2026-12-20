@@ -7,7 +7,7 @@ import type { OpenCodeBinding } from "./journal.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { pilotPin, pinHash, renewalForPin, type PilotPin } from "./pilot.js";
 
-type Change = {
+export type ModelAccessChange = {
   expected: OpenCodeBinding;
   checkpoint: string;
   window: string | null;
@@ -34,7 +34,7 @@ export function planRenewedModelAccess(db: Database, original: PilotPin, request
     requireIdle(summary);
     if (binding.id !== renewal.bindingId || window?.tag !== tag)
       throw Error("Changed OpenCode history window");
-    const change: Change = { expected: binding, checkpoint: summary.checkpoint.digest, window: tag, prefixIds, models };
+    const change: ModelAccessChange = { expected: binding, checkpoint: summary.checkpoint.digest, window: tag, prefixIds, models };
     return { pin, change };
   })();
 }
@@ -42,7 +42,7 @@ export function planRenewedModelAccess(db: Database, original: PilotPin, request
 // Explicit local maintenance, never a VK command or a startup side effect.
 // This changes the journal's allowed set alone. The plugin and the router
 // must still present a matching, independently pinned model list.
-export function replaceModelAccess(db: Database, change: Change): OpenCodeBinding {
+export function replaceModelAccess(db: Database, change: ModelAccessChange): OpenCodeBinding {
   const b = change.expected;
   const models = modelGrant.nullable().parse(change.models);
   if (db.inTransaction || db.readonly || !b.ownerText || b.files || b.compact ||

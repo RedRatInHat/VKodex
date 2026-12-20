@@ -325,6 +325,22 @@ export const snapshotSchema = z.object({
 });
 export type SessionSnapshot = z.infer<typeof snapshotSchema>;
 
+// Both the router and offline permission changes must account for every
+// accepted VK input. A later manual answer cannot settle an earlier input.
+export function firstUnanswered(recorded: ReadonlySet<string>, snap: SessionSnapshot) {
+  if (!recorded.size) return;
+  const parents = new Map<string, string>();
+  for (const m of snap.finals) if (m.parentID) parents.set(m.id, m.parentID);
+  for (const m of snap.outcomes) if (m.state !== "unresolved" && m.parentID) parents.set(m.id, m.parentID);
+  const pending = new Set<string>();
+  for (const entry of snap.checkpoint.observed) {
+    if (recorded.has(entry.id)) pending.add(entry.id);
+    const parent = parents.get(entry.id);
+    if (parent) pending.delete(parent);
+  }
+  return pending.values().next().value;
+}
+
 // The 1.18.21 V1 SDK passes "before" through to its messages endpoint.
 // The server returns each page oldest first, starting with the newest page.
 async function readPages(client: SessionClient, query: Query, schema: typeof message, legacyText?: ReadonlySet<string>) {

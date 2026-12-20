@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BridgeChat, BridgeInput, View } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
+import { acquireRuntimeLease, prepareProviderDataDirectory } from "../src/desktop/runtime-lease.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
@@ -473,7 +474,10 @@ test("a renewal loaded before the next Desktop is identified keeps its history a
     for (let i = 0; i < 50 && !(await readdir(stage.root)).includes("detected"); i++) await delay(100);
     assert.match(await readFile(candidate("detected"), "utf8"), /^[a-f0-9-]{36}$/u);
     assert.ok(!(await readdir(stage.root)).includes("private"));
-    const store = new BridgeStore(file("fixture.sqlite"), { applications: [openCodeStorage(true)] });
+    const data = file("bridge-data");
+    prepareProviderDataDirectory(data);
+    const db = path.join(data, "vkodex.sqlite");
+    const store = new BridgeStore(db, { applications: [openCodeStorage(true)] });
     try {
       openCodeJournal(store)!.scopeToCatalog(() => true);
       const binding = openCodeJournal(store)!.bind({ source: old.source, target, peerId, ownerText: true,
@@ -481,7 +485,7 @@ test("a renewal loaded before the next Desktop is identified keeps its history a
       store.setValue("oc-state:" + binding.id, { state: "idle" });
     } finally { store.close(); }
     await writeFile(file("proof.json"), "[]", { flag: "wx" });
-    const { pairing } = await invoke("pair-renewal", stage.root, String(peerId), prior.root, file("fixture.sqlite"), file("proof.json"));
+    const { pairing } = await invoke("pair-renewal", stage.root, String(peerId), prior.root, db, file("proof.json"));
     const activation = await readFile(candidate("detected"), "utf8");
     const approved = pilotPin.parse(JSON.parse(await readFile(candidate("approval-" + activation + ".json"), "utf8")));
     const digest = pinHash(approved);
@@ -500,7 +504,6 @@ test("a renewal loaded before the next Desktop is identified keeps its history a
     assert.notEqual(active.epoch, resumed.epoch);
     await verifyModelSource(pairing, digest, activation, reloaded.pid);
     assert.deepEqual(await resumed.attach(boundary), boundary);
-    const db = file("fixture.sqlite");
     const renewed = new BridgeStore(db, { applications: [openCodeStorage(true)] });
     try {
       const journal = openCodeJournal(renewed)!;
@@ -521,18 +524,46 @@ test("a renewal loaded before the next Desktop is identified keeps its history a
     await arm(newHost.pid, process.pid, upgraded.root);
     for (let i = 0; i < 50 && !(await readdir(upgraded.root)).includes("detected"); i++) await delay(100);
     await assert.rejects(invoke("pair-models", upgraded.root, ...args.slice(0, -1), "v1,other"));
+    const both = [stage.config, upgraded.config];
+    await writeFile(config, JSON.stringify({ plugin: (await Promise.all(both.map(async p =>
+      JSON.parse(await readFile(p, "utf8")).plugin[0]))) }));
+    await assert.rejects(invoke("pair-models", upgraded.root, ...args));
+    await writeFile(config, await readFile(upgraded.config));
     assert.ok(!(await readdir(upgraded.root)).includes("private"));
     const upgrade = await invoke("pair-models", upgraded.root, ...args);
     assert.equal(upgrade.enabled, false);
+    const apply = () => invoke("activate-models", upgraded.root, ...args);
+    const lease = acquireRuntimeLease(data);
+    try { await assert.rejects(apply()); } finally { lease.close(); }
+    const noCatalog = path.join(prior.project, "no-catalog");
+    await writeFile(noCatalog, "offline");
+    await assert.rejects(apply());
+    const refused = await openPilot(upgrade.pairing);
+    try { assert.equal(refused.pilot.control!.state().enabled, false); } finally { refused.close(); }
+    const assertBinding = (enabled: boolean) => {
+      const check = new BridgeStore(db, { applications: [openCodeStorage(true)] });
+      try {
+        const journal = openCodeJournal(check)!;
+        journal.scopeToCatalog(() => true);
+        const binding = journal.byPeer(peerId)!;
+        assert.equal(binding.id, approved.renewal!.bindingId);
+        assert.deepEqual(binding.models?.ids, enabled ? ["v1", "v2"] : undefined);
+        assert.equal(binding.permissionRevision ?? 0, enabled ? 1 : 0);
+        assert.deepEqual(journal.boundary(binding.id), boundary);
+        assert.equal(journal.window(binding)?.tag, digest);
+        assert.equal(check.getValue("vk-inbound-cursor:" + peerId), 10);
+      } finally { check.close(); }
+    };
+    assertBinding(false);
+    await writeFile(noCatalog, "online");
+    assert.deepEqual(await apply(), { enabled: true, revision: 1, modelCount: 2 });
+    await assert.rejects(apply());
+    assertBinding(true);
     const nextPipe = await openPilot(upgrade.pairing);
     t.after(() => nextPipe.close());
     assert.equal(nextPipe.pilot.renewal?.textWindow, digest);
     assert.equal(nextPipe.pilot.renewal?.bindingId, approved.renewal!.bindingId);
-    assert.equal(nextPipe.pilot.connection(), undefined);
-    const control = nextPipe.pilot.control!;
-    const decision = control.state();
-    assert.equal(decision.enabled, false);
-    control.set(decision.revision, true);
+    assert.equal(nextPipe.pilot.control!.state().enabled, true);
     const modelClient = await ready(nextPipe);
     assert.deepEqual(await modelClient.attach(boundary), boundary);
     assert.deepEqual((await modelClient.read(undefined, true)).models?.ids, ["v1", "v2"]);

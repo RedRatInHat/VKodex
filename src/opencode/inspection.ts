@@ -92,6 +92,12 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
   return { summary, id, checkpoint, last, binding, address: row.destination, window, legacyTextCount };
 }
 
+export function recordedInputs(db: Database.Database, id: string): Set<string> {
+  const rows = db.prepare("SELECT message_id FROM opencode_operations WHERE binding_id=? AND state='recorded'")
+    .all(id) as { message_id: string }[];
+  return new Set(rows.map(row => row.message_id));
+}
+
 export function requireIdle(report: ReturnType<typeof inspectBinding>["summary"]) {
   if (!report.lastObservedIdle || report.inbox || report.awaiting !== 0 || report.compacting ||
       report.operations.unresolved || report.operations.inconsistent || report.deliveries.pending || report.deliveries.uncertain)

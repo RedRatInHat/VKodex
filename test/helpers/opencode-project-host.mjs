@@ -8,7 +8,8 @@ const { plugin } = JSON.parse(await readFile(path.join(project, "opencode.json")
 const { VKodexPilot } = await import(plugin[0]);
 const sessionID = "ses_Restart";
 const hooks = await VKodexPilot({ directory: project, project: { id: "global" }, client: {
-  provider: { list: async () => ({ data: { connected: ["qa"],
+  provider: { list: async () => ({ data: { connected:
+    (await readFile(path.join(project, "no-catalog"), "utf8").catch(() => "")) === "offline" ? [] : ["qa"],
     all: [{ id: "qa", models: { v1: { id: "v1" }, v2: { id: "v2" }, other: { id: "other" } } }] } }) },
   session: {
   get: async () => ({ data: { id: sessionID, projectID: "global", directory: project, version: "1.18.21" } }),

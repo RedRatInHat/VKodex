@@ -137,13 +137,23 @@ async function verifyStageFiles(root, stage) {
   return pathToFileURL(entry).href;
 }
 
-async function verifyProjectEntry(root, stage) {
+async function verifyProjectEntry(root, stage, replaced) {
   const expected = await verifyStageFiles(root, stage);
   const config = path.join(stage.existing.directory, "opencode.json");
   const stat = await lstat(config);
   check(stat.isFile() && stat.nlink === 1 && stat.size <= 1_048_576);
   const { plugin } = JSON.parse(await readFile(config, "utf8"));
   check(Array.isArray(plugin) && plugin.filter(item => item === expected).length === 1);
+  if (replaced) {
+    const old = path.join(replaced.root, entryName(replaced.stage.pluginSha256));
+    for (const item of plugin) {
+      const ref = Array.isArray(item) ? item[0] : item;
+      check(typeof ref === "string");
+      if (ref === expected) continue;
+      const entry = /^file:/i.test(ref) ? fileURLToPath(ref) : path.resolve(stage.existing.directory, ref);
+      check(path.relative(old, entry) && path.relative(fileURLToPath(expected), entry));
+    }
+  }
 }
 
 // An optional host ID adds a protected registration check. Neither mode starts
@@ -185,16 +195,22 @@ async function prepareModels(parent, hostId, appId, previous, peer, file, provid
   return stage;
 }
 
-async function pairModels(directory, previous, peer, file, providerID, ids) {
+async function pairModels(directory, previous, peer, file, providerID, ids, apply = false) {
   const root = await external(directory);
   const read = async name => JSON.parse(Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8"));
   const stage = header.parse(await read("stage.json"));
   const old = await modelPlan(file, previous, peer, providerID, ids, undefined, true);
   check(stage.existing && stage.existing.directoryId === old.stage.existing.directoryId &&
     stage.renewalOf === old.receipt.previous && JSON.stringify(await read("model-plan.json")) === JSON.stringify(old.receipt));
-  await verifyProjectEntry(root, stage);
+  await verifyProjectEntry(root, stage, old);
   const source = { directory: path.join(old.root, "private"), activation: old.token, approval: old.receipt.previous };
   const { pin } = old.plan;
+  if (apply) {
+    await verifyModelSource(source.directory, source.approval, source.activation, stage.host.pid);
+    const { activateModelAccess } = await import("../dist/src/opencode/model-activation.js");
+    const candidate = pilotPin.parse({ ...pin, pid: stage.host.pid, ppid: stage.app.pid });
+    return activateModelAccess(file, path.join(root, "private"), pinHash(candidate), old.plan.change);
+  }
   return activate("pair-renewal", root, peer, pin.target.sessionID, pin.witness.selection.agent,
     providerID, pin.witness.selection.model.modelID, { old: old.pin, renewal: pin.renewal, upgrade: { pin, source } });
 }
@@ -396,7 +412,7 @@ try {
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (command === "inspect-models" && [5, 6].includes(args.length)) ||
     (command === "prepare-models" && args.length === 8) ||
-    (command === "pair-models" && args.length === 6) ||
+    (["pair-models", "activate-models"].includes(command) && args.length === 6) ||
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
     (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
@@ -407,6 +423,7 @@ try {
     : command === "inspect-models" ? await inspectModels(...args)
     : command === "prepare-models" ? await prepareModels(...args)
     : command === "pair-models" ? await pairModels(...args)
+    : command === "activate-models" ? await pairModels(...args, true)
     : command === "prepare-renewal" ? await prepare(...args.slice(0, 3), { previous: await expired(args[3], args[4]), nextStart: args[5] === "--next-start" })
     : command === "arm-renewal" ? await armRenewal(...args)
     : command === "pair-renewal" ? await pairRenewal(...args)

@@ -20,7 +20,7 @@ import type { Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/c
 import type { SessionContext, SessionOperationRequest, SessionReceipt, SessionTask } from "../bridge/session-input.js";
 import type { ApplicationStore } from "../bridge/application-store.js";
 import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Renewal } from "./journal.js";
-import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
+import { firstUnanswered, HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
 import { encodeFile, fileBytes, fileCount } from "./attachments.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
@@ -192,20 +192,7 @@ class SessionRoute {
   // Report the oldest unmatched VK input. Tool steps, manual turns and
   // idle status alone cannot confirm its result.
   private awaiting(b: OpenCodeBinding, snap: SessionSnapshot, at: number, prior?: Status): Status["awaiting"] {
-    const recorded = this.journal.recordedIds(b.id);
-    if (!recorded.size) return;
-    // Walk the complete snapshot in order. A later reply settles only its
-    // explicit parent, even when several VK inputs arrived during one turn.
-    const parents = new Map<string, string>();
-    for (const m of snap.finals) if (m.parentID) parents.set(m.id, m.parentID);
-    for (const m of snap.outcomes) if (m.state !== "unresolved" && m.parentID) parents.set(m.id, m.parentID);
-    const pending = new Set<string>();
-    for (const entry of snap.checkpoint.observed) {
-      if (recorded.has(entry.id)) pending.add(entry.id);
-      const parent = parents.get(entry.id);
-      if (parent) pending.delete(parent);
-    }
-    const [id] = pending;
+    const id = firstUnanswered(this.journal.recordedIds(b.id), snap);
     if (!id) return;
     if (snap.status !== "idle") return { id };
     const since = prior?.awaiting?.id === id ? prior.awaiting.idleSince : undefined;

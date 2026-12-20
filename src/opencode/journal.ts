@@ -8,7 +8,7 @@ import type { SessionReceipt } from "../bridge/session-input.js";
 import type { ApplicationInputState } from "../bridge/input-route.js";
 import { fileCount } from "./attachments.js";
 import { modelGrant, type ModelGrant } from "./models.js";
-import { inspectBinding, requireIdle } from "./inspection.js";
+import { inspectBinding, recordedInputs, requireIdle } from "./inspection.js";
 import { admissionRecord, readAdmission, readOpenCodeAccess } from "./access.js";
 import { HistoryGap, boundarySchema, inputProof, type InputProof, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
 
@@ -332,9 +332,7 @@ export class OpenCodeJournal {
   }
 
   recordedIds(id: string): Set<string> {
-    const rows = this.db.prepare("SELECT message_id FROM opencode_operations WHERE binding_id=? AND state='recorded'")
-      .all(id) as { message_id: string }[];
-    return new Set(rows.map(row => row.message_id));
+    return recordedInputs(this.db, id);
   }
 
   pending(id: string): Operation[] {
