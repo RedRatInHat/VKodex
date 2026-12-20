@@ -825,6 +825,19 @@ test("editing a VK steering message never rewrites the containing Codex turn", a
   assert.equal(s.store.editableRequest(binding.id)?.text, "Steering request");
 });
 
+test("a final preserves emoji across independent VK deliveries with room for the footer", async t => {
+  const s = setup(t); const binding = s.attach(); const mirror = new TaskMirror(s.store, 40);
+  const footer = "\n\nМеню задачи:";
+  const text = "a".repeat(40 - footer.length - 1) + "🎯more";
+  const event = { type: "final", id: "emoji", turnId: "turn", text } as const;
+  mirror.accept(binding.id, event); mirror.accept(binding.id, event);
+  await s.worker.flush();
+  assert.equal(s.chat.sent.length, 2);
+  assert.ok(s.chat.sent.every(item => item.view.text.length <= 40));
+  assert.deepEqual(s.chat.sent.map(item => item.view.buttons), [undefined, [MENU_BUTTON]]);
+  assert.equal(s.chat.sent.map(item => Buffer.from(item.view.text).toString()).join(""), text + footer);
+});
+
 test("final menu shortcut is on the last chunk and opens fresh peer-scoped panels", async t => {
   const s = setup(t); const binding = s.attach(); const mirror = new TaskMirror(s.store, 40);
   const final = { type: "final", id: "final", turnId: "turn", text: "answer".repeat(24) } as const;

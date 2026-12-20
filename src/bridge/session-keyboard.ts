@@ -109,7 +109,7 @@ export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection,
       };
     },
     refresh: (text: string, page: SessionPage): View => ({ text, buttons: [{ label: "Обновить", action: action(page) }] }),
-    final: (text: string): View => ({ text, buttons: [{ label: "Меню", action: action("home") }] }),
+    finalButton: () => ({ label: "Меню", action: action("home") }),
     back: (text: string): View => ({ text, buttons: [back] }),
     models(provider: string, current: string, models: readonly string[]) {
       if (!menu.models) throw Error("Model selection unavailable");

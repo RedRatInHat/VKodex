@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { taskKey, type TaskEvent } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
-import { chunkText } from "../lib/text.js";
+import { sessionOutput } from "./session-output.js";
 import { BridgeStore } from "./store.js";
 import { MENU_BUTTON, type Binding } from "./contracts.js";
 import type { TaskObservation } from "../core/task-observation.js";
@@ -28,7 +28,7 @@ export function observedTerminal(store: BridgeStore, binding: Binding, turnId: s
 export class TaskMirror {
   constructor(private readonly store: BridgeStore, private readonly chunkSize = 3_500,
     private readonly now: () => number = Date.now, private readonly suggestions = new TaskSuggestions(store)) {
-    if (!Number.isInteger(chunkSize) || chunkSize <= Math.max(USER_REQUEST_PREFIX.length, LATE_USER_REQUEST_PREFIX.length)) {
+    if (!Number.isInteger(chunkSize) || chunkSize < Math.max(USER_REQUEST_PREFIX.length, LATE_USER_REQUEST_PREFIX.length, MENU_FOOTER.length) + 2) {
       throw new RangeError("Mirror chunk size must leave room for the user request label and text");
     }
   }
@@ -175,10 +175,9 @@ export class TaskMirror {
     this.store.atomic(() => {
       if (event.type === "progress") {
         const key = `commentary:${binding.id}:${event.turnId}:${event.id}`;
-        const chunks = chunkText(event.text, this.chunkSize);
+        const chunks = sessionOutput(event.text, { size: this.chunkSize, silent: true });
         const previousCount = this.store.getValue<number>(key) ?? 0;
-        chunks.forEach((text, index) => {
-          const view = { text, silent: true };
+        chunks.forEach((view, index) => {
           this.store.setValue(`commentary-base:${key}:${index}`, view);
           this.store.enqueue(`${key}:${index}`, peerId, view, binding.id, true, event.turnId);
         });
@@ -231,17 +230,17 @@ export class TaskMirror {
       const prefix = event.type === "user" ? this.ready(binding, event.turnId)?.withoutInput
         ? LATE_USER_REQUEST_PREFIX : USER_REQUEST_PREFIX : "";
       const showMenu = event.type === "final" && event.showMenu !== false;
-      const suggestion = showMenu ? this.suggestions.finalButton(binding, event.turnId) : null;
-      const footer = showMenu ? MENU_FOOTER : "";
-      // Reserve room for the footer so it cannot become a separate VK message.
-      const chunks = chunkText(event.text, this.chunkSize - prefix.length - footer.length);
-      chunks.forEach((chunk, index) => {
-        const deliveryType = event.type === "agentCommunication" ? "agent-communication" : event.type === "message" ? "message" : "event";
-        this.store.enqueue(`${deliveryType}:${binding.id}:${event.id}:${index}`, peerId, {
-          text: `${prefix}${chunk}${index === chunks.length - 1 ? footer : ""}`,
-          ...(event.type === "user" || event.type === "agentCommunication" ? { silent: true } : {}),
-          ...(showMenu && index === chunks.length - 1 ? { buttons: suggestion ? [MENU_BUTTON, suggestion] : [MENU_BUTTON] } : {}),
-        }, binding.id, false, event.turnId);
+      const views = sessionOutput(event.text, {
+        size: this.chunkSize, prefix, footer: showMenu ? MENU_FOOTER : "",
+        silent: event.type === "user" || event.type === "agentCommunication",
+        lastButtons: showMenu ? () => {
+          const suggestion = this.suggestions.finalButton(binding, event.turnId);
+          return suggestion ? [MENU_BUTTON, suggestion] : [MENU_BUTTON];
+        } : undefined,
+      });
+      const deliveryType = event.type === "agentCommunication" ? "agent-communication" : event.type === "message" ? "message" : "event";
+      views.forEach((view, index) => {
+        this.store.enqueue(`${deliveryType}:${binding.id}:${event.id}:${index}`, peerId, view, binding.id, false, event.turnId);
       });
     });
   }

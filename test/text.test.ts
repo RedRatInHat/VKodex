@@ -9,6 +9,13 @@ test("chunkText preserves content in bounded chunks", () => {
   assert.equal(chunks.join(" ").replace(/\s+/gu, " "), "alpha beta gamma delta epsilon");
 });
 
+test("a VK message boundary cannot separate a pair of UTF-16 surrogates", () => {
+  const text = "abc🎯def";
+  const chunks = chunkText(text, 4);
+  assert.deepEqual(chunks, ["abc", "🎯de", "f"]);
+  assert.equal(chunks.map(chunk => Buffer.from(chunk).toString()).join(""), text);
+});
+
 test("parseNewCommand supports workspace and title", () => {
   assert.deepEqual(parseNewCommand("/new repo | Fix export"), {
     workspace: "repo",

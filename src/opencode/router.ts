@@ -3,6 +3,7 @@ import { matchesModelPin } from "./access.js";
 import { membershipIssues, MembershipUnavailable } from "../bridge/session-audience.js";
 import { SessionDirectory, SessionLane, type ManagerNotices } from "../bridge/session-directory.js";
 import { managerButtons, type ManagerReceipt } from "../bridge/manager-buttons.js";
+import { sessionOutput } from "../bridge/session-output.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
@@ -95,21 +96,7 @@ const outcomeText = {
 const unavailable = "OpenCode сейчас недоступен. Запрос не отправлен.";
 const notAdmitted = "При обработке сообщения подключение OpenCode было недоступно. Запрос не отправлен.";
 
-const maxParts = 32;
-function publicParts(text: string): string[] {
-  // Refuse the whole message before splitting so a credential spanning a
-  // fragment boundary cannot escape. The pilot may further restrict output.
-  if (protectedText(text) ||
-    text.length > 3500 * maxParts) return [];
-  const parts: string[] = [];
-  for (let i = 0; i < text.length;) {
-    let end = Math.min(i + 3500, text.length);
-    if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!)) end--;
-    parts.push(text.slice(i, end));
-    i = end;
-  }
-  return parts.length > maxParts || parts.some(p => !p.trim()) ? [] : parts;
-}
+const publicOutput = { size: 3500, exact: { maxParts: 32, allow: (text: string) => !protectedText(text) } };
 
 // One dedicated owner-only peer per pilot. All SDK operations (including
 // event-driven resync) share a lane, independent of every Codex conversation.
@@ -744,8 +731,8 @@ class SessionRoute {
       conflict() { throw new HistoryGap("Changed public history"); },
       progress: (step, parent) => {
         if (this.pilot.permitsOutput?.(step.text) === false) return false;
-        const parts = publicParts("OpenCode · ход работы\n\n" + step.text);
-        parts.forEach((text, i) => this.queue(b, step.id + ":progress:" + i, { text }, parent));
+        const parts = sessionOutput("OpenCode · ход работы\n\n" + step.text, publicOutput);
+        parts.forEach((view, i) => this.queue(b, step.id + ":progress:" + i, view, parent));
         return parts.length > 0;
       },
       final: (item, repeated, parent) => {
@@ -761,10 +748,12 @@ class SessionRoute {
         }
         const text = repeated ?
           "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
-        const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(text);
+        const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : sessionOutput(text, {
+          ...publicOutput,
+          lastButtons: b.ownerText ? () => [taskKeyboard(b, window?.tag).finalButton()] : undefined,
+        });
         if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." }, parent);
-        parts.forEach((text, i) => this.queue(b, id + ":final:" + i,
-          b.ownerText && i === parts.length - 1 ? taskKeyboard(b, window?.tag).final(text) : { text }, parent));
+        parts.forEach((view, i) => this.queue(b, id + ":final:" + i, view, parent));
       },
       outcome: (id, state, parent) => this.queue(b, id + ":" + state, { text: outcomeText[state] }, parent),
     });
