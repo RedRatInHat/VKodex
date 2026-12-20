@@ -1,5 +1,5 @@
 import type { BridgeInput, View } from "./contracts.js";
-import type { InputReceipt } from "./input-route.js";
+import { messagePosition, type InputReceipt } from "./input-route.js";
 import type { SessionFileLimits, sessionFileReader } from "./session-files.js";
 import type { Availability, SessionPage, SessionRequest, sessionKeyboard } from "./session-keyboard.js";
 import { sessionPanel, type SessionPanel } from "./session-panel.js";
@@ -40,7 +40,7 @@ export function sessionContext(input: BridgeInput, key: string, receipt: InputRe
   return {
     key, receipt: scope, current, sentAt: input.vkSentAtMs,
     origin: input.action !== undefined ? "button" : input.editOfMessageId !== undefined ? "edit" : "message",
-    position: Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]),
+    position: messagePosition(input.eventId),
   };
 }
 

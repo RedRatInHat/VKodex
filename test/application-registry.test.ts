@@ -20,6 +20,48 @@ const input: BridgeInput = { senderId: 99, peerId: 99, text: "/pick", eventId: "
 const unreachable = (): never => { throw Error("no dispatch expected"); };
 const unusedCodex = { handle: unreachable, canBatch: unreachable, parallelRead: unreachable };
 
+test("inactive application journals receive only fresh owner positions without VK message content", async t => {
+  const calls: unknown[] = [];
+  let revision = 1;
+  const store = new BridgeStore(":memory:", { applications: [{ key: "lab", storage: { enabled: true,
+    open: () => ({
+      recover() {}, inputState: () => ({ revision, inactive: true }),
+      declineInactive(record) { calls.push(record); return calls.length === 1; },
+    }),
+  } }] });
+  t.after(() => store.close());
+  const peerId = 2_000_000_076;
+  const binding = applicationStore(store, "lab", access, () => true)
+    .bind({ peerId, threadId: "one", sourceId: "native" }, "Session", 1);
+  // The journal is reserved, but there is no live adapter.
+  const registry = new ApplicationRegistry({ ...context, store, applications: [] });
+  const inbox = new BridgeInbox(access, store, registry);
+  const event = { ...input, peerId, text: "private prompt" };
+  inbox.buffer({ ...event, eventId: "message:5" }, Date.now());
+  const buffered = JSON.stringify([peerId, "message:5"]);
+  assert.equal(store.inputState(buffered), "received");
+  revision++;
+  store.recover();
+  inbox.recoverInputs();
+  await inbox.idle();
+  assert.equal(store.inputState(buffered), "done");
+  await inbox.handle({ ...event, eventId: "message:6", senderId: access.ownerId + 1 });
+  await inbox.handle({ ...event, eventId: "message:7", editOfMessageId: 4 });
+  await inbox.handle({ ...event, eventId: "message:8", conversationTitle: "private title" });
+  await inbox.handle({ ...event, eventId: "callback:9", action: "private button" });
+  await inbox.handle({ ...event, eventId: "message:0" });
+  assert.deepEqual(calls, []);
+  await inbox.handle(event);
+  await inbox.handle(event);
+  const receipt = store.inputReceipt(JSON.stringify([peerId, event.eventId]))!;
+  assert.deepEqual(calls, [{ ownerId: access.ownerId, groupId: access.groupId, peerId, bindingId: binding.id,
+    operationId: receipt.operationId, position: 22 }]);
+  await inbox.handle({ ...event, eventId: "message:23" });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(store.pendingDeliveries().map(d => d.peerId), [access.ownerId]);
+  assert.doesNotMatch(JSON.stringify(store.pendingDeliveries()), /private/u);
+});
+
 function deliveryChat(chat: Pick<BridgeChat, "sendChecked" | "findSent" | "verifyPilotMarker" | "pilotMembers"> & Partial<Pick<BridgeChat, "send">>) {
   return chat as BridgeChat;
 }

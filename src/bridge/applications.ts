@@ -2,7 +2,7 @@ import type { Database } from "better-sqlite3";
 import { applicationStore, type ApplicationStore } from "./application-store.js";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
-import type { ApplicationInputState, InputReceipt, InputSource } from "./input-route.js";
+import type { ApplicationInputState, InputSource } from "./input-route.js";
 import { assertApplicationKey } from "./application-schema.js";
 import { catalogButton, catalogRequest, validCatalog, type CatalogControls } from "./session-catalog.js";
 import { sessionCommands } from "./session-controls.js";
@@ -71,13 +71,22 @@ export interface ApplicationConnection extends ApplicationInput {
   stop(): Promise<void>;
 }
 
+/** The core has already matched this message against the current owner and
+ * binding. The journal verifies the pinned destination and dispatch state. */
+export interface InactiveMessage extends OwnerAccess {
+  readonly peerId: number;
+  readonly bindingId: string;
+  readonly operationId: string;
+  readonly position: number;
+}
+
 /** Optional protocol-specific state. The binding and inbox are always owned
  * by the bridge. Disabled adapters may still need to settle existing work. */
 export interface ApplicationJournal {
   recover(): void;
   inputState?(target: HistoryAddress, preparing: boolean): ApplicationInputState & { address?: string };
   historyRevision?(target: HistoryAddress): string | undefined;
-  declineInactive?(input: BridgeInput, receipt: InputReceipt, access: OwnerAccess): boolean;
+  declineInactive?(message: InactiveMessage): boolean;
 }
 
 export interface StoredApplication {

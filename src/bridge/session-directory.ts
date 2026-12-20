@@ -1,7 +1,6 @@
 import type { ApplicationConnection, DeliveryScope } from "./applications.js";
 import type { ApplicationStore } from "./application-store.js";
 import type { BridgeInput, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "./contracts.js";
-import type { InputReceipt } from "./input-route.js";
 import { isTaskMenuRequest } from "./contracts.js";
 import { dispatchSessionInput, sessionContext, type SessionContext, type SessionTask } from "./session-input.js";
 import type { sessionFileReader } from "./session-files.js";
@@ -58,7 +57,6 @@ export interface SessionEndpoint extends CatalogSession {
 export interface ManagerNotices {
   notice(): string;
   owner(code: string, key: string, view: View): void;
-  inactive(input: BridgeInput, receipt: InputReceipt, reason?: string): void;
   deliveryStatus(bindingId: string): { detail: string; ok: boolean };
 }
 
@@ -85,16 +83,10 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore,
     private readonly options: DirectoryOptions<Route>, private readonly now: () => number = Date.now) {
     this.privatePrefix = options.picker.controls.prefix + "-private:";
-    const inactive = this.privatePrefix + "inactive:" + access.groupId + ":";
     this.notices = {
       notice: () => this.manager.notice(),
       deliveryStatus: id => this.deliveryStatus(id),
       owner: (code, key, view) => store.outbox.owner(this.privatePrefix + code + ":" + key, view),
-      inactive: (input, receipt, reason = options.inactive[0]) => {
-        if (receipt.provider === store.provider && options.inactive.includes(reason) &&
-            store.applicationJournal(store.provider)?.declineInactive?.(input, receipt, access))
-          store.outbox.owner(inactive + receipt.operationId, { text: reason });
-      },
     };
     this.routes = options.sessions(this.notices);
     for (const route of this.routes) {
@@ -118,6 +110,12 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     return !this.stopped && this.manager.availableAction(input, action);
   }
 
+  private inactive(input: BridgeInput, reason = this.options.inactive[0]) {
+    if (!this.options.inactive.includes(reason)) return;
+    const id = this.store.declineInactive(input);
+    if (id) this.notices.owner("inactive", this.access.groupId + ":" + id, { text: reason });
+  }
+
   async handle(input: BridgeInput, key: string) {
     if (this.stopped || input.senderId !== this.access.ownerId ||
         key !== JSON.stringify([input.peerId, input.eventId])) throw Error("Invalid application input");
@@ -129,7 +127,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     if (route) return this.dispatch(route, input, key);
     this.store.atomic(() => {
       if (!this.store.claimInput(key)) return;
-      this.notices.inactive(input, receipt);
+      this.inactive(input);
       this.store.finishInput(key);
     });
   }
@@ -149,7 +147,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
         // An enabled catalog entry still allows private reconnect commands.
         const allowed = route.allowed();
         if (receipt.provider === this.store.provider && (!allowed || receipt.inactive || !route.exchanging())) {
-          return this.notices.inactive(input, receipt, allowed ? route.inactiveReason?.(isTaskMenuRequest(input)) : undefined);
+          return this.inactive(input, allowed ? route.inactiveReason?.(isTaskMenuRequest(input)) : undefined);
         }
         if (!allowed) return;
         const context = sessionContext(input, key, receipt, () =>
@@ -162,12 +160,12 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
             return await route.manage(context, manager);
           }
           const task = route.session(context);
-          if (!task) return this.notices.inactive(input, receipt);
+          if (!task) return this.inactive(input);
           await dispatchSessionInput(input, context, task, this.options.files);
         } catch (error) {
           if (!route.failed) throw error;
           route.failed(context, error);
-          if (receipt.provider === this.store.provider && !route.allowed()) this.notices.inactive(input, receipt);
+          if (receipt.provider === this.store.provider && !route.allowed()) this.inactive(input);
         }
       } finally {
         // Never make a write retryable if an adapter exits without a result.

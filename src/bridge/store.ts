@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import type { ApplicationJournal, StoredApplication } from "./applications.js";
 import { assertApplicationKey, assertProviderSupported, bindingColumns, hasProvider, installProviderColumn } from "./application-schema.js";
-import { InputJournal, installInputRoutes, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputSource } from "./input-route.js";
+import { InputJournal, installInputRoutes, messagePosition, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputSource } from "./input-route.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, HistoryAddress, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
@@ -1098,7 +1098,16 @@ export class BridgeStore {
   reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {
     const receipt = this.inputReceipt(key);
     if (!receipt || receipt.provider === "codex" || receipt.provider === "unbound") return true;
-    return this.journals.get(receipt.provider)?.declineInactive?.(input, receipt, access) ?? false;
+    const position = messagePosition(input.eventId);
+    if (input.senderId !== access.ownerId || receipt.senderId !== access.ownerId ||
+        input.action !== undefined || input.conversationTitle !== undefined || input.editOfMessageId !== undefined ||
+        input.mergedEventIds || !receipt.bindingId || !Number.isSafeInteger(position) || position < 1 ||
+        receipt.peerId !== input.peerId || key !== JSON.stringify([input.peerId, input.eventId]) ||
+        !this.inputs.currentReceipt(receipt)) return false;
+    return this.journals.get(receipt.provider)?.declineInactive?.({
+      ownerId: access.ownerId, groupId: access.groupId, peerId: receipt.peerId,
+      bindingId: receipt.bindingId, operationId: receipt.operationId, position,
+    }) ?? false;
   }
   // Persisted namespaces stay reserved after the corresponding adapter is removed.
   deliveryProvider(key: string): string | undefined {

@@ -3,6 +3,10 @@ import { randomUUID } from "node:crypto";
 import type { BridgeInput, HistoryAddress } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
 
+export function messagePosition(eventId: string): number {
+  return Number(/^message:(\d+)$/u.exec(eventId)?.[1]);
+}
+
 export type InputRoute = {
   provider: string;
   bindingId: string | null;

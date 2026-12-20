@@ -17,11 +17,13 @@ const key = (peer: number, id: string) => JSON.stringify([peer, id]);
 
 function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revision"> = {}) {
   let now = 110_000, revision = 1;
+  const declined: number[] = [];
   // A durable journal can reserve a valid route for read-only navigation
   // while a previous result is pending. A missing dynamic grant cannot.
   const store = new BridgeStore(":memory:", { applications: [
     { key: "lab", ...(admission.blocked && { storage: { enabled: true, open: () => ({
       recover() {}, inputState: (_, preparing) => ({ revision, ...(preparing && admission) }),
+      declineInactive(message) { declined.push(message.position); return true; },
     }) } }) }, { key: "other" },
   ] });
   t.after(() => store.close());
@@ -75,10 +77,25 @@ function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revisio
     store.receiveInput(request);
     return [request, key(request.peerId, request.eventId)] as const;
   }
-  return { a, b, calls, received, replies, store, scoped, directory, binding, input, rotate: () => ++revision,
+  return { a, b, calls, received, replies, declined, store, scoped, directory, binding, input, rotate: () => ++revision,
     status: (id: string) => notices.deliveryStatus(id),
     advance: (delta: number) => { now += delta; } };
 }
+
+test("a running directory filters inactive messages before asking its journal and reports privately once", async t => {
+  const f = fixture(t, { blocked: true, inactive: true });
+  const directory = f.directory(f.a);
+  const [edit, id] = f.input(7);
+  await directory.handle({ ...edit, editOfMessageId: 3 }, id);
+  const message = f.input(8);
+  await directory.handle(...message);
+  await directory.handle(...message);
+  assert.deepEqual(f.declined, [8]);
+  assert.deepEqual(f.received, []);
+  const notices = f.store.pendingDeliveries();
+  assert.deepEqual(notices.map(d => [d.peerId, d.view.text]), [[access.ownerId, "unavailable"]]);
+  assert.equal(directory.accepts(notices[0]!), true);
+});
 
 test("a busy session coalesces notifications without starving another peer or losing a wakeup", async t => {
   const f = fixture(t);
