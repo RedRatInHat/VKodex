@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { VK_MAX_INLINE_BUTTONS, type Button, type View } from "./contracts.js";
+import type { Button, View } from "./contracts.js";
+import { pageSize } from "./interactive-view.js";
 
 export interface CatalogEntry {
   /** Private opaque identity. Never included in rendered text or VK callbacks. */
@@ -56,13 +57,6 @@ function duplicates(values: readonly string[]) {
     seen.add(value);
   }
   return repeated;
-}
-
-function pageSize(count: number, nested: boolean) {
-  const budget = VK_MAX_INLINE_BUTTONS - Number(nested);
-  // Reserve both directions even on the first and last pages, so the
-  // offset of each item is independent of which direction we navigate.
-  return count <= budget ? budget : budget - 2;
 }
 
 export function sessionCatalog({ name, command, prefix }: CatalogControls) {

@@ -1,4 +1,11 @@
-import type { View } from "./contracts.js";
+import { VK_MAX_INLINE_BUTTONS, type View } from "./contracts.js";
+
+export function pageSize(count: number, nested: boolean) {
+  const budget = VK_MAX_INLINE_BUTTONS - Number(nested);
+  // Reserve both directions even on the first and last pages, so the
+  // offset of each item is independent of which direction we navigate.
+  return count <= budget ? budget : budget - 2;
+}
 
 /** Only presentation is shared. Each provider supplies its own verified data and actions. */
 export function taskCardLines(title: string, status: string, model: string | null | undefined, catalog?: string): string[] {

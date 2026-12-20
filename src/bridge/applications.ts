@@ -34,7 +34,8 @@ export interface ApplicationRegistration {
   readonly key: string;
   readonly manager?: ManagerEntry;
   readonly unavailable: string;
-  matchesManager(input: BridgeInput): boolean;
+  /** Only for additional shortcuts. The declared home button routes in the core. */
+  matchesManager?(input: BridgeInput): boolean;
   start(context: ApplicationContext): {
     readonly connection?: ApplicationConnection;
     health(): HealthCheckResult | undefined;
@@ -43,9 +44,10 @@ export interface ApplicationRegistration {
 
 type Started = ReturnType<ApplicationRegistration["start"]>;
 type Route = { kind: "native" } | { kind: "declined"; reason?: string } |
-  { kind: "connected"; connection: ApplicationConnection };
+  { kind: "connected"; connection: ApplicationConnection; managerAction?: string };
 
 export class ApplicationRegistry {
+  private readonly ownerId: number | undefined;
   private readonly active = new Map<string, Started>();
   private readonly registrations: readonly ApplicationRegistration[];
   private readonly failures = new Set<string>();
@@ -53,6 +55,7 @@ export class ApplicationRegistry {
   private closing?: Promise<void>;
 
   constructor(options?: ApplicationContext & { readonly applications: readonly ApplicationRegistration[] }) {
+    this.ownerId = options?.access.ownerId;
     this.registrations = options ? [...options.applications] : [];
     if (!options) return;
     // Validate the entire manifest before a factory can register a subscription.
@@ -91,8 +94,9 @@ export class ApplicationRegistry {
     }
   }
 
-  get entries(): readonly ManagerEntry[] {
-    return this.registrations.flatMap(app => app.manager && !this.closing && !this.failures.has(app.key) ? [app.manager] : []);
+  get entries(): readonly (ManagerEntry & { key: string })[] {
+    return this.registrations.flatMap(app => app.manager && !this.closing && !this.failures.has(app.key)
+      ? [{ ...app.manager, key: app.key }] : []);
   }
 
   route(input: BridgeInput, manager: boolean, provider: string | undefined): Route {
@@ -104,18 +108,25 @@ export class ApplicationRegistry {
       return connection && !manager ? { kind: "connected", connection } : { kind: "declined" };
     }
     if (!manager) return { kind: "native" };
+    if (this.ownerId !== undefined && (input.peerId !== this.ownerId || input.senderId !== this.ownerId))
+      return { kind: "declined" };
+    const typed = input.action === undefined ? /^\/button\s+(\S+)$/u.exec(input.text.trim())?.[1] : undefined;
+    const token = input.action ?? typed;
+    if (!token && /^\/apps(?:\s|$)/u.test(input.text.trim())) return { kind: "native" };
     let matches: ApplicationRegistration[];
-    try { matches = this.registrations.filter(app => app.matchesManager(input)); }
+    try { matches = this.registrations.filter(app => (token && app.manager?.button.action === token) || app.matchesManager?.(input)); }
     catch { return { kind: "declined" }; }
     if (!matches.length) return { kind: "native" };
     const app = matches[0]!;
     if (matches.length > 1 || this.failures.has(app.key)) return { kind: "declined" };
     const connection = this.connection(app.key);
-    return connection ? { kind: "connected", connection } : { kind: "declined", reason: app.unavailable };
+    if (!connection) return { kind: "declined", reason: app.unavailable };
+    return typed && typed === app.manager?.button.action
+      ? { kind: "connected", connection, managerAction: typed } : { kind: "connected", connection };
   }
 
   availableAction(input: BridgeInput, action: string): boolean {
-    return !this.closing && this.registrations.some(app => {
+    return !this.closing && input.peerId === this.ownerId && input.senderId === this.ownerId && this.registrations.some(app => {
       if (this.failures.has(app.key)) return false;
       try { return app.manager?.button.action === action || this.connection(app.key)?.availableAction(input, action); }
       catch { void this.disconnect(app.key); return false; }

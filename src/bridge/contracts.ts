@@ -223,7 +223,7 @@ export interface PanelAction {
   readonly type: "panel";
   readonly screenId: string;
   readonly bindingId?: string;
-  readonly command: "home" | "health" | "limits" | "limitsReset" | "limitsResetApply" | "projects" | "openDesktop" | "move" | "moveProject" | "moveProjectApply" | "moveSource" | "moveSourceSelect" | "moveSourceProject" | "moveSourceConfirm" | "moveSourceApply" | "moveSourceResume" | "moveSourceCancel" | "moveSourceConflict" | "moveSourceConflictApply" | "models" | "efforts" | "select" | "goal" | "goalObjective" | "goalBudget" | "goalBudgetInput" | "goalApply" | "goalPause" | "goalResume" | "goalClear" | "goalClearApply" | "rename" | "renameApply" | "renameVk" | "archive" | "archiveApply" | "share" | "path" | "link" | "export";
+  readonly command: "home" | "applications" | "health" | "limits" | "limitsReset" | "limitsResetApply" | "projects" | "openDesktop" | "move" | "moveProject" | "moveProjectApply" | "moveSource" | "moveSourceSelect" | "moveSourceProject" | "moveSourceConfirm" | "moveSourceApply" | "moveSourceResume" | "moveSourceCancel" | "moveSourceConflict" | "moveSourceConflictApply" | "models" | "efforts" | "select" | "goal" | "goalObjective" | "goalBudget" | "goalBudgetInput" | "goalApply" | "goalPause" | "goalResume" | "goalClear" | "goalClearApply" | "rename" | "renameApply" | "renameVk" | "archive" | "archiveApply" | "share" | "path" | "link" | "export";
   readonly page?: number;
   readonly model?: string;
   readonly effort?: string;

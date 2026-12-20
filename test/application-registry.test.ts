@@ -4,6 +4,9 @@ import { ApplicationRegistry, type ApplicationConnection, type ApplicationRegist
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import { TaskPanels } from "../src/bridge/panels.js";
+import type { CodexTasks } from "../src/core/codex-tasks.js";
+import { vkKeyboard } from "../src/platforms/vk/desktop-gateway.js";
 import { migrateBindingProviders } from "../src/bridge/application-schema.js";
 
 const access = { ownerId: 99, groupId: 23 };
@@ -31,6 +34,64 @@ function fixture(key: string, overrides: Partial<ApplicationConnection> = {}) {
   };
   return { registration, calls, connection };
 }
+
+test("a registered manager entry handles its own keyboard and typed token only for the private owner", () => {
+  const item = fixture("other");
+  const registry = new ApplicationRegistry({ ...context, applications: [item.registration] });
+  const click = { ...input, text: "", action: item.registration.manager!.button.action };
+  const typed = { ...input, text: "/button " + click.action };
+  for (const request of [typed, click]) {
+    const route = registry.route(request, true, "unbound");
+    assert.ok(route.kind === "connected" && route.connection === item.connection);
+    assert.equal(route.managerAction ?? request.action, click.action);
+    assert.equal(registry.route({ ...request, senderId: 111 }, true, "unbound").kind, "declined");
+    assert.equal(registry.route({ ...request, peerId: 111 }, true, "unbound").kind, "declined");
+    assert.equal(registry.route(request, true, "unknown").kind, "declined");
+  }
+  assert.equal(registry.availableAction({ ...input, senderId: 22 }, click.action), false);
+  assert.deepEqual(item.calls, ["start"]);
+});
+
+test("the manager pages registered applications within one keyboard and retires stale pages without dispatch", async t => {
+  const store = new BridgeStore();
+  t.after(() => store.close());
+  const fixtures = Array.from({ length: 13 }, (_, n) => fixture("app" + n));
+  const registry = new ApplicationRegistry({ ...context, store, applications: fixtures.map(f => f.registration) });
+  const desktop = { capabilities: { accountUsage: true }, accountUsage: unreachable, listTasks: async () => [] } as unknown as CodexTasks;
+  const panels = new TaskPanels(access, desktop, context.chat, store, new AccessGate(access, store),
+    unreachable, undefined, undefined, registry);
+  const view = () => store.pendingDeliveries().at(-1)!.view;
+  const click = (action: string) => {
+    const a = store.scopedAction(action, access.ownerId, true);
+    assert.ok(a?.type === "panel");
+    return panels.action({ ...input, action, text: "" }, a);
+  };
+  await panels.text({ ...input, text: "/menu" });
+  const home = view();
+  assert.doesNotThrow(() => vkKeyboard(home));
+  assert.ok(["Задачи Codex", "Новая задача", "Проекты", "Лимиты Codex", "Проверить здоровье", "Обновить"]
+    .every(label => home.buttons!.some(b => b.label === label)));
+  await click(home.buttons!.find(b => b.label === "Приложения")!.action);
+  const seen: string[] = [];
+  for (let i = 0; i < fixtures.length; i++) {
+    const list = view();
+    assert.doesNotThrow(() => vkKeyboard(list));
+    seen.push(...list.buttons!.filter(b => b.action.endsWith(":menu")).map(b => b.label));
+    const more = list.buttons!.find(b => b.label === "Далее →");
+    if (!more) break;
+    await click(more.action);
+  }
+  assert.deepEqual(seen, fixtures.map(f => f.registration.key));
+  const last = view();
+  await panels.text({ ...input, text: "/apps 2" });
+  assert.equal(view().text, last.text);
+  await assert.rejects(() => click(last.buttons!.find(b => b.label === "← Назад")!.action), /устарело/u);
+  const previous = view().buttons!.find(b => b.label === "← Назад")!;
+  await registry.disconnect("app0");
+  await assert.rejects(() => click(previous.action), /изменил/u);
+  await assert.rejects(() => panels.text({ ...input, text: "/apps 42" }), /страниц/iu);
+  assert.ok(fixtures.every(f => f.calls.every(c => c === "start" || c === "stop")));
+});
 
 test("receipts override command text, an ambiguous private selection and unknown addresses never fall back", () => {
   const a = fixture("one"), b = fixture("two");

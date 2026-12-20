@@ -10,6 +10,7 @@ import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
 import { observedTerminal } from "./mirror.js";
 import { TaskPanels } from "./panels.js";
+import { VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
 import { TaskFiles } from "./files.js";
 import { systemLoadText } from "./system-load.js";
 import { taskInput } from "../core/task-input.js";
@@ -219,7 +220,8 @@ export class TaskManager {
         });
         return;
       }
-      if (route.kind === "connected") return route.connection.handle(input, key);
+      if (route.kind === "connected")
+        return route.connection.handle(route.managerAction ? { ...input, action: route.managerAction } : input, key);
       return this.watch(input);
     });
     const settled = work.catch(() => {});
@@ -484,7 +486,9 @@ export class TaskManager {
   private async handleManager(input: BridgeInput): Promise<void> {
     const text = input.text.trim();
     if (text === "/help") {
-      this.reply(input, { text: [managerHelp, ...this.applications.entries.map(entry => entry.help)].join("\n") });
+      const entries = this.applications.entries;
+      const help = [managerHelp, ...(entries.length ? ["/apps [страница] — приложения", ...entries.map(entry => entry.help)] : [])].join("\n");
+      this.reply(input, { text: help.length <= VK_INTERACTIVE_TEXT_BUDGET ? help : managerHelp + "\n/apps [страница] — приложения и команды" });
       return;
     }
     if (["/load", "/pc"].includes(text)) { this.reply(input, { text: await this.loadReport() }); return; }

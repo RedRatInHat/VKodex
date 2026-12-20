@@ -8,11 +8,11 @@ import path from "node:path";
 import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskKey, type AccountUsage, type CodexTasks, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, OwnerAccess, PanelAction, TaskTransferRecord, View } from "./contracts.js";
-import { MENU_BUTTON, taskChatTitle } from "./contracts.js";
+import { MENU_BUTTON, taskChatTitle, VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore } from "./store.js";
 import { formatHealthSummary } from "./health.js";
-import { boundedInteractiveView, taskCardLines } from "./interactive-view.js";
+import { boundedInteractiveView, pageSize, taskCardLines } from "./interactive-view.js";
 import { TaskTransfers, transferStatus, type TransferredGoalUsage } from "./transfers.js";
 import { commandModel, commandPage, commandProject, commandSource, modelAlias } from "./command-selectors.js";
 
@@ -20,8 +20,9 @@ interface PanelState {
   id: string;
   messageKey: string;
   bindingId: string | null;
-  view: "home" | "projects" | "limitsReset" | "move" | "moveProject" | "moveSource" | "moveSourceProject" | "moveSourceConfirm" | "moveSourceConflict" | "models" | "efforts" | "goal" | "goalObjective" | "goalBudget" | "goalBudgetInput" | "goalClear" | "rename" | "renameConfirm" | "archive" | "share";
+  view: "home" | "applications" | "projects" | "limitsReset" | "move" | "moveProject" | "moveSource" | "moveSourceProject" | "moveSourceConfirm" | "moveSourceConflict" | "models" | "efforts" | "goal" | "goalObjective" | "goalBudget" | "goalBudgetInput" | "goalClear" | "rename" | "renameConfirm" | "archive" | "share";
   page: number;
+  applicationIndex?: string;
   model?: string;
   modelOptions?: readonly DesktopModel[];
   title?: string;
@@ -358,6 +359,11 @@ export class TaskPanels {
   private async shortcut(input: BridgeInput, text: string): Promise<boolean> {
     if (!text.startsWith("/")) return false;
     const [verb, ...words] = text.split(/\s+/u);
+    if (verb === "/apps" && input.peerId === this.access.ownerId) {
+      if (words.length > 1) throw new ActionRejectedError("Используй /apps или /apps <страница>.");
+      this.renderApplications(commandPage(words[0]), true);
+      return true;
+    }
     if (verb === "/sources" && !words.length) {
       const sources = this.desktop.listSources?.() ?? [{ id: "", label: "Основной" }];
       this.reply(input, { text: sources.map(source => `${source.label} · ${source.id || ".codex"}`).join("\n") });
@@ -486,6 +492,13 @@ export class TaskPanels {
   }
 
   private async runAction(input: BridgeInput, action: PanelAction, state: PanelState, projectSelector?: string): Promise<void> {
+    if (action.command === "applications") {
+      if (state.bindingId || input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId ||
+          !state.applicationIndex || state.applicationIndex !== this.applicationIndex())
+        throw new ActionRejectedError("Список приложений изменился. Открой /apps.");
+      this.renderApplications(action.page ?? 0, false);
+      return;
+    }
     if (action.command === "home") { await this.home(input.peerId); return; }
     if (action.command === "health" && input.peerId === this.access.ownerId) {
       if (!this.healthCheck) throw new ActionRejectedError("Активная health-проверка недоступна в этом запуске.");
@@ -1440,6 +1453,34 @@ export class TaskPanels {
     if (suggestion && !shortcut) buttons.push(suggestion);
     this.show(binding.peerId, state, { text: [taskCardText(binding, this.details(binding.id)), renameStatus, transferNote, state.note, shortcut].filter(Boolean).join("\n\n"), buttons });
   }
+  private applicationIndex() {
+    const ids = this.applications.entries.map(entry => [entry.key, entry.button.action]);
+    return createHash("sha256").update(JSON.stringify(ids)).digest("hex");
+  }
+
+  private renderApplications(page: number, fresh: boolean) {
+    const entries = this.applications.entries;
+    const size = pageSize(entries.length, true);
+    const pages = Math.max(1, Math.ceil(entries.length / size));
+    if (!Number.isSafeInteger(page) || page < 0 || page >= pages)
+      throw new ActionRejectedError("Такой страницы нет. Открой /apps.");
+    const peer = this.access.ownerId;
+    const state = this.newState(peer, null, "applications", fresh);
+    state.page = page;
+    state.applicationIndex = this.applicationIndex();
+    const visible = entries.slice(page * size, (page + 1) * size);
+    const lines = ["VKodex · приложения", "Страница " + (page + 1) + "/" + pages];
+    if (!visible.length) lines.push("Дополнительных приложений нет. Задачи Codex доступны в /menu.");
+    const buttons = visible.map(entry => {
+      lines.push("", short(entry.hint, 180), short(entry.help, 180));
+      return entry.button;
+    });
+    if (page > 0) buttons.push(this.button(peer, state, "← Назад", "applications", { page: page - 1 }));
+    if (page + 1 < pages) buttons.push(this.button(peer, state, "Далее →", "applications", { page: page + 1 }));
+    buttons.push(this.button(peer, state, "Менеджер", "home"));
+    this.show(peer, state, { text: lines.join("\n"), buttons });
+  }
+
   private renderManager(state: PanelState): void {
     const bindings = this.store.bindings(); const active = bindings.filter(binding => binding.attached && binding.peerId !== null);
     const health = this.store.getValue<BridgeHealthSnapshot>("health:latest");
@@ -1458,7 +1499,13 @@ export class TaskPanels {
       "Выбери проект, затем задачу, чтобы открыть связанную VK-беседу. /menu — открыть меню снова.",
     ];
     const buttons = [this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 }), this.token(this.access.ownerId, state, "Новая задача", { type: "new" }), this.button(this.access.ownerId, state, "Проекты", "projects")];
-    for (const entry of this.applications.entries) {
+    const entries = this.applications.entries;
+    const reserved = 1 + Number(!!this.healthCheck) + Number(!!this.desktop.capabilities.accountUsage && !!this.desktop.accountUsage);
+    if (buttons.length + entries.length + reserved > VK_MAX_INLINE_BUTTONS) {
+      text.push("Другие приложения — /apps или кнопка «Приложения».");
+      state.applicationIndex = this.applicationIndex();
+      buttons.push(this.button(this.access.ownerId, state, "Приложения", "applications", { page: 0 }));
+    } else for (const entry of entries) {
       text.push(entry.hint);
       buttons.push(entry.button);
     }
