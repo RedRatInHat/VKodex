@@ -2496,6 +2496,51 @@ test("runtime follows a native queued request into its actual Codex turn", async
   assert.deepEqual(s.store.acceptedTurns(s.binding.id), [{ turnId: "fixture-turn", operationId }]);
 });
 
+test("a retired VK turn settles on a fresh snapshot without delivering the former answer", async t => {
+  const s = runtimeSetup(t);
+  for (const id of ["accepted", "queued"]) {
+    s.store.recordOperation(id, s.binding, "old-" + id, s.binding.id);
+    s.store.finishOperation(id, "accepted");
+  }
+  s.store.rememberQueuedInput(s.binding.id, "queued", "old-queue");
+  s.store.rememberAcceptedTurn(s.binding.id, "fixture-turn", "accepted");
+  s.store.setChat(s.binding.id, s.peerId + 1, 18);
+  s.server.dataState = state([
+    { type: "userMessage", id: "user", clientId: "queued", content: [{ type: "text", text: "old input" }] },
+    { type: "agentMessage", id: "answer", phase: "final_answer", text: "former answer" },
+  ], "completed");
+  await s.runtime.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  await s.runtime.tick();
+  assert.deepEqual(s.store.queuedInputs(s.binding.id), []);
+  assert.deepEqual(s.store.acceptedTurns(s.binding.id), []);
+  assert.equal(s.store.finalDeliveries(s.binding.id, "fixture-turn").length, 0);
+  assert.ok(![...s.sent, ...s.store.pendingDeliveries()].some(item => /old input|former answer/u.test(item.view.text)));
+});
+
+test("a retired VK queue receipt is verified against native history without recovering a delivery", async t => {
+  const s = runtimeSetup(t);
+  const id = "admitted-before-detach";
+  s.store.recordOperation(id, s.binding, "inbox", s.binding.id);
+  s.store.finishOperation(id, "accepted");
+  s.store.rememberQueuedInput(s.binding.id, id, "queued");
+  s.store.stopStreaming(s.binding.id);
+  s.store.setAttached(s.binding.id, true);
+  let scans = 0;
+  s.desktop.scanTerminalQueuedInput = async (_task, operation) => {
+    assert.equal(operation, id);
+    scans++;
+    return { done: true, turnId: "old-terminal" };
+  };
+  const runtime = s.runtime as unknown as { reconcileHistoricalQueuedInput(): void; queueReconciliation: Promise<void> | null };
+  runtime.reconcileHistoricalQueuedInput();
+  await runtime.queueReconciliation;
+  assert.equal(scans, 1);
+  assert.deepEqual(s.store.queuedInputs(s.binding.id), []);
+  assert.deepEqual(s.store.acceptedTurns(s.binding.id), []);
+  assert.deepEqual(s.store.pendingDeliveries(), []);
+});
+
 test("runtime settles a historical queue ACK only after exact terminal native proof", async t => {
   const s = runtimeSetup(t);
   const operationId = "historical-queue-operation";

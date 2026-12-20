@@ -10,6 +10,7 @@ import { safeFileName } from "../lib/files.js";
 import type { Binding, BridgeChat } from "./contracts.js";
 import { FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, type VkDocumentRecord } from "./contracts.js";
 import { AccessGate } from "./delivery.js";
+import { currentCodexStream } from "./codex-receipt.js";
 import { BridgeStore } from "./store.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { readWindowsProcessIdentity, readWindowsProcessIdentityAsync } from "../desktop/windows-process-identity.js";
@@ -800,7 +801,9 @@ export class TaskFiles {
     return "removed";
   }
   private async check(binding: Binding, generation: number): Promise<void> {
-    if (this.stopped || binding.peerId === null || this.store.streamGeneration(binding.id) !== generation || !await this.gate.check(binding.peerId) || this.store.streamGeneration(binding.id) !== generation) throw new ActionRejectedError("Передача файлов остановлена: беседа больше не подключена.");
+    if (this.stopped || binding.peerId === null || !currentCodexStream(this.store, binding, generation) ||
+        !await this.gate.check(binding.peerId) || !currentCodexStream(this.store, binding, generation))
+      throw new ActionRejectedError("Передача файлов остановлена: беседа больше не подключена.");
   }
   async prepare(binding: Binding, operationId: string, attachments: readonly RemoteAttachment[]): Promise<{ inputFiles: LocalInputFile[]; outboxDir: string }> {
     if (attachments.length > this.inboundLimits.maxFiles) throw new ActionRejectedError(`За одно сообщение можно передать до ${this.inboundLimits.maxFiles} файлов.`);
@@ -836,17 +839,22 @@ export class TaskFiles {
     this.save(bindingId, this.jobs(bindingId).map(job => job.operationId === operationId ? { ...job, queued: true } : job));
   }
   pendingQueuedOperations(bindingId: string): ReadonlySet<string> {
-    return new Set(this.jobs(bindingId).filter(job => job.queued && !job.turnId).map(job => job.operationId));
+    const generation = this.store.streamGeneration(bindingId);
+    return new Set(this.jobs(bindingId).filter(job => job.generation === generation &&
+      job.state !== "rejected" && job.queued && !job.turnId).map(job => job.operationId));
   }
   associateTurn(bindingId: string, operationId: string, turnId: string, terminalConfirmed = false): void {
-    if (!this.jobs(bindingId).some(job => job.operationId === operationId && !job.turnId)) return;
+    const generation = this.store.streamGeneration(bindingId);
+    const matches = (job: FileJob) => job.generation === generation && job.state !== "rejected" &&
+      job.operationId === operationId && !job.turnId;
+    if (!this.jobs(bindingId).some(matches)) return;
     const terminal = terminalConfirmed || this.terminalTurns(bindingId).has(turnId);
     this.store.atomic(() => {
       if (terminalConfirmed) {
         const known = this.terminalTurns(bindingId);
         if (!known.has(turnId)) this.store.setValue(`file-terminal-turns:${bindingId}`, [...known, turnId].slice(-128));
       }
-      this.save(bindingId, this.jobs(bindingId).map(job => job.operationId === operationId && !job.turnId
+      this.save(bindingId, this.jobs(bindingId).map(job => matches(job)
         ? { ...job, turnId, done: false, queued: false, completed: terminal,
           autoScanUntil: terminal ? Date.now() + LATE_SCAN_WINDOW_MS : undefined, nextScanAt: terminal ? 0 : undefined }
         : job));
@@ -855,10 +863,11 @@ export class TaskFiles {
   observe(bindingId: string, status: TaskDetails["status"], turnId?: string | null): void {
     if (["idle", "failed", "interrupted"].includes(status)) {
       this.completed.add(bindingId);
+      const generation = this.store.streamGeneration(bindingId);
       const jobs = this.jobs(bindingId);
       let changed = false;
       const observed = jobs.map(job => {
-        if (job.state !== "accepted" || (job.turnId && job.turnId !== turnId)
+        if (job.generation !== generation || job.state !== "accepted" || (job.turnId && job.turnId !== turnId)
           || (job.completed === true && job.autoScanUntil !== undefined)) return job;
         changed = true;
         return { ...job, completed: true,
@@ -867,7 +876,8 @@ export class TaskFiles {
       });
       if (changed) this.save(bindingId, observed);
       if (turnId) {
-        if (jobs.some(job => job.completed !== true && (!job.turnId || job.turnId === turnId))) {
+        if (jobs.some(job => job.generation === generation && job.state !== "rejected" &&
+            job.completed !== true && (!job.turnId || job.turnId === turnId))) {
           const persisted = this.terminalTurns(bindingId);
           if (!persisted.has(turnId)) this.store.setValue(`file-terminal-turns:${bindingId}`, [...persisted, turnId].slice(-128));
         }

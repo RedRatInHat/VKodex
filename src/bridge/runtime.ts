@@ -999,8 +999,9 @@ export class BridgeRuntime {
     // A rewritten branch may assign new item IDs to answers from the old
     // rollout. Recovery compares the checkpoint's identities and semantic
     // occurrences before admitting events from either VK or native input.
+    const recoverable = this.store.deliveryTurns(binding.id);
     const result = await this.historyRecovery.poll(binding.id, binding, checkpoint,
-      this.store.oldestAcceptedTurnAt(binding.id), new Set(this.store.acceptedTurns(binding.id).map(turn => turn.turnId)), this.now());
+      this.store.oldestAcceptedTurnAt(binding.id, recoverable), new Set(recoverable.map(turn => turn.turnId)), this.now());
     if (!result || !currentPoll()) return;
     const current = this.store.getBinding(binding.id);
     if (!current?.attached || !sameTask(current, binding) || !sameRollout(current)) return;
@@ -1026,7 +1027,7 @@ export class BridgeRuntime {
       const current = this.store.getBinding(binding.id);
       if (!currentPoll() || !current?.attached || !sameTask(current, binding) || !sameRollout(current)) return;
       const inputTurnIds = new Set(events.filter(event => event.type === "user").map(event => event.turnId));
-      for (const turn of this.store.acceptedTurns(binding.id)) inputTurnIds.add(turn.turnId);
+      for (const turn of this.store.deliveryTurns(binding.id)) inputTurnIds.add(turn.turnId);
       const eventTurns = new Set(events.map(event => event.turnId));
       for (const key of Object.keys(checkpoint?.seen ?? {})) {
         const [turnId, type] = JSON.parse(key) as [string, string];
@@ -1647,10 +1648,12 @@ export class BridgeRuntime {
             this.store.markDesktopHandoff(binding.id, task, "live", this.now());
             // Native queued submissions acquire a turn later, including while the bridge is offline.
             const pendingFiles = this.files?.pendingQueuedOperations(binding.id);
-            const pendingQueue = new Set(this.store.queuedInputs(binding.id).map(item => item.operationId));
+            const pendingQueue = new Map(this.store.queuedInputs(binding.id).map(item => [item.operationId, item]));
             const editable = this.store.editableRequest(binding.id);
             if (editable?.turnId) this.files?.associateTurn(binding.id, editable.operationId, editable.turnId);
-            const recoverFinalTurnIds = new Set(this.store.acceptedTurns(binding.id).map(turn => turn.turnId));
+            const accepted = this.store.acceptedTurns(binding.id);
+            const recoverFinalTurnIds = new Set(accepted.filter(turn => !turn.nativeOnly).map(turn => turn.turnId));
+            const nativeOnly = new Set(accepted.filter(turn => turn.nativeOnly).map(turn => turn.turnId));
             if (editable?.turnId) recoverFinalTurnIds.add(editable.turnId);
             const previous = this.store.getValue<TaskObservationCheckpoint>(checkpointKey);
             const reconnectingOnDemand = this.demanded.has(binding.id) || this.releasedIdle.has(binding.id)
@@ -1663,22 +1666,25 @@ export class BridgeRuntime {
               recoverFinalTurnIds: [...recoverFinalTurnIds],
               finalRecorded: eventId => this.store.hasEvent(binding.id, eventId),
             });
-            if (pendingFiles?.size || pendingQueue.size) for (const input of observation.inputs) {
+            if (pendingFiles?.size || pendingQueue.size || nativeOnly.size) for (const input of observation.inputs) {
+              const terminal = ["completed", "failed", "interrupted"].includes(input.status);
+              if (terminal && nativeOnly.has(input.turnId)) this.store.settleAcceptedTurn(binding.id, input.turnId);
               for (const operationId of input.operationIds) {
                 if (pendingFiles?.has(operationId)) {
                   this.files?.associateTurn(binding.id, operationId, input.turnId);
-                  if (["completed", "failed", "interrupted"].includes(input.status)) this.files?.observe(binding.id, "idle", input.turnId);
+                  if (terminal) this.files?.observe(binding.id, "idle", input.turnId);
                 }
-                if (pendingQueue.has(operationId)) {
+                const queued = pendingQueue.get(operationId);
+                if (queued && (!queued.nativeOnly || terminal)) {
                   this.store.settleQueuedInput(binding.id, operationId);
                   this.store.setValue(`queue-history:${binding.id}:${operationId}`, null);
-                  this.store.rememberAcceptedTurn(binding.id, input.turnId, operationId);
+                  if (!queued.nativeOnly) this.store.rememberAcceptedTurn(binding.id, input.turnId, operationId);
                 }
               }
             }
             this.mirror.acceptObservation(binding.id, observation.events, [
               ...observation.inputTurnIds,
-              ...this.store.acceptedTurns(binding.id).map(turn => turn.turnId),
+              ...this.store.deliveryTurns(binding.id).map(turn => turn.turnId),
             ], observation.activeTurnId ? [observation.activeTurnId] : [], observation);
             for (const event of observation.events) {
               if (event.type === "final") {

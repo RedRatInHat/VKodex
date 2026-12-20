@@ -3028,6 +3028,18 @@ test("transfer waits for an unresolved VK prompt instead of racing its Codex acc
   assert.equal(s.store.byPeer(peerId)?.threadId, task.threadId);
 });
 
+test("detaching VK cannot bypass a native queue transfer guard", async t => {
+  const s = setup(t), record = transferFixture(s);
+  await s.handle("/queue original", peerId);
+  await s.handle("/detach", peerId);
+  s.store.setAttached(record.bindingId, true);
+  const transfers = new TaskTransfers(s.store, s.desktop, s.now);
+  transfers.start(record);
+  await transfers.idle();
+  assert.equal(s.desktop.transfers.length, 0);
+  assert.match(s.store.transfer(record.bindingId)?.detail ?? "", /штатной очереди исходной задачи/u);
+});
+
 test("transfer waits for the native Codex queue instead of losing queued VK input", async t => {
   const s = setup(t); const record = transferFixture(s);
   s.store.recordOperation("queued-operation", record.source, "vk-inbox", record.bindingId, s.now());
@@ -6555,6 +6567,52 @@ test("a terminal turn observed before its file job is accepted survives restart"
   const restored = new TaskFiles(root, s.store, s.chat, s.gate);
   await restored.tick();
   assert.equal(s.chat.binaryUploads.length, 1);
+});
+
+test("a replaced VK destination cannot collect an old outbox or recover its queue", async t => {
+  const s = setup(t), binding = s.attach();
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-peer-change-"));
+  const files = new TaskFiles(root, s.store, s.chat, s.gate);
+  const prepared = await files.prepare(binding, "old-output", []);
+  files.finish(binding.id, "old-output", "accepted", "turn");
+  await writeFile(path.join(prepared.outboxDir, "result.txt"), "original peer only");
+  await s.handle("/queue original", peerId);
+  await s.handle("working", peerId);
+  const op = s.desktop.queued[0]!.operationId;
+  assert.equal(s.store.queuedInputs(binding.id).length, 1);
+  assert.equal(s.store.acceptedTurns(binding.id).length, 1);
+  s.store.setChat(binding.id, peerId + 1, 18);
+  const moved = s.store.byPeer(peerId + 1)!;
+  assert.equal(await files.collect(moved, true), 0);
+  assert.equal(s.chat.binaryUploads.length, 0);
+  assert.deepEqual(s.store.queuedInputs(moved.id).map(item => [item.operationId, item.nativeOnly]), [[op, true]]);
+  assert.deepEqual(s.store.deliveryTurns(moved.id), []);
+  assert.equal(s.store.acceptedTurns(moved.id)[0]?.nativeOnly, true);
+  assert.equal(s.store.operationState(op), "accepted");
+  assert.equal(s.desktop.stops.length, 0);
+  s.store.setChat(binding.id, peerId, 17);
+  assert.equal(await files.collect(s.store.byPeer(peerId)!, true), 0);
+});
+
+test("retired file jobs cannot supply queue or terminal evidence to a new VK stream", async t => {
+  const s = setup(t), binding = s.attach();
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-file-queue-"));
+  const files = new TaskFiles(root, s.store, s.chat, s.gate);
+  await files.prepare(binding, "old-queue", []);
+  files.markQueued(binding.id, "old-queue");
+  files.finish(binding.id, "old-queue", "accepted");
+  s.store.setChat(binding.id, peerId, 17);
+  assert.deepEqual([...files.pendingQueuedOperations(binding.id)], ["old-queue"]);
+  await s.handle("/detach", peerId);
+  s.store.setAttached(binding.id, true);
+  assert.deepEqual([...files.pendingQueuedOperations(binding.id)], []);
+  files.associateTurn(binding.id, "old-queue", "turn", true);
+  const next = await files.prepare(binding, "new-job", []);
+  files.finish(binding.id, "new-job", "accepted", "turn");
+  await writeFile(path.join(next.outboxDir, "result.txt"), "wait for completion");
+  assert.equal(await files.collect(binding), 0);
+  files.observe(binding.id, "idle", "turn");
+  assert.equal(await files.collect(binding), 1);
 });
 
 test("accepted source outbox survives both transfer generation fences", async t => {

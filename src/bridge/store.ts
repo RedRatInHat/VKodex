@@ -150,11 +150,13 @@ export interface EditableVkRequest {
 interface AcceptedTaskTurn {
   readonly turnId: string;
   readonly operationId: string;
+  readonly nativeOnly?: true;
 }
 interface QueuedTaskInput {
   readonly operationId: string;
   readonly queuedId: string;
   readonly acceptedAt: number;
+  readonly nativeOnly?: true;
 }
 
 export interface DesktopHandoffState {
@@ -722,18 +724,13 @@ export class BridgeStore {
   setChat(id: string, peerId: number, chatId: number): void {
     this.atomic(() => {
       const current = this.getBinding(id);
-      if (current?.peerId != null && current.peerId !== peerId) this.clearEditableRequest(id);
+      if (current?.peerId != null && current.peerId !== peerId) this.retireStream(current);
       this.db.prepare("UPDATE bridge_bindings SET peer_id = ?, chat_id = ?, chat_state = 'ready' WHERE id = ?").run(peerId, chatId, id);
     });
   }
   setAttached(id: string, attached: boolean): void {
-    this.atomic(() => {
-      this.db.prepare("UPDATE bridge_bindings SET attached = ? WHERE id = ?").run(Number(attached), id);
-      if (!attached) {
-        this.setValue(`observation-handoff:${id}`, null);
-        this.clearEditableRequest(id);
-      }
-    });
+    if (!attached) return this.stopStreaming(id);
+    this.db.prepare("UPDATE bridge_bindings SET attached = 1 WHERE id = ?").run(id);
   }
   setPaused(id: string, paused: boolean): void { this.db.prepare("UPDATE bridge_bindings SET paused = ? WHERE id = ?").run(Number(paused), id); }
 
@@ -889,16 +886,32 @@ export class BridgeStore {
       const binding = this.getBinding(id);
       if (!binding) return;
       this.db.prepare("UPDATE bridge_bindings SET attached = 0, paused = 0 WHERE id = ?").run(id);
-      this.clearEditableRequest(id);
-      this.setValue("agent-mail-cursor:" + id, null);
-      this.setValue(`observation-handoff:${id}`, null);
-      // Retain delivery IDs and handles, but never retry a cancelled send or edit.
-      this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE binding_id = ? OR peer_id = ?").run(id, binding.peerId);
-      this.setValue(`projection:${id}`, null);
-      this.setValue(`task-stream-mode:${id}`, null);
-      this.setValue(`task-lease:${id}`, null);
-      this.setValue(`stream-generation:${id}`, this.streamGeneration(id) + 1);
+      this.retireStream(binding);
     });
+  }
+
+  /** The VK destination ends here. A verified transfer, unlike a disconnect
+   * or peer replacement, has its own handoff for accepted file jobs. */
+  private retireStream(binding: Binding): void {
+    const { id, peerId } = binding;
+    const generation = this.streamGeneration(id);
+    this.clearEditableRequest(id);
+    this.setValue("agent-mail-cursor:" + id, null);
+    this.setValue(`observation-handoff:${id}`, null);
+    // Retain delivery IDs and handles, but never retry a cancelled send or edit.
+    this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE binding_id = ? OR peer_id = ?").run(id, peerId);
+    // These receipts still block a transfer until Codex confirms completion.
+    // A later VK stream may verify them but cannot recover the old answer.
+    for (const key of [`accepted-turns:${id}`, `queued-inputs:${id}`]) {
+      const receipts = this.getValue<unknown>(key);
+      if (Array.isArray(receipts) && receipts.length)
+        this.setValue(key, receipts.map(item => ({ ...item, nativeOnly: true })));
+    }
+    this.setValue(`file-terminal-turns:${id}`, null);
+    this.setValue(`projection:${id}`, null);
+    this.setValue(`task-stream-mode:${id}`, null);
+    this.setValue(`task-lease:${id}`, null);
+    this.setValue(`stream-generation:${id}`, generation + 1);
   }
 
   transfer(id: string): TaskTransferRecord | null { return this.getValue<TaskTransferRecord>(`transfer:${id}`); }
@@ -1854,10 +1867,13 @@ export class BridgeStore {
       && typeof (item as AcceptedTaskTurn).turnId === "string" && typeof (item as AcceptedTaskTurn).operationId === "string"
       && !!current && this.isOwnOperation((item as AcceptedTaskTurn).operationId, current));
   }
-  oldestAcceptedTurnAt(bindingId: string): number | null {
+  deliveryTurns(bindingId: string) {
+    return this.acceptedTurns(bindingId).filter(turn => !turn.nativeOnly);
+  }
+  oldestAcceptedTurnAt(bindingId: string, turns = this.acceptedTurns(bindingId)): number | null {
     let oldest: number | null = null;
     const statement = this.db.prepare("SELECT created_at AS createdAt FROM bridge_operation_inputs WHERE operation_id = ? AND binding_id = ?");
-    for (const turn of this.acceptedTurns(bindingId)) {
+    for (const turn of turns) {
       const row = statement.get(turn.operationId, bindingId) as { createdAt: number } | undefined;
       if (row && Number.isSafeInteger(row.createdAt) && row.createdAt > 0) oldest = Math.min(oldest ?? row.createdAt, row.createdAt);
     }
