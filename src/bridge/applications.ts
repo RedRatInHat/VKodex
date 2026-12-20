@@ -7,25 +7,27 @@ import { assertApplicationKey } from "./application-schema.js";
 import { catalogButton, catalogRequest, validCatalog, type CatalogControls } from "./session-catalog.js";
 import { sessionCommands } from "./session-controls.js";
 import { checkSessionAudience, type MembershipIssue } from "./session-audience.js";
+import { sessionFileReader } from "./session-files.js";
 
 const managerCommands = new Set(["/apps", "/button", "/buttons", "/start", "/health", "/load", "/pc", "/list",
   "/sources", "/projects", "/attach", "/resume", "/detach", "/new", "/cancel", "/rename-vk"]);
 
 // Give factories the reads needed for admission and input preparation.
 // Only the gateway can issue a write or decide how to recover its receipt.
-export interface ApplicationChat extends Pick<BridgeChat, "pilotFloor" | "pilotFiles"> {
+export interface ApplicationChat extends Pick<BridgeChat, "pilotFloor"> {
+  readonly readFiles?: ReturnType<typeof sessionFileReader>;
   checkAudience?(peer: number): Promise<void>;
   readonly checkedDelivery: boolean;
   readonly markerVerification: boolean;
 }
 
-export function applicationChat(chat: BridgeChat, access: OwnerAccess): ApplicationChat {
+export function applicationChat(chat: BridgeChat, access: OwnerAccess, store?: ApplicationStore, now = Date.now): ApplicationChat {
   return {
     get checkedDelivery() { return !!chat.sendChecked && !!chat.findSent; },
     get markerVerification() { return !!chat.verifyPilotMarker; },
     ...(chat.pilotMembers && { checkAudience: (peer: number) => checkSessionAudience(chat, access, peer) }),
     ...(chat.pilotFloor && { pilotFloor: (peer: number) => chat.pilotFloor!(peer) }),
-    ...(chat.pilotFiles && { pilotFiles: (input: BridgeInput) => chat.pilotFiles!(input) }),
+    ...(store && chat.pilotFiles && chat.pilotMembers && { readFiles: sessionFileReader(chat, access, store, now) }),
   };
 }
 
@@ -142,7 +144,7 @@ export class ApplicationRegistry {
           () => !this.closing && !this.failures.has(app.key) && app.storage?.enabled !== false,
           id => this.managerInputs.get(id) === app.key, app.catalog?.command, now);
         const { currentInput } = scoped;
-        const started = app.start({ access, store: scoped, now, chat: applicationChat(chat, access) });
+        const started = app.start({ access, store: scoped, now, chat: applicationChat(chat, access, scoped, now) });
         this.active.set(app.key, { app: started, currentInput });
         if (started.connection && app.storage?.enabled === false) throw Error("Inactive application");
         if (started.connection?.inputState) {

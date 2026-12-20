@@ -6,7 +6,7 @@ import { ApplicationRegistry, applicationChat, type ApplicationConnection, type 
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { BridgeStore } from "../src/bridge/store.js";
-import type { ApplicationStore } from "../src/bridge/application-store.js";
+import { applicationStore, type ApplicationStore } from "../src/bridge/application-store.js";
 import { TaskPanels } from "../src/bridge/panels.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
@@ -533,6 +533,37 @@ test("a stale application cannot write after disconnection in the VK queue or cl
     assert.equal(store.deliveryHandle(key), null);
     assert.equal(!!store.pendingDeliveries()[0]!.firstView, when !== "queued");
   }
+});
+
+test("an application can read only bytes for its admitted file batch, never raw VK links or filenames", async t => {
+  const peerId = 2_000_000_338;
+  const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }] });
+  t.after(() => store.close());
+  const scoped = applicationStore(store, "lab", access, () => true);
+  scoped.bind({ peerId, sourceId: "local", threadId: "session" }, "lab", 1);
+  let revision = 1;
+  store.registerInputSource("lab", () => ({ revision, fileLimit: 2 }));
+  const chat = deliveryChat({ pilotMembers: async () => [99, -23] });
+  const lookup = t.mock.fn(async () => [{ kind: "image" as const, key: "private", fileName: "private",
+    url: "https://example.userapi.com/qa?private", sizeBytes: 3 }]);
+  chat.pilotFiles = lookup;
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("abc"));
+  const event = { ...input, text: "read", peerId, eventId: "message:83", hasAttachments: true,
+    vkSentAtMs: 10, pilotFileBatch: "batch" };
+  const key = JSON.stringify([peerId, event.eventId]);
+  store.receiveInput(event);
+  const api = applicationChat(chat, access, scoped, () => 11);
+  assert.equal("pilotFiles" in api, false);
+  const read = () => api.readFiles!(event, { maxFiles: 2, maxBytes: 10, deadline: 20_000, check() {} });
+  await assert.rejects(read());
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.ok(store.claimInput(key));
+  store.markInputPreparing([key]);
+  assert.deepEqual(await read(), [{ bytes: Buffer.from("abc"), image: true }]);
+  revision++;
+  await assert.rejects(read());
+  assert.equal(lookup.mock.callCount(), 1);
+  assert.equal(fetch.mock.callCount(), 1);
 });
 
 test("application membership checks fail closed without exposing user IDs or VK errors", async () => {

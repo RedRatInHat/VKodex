@@ -9,9 +9,9 @@ import type { LocalInputFile, RemoteAttachment } from "../domain/models.js";
 import { safeFileName } from "../lib/files.js";
 import type { Binding, BridgeChat } from "./contracts.js";
 import { FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, type VkDocumentRecord } from "./contracts.js";
-import { AccessGate } from "./delivery.js";
+import type { AccessGate } from "./delivery.js";
 import { currentCodexStream } from "./codex-receipt.js";
-import { BridgeStore } from "./store.js";
+import type { BridgeStore } from "./store.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { readWindowsProcessIdentity, readWindowsProcessIdentityAsync } from "../desktop/windows-process-identity.js";
 

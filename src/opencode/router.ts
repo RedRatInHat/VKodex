@@ -21,7 +21,6 @@ import type { ApplicationStore } from "../bridge/application-store.js";
 import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Receipt, type Renewal } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
 import { encodeFile, fileBytes, fileCount } from "./attachments.js";
-import { downloadVkFile } from "../bridge/files.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
 import type { ConnectionControl } from "./connection-control.js";
@@ -902,28 +901,10 @@ class SessionRoute {
   }
 
   private async filesFor(input: BridgeInput, b: OpenCodeBinding, client: Link, deadline: number) {
-    const check = () => {
-      this.requireLive(b, client);
-      if (!this.store.currentInput(input) || this.now() >= deadline) throw Error("Expired file batch");
-    };
-    check();
-    const remote = await this.chat.pilotFiles!(input);
-    if (!remote.length || remote.length > fileCount) throw Error("Invalid file count");
-    let remaining = fileBytes;
-    const files = [];
-    for (const file of remote) {
-      const size = file.sizeBytes;
-      if (!remaining || (size !== undefined && (!Number.isSafeInteger(size) || size < 1 || size > remaining)))
-        throw Error("Invalid file size");
-      await this.members();
-      check();
-      const bytes = await downloadVkFile(file.url, remaining, Math.min(30_000, deadline - this.now()));
-      check();
-      if (size !== undefined && bytes.length !== size) throw Error("Incomplete file");
-      remaining -= bytes.length;
-      files.push(encodeFile(bytes, files.length + 1, file.kind === "image"));
-    }
-    return files;
+    const files = await this.chat.readFiles!(input, {
+      maxFiles: fileCount, maxBytes: fileBytes, deadline, check: () => this.requireLive(b, client),
+    });
+    return files.map(({ bytes, image }, i) => encodeFile(bytes, i + 1, image));
   }
 
   private async taskMenu(b: OpenCodeBinding, tag: string | undefined, page: SessionPage, blocked: boolean): Promise<View> {
@@ -981,7 +962,7 @@ class SessionRoute {
     }
     if (input.replyToMessageId !== undefined || (!input.action && /^\/(?:answer|approve|reject)(?:\s|$)/iu.test(input.text.trim())))
       return refuse("На вопросы и запросы разрешений отвечай в OpenCode Desktop. Сообщение не отправлено.");
-    const attached = input.hasAttachments && input.pilotFileBatch && b.files && this.chat.pilotFiles &&
+    const attached = input.hasAttachments && input.pilotFileBatch && b.files && this.chat.readFiles &&
       input.vkSentAtMs && !input.action && input.text.trim() && !input.text.trimStart().startsWith("/");
     if (((input.hasAttachments || input.pilotFileBatch) && !attached) || input.attachments?.length ||
         input.attachmentError || input.editOfMessageId !== undefined || input.mergedEventIds)
