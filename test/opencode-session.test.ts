@@ -1510,6 +1510,103 @@ test("combined session retains a private compact receipt across a later model ch
   assert.doesNotMatch(JSON.stringify(snap), /private summary text/);
 });
 
+test("combined session preserves a fresh choice when a duplicate is rejected after compaction", async () => {
+  const f = combinedFixture();
+  await f.session.attach();
+  const old = prepareText("earlier", { agent, model });
+  await f.session.submit(old, () => true);
+  const last = assistant("msg_done");
+  f.messages.push(user(old.messageID, old.parts[0].text, old.parts[0].id),
+    { ...last, info: { ...last.info, parentID: old.messageID } });
+  assert.equal((await f.session.read([], true)).admission, "confirmed");
+  assert.equal(await f.session.compact("msg_done", () => true), true);
+  f.messages.push(f.marker, f.summary);
+  assert.equal((await f.session.read([], true)).models?.after, "msg_summary");
+  await assert.rejects(f.session.submit(old, () => true), /input blocked/);
+  assert.equal(await f.session.submit(f.rich, () => true, "msg_summary"), undefined);
+  assert.deepEqual(f.sent, [old, f.rich]);
+});
+
+test("combined session allows only one dispatch when model submission races a compact", async () => {
+  for (const sendFirst of [true, false]) {
+    const f = combinedFixture();
+    await f.session.attach();
+    await f.session.read([], true);
+    const send = () => f.session.submit(f.rich, () => true, "msg_last");
+    const compact = () => f.session.compact("msg_last", () => true);
+    if (sendFirst) {
+      const first = send();
+      await assert.rejects(send(), /input blocked/);
+      assert.equal(await compact(), false);
+      assert.equal(await first, undefined);
+    } else {
+      const first = compact();
+      await assert.rejects(send(), /input blocked/);
+      assert.equal(await first, true);
+    }
+    assert.deepEqual(f.sent, sendFirst ? [f.rich] : []);
+    assert.equal(f.calls(), sendFirst ? 0 : 1);
+  }
+});
+
+test("combined recovery does not attribute a different model, agent or variant to a manual summary", async () => {
+  for (const reason of ["different model", "agent", "marker variant", "nested variant", "summary variant", "parent"]) {
+    const f = combinedFixture();
+    const saved = await f.session.attach();
+    const restored = combinedFixture();
+    const { marker, summary } = restored;
+    if (reason === "different model") {
+      marker.info.model = f.selected;
+      summary.info.modelID = f.selected.modelID;
+    }
+    if (reason === "agent") marker.info.agent = "build";
+    if (reason === "marker variant") Object.assign(marker.info, { variant: "high" });
+    if (reason === "nested variant") marker.info.model = Object.assign({}, model, { variant: "" });
+    if (reason === "summary variant") Object.assign(summary.info, { variant: "high" });
+    if (reason === "parent") summary.info.parentID = "msg_last";
+    restored.messages.push(marker, summary);
+    await restored.session.attach(saved);
+    const snap = snapshotSchema.parse(await restored.session.read([], true));
+    assert.deepEqual(snap.compact?.completed, [], reason);
+    assert.equal(snap.models, undefined, reason);
+    assert.doesNotMatch(JSON.stringify(snap), /private summary text/);
+  }
+});
+
+test("compact cannot start on a variant that cannot be confirmed later", async () => {
+  for (const nested of [true, false]) {
+    const f = compactFixture();
+    const row = user();
+    if (nested) row.info.model = Object.assign({}, model, { variant: "" });
+    else Object.assign(row.info, { variant: "high" });
+    f.messages[0] = row;
+    await f.session.attach();
+    assert.equal((await f.session.read()).compact?.after, undefined);
+    assert.equal(await f.session.compact("msg_last", () => true), false);
+    assert.equal(f.calls(), 0);
+  }
+});
+
+test("compact proof needs a stable finished answer to the same user on both reads, even without a model picker", async () => {
+  for (const reason of ["foreign reply", "changing answer", "variant", "missing answer", "changed model"]) {
+    const f = compactFixture();
+    await f.session.attach();
+    const parent = user("msg_new", "text", "prt_new");
+    const reply = assistant("msg_reply");
+    if (reason !== "foreign reply") reply.info.parentID = parent.info.id;
+    if (reason === "variant") Object.assign(f.summary.info, { variant: "high" });
+    if (reason === "changed model") parent.info.model = { ...model, modelID: "other" };
+    f.messages.push(parent, ...(reason === "missing answer" ? [] : [reply]), f.marker, f.summary);
+    let reads = 0;
+    f.client.messages = async () => {
+      if (++reads === 2 && reason === "changing answer") reply.parts[0]!.text = "updated";
+      return { data: f.messages };
+    };
+    const snap = await f.session.read();
+    assert.deepEqual(snap.compact?.completed, [], reason);
+  }
+});
+
 test("OpenCode V1 guard: a manual change while reading the last page invalidates compact", async () => {
   const f = compactFixture();
   const time = { created: 1, updated: 2 };

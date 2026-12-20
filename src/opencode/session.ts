@@ -66,11 +66,11 @@ const message = z.object({
 });
 // Only newly approved compact-capable sessions include these fields in
 // their fingerprints. Do not invalidate older text-only checkpoints.
-const compactMessage = message.extend({
-  info: message.shape.info.extend({ providerID: z.string().optional(), modelID: z.string().optional() }),
+const modelMessage = message.extend({
+  info: message.shape.info.extend({ providerID: z.string().optional(), modelID: z.string().optional(),
+    variant: z.string().optional() }),
   parts: z.array(message.shape.parts.element.extend({ auto: z.boolean().optional() })),
 });
-const modelMessage = compactMessage.extend({ info: compactMessage.shape.info.extend({ variant: z.string().optional() }) });
 type Parsed = z.infer<typeof modelMessage>;
 type Message = Omit<Parsed, "parts"> & { parts: (Parsed["parts"][number] & { fileDigest?: string })[] };
 
@@ -434,15 +434,27 @@ function compacting(messages: Message[]) {
   return finished.size !== markers.size;
 }
 
-function manualSummary(marker: Message | undefined, summary: Message, selection: Selection) {
-  if (!marker || marker.info.role !== "user" || marker.parts.length !== 1 ||
+function manualSummary(first: Message[], latest: Message[], at: number, models?: ModelAccess) {
+  // Match the action's original boundary on reconnect, even if another
+  // prompt has since selected a different model. Never use the marker as
+  // evidence of its own selection.
+  const marker = latest[at], summary = latest[at + 1], answer = latest[at - 1];
+  if (!marker || !summary || !answer || !first[at + 1] || answer.info.agent === "compaction") return false;
+  const prior = latest.findLastIndex((row, i) => i < at && row.info.role === "user");
+  const user = latest[prior];
+  if (!user || user.info.variant !== undefined || finalText(answer)?.parentID !== user.info.id ||
+      digest(first[prior]) !== digest(user) || digest(first[at - 1]) !== digest(answer) ||
+      digest(first[at]) !== digest(marker) || digest(first[at + 1]) !== digest(summary)) return false;
+  const selection = context.safeParse(user.info).data;
+  if (!selection || selection.model.variant !== undefined || (models && !permittedModel(models.grant, selection.model)) ||
+      marker.info.role !== "user" || marker.parts.length !== 1 ||
       marker.parts[0]?.type !== "compaction" || marker.parts[0].auto !== false ||
-      marker.info.agent !== selection.agent || marker.info.model?.variant ||
+      marker.info.agent !== selection.agent || marker.info.variant !== undefined || marker.info.model?.variant !== undefined ||
       marker.info.model?.providerID !== selection.model.providerID || marker.info.model.modelID !== selection.model.modelID)
     return false;
   const { info, parts } = summary;
   return info.role === "assistant" && info.parentID === marker.info.id && info.agent === "compaction" &&
-    info.summary && !info.error && info.finish === "stop" && !!info.time?.completed &&
+    info.summary && !info.error && info.variant === undefined && info.finish === "stop" && !!info.time?.completed &&
     info.providerID === selection.model.providerID && info.modelID === selection.model.modelID &&
     !parts.some(p => p.type === "tool") && !!visibleText(parts);
 }
@@ -490,7 +502,7 @@ export class OpenCodeSession {
     const signal = AbortSignal.timeout(5000);
     const query = { path: { id: sessionID }, signal };
     const before = await this.sessionTime(query);
-    const schema = this.models || this.legacyText || this.creation ? modelMessage : this.allowCompact ? compactMessage : message;
+    const schema = this.models || this.legacyText || this.creation || this.allowCompact ? modelMessage : message;
     const { messages, bytes, silent, running } = await readPages(this.client, query, schema, this.legacyText, !!this.creation);
     const ids = new Set<string>();
     for (const m of messages) {
@@ -660,15 +672,7 @@ export class OpenCodeSession {
       }
       if (info.summary || info.agent === "compaction") {
         const marker = fresh[i - 1];
-        // A later prompt can change the model. Verify each historical
-        // summary against the last user selection before its own marker.
-        const prior = compact && marker && this.models
-          ? b.messages.slice(0, this.boundary.ids.length + i - 1).findLast(row => row.info.role === "user")
-          : undefined;
-        const selected = prior ? context.safeParse(prior.info).data : b.selection;
-        if (compact && marker && first[i] && selected && prior?.info.variant === undefined &&
-          (!this.models || permittedModel(this.models.grant, selected.model)) && manualSummary(marker, m, selected) &&
-          digest(first[i - 1]) === digest(marker) && digest(first[i]) === digest(m)) {
+        if (compact && marker && manualSummary(a.messages, b.messages, this.boundary.ids.length + i - 1, this.models)) {
           compact.completed.push({ marker: marker.info.id, summary: info.id });
           settled.set(marker.info.id, { id: marker.info.id, settled: digest(marker) });
           settled.set(info.id, { id: info.id, settled: digest(m) });
@@ -741,12 +745,14 @@ export class OpenCodeSession {
       }
     }
     const last = b.messages.at(-1);
+    const lastUser = b.messages.findLast(m => m.info.role === "user");
     let models: SessionSnapshot["models"];
     const summarized = !!last && !!compact?.completed.some(pair => pair.summary === last.info.id);
-    if ((compact || choices.length) && !this.pending && !this.inFlight && !unresolved && !b.selection.model.variant &&
+    if ((compact || choices.length) && !this.pending && !this.inFlight && !unresolved &&
+        lastUser && lastUser.info.variant === undefined && b.selection.model.variant === undefined &&
         !a.changed && !b.changed && hasTurnSpace(a) && hasTurnSpace(b) && a.status === "idle" && b.status === "idle" &&
         last && (summarized ? choices.length > 0 : finalText(last) && last.info.agent !== "compaction") &&
-        last.info.parentID === b.messages.findLast(m => m.info.role === "user")?.info.id &&
+        last.info.parentID === lastUser.info.id &&
         !this.attempted.has("compact:" + last.info.id) && digest(a.messages) === digest(b.messages)) {
       if (compact && !summarized) compact.after = last.info.id;
       if (choices.length) models = { after: last.info.id, ids: choices };
@@ -783,10 +789,10 @@ export class OpenCodeSession {
   }
 
   async submit(candidate: TextInput, authorized: () => boolean, after?: string): Promise<SubmitResult> {
-    const ready = this.ready;
-    delete this.ready;
     const input = textInputSchema.parse(candidate);
     if (!this.boundary || this.pending || this.inFlight || this.attempted.has(input.messageID)) throw Error("input blocked");
+    const ready = this.ready;
+    delete this.ready;
     this.inFlight = true;
     try {
       // An explicit model is valid for one idle history position. Recheck
