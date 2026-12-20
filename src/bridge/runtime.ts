@@ -522,6 +522,7 @@ export class BridgeRuntime {
     if (!binding || !binding.attached || binding.peerId === null || taskKey(binding) !== operation.taskKey) return;
     const generation = this.store.streamGeneration(binding.id);
     const current = () => !this.stopped && currentCodexStream(this.store, binding, generation)
+      && this.store.matchesPromptStream(operation.id, operation.inboxKey, binding)
       && this.store.operationState(operation.id) === "uncertain";
     const work = (async () => {
       const result = await readCodexReceipt(this.desktop, binding, operation.id, current);

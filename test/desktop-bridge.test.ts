@@ -7275,6 +7275,39 @@ test("a lost Codex acknowledgment is confirmed from native history without resub
   assert.match(s.chat.sent.at(-1)!.view.text, /Codex принял запрос/u);
 });
 
+test("a retired Codex stream keeps its dispatch result out of the new conversation", async t => {
+  for (const mode of ["explicit", "queue", "start"] as const) await t.test(mode, async t => {
+    const s = setup(t);
+    const binding = s.attach();
+    const reconnect = () => {
+      s.store.stopStreaming(binding.id);
+      s.store.setAttached(binding.id, true);
+      s.store.noteRouteFailure(binding.id, 1234, "command");
+    };
+    if (mode === "explicit") {
+      const queue = s.desktop.queue.bind(s.desktop);
+      s.desktop.queue = async request => {
+        const id = await queue(request);
+        reconnect();
+        return id;
+      };
+    } else {
+      if (mode === "queue") s.desktop.submitReceipt = { mode, submissionId: "old-queue-id" };
+      s.desktop.submitHook = async () => reconnect();
+    }
+    await s.manager.handle({ ...s.input(mode === "explicit" ? "/queue old prompt" : "old prompt", peerId), eventId: "message:21" });
+    await s.worker.flush();
+    const calls = [...s.desktop.submissions, ...s.desktop.queued];
+    assert.equal(calls.length, 1);
+    assert.equal(s.store.operationState(calls[0]!.operationId), "accepted");
+    assert.deepEqual(s.store.queuedInputs(binding.id), []);
+    assert.deepEqual(s.store.acceptedTurns(binding.id), []);
+    assert.equal(s.store.editableRequest(binding.id), null);
+    assert.equal(s.store.routeFailure(binding.id)?.at, 1234);
+    assert.ok(!s.chat.sent.some(m => m.view.text.includes("Запрос добавлен")));
+  });
+});
+
 test("a final before direct or recovered acknowledgement never reopens an accepted Codex turn", async t => {
   for (const lost of [false, true]) await t.test(lost ? "history" : "direct", async t => {
     const s = setup(t);

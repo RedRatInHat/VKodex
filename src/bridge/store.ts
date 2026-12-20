@@ -1761,10 +1761,28 @@ export class BridgeStore {
       }
       this.db.prepare("INSERT INTO bridge_operations(id, task_key, state) VALUES (?, ?, 'sending')").run(id, taskKey(task));
       this.recordNativeOperation(id, task, bindingId, nativeQueue);
+      // The Codex-only inbox forgets its route once replay is prohibited.
+      // Preserve a content-free comparison until the dispatch is resolved.
+      const binding = this.getBinding(bindingId);
+      if (binding) this.setValue(`prompt-stream:${id}`, this.promptStreamTag(binding));
       this.db.prepare("INSERT INTO bridge_operation_inputs(operation_id, binding_id, inbox_key, inbox_keys, created_at) VALUES (?, ?, ?, ?, ?)")
         .run(id, bindingId, inboxKeys[0], JSON.stringify(inboxKeys), now);
       for (const key of inboxKeys) this.db.prepare("UPDATE bridge_inbox SET state = 'sending' WHERE id = ?").run(key);
     });
+  }
+  private promptStreamTag(binding: Binding): string {
+    return createHash("sha256").update(JSON.stringify([binding.id, binding.peerId, taskKey(binding),
+      this.streamGeneration(binding.id), binding.rolloutPath ? comparablePath(binding.rolloutPath) : null,
+      this.bindingRepeaterRoute(binding.id)])).digest("hex");
+  }
+  matchesPromptStream(id: string, inboxKey: string, binding: Binding): boolean {
+    const tag = this.getValue<string>(`prompt-stream:${id}`);
+    if (tag !== null) return tag === this.promptStreamTag(binding);
+    // Older operations may only have an inbox receipt or the original
+    // binding + task key checked by the caller. Never infer a new receipt.
+    const original = this.inputReceipt(inboxKey);
+    return !original || (original.provider === "codex" && original.bindingId === binding.id &&
+      original.peerId === binding.peerId && this.inputs.currentReceipt(original));
   }
   uncertainPromptOperations(now = Date.now(), limit = 10): readonly { id: string; taskKey: string; bindingId: string; inboxKey: string }[] {
     return this.db.prepare(`SELECT op.id AS id, op.task_key AS taskKey, input.binding_id AS bindingId, input.inbox_key AS inboxKey
@@ -1801,6 +1819,7 @@ export class BridgeStore {
   settlePromptDispatch(id: string, state: "accepted" | "rejected" | "uncertain"): void {
     this.atomic(() => {
       this.finishOperation(id, state);
+      if (state !== "uncertain") this.db.prepare("DELETE FROM bridge_values WHERE key=?").run(`prompt-stream:${id}`);
       const row = this.db.prepare("SELECT inbox_key, inbox_keys FROM bridge_operation_inputs WHERE operation_id = ?")
         .get(id) as { inbox_key: string; inbox_keys: string | null } | undefined;
       if (!row) return;

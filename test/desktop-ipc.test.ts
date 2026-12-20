@@ -2308,6 +2308,38 @@ test("uncertain input checks fairly cover a backlog longer than the five minute 
   assert.equal(s.store.uncertainPromptStats().count, 12);
 });
 
+test("Codex recovery checks the dispatch stream across separate reconciliation passes", async t => {
+  for (const reconnect of [false, true]) await t.test(reconnect ? "reconnected" : "same stream", async t => {
+    const s = runtimeSetup(t);
+    const operationId = "uncertain-before-recovery";
+    const eventId = "message:52";
+    const key = JSON.stringify([s.peerId, eventId]);
+    assert.ok(s.store.receiveInput({ eventId, peerId: s.peerId, senderId: s.access.ownerId, text: "old prompt" }));
+    assert.ok(s.store.claimInput(key));
+    s.store.markInputPreparing([key]);
+    s.store.beginPromptDispatch(operationId, s.binding, [key], s.binding.id);
+    s.store.recover();
+    const runtime = s.runtime as unknown as { reconcileUncertainOperation(): void; operationReconciliation: Promise<void> | null };
+    let reads = 0;
+    s.desktop.findAcceptedInput = async () => ++reads === 1 ? null : "original-turn";
+    runtime.reconcileUncertainOperation();
+    await runtime.operationReconciliation;
+    assert.equal(reads, 1);
+    assert.equal(s.store.operationState(operationId), "uncertain");
+    if (reconnect) {
+      s.store.stopStreaming(s.binding.id);
+      s.store.setAttached(s.binding.id, true);
+    }
+    s.advance(310_000);
+    runtime.reconcileUncertainOperation();
+    await runtime.operationReconciliation;
+    assert.equal(reads, reconnect ? 1 : 2);
+    assert.equal(s.store.operationState(operationId), reconnect ? "uncertain" : "accepted");
+    assert.deepEqual(s.store.acceptedTurns(s.binding.id), reconnect ? [] : [{ turnId: "original-turn", operationId }]);
+    assert.equal(s.store.pendingDeliveries().some(d => d.key === "reconciled-operation:" + operationId), !reconnect);
+  });
+});
+
 test("a changed Codex stream during late acknowledgement cannot acquire the previous receipt", async t => {
   const s = runtimeSetup(t);
   const operationId = "late-stream-change";

@@ -1954,6 +1954,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
     text: string; random_id: number; keyboard?: string }[] = [];
   const calls: string[] = [];
   const submitted: string[] = [];
+  const submittedIds: string[] = [];
   const reply = "я".repeat(3700);
   let denied = true;
   const sdk: SessionClient = {
@@ -1961,6 +1962,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
     status: async () => ({ data: {} }), messages: async () => ({ data: messages }),
     promptAsync: async ({ body }) => {
       submitted.push(body.parts[0].text);
+      submittedIds.push(body.messageID);
       const result = answer("msg_full", reply);
       messages.push(admitted(body), { ...result, info: { ...result.info, parentID: body.messageID } });
       return { response: { status: 204 } };
@@ -2042,6 +2044,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   assert.ok(!calls.includes("messages.getHistory"));
   await first.send(11, "hello");
   assert.deepEqual(submitted, ["hello"]);
+  const ingress = first.store.inputReceipt(JSON.stringify([peer, "message:11"]))!;
   assert.equal(first.store.pendingDeliveries().filter(d => d.firstView).length, 1);
   const before = traceOpenCode(file, peer, 11);
   assert.equal(before?.state, "recorded");
@@ -2080,9 +2083,15 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
   const after = traceOpenCode(file, peer, 11)!;
   assert.equal(after.operation, before.operation);
   assert.equal(after.input, before.input);
-  assert.deepEqual(after.fragments.map(m => [m.state, m.message, m.part, m.randomId, m.cmid]),
-    fragments.map((m, i) => ["delivered", "msg_full", i, m.random_id, m.conversation_message_id]));
-  assert.doesNotMatch(JSON.stringify(after), /hello|яя|keyboard|QA|project/);
+  // Random OpenCode IDs can contain short words such as the session title
+  // "QA". Check each ID at its source and reject every extra field instead.
+  assert.deepEqual(submittedIds, [after.input]);
+  assert.deepEqual(after, {
+    peer, cmid: 11, operation: ingress.operationId, binding: ingress.bindingId,
+    generation: ingress.revision, input: submittedIds[0], state: "recorded",
+    fragments: fragments.map((m, part) => ({ state: "delivered", message: "msg_full", kind: "final",
+      part, randomId: m.random_id, cmid: m.conversation_message_id })),
+  });
   assert.ok(fragments.every(m => m.peer_id === peer && m.conversation_message_id > 11));
   assert.equal(new Set(sent.map(m => m.random_id)).size, sent.length);
   assert.ok(calls.includes("messages.sendMessageEventAnswer"));

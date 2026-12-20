@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { InputBatcher } from "./input-batcher.js";
 import type { IngressReceipt } from "./input-route.js";
 import { ApplicationRegistry } from "./applications.js";
-import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
+import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type SubmitTaskReceipt, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
 import { TaskSuggestions } from "./suggestions.js";
@@ -1132,35 +1132,40 @@ export class TaskManager {
       } };
       // A single edited VK fragment must never replace the complete merged turn.
       if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);
-      if (mode !== "send") {
+      let receipt: SubmitTaskReceipt | null;
+      if (queued) {
         if (!this.desktop.queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
         this.files?.markQueued(binding.id, operationId);
         diagnosticEvent("input.adapter", { stage: "queue", outcome: "start" });
-        const queuedId = await this.desktop.queue(request);
-        this.store.rememberQueuedInput(binding.id, operationId, queuedId);
-        accepted();
-        this.files?.finish(binding.id, operationId, "accepted");
-        diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: queuedId });
-        this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });
+        receipt = { mode: "queue", submissionId: await this.desktop.queue(request) };
+      } else {
+        diagnosticEvent("input.adapter", { stage: "dispatch", outcome: "start" });
+        receipt = this.desktop.submitWithReceipt
+          ? await this.desktop.submitWithReceipt(request)
+          : (await this.desktop.submit(request), null);
+      }
+      // The RPC really succeeded, but its original VK destination may have
+      // retired while waiting. Close only that operation, never the new route.
+      if (!current()) {
+        this.store.settlePromptDispatch(operationId, "accepted");
+        diagnosticEvent("input.result", { outcome: receipt ? "accepted" : "adapter-returned", stage: "receipt" });
         return;
       }
-      diagnosticEvent("input.adapter", { stage: "dispatch", outcome: "start" });
-      const receipt = this.desktop.submitWithReceipt
-        ? await this.desktop.submitWithReceipt(request)
-        : (await this.desktop.submit(request), null);
       if (receipt?.mode === "queue") {
         this.store.atomic(() => {
           this.store.rememberQueuedInput(binding.id, operationId, receipt.submissionId);
           accepted();
-          this.store.setValue(`route-failure:${binding.id}`, null);
-          this.files?.markQueued(binding.id, operationId);
+          if (!queued) {
+            this.store.setValue(`route-failure:${binding.id}`, null);
+            this.files?.markQueued(binding.id, operationId);
+          }
           this.files?.finish(binding.id, operationId, "accepted");
         });
         this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });
         diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: receipt.submissionId });
         return;
       }
-      if (receipt?.turnId && current()) trackCodexTurn(this.store, binding, receipt.turnId, operationId);
+      if (receipt?.turnId) trackCodexTurn(this.store, binding, receipt.turnId, operationId);
       accepted();
       this.store.setValue(`route-failure:${binding.id}`, null);
       this.files?.finish(binding.id, operationId, "accepted", receipt?.turnId ?? undefined);

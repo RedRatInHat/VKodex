@@ -116,6 +116,10 @@ export class InputJournal {
     return matchesInputRoute(input, this.destination(input.peerId, false).route, key => this.read(key));
   }
 
+  currentReceipt(receipt: InputReceipt) {
+    return sameInputRoute(receipt, this.destination(receipt.peerId, false).route);
+  }
+
   save(key: string, receipt: InputReceipt) {
     if (this.durable) this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(key, JSON.stringify(receipt));
     else this.store.setValue(pendingRoutePrefix + key, receipt);
@@ -128,13 +132,16 @@ export class InputJournal {
   }
 }
 
+function sameInputRoute(r: InputReceipt, current: InputRoute) {
+  return Number.isSafeInteger(current.revision) && current.revision >= 0 && r.provider === current.provider &&
+    r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address &&
+    r.permissionRevision === current.permissionRevision && r.window === current.window && r.detached === current.detached;
+}
+
 export function matchesInputRoute(input: BridgeInput, current: InputRoute, receipt: (key: string) => InputReceipt | null) {
-  if (!Number.isSafeInteger(current.revision) || current.revision < 0) return false;
   const events = input.mergedEventIds ?? [input.eventId];
   return events.length > 0 && events.every(event => {
     const r = receipt(JSON.stringify([input.peerId, event]));
-    return !!r && r.peerId === input.peerId && r.senderId === input.senderId && r.provider === current.provider &&
-      r.bindingId === current.bindingId && r.revision === current.revision && r.address === current.address &&
-      r.permissionRevision === current.permissionRevision && r.window === current.window && r.detached === current.detached;
+    return !!r && r.peerId === input.peerId && r.senderId === input.senderId && sameInputRoute(r, current);
   });
 }

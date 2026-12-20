@@ -164,6 +164,47 @@ test("recovery never resends a dispatched Codex input and retires its temporary 
   assert.deepEqual(attempts, []);
 });
 
+test("an unresolved dispatch keeps its stream identity through a Codex-only restart and provider migration", t => {
+  const file = join(mkdtempSync(join(tmpdir(), "vkodex-prompt-stream-")), "state.sqlite");
+  const before = new BridgeStore(file);
+  try {
+    const b = attach(before);
+    before.receiveInput(input);
+    before.claimInput(key);
+    before.markInputPreparing([key]);
+    before.beginPromptDispatch("dispatched", b, [key], b.id);
+    before.settlePromptDispatch("dispatched", "uncertain");
+    assert.equal(before.inputReceipt(key), null);
+  } finally { before.close(); }
+  const { store } = fixture(t, true, file);
+  store.recover();
+  const b = store.byPeer(peerId)!;
+  assert.equal(store.matchesPromptStream("dispatched", key, b), true);
+  assert.match(store.getValue<string>("prompt-stream:dispatched")!, /^[a-f0-9]{64}$/u);
+  store.setChat(b.id, peerId + 1, 331);
+  assert.equal(store.matchesPromptStream("dispatched", key, store.getBinding(b.id)!), false);
+  store.setChat(b.id, peerId, 330);
+  store.stopStreaming(b.id);
+  store.setAttached(b.id, true);
+  assert.equal(store.matchesPromptStream("dispatched", key, store.getBinding(b.id)!), false);
+  store.settlePromptDispatch("dispatched", "rejected");
+  assert.equal(store.getValue("prompt-stream:dispatched"), null);
+});
+
+test("older unresolved dispatches still check the original durable VK receipt when available", t => {
+  const { store } = fixture(t, true);
+  const b = attach(store);
+  store.receiveInput(input);
+  store.claimInput(key);
+  store.recordOperation("older", b, key, b.id);
+  store.settlePromptDispatch("older", "uncertain");
+  assert.ok(store.inputReceipt(key));
+  assert.ok(store.matchesPromptStream("older", key, store.getBinding(b.id)!));
+  store.stopStreaming(b.id);
+  store.setAttached(b.id, true);
+  assert.equal(store.matchesPromptStream("older", key, store.getBinding(b.id)!), false);
+});
+
 test("a detached Codex receipt cannot authorize a prompt on reattachment", async t => {
   const { store, manager, attempts } = fixture(t);
   const b = attach(store);
