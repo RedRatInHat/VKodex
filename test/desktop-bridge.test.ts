@@ -315,6 +315,9 @@ class Chat implements BridgeChat {
     this.renameHook?.(); await beforeWrite(); this.renames.push({ peerId, title });
     if (this.renameError) throw this.renameError;
   }
+  async findSent(peer: number, view: View, randomId: number): Promise<MessageHandle | null> {
+    return this.sent.find(item => item.peerId === peer && item.randomId === randomId && item.view.text === view.text)?.handle ?? null;
+  }
   async send(peer: number, view: View, randomId: number): Promise<MessageHandle> {
     this.sendAttempts.push({ peerId: peer, view, randomId });
     const previous = this.sent.find(item => item.randomId === randomId);
@@ -4475,9 +4478,9 @@ test("explicit detach during an ambiguous send recovery prevents follow-up edits
   s.chat.lostSendResponse = true;
   s.mirror.accept(binding.id, event); await s.worker.flush();
   s.mirror.accept(binding.id, { ...event, text: "Never edit after leaving" });
-  const send = s.chat.send.bind(s.chat);
-  s.chat.send = async (peer, view, randomId) => {
-    const handle = await send(peer, view, randomId);
+  const lookup = s.chat.findSent.bind(s.chat);
+  s.chat.findSent = async (peer, view, randomId) => {
+    const handle = await lookup(peer, view, randomId);
     if (peer === peerId) s.store.stopStreaming(binding.id);
     return handle;
   };
@@ -4486,7 +4489,7 @@ test("explicit detach during an ambiguous send recovery prevents follow-up edits
   assert.equal(s.chat.edits.length, 0);
   s.store.recover(); s.store.setAttached(binding.id, true);
   s.advance(); await s.worker.flush();
-  assert.equal(s.chat.sendAttempts.filter(item => item.peerId === peerId).length, 2);
+  assert.equal(s.chat.sendAttempts.filter(item => item.peerId === peerId).length, 1);
   assert.equal(s.chat.edits.length, 0);
 });
 
@@ -4736,6 +4739,7 @@ test("old thinking deletion retries safely without duplicating an ambiguous indi
   assert.equal(s.store.pendingDeliveries().filter(item => item.kind === "delete").length, 1);
   s.chat.failDeletes = false; s.advance(); await s.worker.flush();
   assert.deepEqual(s.chat.deletes, [oldIndicator]);
+  assert.equal(s.chat.sendAttempts.filter(attempt => attempt.randomId === s.chat.sent[0]!.randomId).length, 1);
   assert.equal(s.store.pendingDeliveries().filter(item => item.kind === "delete").length, 0);
 });
 
@@ -5002,7 +5006,7 @@ test("VK deletes a retired indicator for everyone using its conversation message
   assert.deepEqual(params, { peer_id: peerId, cmids: 42, delete_for_all: 1, group_id: access.groupId });
 });
 
-test("outbox retries an ambiguous send with the same random_id and retains edit handles", async t => {
+test("outbox reconciles an ambiguous send with the same random_id and retains edit handles", async t => {
   const s = setup(t); const binding = s.attach(); s.chat.lostSendResponse = true;
   s.mirror.accept(binding.id, { type: "progress", id: "p", turnId: "turn", text: "First" });
   await s.worker.flush(); assert.equal(s.store.pendingDeliveries().length, 1);
@@ -5034,7 +5038,6 @@ test("progress arriving after a lost send response is edited onto the recovered 
   await restartedWorker.flush();
   assert.equal(s.chat.sent.length, 1);
   assert.deepEqual(s.chat.sendAttempts.map(item => ({ randomId: item.randomId, view: item.view })), [
-    { randomId: firstAttempt.id, view: { text: "Before timeout", silent: true } },
     { randomId: firstAttempt.id, view: { text: "Before timeout", silent: true } },
   ]);
   assert.match(s.chat.edits.at(-1)!.view.text, /After timeout/u);

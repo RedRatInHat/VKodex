@@ -4,13 +4,14 @@ import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { exerciseInputContract } from "./support/application-input-contract.js";
+import { exerciseDeliveryContract } from "./support/application-delivery-contract.js";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
 import Database from "better-sqlite3";
 import { APIError, VK } from "vk-io";
-import { DesktopVkGateway } from "../src/platforms/vk/desktop-gateway.js";
+import { DesktopVkGateway, vkSendParams } from "../src/platforms/vk/desktop-gateway.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { BridgeRuntime } from "../src/bridge/runtime.js";
@@ -862,6 +863,26 @@ test("a VK delivery guard failure stays visible until this final can be sent or 
   }
 });
 
+test("the common outbox recovers lost receipts for both Codex profiles and OpenCode without replay", async t => {
+  const s = await scenario(t, true, true);
+  const text = "Ответ 1";
+  await s.send(90, "test");
+  const { store } = s.state;
+  const others = ["", "vscode"].map((sourceId, index) => {
+    const binding = store.ensureBinding({ hostId: "local", sourceId, threadId: sessionID,
+      title: "Same thread", workspace: target.directory, updatedAt: 1 });
+    const peerId = peer + 1 + index;
+    store.setChat(binding.id, peerId, peerId - 2_000_000_000);
+    store.enqueue("final:" + binding.id, peerId, { text }, binding.id);
+    return peerId;
+  });
+  await exerciseDeliveryContract({
+    current: () => s.state, peers: [peer, ...others], text, writes: () => s.vk,
+    fault(lose, hide) { s.flags.loseVK = lose; s.flags.dropReceipt = hide; },
+    restart: () => s.reboot(), advance: () => s.jump(),
+  });
+});
+
 test("VK accepted a final but lost its acknowledgment, restart checks the receipt instead of resending", async t => {
   const s = await scenario(t);
   await s.send(8, "test");
@@ -1374,7 +1395,8 @@ test("VK readback needs the exact sender, peer, text and random_id; permission c
   assert.deepEqual(await gateway.pilotMembers(peer), [42, -101]);
   data = { count: 3, items: [{ member_id: 42 }, { member_id: -101 }] };
   assert.deepEqual(await gateway.pilotMembers(peer), []);
-  for (const mismatch of [{ from_id: 42 }, { peer_id: peer + 1 }, { random_id: 12 }, { text: "wrong" }]) {
+  for (const mismatch of [{ from_id: 42 }, { peer_id: peer + 1 }, { random_id: 12 }, { text: "wrong" },
+    { deleted: 1 }, { conversation_message_id: 0 }]) {
     data = { items: [{ ...receipt, ...mismatch }] };
     assert.equal(await gateway.findSent(peer, view, 122), null);
   }
@@ -1382,6 +1404,21 @@ test("VK readback needs the exact sender, peer, text and random_id; permission c
   assert.equal(await gateway.findSent(peer, view, 122), null);
   data = { items: [receipt] };
   assert.deepEqual(await gateway.findSent(peer, view, 122), { peerId: peer, conversationMessageId: 350 });
+  const batch = { ...view, attachments: ["doc-101_51", "photo42_7_example"] };
+  const doc = { type: "doc", doc: { id: 51, owner_id: -101 } };
+  const photo = { type: "photo", photo: { id: 7, owner_id: 42 } };
+  for (const attachments of [undefined, [photo, doc], [doc], [doc, doc], [doc, { ...photo, photo: { id: 7, owner_id: 43 } }]]) {
+    data = { items: [{ ...receipt, attachments }] };
+    assert.equal(await gateway.findSent(peer, batch, 122), null);
+  }
+  data = { items: [{ ...receipt, attachments: [doc, photo] }] };
+  assert.equal(await gateway.findSent(peer, view, 122), null);
+  assert.equal((await gateway.findSent(peer, batch, 122))?.conversationMessageId, 350);
+  const panel = { text: "VKodex · менеджер\n" + "x".repeat(5_000), buttons: [{ label: "Назад", action: "menu" }] };
+  const wire = vkSendParams(peer, panel, 122);
+  assert.notEqual(wire.message, panel.text);
+  data = { items: [{ ...receipt, text: wire.message }] };
+  assert.equal((await gateway.findSent(peer, panel, 122))?.conversationMessageId, 350);
   await assert.rejects(gateway.pilotFloor(peer));
 });
 

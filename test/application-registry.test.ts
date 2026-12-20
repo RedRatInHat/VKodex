@@ -4,6 +4,7 @@ import { ManagerCatalog } from "../src/bridge/manager-catalog.js";
 import { sessionCatalog } from "../src/bridge/session-catalog.js";
 import { ApplicationRegistry, applicationChat, type ApplicationConnection, type ApplicationRegistration } from "../src/bridge/applications.js";
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
+import { ChatRateLimitError } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { applicationStore, type ApplicationStore } from "../src/bridge/application-store.js";
@@ -682,6 +683,55 @@ test("only an original private verify command can reopen its own registered read
   store.setValue(store.readbackDenial(second, access)!.key, renewed);
   assert.equal(await verify(renewed), renewed);
   assert.equal(store.readbackDenial(second, access)!.nonce, renewed);
+});
+
+test("the VK slot drops obsolete native panels and only an explicit refusal releases a fresh send", async t => {
+  for (const key of ["manager", "application:two:reply"]) {
+    const store = new BridgeStore();
+    t.after(() => store.close());
+    const native = key === "manager";
+    const submitted: string[] = [];
+    let now = 1, lookup = 0;
+    const update = (text: string) => store.enqueue(key, access.ownerId, { text }, null, native && "panel");
+    update("original");
+    const chat = deliveryChat({
+      async sendChecked(_peer, view, _id, authorize) {
+        if (native && view.text === "original") update("new");
+        await authorize();
+        submitted.push(view.text);
+        if (submitted.length === 1) throw new ChatRateLimitError(1_000);
+        throw Error("unknown");
+      },
+      async findSent(peerId) {
+        lookup++;
+        if (lookup === 1) throw new ChatRateLimitError(2_000);
+        return { peerId: lookup === 2 ? peerId + 1 : peerId, conversationMessageId: 1 };
+      },
+    });
+    const registry = new ApplicationRegistry({ ...context, store, chat, applications: [fixture("two").registration] });
+    const flush = () => new DeliveryWorker(chat, store, new AccessGate(access, store), 0, () => now, 50, registry).flush();
+    if (native) {
+      await flush();
+      assert.deepEqual(submitted, []);
+      assert.equal(store.pendingDeliveries()[0]?.firstView, null);
+    }
+    const text = native ? "new" : "original";
+    await flush();
+    await flush();
+    assert.deepEqual(submitted, [text]);
+    assert.equal(store.pendingDeliveries()[0]?.firstView, null);
+    now += 10_001;
+    await flush(); // unknown
+    await flush(); // lookup rate limited
+    now += 10_001;
+    await flush(); // receipt for another peer
+    assert.equal(store.deliveryHandle(key), null);
+    assert.deepEqual(store.pendingDeliveries()[0]?.firstView, { text });
+    await flush();
+    assert.equal(lookup, 3);
+    assert.deepEqual(submitted, [text, text]);
+    assert.deepEqual(store.deliveryHandle(key), { peerId: access.ownerId, conversationMessageId: 1 });
+  }
 });
 
 test("the gateway obtains one send claim and only looks up the original receipt after a lost reply", async t => {

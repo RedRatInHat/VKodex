@@ -60,6 +60,49 @@ export class DeliveryWorker {
     return !!binding?.attached && binding.peerId === delivery.peerId;
   }
 
+  /** One VK write protocol for both immutable answers and editable messages.
+   * A durable first view without a handle permits only a history lookup. */
+  private async obtainReceipt(d: Delivery, current: (cmid?: number) => boolean,
+    checkAudience: () => Promise<void>, provider?: string): Promise<MessageHandle> {
+    const authorize = async () => {
+      if (!current()) throw Error("Stale delivery");
+      await checkAudience();
+      if (!current()) throw Error("Stale delivery");
+    };
+    let receipt: MessageHandle | null;
+    if (d.firstView) {
+      if (!this.chat.findSent) throw Error("VK readback unavailable");
+      await authorize();
+      try { receipt = await this.chat.findSent(d.peerId, d.firstView, d.id); }
+      catch (error) {
+        if (error instanceof ChatHistoryDeniedError && provider !== undefined) this.store.denyReadback(d, this.gate.access);
+        throw error;
+      }
+    } else {
+      let claimed = false;
+      const claim = async () => {
+        await authorize();
+        if (claimed || !current() || !(provider === undefined ? this.store.sending(d) : this.store.claimApplicationDelivery(d, provider)))
+          throw Error("Already attempted");
+        claimed = true;
+      };
+      try {
+        if (this.chat.sendChecked) receipt = await this.chat.sendChecked(d.peerId, d.view, d.id, claim);
+        else {
+          await claim();
+          receipt = await this.chat.send(d.peerId, d.view, d.id);
+        }
+      } catch (error) {
+        if (claimed && error instanceof ChatRateLimitError) this.store.releaseRejectedSend(d);
+        throw error;
+      }
+      if (!claimed) throw Error("VK gateway skipped authorization");
+    }
+    if (receipt?.peerId !== d.peerId || !Number.isSafeInteger(receipt.conversationMessageId) ||
+        receipt.conversationMessageId <= 0 || !current(receipt.conversationMessageId)) throw Error("Unconfirmed VK delivery");
+    return receipt;
+  }
+
   private async deliverApplication(d: Delivery, provider: string, connection: ApplicationConnection): Promise<void> {
     const scope = connection.deliveryScope(d);
     const checkAudience = async () => {
@@ -82,31 +125,7 @@ export class DeliveryWorker {
         (scope.kind === "marker" && !this.chat.verifyPilotMarker)) throw Error("Unavailable application delivery");
 
     try {
-      let receipt: MessageHandle | null;
-      if (d.firstView) {
-        // A previous write may have reached VK. A lost receipt only
-        // authorizes a lookup, including on restart and after access returns.
-        if (scope.kind !== "owner") await checkAudience();
-        if (!current()) throw Error("Stale delivery lookup");
-        receipt = await this.chat.findSent(d.peerId, d.firstView, d.id).catch((error: unknown) => {
-          if (error instanceof ChatHistoryDeniedError) this.store.denyReadback(d, this.gate.access);
-          throw error;
-        });
-      } else {
-        let claimed = false;
-        receipt = await this.chat.sendChecked(d.peerId, d.view, d.id, async () => {
-          // This callback runs inside the VK write queue after rate limiting.
-          if (scope.kind !== "owner") {
-            if (!current()) throw Error("Stale application delivery");
-            await checkAudience();
-          }
-          if (!current() || !this.store.claimApplicationDelivery(d, provider)) throw Error("Already attempted");
-          claimed = true;
-        });
-        if (!claimed) throw Error("VK gateway skipped authorization");
-      }
-      if (receipt?.peerId !== d.peerId || !Number.isSafeInteger(receipt.conversationMessageId) ||
-          receipt.conversationMessageId <= 0 || !current(receipt.conversationMessageId)) throw Error("Unconfirmed VK delivery");
+      const receipt = await this.obtainReceipt(d, current, checkAudience, provider);
       if (scope.kind === "marker") {
         await checkAudience();
         if (!current() || !await this.chat.verifyPilotMarker!(receipt, d.view.text, d.id) || !current(receipt.conversationMessageId))
@@ -167,27 +186,25 @@ export class DeliveryWorker {
       attempted++;
       try {
         if (delivery.id > 2_147_483_647) throw new Error("VK random_id range exhausted");
-        const firstView = delivery.firstView ?? delivery.view;
+        if (delivery.kind === "delete" && !delivery.handle && !delivery.firstView) {
+          this.store.completed(delivery);
+          continue;
+        }
+        const handle = delivery.handle ?? await this.obtainReceipt(delivery, () => this.active(delivery), async () => {
+          if (!await this.gate.check(delivery.peerId)) throw Error("Inactive VK destination");
+        });
+        if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0)
+          throw Error("Invalid message handle");
+        if (!delivery.handle) this.store.saveHandle(delivery.id, handle);
+        if (!this.active(delivery)) continue;
         if (delivery.kind === "delete") {
-          let handle = delivery.handle;
-          if (!handle) {
-            if (!delivery.firstView) { this.store.completed(delivery); continue; }
-            handle = await this.chat.send(delivery.peerId, delivery.firstView, delivery.id);
-            if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0) throw new Error("Invalid message handle");
-            this.store.saveHandle(delivery.id, handle);
-            if (!this.active(delivery)) continue;
-          }
           await this.chat.delete(handle);
           this.store.delivered(delivery, handle);
           this.store.recordDeliverySuccess(this.now());
           this.retries.delete(delivery.id);
           continue;
         }
-        if (!delivery.handle) this.store.sending(delivery);
-        const handle = delivery.handle ?? await this.chat.send(delivery.peerId, firstView, delivery.id);
-        if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0) throw new Error("Invalid message handle");
-        this.store.saveHandle(delivery.id, handle);
-        if (!this.active(delivery)) continue;
+        const firstView = delivery.firstView ?? delivery.view;
         const view = JSON.stringify(delivery.view);
         const knownView = this.store.getValue<string>(`delivered-view:${delivery.key}`);
         if ((delivery.handle || JSON.stringify(firstView) !== view) && knownView !== view) await this.chat.edit(handle, delivery.view);
@@ -203,7 +220,7 @@ export class DeliveryWorker {
           return;
         }
         this.store.recordDeliveryFailure(delivery, "transient", undefined, this.now());
-        // Keep the same random_id/handle after a timeout. Never turn a failed edit into a new message.
+        // Reconcile the old send or retry the edit. Never emit another message.
         const attempts = (this.retries.get(delivery.id)?.attempts ?? 0) + 1;
         // Cleanup is best-effort. A community that cannot delete for everyone
         // must not accumulate an immortal queue or block normal VK delivery.

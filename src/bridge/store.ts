@@ -1152,8 +1152,7 @@ export class BridgeStore {
   }
 
   claimApplicationDelivery(d: Delivery, provider: string): boolean {
-    return this.atomic(() => this.currentApplicationDelivery(d, provider) &&
-      this.db.prepare("UPDATE bridge_delivery SET first_view=view WHERE id=? AND first_view IS NULL").run(d.id).changes === 1);
+    return this.atomic(() => this.currentApplicationDelivery(d, provider) && this.sending(d));
   }
 
   private readbackKey(d: Delivery, access: OwnerAccess) {
@@ -2152,8 +2151,20 @@ export class BridgeStore {
     } catch { return false; }
   }
 
-  sending(delivery: Delivery): void {
-    this.db.prepare("UPDATE bridge_delivery SET first_view = COALESCE(first_view, ?) WHERE id = ?").run(JSON.stringify(delivery.view), delivery.id);
+  /** Reserve exactly one first write, after the wait for a VK write slot. */
+  sending(d: Delivery): boolean {
+    if (d.firstView || d.handle || d.kind === "delete") return false;
+    return this.db.prepare("UPDATE bridge_delivery SET first_view=view WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
+      "AND kind=? AND revision=? AND delivered_revision<revision AND handle IS NULL AND first_view IS NULL AND view=?")
+      .run(d.id, d.key, d.bindingId, d.peerId, d.kind, d.revision, JSON.stringify(d.view)).changes === 1;
+  }
+
+  /** Only the writer that received an explicit VK refusal can release its
+   * own claim. A newer panel revision may now be waiting for its first send. */
+  releaseRejectedSend(d: Delivery): void {
+    if (d.firstView || d.handle) return;
+    this.db.prepare("UPDATE bridge_delivery SET first_view=NULL WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
+      "AND handle IS NULL AND first_view=?").run(d.id, d.key, d.bindingId, d.peerId, JSON.stringify(d.view));
   }
   isPending(delivery: Delivery): boolean {
     if (delivery.kind === "activity" || delivery.kind === "delete") return Boolean(this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id = ? AND revision = ? AND delivered_revision < ?").get(delivery.id, delivery.revision, delivery.revision));

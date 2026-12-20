@@ -38,6 +38,22 @@ export function vkSendParams(peerId: number, view: View, randomId: number) {
   };
 }
 
+// A caption alone cannot confirm a file batch. Match the ordered VK object
+// identities without copying an access key from the outbound attachment.
+function sameAttachments(expected: View["attachments"], actual: unknown): boolean {
+  if (actual === undefined) return !expected?.length;
+  if (!Array.isArray(actual) || actual.length !== (expected?.length ?? 0)) return false;
+  return actual.every((item: unknown, index) => {
+    if (!isObject(item) || (item.type !== "doc" && item.type !== "photo")) return false;
+    const data = item[item.type];
+    if (!isObject(data) || !Number.isSafeInteger(data.owner_id) || !data.owner_id ||
+        !Number.isSafeInteger(data.id) || (data.id as number) < 1) return false;
+    const id = item.type + String(data.owner_id) + "_" + String(data.id);
+    const ref = expected?.[index];
+    return ref === id || !!ref?.startsWith(id + "_");
+  });
+}
+
 function editEventId(id: number, updated: number, text: string): string {
   const digest = createHash("sha256").update(JSON.stringify([id, updated, text])).digest("hex").slice(0, 16);
   return `message-edit:${id}:${digest}`;
@@ -516,7 +532,8 @@ export class DesktopVkGateway implements BridgeChat {
       });
     const hits = result.items.filter(m => m.peer_id === peer && m.from_id === -this.config.access.groupId && m.random_id === randomId);
     const m = hits[0];
-    if (hits.length !== 1 || !m || m.text !== view.text || !Number.isSafeInteger(m.conversation_message_id) ||
+    if (hits.length !== 1 || !m || m.deleted || m.text !== boundedInteractiveView(view).text ||
+      !sameAttachments(view.attachments, m.attachments) || !Number.isSafeInteger(m.conversation_message_id) ||
       m.conversation_message_id < 1) return null;
     return { peerId: peer, conversationMessageId: m.conversation_message_id };
   }
