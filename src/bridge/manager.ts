@@ -435,9 +435,13 @@ export class TaskManager {
     if (!input.replyToMessageId) throw new ActionRejectedError("Отправь /buttons ответом на сообщение VKodex с кнопками.");
     const binding = this.store.byPeer(input.peerId);
     const available = binding ? this.suggestions.availableId(binding) : undefined;
-    const buttons = this.store.deliveredButtons(input.peerId, input.replyToMessageId)
-      .filter(button => button.action === MENU_BUTTON.action || input.peerId === this.access.ownerId && this.applications.availableAction(input, button.action) || available && suggestionCallback(button.action)?.id === available
-        || this.store.scopedAction(button.action, input.peerId, input.peerId === this.access.ownerId));
+    const keyboard = this.store.deliveredKeyboard(input.peerId, input.replyToMessageId);
+    const buttons = keyboard?.buttons.filter(({ action }) => {
+      if (keyboard.provider !== undefined) return this.applications.availableAction(input, action, keyboard.provider);
+      return action === MENU_BUTTON.action || this.applications.availableAction(input, action) ||
+        (available && suggestionCallback(action)?.id === available) ||
+        this.store.scopedAction(action, input.peerId, input.peerId === this.access.ownerId);
+    }) ?? [];
     if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
       { text: buttons.map(button => `${button.label}\n/button ${button.action}`).join("\n\n"), silent: true }, binding?.id ?? null);

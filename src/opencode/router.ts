@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
+import { managerButtons, type ManagerReceipt } from "../bridge/manager-buttons.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
@@ -48,11 +49,16 @@ function deliveryKey(b: OpenCodeBinding, key: string) {
 function messagePosition(input: BridgeInput) {
   return Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
 }
-type Decision = "compact-warn" | "compact-release" | "bind" | "check" | "wait" | "warn" | "release" | "disconnect" | "reconnect" |
-  "new-ask" | "new-confirm" | "new-check";
-type Action = { kind: Decision; until: number; owner: number; destination: string; bindingId?: string;
-  creation?: { epoch: string; previous: string | null };
-  generation?: number; operation?: string; revision?: number; controlRevision?: string };
+const managerLabels = {
+  "compact-warn": "Сверить сжатие", "compact-release": "Закрыть без повтора",
+  bind: "Подключить", check: "Проверить доставку", wait: "Ждать", warn: "Закрыть без повтора",
+  release: "Закрыть без повтора", disconnect: "Отключить", reconnect: "Подключить снова",
+  "new-ask": "Новая сессия", "new-confirm": "Создать", "new-check": "Проверить создание",
+};
+type Decision = keyof typeof managerLabels;
+type Proof = { creation?: { epoch: string; previous: string | null }; operation?: string; revision?: number };
+type Action = ManagerReceipt<Decision, Proof>;
+type Buttons = ReturnType<typeof managerButtons<Decision, Proof>>;
 const membershipIssues = {
   lookup: "не удалось получить список участников из VK",
   audience: "состав беседы не подтверждён",
@@ -152,7 +158,8 @@ class SessionRoute {
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, private readonly chat: ApplicationChat,
-    readonly pilot: OpenCodePilot, private readonly notice: () => string, private readonly now: () => number = Date.now) {
+    readonly pilot: OpenCodePilot, private readonly notice: () => string, private readonly buttons: Buttons,
+    private readonly now: () => number = Date.now) {
     const journal = openCodeJournal(store);
     if (!journal?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.checkedDelivery ||
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
@@ -200,7 +207,7 @@ class SessionRoute {
     return this.exchanging() ? this.pilot.connection()?.epoch ?? null : null;
   }
 
-  owns(action: Action) { return action.destination === this.destination; }
+  owns(destination: string) { return destination === this.destination; }
 
   private binding() {
     const b = this.journal.byPeer(this.pilot.peerId);
@@ -258,21 +265,24 @@ class SessionRoute {
     });
   }
 
-  private button(label: string, kind: Decision, op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">,
-    binding?: OpenCodeBinding, creation?: Action["creation"]): Button {
-    const action = "oc:" + randomUUID();
-    const value: Action = { kind, until: this.now() + 600_000, owner: this.access.ownerId, destination: this.destination,
-      ...(this.pilot.control ? { controlRevision: this.pilot.control.state().revision } : {}),
-      ...(binding ? { bindingId: binding.id, generation: binding.revision } : {}), ...(creation ? { creation } : {}),
-      ...(kind === "bind" && this.pilot.renewal ? { bindingId: this.pilot.renewal.bindingId, generation: 1 } : {}),
-      ...(op ? { operation: op.id, revision: op.revision, bindingId: op.bindingId, generation: op.generation } : {}) };
-    this.store.setValue(action, value);
-    return { label, action };
+  private button(kind: Decision, { op, binding, creation, label }: {
+    op?: Pick<Operation, "id" | "bindingId" | "generation" | "revision">;
+    binding?: OpenCodeBinding;
+    creation?: NonNullable<Action["creation"]>;
+    label?: string;
+  } = {}): Button {
+    const control = this.pilot.control?.state();
+    const scope = op ? { bindingId: op.bindingId, generation: op.generation } :
+      binding ? { bindingId: binding.id, generation: binding.revision } :
+      kind === "bind" && this.pilot.renewal ? { bindingId: this.pilot.renewal.bindingId, generation: 1 } : {};
+    return this.buttons.issue(kind, {
+      destination: this.destination, ...scope, ...(control ? { controlRevision: control.revision } : {}),
+    }, { ...(creation ? { creation } : {}), ...(op ? { operation: op.id, revision: op.revision } : {}) }, label);
   }
 
   private options(op: Operation) {
-    return [this.button("Проверить доставку", "check", op), this.button("Ждать", "wait", op),
-      this.button("Закрыть без повтора", "warn", op)];
+    return [this.button("check", { op }), this.button("wait", { op }),
+      this.button("warn", { op })];
   }
 
   // Report the oldest unmatched VK input. Tool steps, manual turns and
@@ -527,13 +537,13 @@ class SessionRoute {
   }
 
   private decision(input: BridgeInput, b?: OpenCodeBinding) {
-    const action = input.action && this.store.getValue<Action>(input.action);
-    if (!action || input.senderId !== this.access.ownerId || input.peerId !== this.access.ownerId ||
-      action.owner !== this.access.ownerId || action.destination !== this.destination || action.until <= this.now() ||
-      b?.id !== action.bindingId || b?.revision !== action.generation) throw Error("Expired OpenCode button");
-    if (b && this.active(b) !== (action.kind !== "bind")) throw Error("Stale OpenCode window");
     const control = this.pilot.control?.state();
-    if (control?.revision !== action.controlRevision) throw Error("Stale connection control");
+    const action = this.buttons.resolve(input, {
+      destination: this.destination,
+      ...(b ? { bindingId: b.id, generation: b.revision } : {}),
+      ...(control ? { controlRevision: control.revision } : {}),
+    });
+    if (b && this.active(b) !== (action.kind !== "bind")) throw Error("Stale OpenCode window");
     if (action.kind === "disconnect" || action.kind === "reconnect") {
       if (!b?.ownerText || !control || control.enabled !== (action.kind === "disconnect"))
         throw Error("Stale connection control");
@@ -543,6 +553,9 @@ class SessionRoute {
     if (action.kind === "new-ask" || action.kind === "new-confirm" || action.kind === "new-check") {
       if (!b || !this.creationEnabled(b) || !action.creation || input.mergedEventIds || input.replyToMessageId !== undefined ||
           action.creation.epoch !== this.pilot.connection()?.epoch) throw Error("Stale creation permission");
+      const last = new CreationJournal(this.store, this.access, b.target).current();
+      if ((last?.ticket.id ?? null) !== action.creation.previous ||
+          (action.kind === "new-check") !== (last?.result.state === "unknown")) throw Error("Superseded confirmation");
       return { action };
     }
     if (action.kind === "compact-warn" || action.kind === "compact-release") {
@@ -557,8 +570,6 @@ class SessionRoute {
   }
 
   availableAction(input: BridgeInput, action: string) {
-    if (!action.startsWith("oc:") || input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId) return false;
-    if (action === "oc:menu") return true;
     try { this.decision({ ...input, action }, this.binding()); return true; }
     catch { return false; }
   }
@@ -570,10 +581,8 @@ class SessionRoute {
 
   private creationButton(b: OpenCodeBinding, op: CreationRecord | null, preview = false) {
     const creation = { epoch: this.pilot.connection()!.epoch, previous: op?.ticket.id ?? null };
-    if (op?.result.state === "unknown")
-      return this.button("Проверить создание", "new-check", undefined, b, creation);
-    return preview ? this.button("Создать", "new-confirm", undefined, b, creation) :
-      this.button("Новая сессия", "new-ask", undefined, b, creation);
+    const kind = op?.result.state === "unknown" ? "new-check" : preview ? "new-confirm" : "new-ask";
+    return this.button(kind, { binding: b, creation });
   }
 
   private creationReport(op: CreationRecord) {
@@ -600,8 +609,7 @@ class SessionRoute {
       return this.manager(key, project + prior + question, [this.creationButton(b, last, true)]);
     }
     const check = action.kind === "new-check";
-    if (!action.creation || (last?.ticket.id ?? null) !== action.creation.previous ||
-        check !== (last?.result.state === "unknown")) throw Error("Superseded confirmation");
+    if (!action.creation) throw Error("Missing creation proof");
     const { client } = await this.observe(b);
     this.requireLive(b, client);
     this.decision(input, this.binding());
@@ -632,10 +640,10 @@ class SessionRoute {
       const card = this.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       if (this.pairing) return this.manager(key, card + checkingMarker);
       if (this.pilot.conflicting?.()) return this.manager(key, card + conflicting, b?.ownerText && this.active(b) && this.pilot.control
-        ? [this.button("Отключить", "disconnect", undefined, b)] : undefined);
+        ? [this.button("disconnect", { binding: b })] : undefined);
       if (b?.ownerText && this.active(b) && this.pilot.control && !this.pilot.control.state().enabled)
         return this.manager(key, card + disconnected + " После подключения сверю пропущенные ответы. Ввод из VK за паузу не отправится.",
-          [this.button("Подключить снова", "reconnect", undefined, b)]);
+          [this.button("reconnect", { binding: b })]);
       if ((!b || !this.active(b)) && !this.readyToBind()) return this.manager(key, card + offlinePilot);
       const models = b ? b.models : this.pilot.ownerText?.models;
       const mode = this.pilot.ownerText
@@ -650,18 +658,18 @@ class SessionRoute {
         : "Разрешены только контрольные сообщения пилота.";
       if (b && !this.active(b)) return this.manager(key, card + mode +
         "\nВозобновить доступ к прежней сессии? Сообщения за паузу не отправятся. До подтверждения не пиши в беседу. Возможна проверочная отметка VK.",
-        [this.button("Возобновить пилот", "bind")]);
+        [this.button("bind", { label: "Возобновить пилот" })]);
       if (!b) return this.manager(key, card + mode + "\nПодключить выделенную беседу? При необходимости бот пришлёт служебную отметку. Старые сообщения останутся в приложении.",
-        [this.button(this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" :
-          this.pilot.ownerText?.files ? "Текст и файлы" : this.pilot.ownerText ? "Подключить обычный текст" : "Подключить", "bind")]);
+        [this.button("bind", { label: this.pilot.ownerText?.models ? "Текст и модели" : this.pilot.ownerText?.compact ? "Текст и сжатие" :
+          this.pilot.ownerText?.files ? "Текст и файлы" : this.pilot.ownerText ? "Подключить обычный текст" : managerLabels.bind })]);
       const op = this.blocking(b);
       const compact = this.journal.compaction(b.id);
       const options = compact && this.now() >= compact.at + 150_000
-        ? [this.button("Сверить сжатие", "compact-warn", { ...compact, revision: 1 })]
+        ? [this.button("compact-warn", { op: { ...compact, revision: 1 } })]
         : op ? this.options(op) : undefined;
       const buttons = options ?? [];
       if (this.creationEnabled(b)) buttons.push(this.creationButton(b, new CreationJournal(this.store, this.access, b.target).current()));
-      if (b.ownerText && this.pilot.control) buttons.push(this.button("Отключить", "disconnect", undefined, b));
+      if (b.ownerText && this.pilot.control) buttons.push(this.button("disconnect", { binding: b }));
       return this.manager(key, card + mode + "\n" + this.report(b), buttons.length ? buttons : undefined);
     }
     input = { ...input, action: code };
@@ -716,7 +724,7 @@ class SessionRoute {
     }
     if (action.kind === "warn") return this.manager(key,
       "OpenCode ещё может выполнить прежний запрос. Закрыть ожидание без отмены и повторной отправки?",
-      [this.button("Закрыть без повтора", "release", op)]);
+      [this.button("release", { op })]);
     this.store.atomic(() => {
       const current = this.decision(input, this.binding()).op!;
       if (action.kind === "release") {
@@ -829,7 +837,7 @@ class SessionRoute {
       return this.manager(key, "Сессия ещё занята или требует сверки. Ожидание продолжается.");
     if (kind === "compact-warn") return this.manager(key,
       "Сжатие могло начаться. Проверь сессию в OpenCode. Закрыть ожидание без повторного запуска? Это не отменяет сжатие.",
-      [this.button("Закрыть без повтора", "compact-release", { ...op, revision: 1 })]);
+      [this.button("compact-release", { op: { ...op, revision: 1 } })]);
     this.store.atomic(() => {
       if (kind !== "compact-release" || this.decision(input, this.binding()).compact?.id !== op.id) throw Error("Stale compact");
       this.journal.finishCompact(op, "released");
@@ -1321,6 +1329,7 @@ class SessionRoute {
 // session, and the order of entries in configuration has no authority.
 export class OpenCodeRouter {
   private readonly routes: SessionRoute[];
+  private readonly buttons: Buttons;
   private stopped = false;
   private readonly peers = new Map<number, SessionRoute>();
   private readonly codes = new Map<string, SessionRoute>();
@@ -1330,7 +1339,8 @@ export class OpenCodeRouter {
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
-    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, () => this.readbackNotice(), now));
+    this.buttons = managerButtons<Decision, Proof>(picker.controls, managerLabels, store, access, now);
+    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, () => this.readbackNotice(), this.buttons, now));
     for (const route of this.routes) {
       if (this.codes.has(route.code)) throw Error("Ambiguous OpenCode selection");
       this.peers.set(route.pilot.peerId, route);
@@ -1349,9 +1359,8 @@ export class OpenCodeRouter {
   }
 
   private control(action: string) {
-    if (!/^oc:[0-9a-f-]{36}$/u.test(action)) return;
-    const saved = this.store.getValue<Action>(action);
-    return saved ? this.routes.find(route => route.owns(saved) && route.allowed()) : undefined;
+    const destination = this.buttons.destination(action);
+    return destination ? this.routes.find(route => route.owns(destination) && route.allowed()) : undefined;
   }
 
   availableAction(input: BridgeInput, action: string) {

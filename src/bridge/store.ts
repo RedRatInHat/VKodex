@@ -2031,13 +2031,20 @@ export class BridgeStore {
     return Boolean(this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id = ? AND priority_revision >= ?").get(delivery.id, delivery.revision));
   }
 
-  deliveredButtons(peerId: number, conversationMessageId: number): readonly Button[] {
-    const row = this.db.prepare(`SELECT key, view FROM bridge_delivery
-      WHERE peer_id = ? AND kind IN ('send', 'panel') AND handle IS NOT NULL
-        AND revision = delivered_revision AND json_extract(handle, '$.conversationMessageId') = ?
-      ORDER BY id DESC LIMIT 1`).get(peerId, conversationMessageId) as { key: string; view: string } | undefined;
-    if (!row || this.getValue<string>(`delivered-view:${row.key}`) !== row.view) return [];
-    return (JSON.parse(row.view) as View).buttons ?? [];
+  deliveredKeyboard(peerId: number, conversationMessageId: number) {
+    const row = this.db.prepare(`SELECT key, view,
+      (kind='send' AND binding_id IS NULL AND revision=1 AND first_view=view) AS immutable
+      FROM bridge_delivery WHERE peer_id = ? AND kind IN ('send', 'panel') AND handle IS NOT NULL
+        AND revision = delivered_revision AND json_extract(handle, '$.peerId') = ?
+        AND json_extract(handle, '$.conversationMessageId') = ?
+      ORDER BY id DESC LIMIT 1`).get(peerId, peerId, conversationMessageId) as
+        { key: string; view: string; immutable: number | null } | undefined;
+    if (!row) return;
+    // Registered applications persist a single claimed view before sending.
+    // Editable native panels instead need proof of the last delivered edit.
+    const provider = this.deliveryProvider(row.key);
+    if (provider !== undefined ? !row.immutable : this.getValue<string>(`delivered-view:${row.key}`) !== row.view) return;
+    return { provider, buttons: (JSON.parse(row.view) as View).buttons ?? [] };
   }
 
   retireActivity(key: string): void {

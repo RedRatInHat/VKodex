@@ -240,6 +240,59 @@ test("OpenCode creation stays private, requires the current plugin and cannot co
   assert.equal(s.inputs.length, 0);
 });
 
+test("private creation buttons disappear from /buttons when the journal changes, including unknown results", async t => {
+  const calls: string[] = [];
+  const s = await scenario(t, false, true, false, false, true, async (ticket, mode) => {
+    calls.push(mode + ":" + ticket.id);
+    if (mode === "create") throw Error("lost creation reply");
+    return { state: "found", sessionID: "ses_New" };
+  });
+  let pos = 40;
+  const dm = async (text: string, replyToMessageId?: number) => {
+    await s.send(++pos, text, { peerId: 42, ...(replyToMessageId && { replyToMessageId }) });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  const create = (await dm("/opencode new")).buttons![0]!.action;
+  const preview = 1000 + s.vk.length;
+  assert.ok((await dm("/buttons", preview)).text.includes("/button " + create));
+  const check = (await dm("/button " + create)).buttons![0]!.action;
+  const unknown = 1000 + s.vk.length;
+  assert.equal((await dm("/buttons", preview)).text.includes(create), false);
+  assert.ok((await dm("/buttons", unknown)).text.includes("/button " + check));
+  assert.match((await dm("/button " + check)).text, /ses_New/u);
+  assert.equal((await dm("/buttons", unknown)).text.includes(check), false);
+  await dm("/button " + check);
+  s.reboot();
+  await dm("/button " + create);
+  assert.deepEqual(calls, [calls[0], calls[0]!.replace("create:", "check:")]);
+  assert.equal(s.inputs.length, 0);
+});
+
+test("a private disconnect requires an intact unexpired manager receipt", async t => {
+  const s = await scenario(t, false, true, false, false, true);
+  await s.send(10, "/opencode", { peerId: 42 });
+  await s.state.worker.flush();
+  const token = s.vk.at(-1)!.view.buttons!.find(b => b.label === "Отключить")!.action;
+  const record = s.state.store.getValue<Record<string, unknown>>(token)!;
+  const available = () => s.state.applications.availableAction({ senderId: 42, peerId: 42, eventId: "message:21", text: "/buttons" }, token);
+  assert.equal(available(), true);
+  s.state.store.setValue(token, { ...record, until: null });
+  assert.equal(available(), false);
+  const { until, ...incomplete } = record;
+  assert.equal(typeof until, "number");
+  s.state.store.setValue(token, incomplete);
+  assert.equal(available(), false);
+  await s.send(11, "/button " + token, { peerId: 42 });
+  await s.state.worker.flush();
+  assert.doesNotMatch(s.state.router.health().detail, /отключено владельцем/iu);
+  s.state.store.setValue(token, record);
+  s.jump(600_000);
+  assert.equal(available(), false);
+  await s.send(12, "/button " + token, { peerId: 42 });
+  assert.doesNotMatch(s.state.router.health().detail, /отключено владельцем/iu);
+});
+
 test("persistent owner can disconnect one session offline, and only a new private command resumes it", async t => {
   const s = await scenario(t, false, true, false, false, true);
   const original = openCodeJournal(s.state.store)!.bindings();

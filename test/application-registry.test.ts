@@ -67,6 +67,8 @@ test("private controls ask only their issuer about a standalone click, including
   t.after(() => registry.stop());
   const help = { ...input, text: "/buttons", replyToMessageId: 11 };
   assert.equal(registry.availableAction(help, "one:revoked"), false);
+  assert.equal(registry.availableAction(help, "two:ok", "one"), false);
+  assert.equal(registry.availableAction(help, "two:menu", "one"), false);
   assert.equal(registry.availableAction(help, "missing:ok"), false);
   assert.equal(registry.availableAction(help, "one:ok"), true);
   assert.deepEqual(checks, ["one", "one"]);
@@ -428,11 +430,14 @@ test("the gateway obtains one send claim and only looks up the original receipt 
   const id = store.pendingDeliveries()[0]!.id;
   await boot().flush();
   assert.deepEqual(sent, [id]);
+  assert.equal(store.deliveredKeyboard(access.ownerId, 11), undefined);
   assert.deepEqual(store.pendingDeliveries()[0]!.firstView, { text: "once" });
   await boot().flush();
   assert.deepEqual(reads, [id]);
   assert.deepEqual(sent, [id]);
   assert.deepEqual(store.deliveryHandle(key), { peerId: 99, conversationMessageId: 11 });
+  assert.deepEqual(store.deliveredKeyboard(access.ownerId, 11), { provider: "two", buttons: [] });
+  assert.equal(store.deliveredKeyboard(access.ownerId + 1, 11), undefined);
 });
 
 test("a stale application cannot write after disconnection in the VK queue or claim a late receipt", async t => {

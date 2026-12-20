@@ -1,9 +1,40 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { managerButtons } from "../src/bridge/manager-buttons.js";
 import { sessionCatalog, type CatalogEntry } from "../src/bridge/session-catalog.js";
 
 const picker = sessionCatalog({ name: "One", command: "/one", prefix: "a" });
 const second = sessionCatalog({ name: "Two", command: "/two", prefix: "b" });
+
+test("private controls keep flat receipts and require the current owner, application, address and revisions", () => {
+  const values = new Map<string, unknown>();
+  const store = { getValue: <T>(key: string) => values.get(key) as T ?? null,
+    setValue(key: string, value: unknown) { values.set(key, value); } };
+  let now = 100;
+  const build = (catalog = picker, ownerId = 42) =>
+    managerButtons<"check", { revision: number }>(catalog.controls, { check: "Проверить" },
+      store, { ownerId, groupId: 1 }, () => now);
+  const scope = { destination: "private", bindingId: "A", generation: 5, controlRevision: "c" };
+  const { action } = build().issue("check", scope, { revision: 2 });
+  const input = { text: "", peerId: 42, senderId: 42, action, eventId: "callback:1" };
+  assert.match(action, /^a:[0-9a-f-]{36}$/u);
+  const receipt = { ...scope, kind: "check", owner: 42, until: 600_100, revision: 2 };
+  assert.deepEqual(values.get(action), receipt);
+  assert.deepEqual(build().resolve(input, scope), receipt);
+  assert.equal(build(second).destination(action), undefined);
+  assert.equal(build(picker, 43).destination(action), undefined);
+  for (const fields of [{ destination: "other" }, { bindingId: "B" }, { generation: 6 }, { controlRevision: "d" }])
+    assert.throws(() => build().resolve(input, { ...scope, ...fields }));
+  for (const fields of [{ senderId: 43 }, { peerId: 43 }, { hasAttachments: true }, { editOfMessageId: 1 }])
+    assert.throws(() => build().resolve({ ...input, ...fields }, scope));
+  for (const fields of [{ kind: "toString" }, { until: "600100" }, { until: NaN }]) {
+    values.set(action, { ...receipt, ...fields });
+    assert.equal(build().destination(action), undefined);
+  }
+  values.set(action, receipt);
+  now = receipt.until;
+  assert.throws(() => build().resolve(input, scope));
+});
 
 test("the creation shortcut selects only the declared catalog with an optional current session code", () => {
   const selected = sessionCatalog({ ...picker.controls, newSession: true });

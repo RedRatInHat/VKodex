@@ -218,11 +218,11 @@ export class ApplicationRegistry {
     } finally { if (manager) this.managerInputs.delete(id); }
   }
 
-  availableAction(input: BridgeInput, action: string): boolean {
+  availableAction(input: BridgeInput, action: string, issuer?: string): boolean {
     if (this.closing || input.peerId !== this.ownerId || input.senderId !== this.ownerId) return false;
     const prefix = catalogRequest("", action)?.prefix;
     const app = prefix && this.addresses.get(prefix);
-    if (!app || this.failures.has(app.key)) return false;
+    if (!app || this.failures.has(app.key) || (issuer !== undefined && issuer !== app.key)) return false;
     if (app.manager && catalogButton(app.catalog!).action === action) return true;
     // /buttons is a reply. Check the standalone /button it would advertise.
     const { peerId, senderId, eventId } = input;
