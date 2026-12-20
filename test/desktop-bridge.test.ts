@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { exerciseModelControls } from "./support/application-model-contract.js";
 import { createDesktopRouting } from "../src/desktop/desktop-routing.js";
 import { spawn } from "node:child_process";
@@ -591,6 +592,29 @@ async function clickPanel(s: ReturnType<typeof setup>, label: string, peer = pee
 }
 
 const settleTitleSync = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+test("common outbox rechecks disconnect at VK authorization and keeps private diagnostics available", async t => {
+  const s = setup(t); const binding = s.attach();
+  const registry = new ApplicationRegistry();
+  registry.registerCodexInput(access, s.store, { canBatch: () => false, parallelRead: () => false, async handle() {} });
+  const gateway = Object.assign(s.chat, {
+    async sendChecked(peer: number, view: View, id: number, authorize: () => Promise<void>) {
+      if (peer === peerId) await registry.disconnect("codex");
+      await authorize();
+      return s.chat.send(peer, view, id);
+    },
+  });
+  const worker = new DeliveryWorker(gateway, s.store, s.gate, 0, s.now, 100, registry);
+  s.store.enqueue("final:task", peerId, { text: "session result" }, binding.id);
+  s.store.enqueue("reply:health", access.ownerId, { text: "bridge status" });
+  await worker.flush();
+  assert.deepEqual(s.chat.sent.map(m => m.view.text), ["bridge status"]);
+  const queued = s.store.pendingDeliveries();
+  assert.deepEqual(queued.map(d => [d.key, d.firstView]), [["final:task", null]]);
+  await worker.flush();
+  assert.deepEqual(s.store.pendingDeliveries(), queued);
+  assert.deepEqual(s.chat.sendAttempts.map(m => m.peerId), [access.ownerId]);
+});
 
 test("manager replies carry menu navigation and obsolete standalone greetings are not resumed", async t => {
   const s = setup(t); const binding = s.attach();

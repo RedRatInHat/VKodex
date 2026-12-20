@@ -190,6 +190,13 @@ export class ApplicationRegistry {
     return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.app?.connection;
   }
 
+  /** Unprefixed rows belong to the built-in adapter or the bridge's
+   * private manager. Explicit disconnects leave manager diagnostics usable.
+   * Normal shutdown still drains already accepted native work. */
+  allowsDefaultDelivery(delivery: Delivery): boolean {
+    return !this.failures.has("codex") || delivery.bindingId === null && delivery.peerId === this.ownerId;
+  }
+
   historyRevision(provider: string, address: HistoryAddress): string | undefined {
     try {
       const revision = this.connection(provider)?.historyRevision?.(address);

@@ -4,7 +4,7 @@ import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { exerciseInputContract } from "./support/application-input-contract.js";
-import { exerciseDeliveryContract } from "./support/application-delivery-contract.js";
+import { exerciseDeliveryContract, exerciseDeliveryDisconnect } from "./support/application-delivery-contract.js";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -863,7 +863,7 @@ test("a VK delivery guard failure stays visible until this final can be sent or 
   }
 });
 
-test("the common outbox recovers lost receipts for both Codex profiles and OpenCode without replay", async t => {
+async function sharedOutbox(t: import("node:test").TestContext) {
   const s = await scenario(t, true, true);
   const text = "Ответ 1";
   await s.send(90, "test");
@@ -876,12 +876,22 @@ test("the common outbox recovers lost receipts for both Codex profiles and OpenC
     store.enqueue("final:" + binding.id, peerId, { text }, binding.id);
     return peerId;
   });
-  await exerciseDeliveryContract({
-    current: () => s.state, peers: [peer, ...others], text, writes: () => s.vk,
-    fault(lose, hide) { s.flags.loseVK = lose; s.flags.dropReceipt = hide; },
+  return {
+    current: () => s.state, text, writes: () => s.vk,
+    targets: [{ peer, provider: "opencode" }, ...others.map(peer => ({ peer, provider: "codex" }))],
+    fault(lose: boolean, hide: boolean) { s.flags.loseVK = lose; s.flags.dropReceipt = hide; },
     restart: () => s.reboot(), advance: () => s.jump(),
-  });
+  };
+}
+
+test("the common outbox recovers lost receipts for both Codex profiles and OpenCode without replay", async t => {
+  await exerciseDeliveryContract(await sharedOutbox(t));
 });
+
+for (const provider of ["codex", "opencode"]) for (const accepted of [false, true])
+  test("common outbox suspends " + provider + (accepted ? " readbacks" : " writes") + " after disconnect", async t => {
+    await exerciseDeliveryDisconnect(await sharedOutbox(t), provider, accepted);
+  });
 
 test("VK accepted a final but lost its acknowledgment, restart checks the receipt instead of resending", async t => {
   const s = await scenario(t);

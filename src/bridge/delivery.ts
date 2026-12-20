@@ -56,7 +56,7 @@ export class DeliveryWorker {
   }
 
   private active(delivery: Delivery): boolean {
-    if (!this.store.isPending(delivery) || this.suppressed(delivery)) return false;
+    if (!this.applications.allowsDefaultDelivery(delivery) || !this.store.isPending(delivery) || this.suppressed(delivery)) return false;
     if (!delivery.bindingId) return true;
     const binding = this.store.getBinding(delivery.bindingId);
     return !!binding?.attached && binding.peerId === delivery.peerId;
