@@ -73,6 +73,19 @@ test("a registered task shows the same active options on its card and help, with
   }
 });
 
+test("the status card keeps task identity, current activity and delivery on separate lines", () => {
+  const { render } = setup();
+  for (const [activity, status] of [["idle", "свободен"], ["busy", "работает"]] as const) {
+    const view = render("status", { activity, status, report: () => "Link\nPending\nLast receipt" });
+    assert.deepEqual(view.text.split("\n"), [
+      "Lab · Статус", "Каталог: Project", "Статус: " + status, "Модель: p/b", "Агент: assistant",
+      "Link", "Pending", "Last receipt",
+    ]);
+    assert.equal(view.buttons!.some(b => b.label === "Модель"), activity === "idle");
+    assert.equal(view.buttons!.some(b => b.label === "Сжать контекст"), activity === "idle");
+  }
+});
+
 test("unavailable sessions suppress model, compact and prompt hints even if the native catalog returns options", () => {
   const { render, commands } = setup();
   for (const activity of ["held", "waiting", "other"] as const) {

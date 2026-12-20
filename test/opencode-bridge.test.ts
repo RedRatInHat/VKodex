@@ -731,6 +731,7 @@ test("Desktop waits show only the action in VK and never steer a question, even 
     await s.state.worker.flush();
     const view = s.vk.at(-1)!.view;
     assert.match(view.text, /вопрос.*Desktop/isu);
+    assert.match(view.text, /Статус: агент задал вопрос[^\n]*\n[\s\S]*OpenCode Desktop подключён\.\nК отправке в VK — \d+/u);
     assert.equal(s.state.router.health().state, "ok");
     assert.doesNotMatch(view.text, /обычный текст/iu);
     assert.deepEqual(view.buttons?.map(b => b.label), ["Обновить"]);
@@ -741,6 +742,7 @@ test("Desktop waits show only the action in VK and never steer a question, even 
     await s.state.worker.flush();
     const permission = s.vk.at(-1)!.view;
     assert.match(permission.text, /разрешение.*Desktop/isu);
+    assert.match(permission.text, /Статус: инструмент запросил разрешение[^\n]*\n[\s\S]*OpenCode Desktop подключён\.\nК отправке в VK — \d+/u);
     assert.doesNotMatch(permission.text, /вопрос|обычный текст/iu);
     assert.deepEqual(permission.buttons?.map(b => b.label), ["Обновить"]);
     assert.equal(s.state.router.health().state, "ok");
@@ -1662,6 +1664,7 @@ test("owner text OpenCode menu navigates the bound task without submitting to ei
   for (const action of ["menu", refresh!.action]) assert.deepEqual(await show("", action), menu);
   assert.deepEqual(await show("Меню"), menu);
   const detail = await show("", status!.action);
+  assert.match(detail.text, /^OpenCode · Статус\nКаталог: .+\nСтатус: агент свободен\nМодель: qa\/small\nАгент: plan\nOpenCode Desktop подключён\.\nК отправке в VK — 0\.\nПоследнее подтверждение/u);
   assert.match(detail.text, /Последнее подтверждение/);
   assert.deepEqual(detail.buttons?.map(b => b.label), ["Обновить", "Меню задачи"]);
   assert.deepEqual(detail, await show("/status"));
@@ -1727,6 +1730,7 @@ test("OpenCode menu hides actions without a fresh session and never reveals unsa
   await s.state.worker.flush();
   const offline = s.vk.at(-1)!.view;
   assert.match(offline.text, /связь.*потеряна/iu);
+  assert.match(offline.text, /Статус: состояние агента неизвестно\nМодель: нет данных[\s\S]*\nСвязь с OpenCode Desktop потеряна.*\nК отправке в VK — 0\./u);
   assert.doesNotMatch(offline.text, /Desktop подключён/);
   assert.doesNotMatch(JSON.stringify(offline), /Сжать контекст|oc:models|private|qa\/small/);
   assert.equal(s.inputs.length, 0);

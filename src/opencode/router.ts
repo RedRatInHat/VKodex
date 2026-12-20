@@ -229,7 +229,8 @@ class SessionRoute {
   }
 
   private report(b: OpenCodeBinding): string {
-    return this.summary(b).detail;
+    const { status, report } = this.summary(b);
+    return "OpenCode · " + status + "\n" + report;
   }
 
   private currentStatus(b: OpenCodeBinding) {
@@ -270,8 +271,8 @@ class SessionRoute {
     } catch { return "назначение требует проверки"; }
   }
 
-  private summary(b: OpenCodeBinding): HealthCheckResult {
-    const { state, text, last, fresh, link } = this.currentStatus(b);
+  private summary(b: OpenCodeBinding, current = this.currentStatus(b)) {
+    const { state, text, last, fresh, link } = current;
     const unknown = this.blocking(b);
     const compact = this.journal.compaction(b.id);
     const delivery = this.notices.deliveryStatus(b.id);
@@ -285,12 +286,25 @@ class SessionRoute {
       last?.issue === "ambiguous" ? "Результат требует сверки. Ввод приостановлен. " : "";
     const recording = waiting ? "Сообщение из VK записано в OpenCode. " +
       (missing ? "Итог не сопоставлен. Сверка продолжается, запрос не повторялся. " : "") : "";
-    const detail = "OpenCode — " + text[state] + ". " + issue + recording +
-      (compact ? "Жду подтверждения сжатия. Ввод приостановлен. Сверка в /opencode. " : "") +
-      (unknown ? "Запись запроса требует сверки. Открой /opencode в личном менеджере. " : "") +
-      delivery.detail +
-      (last?.confirmed !== undefined ? " Последнее подтверждение — " + new Date(last.confirmed).toLocaleString("ru-RU") + "." : "");
-    return { name: "opencode", state: ok ? "ok" : "degraded", detail };
+    const notes = [
+      issue.trim(), recording.trim(),
+      compact && "Жду подтверждения сжатия. Ввод приостановлен. Сверка в /opencode.",
+      unknown && "Запись запроса требует сверки. Открой /opencode в личном менеджере.",
+      delivery.detail,
+      last?.confirmed !== undefined && "Последнее подтверждение — " + new Date(last.confirmed).toLocaleString("ru-RU") + ".",
+    ].filter(Boolean);
+    const detail = "OpenCode — " + text[state] + ". " + notes.join(" ");
+    const health = { name: "opencode", state: ok ? "ok" : "degraded", detail } satisfies HealthCheckResult;
+    // A responsive VK gateway does not establish the state of the native agent.
+    const connection = state === "offline" ? "Связь с OpenCode Desktop потеряна." +
+      (this.pilot.control ? " Жду автоматического подключения." : "")
+      : state === "checking" || state === "permissions" ? "Связь с OpenCode Desktop не подтверждена."
+      : "OpenCode Desktop подключён.";
+    const status = state === "offline" || state === "checking" || state === "permissions"
+      ? "состояние агента неизвестно" : text[state];
+    if (state === "permissions") notes.unshift(text[state]);
+    return { health, status, report: [connection, ...notes].join("\n"), delivery: delivery.detail,
+      held: !!(unknown || compact || last?.issue) };
   }
 
   private blocking(b: OpenCodeBinding) {
@@ -820,8 +834,10 @@ class SessionRoute {
     const current = page === "help" && blocked ? undefined
       : await this.observe(b, !!b.models && page !== "session").catch(error => this.lost(b, error));
     const snap = current?.snap;
-    const { state, text, last } = this.currentStatus(b);
-    const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
+    const observation = this.currentStatus(b);
+    const { state } = observation;
+    const { status, report, delivery, held: pending } = this.summary(b, observation);
+    const held = blocked || pending;
     const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
     const selectable = idle && this.selectableModels(b, snap);
     const after = page !== "session" && current && idle && this.readyForCompact(b, current.client, current.snap);
@@ -838,7 +854,7 @@ class SessionRoute {
     const canSend = snap && snap.count + 2 <= sessionHistoryLimit && !snap.selection.model.variant;
     return { info: {
       client: "OpenCode Desktop", version: b.target.version, manager: picker.controls.command,
-      status: text[state], activity, model: name,
+      status, activity, model: name,
       agent: agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent) ? agent : undefined,
       catalog: current && !protectedText(project) ? project : undefined,
       history: snap ? { count: snap.count, shortId: b.target.sessionID.slice(4).slice(-8) } : undefined,
@@ -847,7 +863,7 @@ class SessionRoute {
       input: !b.ownerText ? "control" : canSend ? "steer" : "desktop",
       choice: !choice || !b.models ? undefined : selectable && current && this.currentChoice(b, current.client, current.snap, choice)
         ? { model: b.models.providerID + "/" + choice.id } : "stale",
-      report: () => this.report(b), delivery: () => this.notices.deliveryStatus(b.id).detail,
+      report: () => report, delivery: () => delivery,
     }, live: {
       selectable: !!selectable,
       compact: current && after ? token => this.store.setValue(token, {
@@ -1043,7 +1059,7 @@ class SessionRoute {
         return { name: "opencode", state: "degraded",
           detail: reserved ? reservationNotice(reserved) : "Ожидается подключение в /opencode." };
       }
-      return this.summary(b);
+      return this.summary(b).health;
     } catch { return { name: "opencode", state: "failed", detail: "Назначение OpenCode требует проверки." }; }
   }
 

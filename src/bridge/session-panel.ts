@@ -22,8 +22,6 @@ export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page:
   info: SessionPanel, live: Availability): View {
   const { activity, input, choice, client } = info;
   const { application, modelsEnabled } = keyboard;
-  if (activity === "waiting" && page !== "help")
-    return keyboard.refresh(info.report() + "\nПосле ответа обнови состояние.", page);
   const idle = activity === "idle";
   const selectable = idle && modelsEnabled && live.selectable;
   const { help, render } = keyboard.page(page, { selectable, compact: idle ? live.compact : undefined });
@@ -39,14 +37,16 @@ export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page:
     if (info.create) commands.push("Новая сессия — " + info.create + " в личном чате с ботом.");
     return render(commands.join("\n"));
   }
-  if (page === "status") return render(info.report());
-
-  const title = page === "session" ? application + " " + info.version + " · Сессия" : application + " · Меню задачи";
+  const title = page === "session" ? application + " " + info.version + " · Сессия"
+    : application + (page === "status" ? " · Статус" : " · Меню задачи");
   const lines = taskCardLines({
     title, status: info.status, model: info.model, agent: info.agent, catalog: info.catalog,
     next: page === "home" && selectable && choice && choice !== "stale"
       ? { model: choice.model, detail: "только для одного сообщения из VK" } : undefined,
   });
+  if (activity === "waiting")
+    return keyboard.refresh([...lines, info.report(), "После ответа обнови состояние."].join("\n"), page);
+  if (page === "status") return render([...lines, info.report()].join("\n"));
   if (page === "session") {
     if (info.history) lines.push("Сообщений в истории: " + info.history.count, "Модель и агент указаны по последнему запросу.",
       "Сессия: …" + info.history.shortId);
