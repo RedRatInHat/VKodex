@@ -1,12 +1,35 @@
-import { sameTask, type CodexTasks } from "../core/codex-tasks.js";
+import { ActionRejectedError, TaskNotOpenError, sameTask, type CodexTasks, type SubmitTaskReceipt, type SubmitTaskRequest } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding } from "./contracts.js";
+import { diagnosticError, diagnosticEvent } from "./diagnostics.js";
 import { observedTerminal } from "./mirror.js";
 import type { OperationResult } from "./session-operation.js";
 import type { BridgeStore } from "./store.js";
 
 type Lookup = Pick<CodexTasks, "findAcceptedInput" | "findQueuedSubmissionOutcome" | "findQueuedSubmission">;
 type CodexResult = OperationResult<"queue", { turnId: string } | { submissionId: string }>;
+type Submission = Lookup & Pick<CodexTasks, "submitWithReceipt" | "submit" | "queue">;
+type PromptResult = CodexResult | OperationResult<ActionRejectedError | TaskNotOpenError, { receipt: SubmitTaskReceipt | null }>;
+
+/** Only failures of the native call can require a history read. A successful
+ * legacy call has no turn proof and cannot be used to enable editing. */
+export async function submitCodexPrompt(client: Submission, request: SubmitTaskRequest & { task: Binding },
+  queued: boolean, current: () => boolean): Promise<PromptResult> {
+  diagnosticEvent("input.adapter", { stage: queued ? "queue" : "dispatch", outcome: "start" });
+  try {
+    if (queued) {
+      if (!client.queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
+      return { kind: "confirmed", receipt: { mode: "queue", submissionId: await client.queue(request) } };
+    }
+    const receipt = client.submitWithReceipt ? await client.submitWithReceipt(request) : (await client.submit(request), null);
+    return { kind: "confirmed", receipt };
+  } catch (error) {
+    diagnosticEvent("input.adapter", { outcome: "failure", ...diagnosticError(error) });
+    if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError) return { kind: "refused", reason: error };
+    const evidence = await readCodexReceipt(client, request.task, request.operationId, current);
+    return evidence.kind === "unknown" ? { kind: "unknown", error } : evidence;
+  }
+}
 
 // A read is never a claim. Capture the epoch before starting the first
 // asynchronous lookup and check it again where the result is committed.

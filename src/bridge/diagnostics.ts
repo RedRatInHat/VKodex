@@ -65,7 +65,7 @@ const words = new Set(["start", "success", "failure", "accepted", "rejected", "u
   "unavailable", "source-missing", "source-mismatch", "protocol-mismatch", "revision-recovery", "source-validation",
   "connect", "discover-owner", "snapshot", "ready", "subscribe", "resume", "verify", "notification", "initialize",
   "before-write", "write-attempt", "write-returned", "response", "late-response", "disconnect", "guard-refused",
-  "pending", "adapter-returned", "receipt", "history-read", "history-reconciled", "invalid-response", "abandoned", "dropped",
+  "pending", "adapter-returned", "after-accept", "receipt", "history-read", "history-reconciled", "invalid-response", "abandoned", "dropped",
   "no-passive-route", "connection-not-ready", "route-changed", "cancelled", "model-not-supported-for-account",
   "active-writer", "owner-busy", "task-not-open", "desktop-unavailable", "replacement-unconfirmed", "other",
   "native-observation-recovery", "passive-snapshot", "opened", "owner-present", "discovery-unavailable", "activation-unconfirmed", "unsupported",

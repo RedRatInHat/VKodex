@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { acceptsSender, BridgeInbox, replyToManager, type NativeInputHandler } from "./inbox.js";
 import { ApplicationRegistry } from "./applications.js";
-import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type SubmitTaskReceipt, type TaskRef } from "../core/codex-tasks.js";
+import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
 import { TaskSuggestions } from "./suggestions.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
-import { currentCodexStream, readCodexReceipt, trackCodexTurn } from "./codex-receipt.js";
+import { currentCodexStream, submitCodexPrompt, trackCodexTurn } from "./codex-receipt.js";
 import { queuedPrompt, sessionControls, sessionVerb } from "./session-controls.js";
 import { TaskPanels } from "./panels.js";
 import { VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
@@ -164,7 +164,11 @@ class CodexInput implements NativeInputHandler {
     if (!this.store.claimInput(inboxKey)) return;
     const mergedKeys = (input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]));
     for (const key of mergedKeys) this.store.claimInput(key);
-    const finish = (uncertain = false) => this.store.finishInputs([inboxKey, ...mergedKeys], uncertain);
+    const finish = (uncertain = false) => {
+      // Prompt settlement already committed all fragments. A later problem
+      // with a local notice must not overwrite that outcome.
+      if (!this.store.inputSettled(inboxKey)) this.store.finishInputs([inboxKey, ...mergedKeys], uncertain);
+    };
     let panelScreen: string | undefined;
     let taskInputScope: TaskInputScope | undefined;
     let preparedTask: { binding: Binding; generation: number } | undefined;
@@ -1025,10 +1029,6 @@ class CodexInput implements NativeInputHandler {
     const inboxKeys = [JSON.stringify([input.peerId, input.eventId]), ...(input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]))];
     const current = () => currentCodexStream(this.store, binding, generation) && this.store.currentInput(input);
     const previousSuggestion = this.suggestions.availableId(binding);
-    const accepted = () => this.store.atomic(() => {
-      this.store.settlePromptDispatch(operationId, "accepted");
-      if (previousSuggestion) this.suggestions.retireAccepted(binding, previousSuggestion, operationId);
-    });
     this.store.markInputPreparing(inboxKeys);
     let prepared: Awaited<ReturnType<TaskFiles["prepare"]>> | undefined;
     try { prepared = await this.files?.prepare(binding, operationId, input.attachments ?? []); }
@@ -1046,141 +1046,102 @@ class CodexInput implements NativeInputHandler {
       throw error;
     }
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
-    try {
-      const author = this.sharedAuthor(binding, input);
-      const request = { task: binding, operationId, text: dispatchText,
-        ...(repeaterRoute ? { repeaterTransport: true as const } : {}), ...(author ? { author } : {}), ...prepared,
-        ...(nativeQueue ? { queueWithoutLiveConnection: true as const } : {}), beforeSend: async () => {
-        assertReady();
-        if (this.store.transferBlocksInput(binding.id) || generation !== this.store.streamGeneration(binding.id) || !await this.gate.check(input.peerId, true) || generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
-        assertReady();
-        if (JSON.stringify(this.store.bindingRepeaterRoute(binding.id)) !== JSON.stringify(repeaterRoute))
-          throw new ActionRejectedError("Маршрут ретранслятора изменился во время подготовки. Сообщение не отправлено.");
-        if (suggestionId) {
-          await this.suggestions.verifyGeneratedTurn(binding, suggestionId, operationId);
-          this.assertInputRoute(input);
-        }
-      } };
-      // A single edited VK fragment must never replace the complete merged turn.
-      if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);
-      let receipt: SubmitTaskReceipt | null;
-      if (queued) {
-        if (!this.desktop.queue) throw new ActionRejectedError("Штатная очередь недоступна в этом подключении Codex.");
-        this.files?.markQueued(binding.id, operationId);
-        diagnosticEvent("input.adapter", { stage: "queue", outcome: "start" });
-        receipt = { mode: "queue", submissionId: await this.desktop.queue(request) };
-      } else {
-        diagnosticEvent("input.adapter", { stage: "dispatch", outcome: "start" });
-        receipt = this.desktop.submitWithReceipt
-          ? await this.desktop.submitWithReceipt(request)
-          : (await this.desktop.submit(request), null);
+    const author = this.sharedAuthor(binding, input);
+    const request = { task: binding, operationId, text: dispatchText,
+      ...(repeaterRoute ? { repeaterTransport: true as const } : {}), ...(author ? { author } : {}), ...prepared,
+      ...(nativeQueue ? { queueWithoutLiveConnection: true as const } : {}), beforeSend: async () => {
+      assertReady();
+      if (this.store.transferBlocksInput(binding.id) || generation !== this.store.streamGeneration(binding.id) || !await this.gate.check(input.peerId, true) || generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
+      assertReady();
+      if (JSON.stringify(this.store.bindingRepeaterRoute(binding.id)) !== JSON.stringify(repeaterRoute))
+        throw new ActionRejectedError("Маршрут ретранслятора изменился во время подготовки. Сообщение не отправлено.");
+      if (suggestionId) {
+        await this.suggestions.verifyGeneratedTurn(binding, suggestionId, operationId);
+        this.assertInputRoute(input);
       }
-      // The RPC really succeeded, but its original VK destination may have
-      // retired while waiting. Close only that operation, never the new route.
-      if (!current()) {
+    } };
+    // A single edited VK fragment must never replace the complete merged turn.
+    if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);
+    if (queued && this.desktop.queue) this.files?.markQueued(binding.id, operationId);
+    const result = await submitCodexPrompt(this.desktop, request, queued, current);
+    if (result.kind === "confirmed") {
+      const direct = "receipt" in result;
+      const proof = direct ? result.receipt : result;
+      const submissionId = proof && "submissionId" in proof ? proof.submissionId : undefined;
+      const turnId = proof && "turnId" in proof ? proof.turnId ?? undefined : undefined;
+      const live = current();
+      const pending = this.store.atomic(() => {
         this.store.settlePromptDispatch(operationId, "accepted");
-        diagnosticEvent("input.result", { outcome: receipt ? "accepted" : "adapter-returned", stage: "receipt" });
-        return;
-      }
-      if (receipt?.mode === "queue") {
-        this.store.atomic(() => {
-          this.store.rememberQueuedInput(binding.id, operationId, receipt.submissionId);
-          accepted();
-          if (!queued) {
-            this.store.setValue(`route-failure:${binding.id}`, null);
-            this.files?.markQueued(binding.id, operationId);
-          }
-          this.files?.finish(binding.id, operationId, "accepted");
-        });
-        this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });
-        diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: receipt.submissionId });
-        return;
-      }
-      if (receipt?.turnId) trackCodexTurn(this.store, binding, receipt.turnId, operationId);
-      accepted();
-      this.store.setValue(`route-failure:${binding.id}`, null);
-      this.files?.finish(binding.id, operationId, "accepted", receipt?.turnId ?? undefined);
-      diagnosticEvent("input.result", { outcome: receipt?.turnId ? "accepted" : "adapter-returned", stage: "receipt",
-        ...(receipt?.turnId ? { turnId: receipt.turnId } : {}) });
-      const messageId = /^message:(\d+)$/u.exec(input.eventId)?.[1];
-      if (messageId && receipt && !input.mergedEventIds && !suggestionId && !repeaterRoute &&
-        generation === this.store.streamGeneration(binding.id) && this.store.byPeer(input.peerId)?.id === binding.id) {
-        this.store.saveEditableRequest(binding.id, {
-          messageId: Number(messageId), senderId: input.senderId, operationId,
-          turnId: receipt.turnId, mode: receipt.mode, text,
-          ...(input.vkSentAtMs ? { vkSentAtMs: input.vkSentAtMs } : {}),
-          ...(input.vkEditedAt ? { vkEditedAt: input.vkEditedAt } : {}),
-          ...(request.author ? { author: request.author } : {}), ...prepared,
-        });
-      }
-    } catch (error) {
-      diagnosticEvent("input.adapter", { outcome: "failure", ...diagnosticError(error) });
-      let reported = error;
-      if (error instanceof ModelUnavailableForAccountError && error.diagnostic.operationId === operationId) {
-        try { this.store.recordForegroundRejection(binding.id, { ...error.diagnostic, at: Date.now(),
-          reason: "model-not-supported-for-account" }, binding); }
-        catch { /* Diagnostic failure cannot turn a definite refusal into an unknown mutation. */ }
-      }
-      if ((error instanceof ActionRejectedError || error instanceof TaskNotOpenError) && this.desktop.isTaskArchived) {
-        const archived = await this.desktop.isTaskArchived(binding).catch(() => false);
-        if (archived) reported = new ActionRejectedError(
-          "Сообщение не отправлено: эта VK-беседа привязана к архивной задаче Codex. "
-          + "/open архив не восстановит. Отправь /detach, если старая беседа больше не нужна, либо выбери актуальную копию задачи в менеджере.",
-        );
-      }
-      if (!(reported instanceof ActionRejectedError)) {
-        const result = await readCodexReceipt(this.desktop, binding, operationId, current);
-        if (result.kind === "refused" && current()) {
-          this.store.atomic(() => {
-            this.store.settlePromptDispatch(operationId, "rejected");
-            if (suggestionId) this.suggestions.releaseRejected(binding, suggestionId, operationId);
-          });
-          this.files?.finish(binding.id, operationId, "rejected");
-          diagnosticEvent("input.result", { outcome: "rejected", stage: "history-reconciled" });
-          throw new ActionRejectedError("Codex подтвердил отказ ранее неопределённого запроса. Повторной отправки не было.");
+        if (!live) return false;
+        if (previousSuggestion) this.suggestions.retireAccepted(binding, previousSuggestion, operationId);
+        if (!queued || !direct) this.store.setValue(`route-failure:${binding.id}`, null);
+        if (submissionId !== undefined) {
+          this.store.rememberQueuedInput(binding.id, operationId, submissionId);
+          if (!queued) this.files?.markQueued(binding.id, operationId);
         }
-        if (result.kind === "confirmed" && current()) {
-          this.store.atomic(() => {
-            accepted();
-            this.store.setValue(`route-failure:${binding.id}`, null);
-            let text: string;
-            if ("turnId" in result) {
-              const pending = trackCodexTurn(this.store, binding, result.turnId, operationId);
-              this.files?.finish(binding.id, operationId, "accepted", result.turnId);
-              if (!pending) return;
-              text = "Codex принял запрос. Подтверждение задержалось. Ожидаю результат без повторной отправки.";
-            } else {
-              this.store.rememberQueuedInput(binding.id, operationId, result.submissionId);
-              this.files?.markQueued(binding.id, operationId);
-              this.files?.finish(binding.id, operationId, "accepted");
-              text = "Codex принял запрос в очередь. Подтверждение задержалось. Ожидаю результат без повторной отправки.";
-            }
-            this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId, { text, silent: true }, binding.id);
-          });
-          diagnosticEvent("input.result", { outcome: "accepted", stage: "history-reconciled",
-            ...("turnId" in result ? { turnId: result.turnId } : { submissionId: result.submissionId }) });
-          return;
-        }
-      }
-      // TaskNotOpenError is raised only after both command routes reject the
-      // request before start/steer is dispatched. Treating it as uncertain
-      // strands a prompt that Codex could not possibly have accepted and also
-      // hides the actual routing failure behind the generic uncertainty check.
-      if (reported instanceof TaskNotOpenError) {
-        const current = this.store.getBinding(binding.id);
-        if (current?.attached && current.peerId === input.peerId && sameTask(current, binding)
-          && current.rolloutPath === binding.rolloutPath && this.store.streamGeneration(binding.id) === generation)
-          this.store.noteRouteFailure(binding.id, Date.now(), "command");
-      }
-      const state = reported instanceof ActionRejectedError || reported instanceof TaskNotOpenError ? "rejected" : "uncertain";
-      this.store.atomic(() => {
-        this.store.settlePromptDispatch(operationId, state);
-        if (suggestionId && state === "rejected") this.suggestions.releaseRejected(binding, suggestionId, operationId);
+        const waiting = !turnId || trackCodexTurn(this.store, binding, turnId, operationId);
+        this.files?.finish(binding.id, operationId, "accepted", turnId);
+        return waiting;
       });
-      this.files?.finish(binding.id, operationId, state);
-      diagnosticEvent("input.result", { outcome: state === "rejected" ? "rejected" : "unknown", ...diagnosticError(reported) });
-      throw reported;
+      diagnosticEvent("input.result", { outcome: turnId || submissionId ? "accepted" : "adapter-returned",
+        stage: !direct ? "history-reconciled" : submissionId ? "queue" : "receipt",
+        ...(turnId && { turnId }), ...(submissionId && { submissionId }) });
+      if (!live) return;
+
+      // Ancillary local writes cannot trigger another lookup or rewrite a
+      // committed acknowledgement as an ambiguous submission.
+      try {
+        if (!direct) {
+          if (pending) this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId, {
+            text: turnId ? "Codex принял запрос. Подтверждение задержалось. Ожидаю результат без повторной отправки."
+              : "Codex принял запрос в очередь. Подтверждение задержалось. Ожидаю результат без повторной отправки.", silent: true,
+          }, binding.id);
+        } else if (proof && "mode" in proof && proof.mode === "queue") {
+          this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });
+        } else {
+          const messageId = /^message:(\d+)$/u.exec(input.eventId)?.[1];
+          if (messageId && proof && "mode" in proof && !input.mergedEventIds && !suggestionId && !repeaterRoute)
+            this.store.saveEditableRequest(binding.id, {
+              messageId: Number(messageId), senderId: input.senderId, operationId,
+              turnId: proof.turnId, mode: proof.mode, text,
+              ...(input.vkSentAtMs ? { vkSentAtMs: input.vkSentAtMs } : {}),
+              ...(input.vkEditedAt ? { vkEditedAt: input.vkEditedAt } : {}),
+              ...(request.author ? { author: request.author } : {}), ...prepared,
+            });
+        }
+      } catch (error) {
+        diagnosticEvent("input.journal", { stage: "after-accept", outcome: "failure", ...diagnosticError(error) });
+        if (direct && submissionId === undefined) this.store.clearEditableRequest(binding.id);
+      }
+      return;
     }
+
+    let reported: unknown = result.kind === "unknown" ? result.error : result.reason;
+    if (reported === "queue" && result.kind === "refused")
+      reported = new ActionRejectedError("Codex подтвердил отказ ранее неопределённого запроса. Повторной отправки не было.");
+    if (reported instanceof ModelUnavailableForAccountError && reported.diagnostic.operationId === operationId) {
+      try { this.store.recordForegroundRejection(binding.id, { ...reported.diagnostic, at: Date.now(),
+        reason: "model-not-supported-for-account" }, binding); }
+      catch { /* Diagnostic failure cannot turn a definite refusal into an unknown mutation. */ }
+    }
+    if (result.kind === "refused" && result.reason !== "queue" && current() && this.desktop.isTaskArchived) {
+      const archived = await this.desktop.isTaskArchived(binding).catch(() => false);
+      if (archived) reported = new ActionRejectedError(
+        "Сообщение не отправлено: эта VK-беседа привязана к архивной задаче Codex. "
+        + "/open архив не восстановит. Отправь /detach, если старая беседа больше не нужна, либо выбери актуальную копию задачи в менеджере.",
+      );
+    }
+    const live = current();
+    const state = result.kind === "refused" ? "rejected" : "uncertain";
+    this.store.atomic(() => {
+      this.store.settlePromptDispatch(operationId, state);
+      if (!live) return;
+      if (reported instanceof TaskNotOpenError) this.store.noteRouteFailure(binding.id, Date.now(), "command");
+      if (suggestionId && state === "rejected") this.suggestions.releaseRejected(binding, suggestionId, operationId);
+      this.files?.finish(binding.id, operationId, state);
+    });
+    diagnosticEvent("input.result", { outcome: state === "rejected" ? "rejected" : "unknown", ...diagnosticError(reported) });
+    if (live) throw reported;
   }
 
   private editTarget(input: BridgeInput, binding: Binding, text: string): (EditableVkRequest & { turnId: string }) | undefined {

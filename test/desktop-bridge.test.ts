@@ -7479,6 +7479,65 @@ test("a lost Codex acknowledgment is confirmed from native history without resub
   assert.match(s.chat.sent.at(-1)!.view.text, /Codex принял запрос/u);
 });
 
+test("Codex receipt boundary keeps an acknowledged operation through local follow-up failures", async t => {
+  for (const mode of ["start", "queue"] as const) await t.test(mode, async t => {
+    const s = setup(t);
+    const binding = s.attach();
+    const input = { ...s.input("new prompt", peerId), eventId: "message:33" };
+    const key = JSON.stringify([peerId, input.eventId]);
+    let lookups = 0;
+    s.desktop.findAcceptedInput = async () => { lookups++; return null; };
+    s.store.saveEditableRequest(binding.id, { messageId: 32, senderId: access.ownerId,
+      operationId: "old-op", turnId: "old-turn", mode: "start", text: "old prompt" });
+    if (mode === "start") {
+      s.store.saveEditableRequest = () => { throw Error("PRIVATE_BOOKKEEPING_FAILURE"); };
+    } else {
+      s.desktop.submitReceipt = { mode, submissionId: "queued-only" };
+      const enqueue = s.store.enqueue.bind(s.store);
+      let fail = true;
+      s.store.enqueue = (...args) => {
+        if (fail && args[0].startsWith("reply:")) { fail = false; throw Error("PRIVATE_NOTICE_FAILURE"); }
+        enqueue(...args);
+      };
+    }
+    await s.manager.handle(input);
+    const id = s.desktop.submissions[0]!.operationId;
+    assert.equal(s.store.operationState(id), "accepted");
+    assert.equal(s.store.inputState(key), "done");
+    assert.equal(lookups, 0);
+    if (mode === "start") {
+      assert.equal(s.store.editableRequest(binding.id), null);
+      assert.deepEqual(s.store.acceptedTurns(binding.id), [{ operationId: id, turnId: "submitted-turn" }]);
+    } else {
+      assert.deepEqual(s.store.queuedInputs(binding.id).map(i => i.queuedId), ["queued-only"]);
+      assert.equal(s.store.editableRequest(binding.id)?.messageId, 32);
+    }
+    assert.ok(s.store.pendingDeliveries().every(d => !/PRIVATE_|не завершена/u.test(d.view.text)));
+    s.store.recover();
+    await s.manager.handle(input);
+    assert.equal(s.desktop.submissions.length, 1);
+  });
+});
+
+test("Codex receipt boundary never delivers a late failure to a replacement stream", async t => {
+  for (const outcome of ["rejected", "uncertain"] as const) await t.test(outcome, async t => {
+    const s = setup(t);
+    const binding = s.attach();
+    const input = { ...s.input("prompt before rebind", peerId), eventId: "message:47" };
+    s.desktop.submitHook = async () => {
+      s.store.stopStreaming(binding.id);
+      s.store.setAttached(binding.id, true);
+    };
+    s.desktop.submitError = outcome === "rejected" ? new ActionRejectedError("Old client refused") : new UncertainActionError();
+    await s.manager.handle(input);
+    const id = s.desktop.submissions[0]!.operationId;
+    assert.equal(s.store.operationState(id), outcome);
+    assert.equal(s.store.inputState(JSON.stringify([peerId, input.eventId])), outcome === "uncertain" ? "uncertain" : "done");
+    assert.ok(!s.store.pendingDeliveries().some(d => d.peerId === peerId && d.key.startsWith("reply:")));
+    assert.equal(s.desktop.submissions.length, 1);
+  });
+});
+
 test("a retired Codex stream keeps its dispatch result out of the new conversation", async t => {
   for (const mode of ["explicit", "queue", "start"] as const) await t.test(mode, async t => {
     const s = setup(t);
