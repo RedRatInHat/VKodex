@@ -14,6 +14,7 @@ import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-pro
 import { commission, directoryId, inspectPilotHost, verifyCreationSource, verifyCreationUpgrade, verifyModelSource } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { desktopWitness, existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
+import { combined, inputCapabilities } from "../dist/src/opencode/capabilities.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
 const fs = new DefaultFilesystem();
@@ -365,13 +366,15 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const resume = command === "pair-renewal" ? options[0] : undefined;
   const upgrade = resume?.upgrade;
   check(!!upgrade === await exists(file("model-plan.json")));
+  const explicit = command === "pair-owner-capabilities"
+    ? inputCapabilities.refine(combined).parse(JSON.parse(options[2])) : undefined;
   const compact = resume ? !!resume.old.ownerText.compact : command === "pair-owner-compact";
   const models = resume ? !!(upgrade || resume.old.ownerText.models) : command === "pair-owner-model";
   const files = resume ? !!resume.old.ownerText.files : command === "pair-owner-files";
   const createSession = resume ? !!resume.old.ownerText.createSession : command === "pair-owner-create";
-  const normal = compact || models || files || createSession || command === "pair-owner" || !!resume;
+  const normal = !!explicit || compact || models || files || createSession || command === "pair-owner" || !!resume;
   if (normal && !resume) check(options.slice(0, 2).every(id => /^[1-9]\d*$/.test(id)));
-  const prefix = options[models ? 3 : normal ? 2 : 0];
+  const prefix = options[models || explicit ? 3 : normal ? 2 : 0];
   const existing = stage.existing;
   // Earlier global renewal stages had no digest. A prepared project renewal
   // must never be mistaken for a fresh pairing of the same directory.
@@ -392,7 +395,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   } : {
     pid: stage.host.pid, ppid: stage.app.pid, expires: normal ? null : Date.now() + 3_600_000, texts: normal ? [] : inputs,
     ...(normal ? { ownerText: { source: stage.source, peerId: Number(peer),
-      ownerId: Number(options[0]), groupId: Number(options[1]), ...(compact ? { compact: true } : {}),
+      ownerId: Number(options[0]), groupId: Number(options[1]), ...explicit, ...(compact ? { compact: true } : {}),
       ...(files ? { files: true } : {}),
       ...(createSession ? { createSession: true } : {}),
       ...(models ? { models: { providerID, ids: options[2].split(",") } } : {}) } } : {}),
@@ -411,6 +414,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   else await write(file("ready-" + token), "ready");
   if (upgrade) return { pairing, mode: upgrade.source.addCreation ? "owner-text-create" : "owner-text-model",
     enabled: false, expires: null };
+  if (explicit) return { pairing, mode: "owner-text-capabilities", capabilities: explicit, expires: stage.expires };
   return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : createSession ? "owner-text-create" : "owner-text", expires: stage.expires } :
     { pairing, inputs, replies, manual, expires: pin.expires };
 }
@@ -461,7 +465,7 @@ try {
     (["inspect-creation", "pair-creation", "activate-creation"].includes(command) && args.length === 4) ||
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
     (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
-    (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
+    (["pair-owner-model", "pair-owner-capabilities"].includes(command) && [9, 10].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact", "pair-owner-files", "pair-owner-create"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   let request;
   if (command.endsWith("-creation")) request = { createSession: true };

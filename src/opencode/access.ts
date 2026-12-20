@@ -4,6 +4,7 @@ import { z } from "zod";
 import { readPermissions } from "../bridge/application-access.js";
 import type { OpenCodeBinding } from "./journal.js";
 import { modelGrant, type ModelGrant } from "./models.js";
+import { validInputScope } from "./capabilities.js";
 import { sessionHistoryLimit } from "./session.js";
 
 const admission = z.object({ tag: z.string().regex(/^[a-f0-9]{64}$/u), floor: z.number().int().safe().positive(),
@@ -48,8 +49,7 @@ export function accessScope(id: string, address: string) {
 
 export function readOpenCodeAccess(db: Database, id: string, address: string) {
   const base = JSON.parse(address) as OpenCodeBinding;
-  if (base.id !== id || "permissionRevision" in base || "modelCatalog" in base || (base.models !== undefined &&
-      (!base.ownerText || base.compact || base.files || !modelGrant.safeParse(base.models).success)))
+  if (base.id !== id || "permissionRevision" in base || "modelCatalog" in base || !validInputScope(base))
     throw Error("Invalid original OpenCode scope");
   const stored = db.prepare("SELECT value FROM bridge_values WHERE key=?").pluck().get("oc-window:" + id) as string | undefined;
   const { permissionRevision, window, legacyTextCount } = decode(stored === undefined ? null : JSON.parse(stored));

@@ -1429,6 +1429,87 @@ function compactFixture(enabled = true) {
     info: { ...summary.info, ...model, agent: "compaction", summary: true, parentID: marker.info.id } } };
 }
 
+function combinedFixture(files = true) {
+  const f = compactFixture();
+  const selected = { ...model, modelID: "large" };
+  const modalities = { input: ["text", "image", "pdf"], output: ["text"] };
+  const catalog = { small: { id: "small" }, large: { id: "large", attachment: true, modalities } };
+  let reads = 0;
+  const provider = { list: async () => {
+    reads++;
+    return { data: { connected: ["test"], all: [{ id: "test", models: catalog }] } };
+  } };
+  const grant = { providerID: model.providerID, ids: Object.keys(catalog) };
+  const session = new OpenCodeSession(f.client, target, undefined, true, true, { grant, provider },
+    undefined, files ? provider : undefined);
+  const rich = withFiles(prepareText("check both", { agent, model: selected }), [
+    encodeFile(Buffer.from(png, "base64"), 1, true), encodeFile(Buffer.from("%PDF-1.4\nhello\n%%EOF"), 2, false),
+  ]);
+  const sent: unknown[] = [];
+  f.client.promptAsync = async ({ body }) => { sent.push(body); return { response: { status: 204 } }; };
+  return { ...f, session, catalog, rich, selected, reads: () => reads, sent };
+}
+
+test("combined session offers both actions at one boundary and submits the chosen model with every file", async () => {
+  const f = combinedFixture();
+  await f.session.attach();
+  const snap = snapshotSchema.parse(await f.session.read([], true));
+  assert.deepEqual(snap.models, { after: "msg_last", ids: ["small", "large"] });
+  assert.equal(snap.compact?.after, "msg_last");
+  assert.throws(() => snapshotSchema.parse({ ...snap, compact: { completed: [] } }));
+  assert.throws(() => snapshotSchema.parse({ ...snap, compact: { completed: [], after: "msg_wrong" } }));
+  assert.equal(await f.session.submit(f.rich, () => true, "msg_last"), undefined);
+  assert.deepEqual(f.sent, [f.rich]);
+  assert.equal(f.reads(), 2);
+  assert.equal(await f.session.compact("msg_last", () => true), false);
+  assert.equal(f.calls(), 0);
+});
+
+test("combined session rejects a missing grant, changed catalog or stale choice before sending any part", async () => {
+  for (const reason of ["files", "pdf", "image", "attachment", "hidden", "revoked", "history"]) {
+    const f = combinedFixture(reason !== "files");
+    await f.session.attach();
+    if (reason === "hidden") f.catalog.large.modalities.output = [];
+    await f.session.read([], reason !== "revoked");
+    if (reason === "hidden") f.catalog.large.modalities.output = ["text"];
+    if (reason === "image" || reason === "pdf")
+      f.catalog.large.modalities.input = f.catalog.large.modalities.input.filter(t => t !== reason);
+    if (reason === "attachment") f.catalog.large.attachment = false;
+    if (reason === "history") f.messages.push(user("msg_desktop", "manual", "prt_desktop"));
+    const payload = reason === "revoked" || reason === "hidden" ? prepareText("stale", { agent, model: f.selected }) : f.rich;
+    assert.equal(await f.session.submit(payload, () => true, "msg_last"), false, reason);
+    assert.deepEqual(f.sent, [], reason);
+  }
+});
+
+test("combined session retains a private compact receipt across a later model change and reconnect", async () => {
+  const f = combinedFixture();
+  await f.session.attach();
+  await f.session.read([], true);
+  assert.equal(await f.session.compact("msg_last", () => true), true);
+  f.messages.push(f.marker, f.summary);
+  const afterCompact = snapshotSchema.parse(await f.session.read([], true));
+  assert.equal(afterCompact.models?.after, "msg_summary");
+  assert.equal(afterCompact.compact?.after, undefined);
+  assert.equal(await f.session.compact("msg_summary", () => true), false);
+  assert.equal(f.calls(), 1);
+  assert.throws(() => snapshotSchema.parse({ ...afterCompact,
+    compact: { ...afterCompact.compact, after: "msg_summary" } }));
+  assert.equal(await f.session.submit(f.rich, () => true, "msg_last"), false);
+  const next = user("msg_next", "manual", "prt_next");
+  const done = assistant("msg_done");
+  f.messages.push({ ...next, info: { ...next.info, model: f.selected } },
+    { ...done, info: { ...done.info, ...f.selected, parentID: next.info.id } });
+  const restored = combinedFixture();
+  restored.messages.splice(0, restored.messages.length, ...f.messages);
+  await restored.session.attach(afterCompact.checkpoint);
+  const snap = snapshotSchema.parse(await restored.session.read([], true));
+  assert.deepEqual(snap.compact?.completed, [{ marker: "msg_marker", summary: "msg_summary" }]);
+  assert.equal(snap.models?.after, "msg_done");
+  assert.equal(snap.finals[0]?.verifiedModel, "large");
+  assert.doesNotMatch(JSON.stringify(snap), /private summary text/);
+});
+
 test("OpenCode V1 guard: a manual change while reading the last page invalidates compact", async () => {
   const f = compactFixture();
   const time = { created: 1, updated: 2 };

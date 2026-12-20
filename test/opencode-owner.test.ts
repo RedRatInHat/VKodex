@@ -45,6 +45,12 @@ test("ordinary text needs its own complete audience; an empty marker list is nev
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, files: true } })));
   for (const extra of [{ compact: true }, { models: { providerID: "qa", ids: ["v1"] } }])
     assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, files: true, ...extra } }));
+  const capabilities = { ...ownerText, files: true, compact: true, models: { providerID: "qa", ids: ["v1", "v2"] } };
+  const full = pilotPin.parse({ ...sample, expires: null, ownerText: capabilities });
+  assert.deepEqual(full.ownerText, capabilities);
+  for (const key of ["files", "compact", "models"])
+    assert.notEqual(pinHash(full), pinHash(pilotPin.parse({ ...full, ownerText: { ...capabilities, [key]: undefined } })));
+  assert.throws(() => pilotPin.parse({ ...full, ownerText: { ...capabilities, models: { providerID: "qa", ids: ["v2"] } } }));
   assert.throws(() => pilotPin.parse({ ...sample, ownerText: { ...ownerText, compact: "yes" } }));
   assert.notEqual(pinHash(pin), pinHash(pilotPin.parse({ ...sample, ownerText: { ...ownerText, peerId: peerId + 1 } })));
 });
@@ -76,14 +82,15 @@ test("a project renewal checks the exact prefix, capabilities and pending work a
   assert.throws(() => journal.renew(b, grant, 11));
 });
 
-for (const mode of ["owner-text", "compact", "existing-project", "model", "files", "renewal", "renewal-project-model", "renewal-compact", "renewal-files"])
+for (const mode of ["owner-text", "compact", "existing-project", "model", "files", "combined", "renewal", "renewal-project-model", "renewal-compact", "renewal-files"])
   test("local approval through the real relay: " + mode,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {
-    const renewal = mode.startsWith("renewal"), compact = mode.endsWith("compact");
-    const existing = mode.includes("project"), model = mode.endsWith("model");
-    const files = mode.endsWith("files");
-    const scope = model ? { models: { providerID: "qa", ids: ["v1", "v2"] } } :
-      compact ? { compact: true as const } : files ? { files: true as const } : {};
+    const combined = mode === "combined";
+    const renewal = mode.startsWith("renewal"), compact = combined || mode.endsWith("compact");
+    const existing = mode.includes("project"), model = combined || mode.endsWith("model");
+    const files = combined || mode.endsWith("files");
+    const scope = { ...(model && { models: { providerID: "qa", ids: ["v1", "v2"] } }),
+      ...(compact && { compact: true as const }), ...(files && { files: true as const }) };
     const prefixIds = existing ? ["msg_old", "msg_old_answer"] : undefined;
     const projectID = existing ? "a".repeat(40) : "global";
     const argsBase = [realpathSync.native(tmpdir()), String(process.pid), String(process.ppid)];
@@ -165,7 +172,8 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     const host: PluginHost = { directory: project, project: { id: projectID }, client: {
       provider: { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa",
         models: { v1: { id: "v1", attachment: true, modalities: { input: ["text", "pdf"], output: ["text"] } },
-          v2: { id: "v2" }, hidden: { id: "hidden" } } }] } }) },
+          v2: { id: "v2", attachment: true, modalities: { input: ["text", "pdf"], output: ["text"] } },
+          hidden: { id: "hidden" } } }] } }) },
       session: {
       get: async () => ({ data: { id: sessionID, projectID, version: "1.18.21", directory: project } }),
       status: async () => ({ data: calls.length ? { [sessionID]: { type: "busy" } } : {} }),
@@ -204,7 +212,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     }
     const plugin = await VKodexPilot(host);
     t.after(async () => { await plugin.dispose(); });
-    const args = [model ? "pair-owner-model" : compact ? "pair-owner-compact" : files ? "pair-owner-files" : "pair-owner",
+    const args = [combined ? "pair-owner-capabilities" : model ? "pair-owner-model" : compact ? "pair-owner-compact" : files ? "pair-owner-files" : "pair-owner",
       root, String(peerId), sessionID, "build", "qa", "v1"];
     await assert.rejects(invoke(...args));
     await assert.rejects(invoke(...args, "0", "101"));
@@ -213,6 +221,11 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       await assert.rejects(invoke(...args.map(a => a === sessionID ? "ses_Another" : a), "42", "101"));
     }
     if (model) await assert.rejects(invoke(...args, "42", "101", "v2"));
+    if (combined) {
+      await assert.rejects(invoke(...args, "42", "101", JSON.stringify({ ...scope, unknown: true })));
+      await assert.rejects(invoke(...args, "42", "101", JSON.stringify({ ...scope, files: "yes" })));
+      await assert.rejects(invoke(...args, "42", "101", JSON.stringify({ ...scope, ownerId: 43 })));
+    }
     const file = renewal ? path.join(first.root, "fixture.sqlite") : ":memory:";
     if (renewal) {
       await assert.rejects(invoke("pair-owner", ...args.slice(1), "42", "101"));
@@ -261,8 +274,10 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       }
     }
     const result = renewal ? await invoke("pair-renewal", root, String(peerId), first.root, file, path.join(first.root, "proof.json"))
-      : await invoke(...args, "42", "101", ...(model ? ["v1,v2"] : []));
-    assert.equal(result.mode, model ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : "owner-text");
+      : await invoke(...args, "42", "101", ...(combined ? [JSON.stringify(scope)] : model ? ["v1,v2"] : []));
+    assert.equal(result.mode, combined ? "owner-text-capabilities" : model ? "owner-text-model" :
+      compact ? "owner-text-compact" : files ? "owner-text-files" : "owner-text");
+    if (combined) assert.deepEqual(result.capabilities, scope);
     assert.equal(stage.expires, null);
     assert.equal(result.expires, null);
     const pipe = await openPilot(result.pairing);

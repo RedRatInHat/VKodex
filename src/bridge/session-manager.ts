@@ -37,8 +37,10 @@ export function sessionManager(catalog: CatalogControls, store: Pick<Application
     const bound = (binding: Binding) => ({ ...scope, bindingId: binding.id, generation: binding.revision });
     if (state.kind === "bind") {
       const grant = state.features;
-      const label = state.previous ? "Возобновить доступ" : grant?.models ? "Текст и модели" :
-        grant?.compact ? "Текст и сжатие" : grant?.files ? "Текст и файлы" : grant ? "Подключить обычный текст" : labels.bind;
+      const extras = [grant?.models && "модели", grant?.files && "файлы", grant?.compact && "сжатие"].filter(Boolean);
+      const label = state.previous ? "Возобновить доступ" : !grant ? labels.bind :
+        extras.length > 1 ? "Текст, " + extras.join(", ") :
+        extras.length ? "Текст и " + extras[0] : "Подключить обычный текст";
       return { text, buttons: [tokens.issue("bind", state.previous ? bound(state.previous) : scope, {}, label)] };
     }
     if (state.kind === "reconnect")

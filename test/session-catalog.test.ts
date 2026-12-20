@@ -7,6 +7,26 @@ import { sessionManager } from "../src/bridge/session-manager.js";
 const picker = sessionCatalog({ name: "One", command: "/one", prefix: "a" });
 const second = sessionCatalog({ name: "Two", command: "/two", prefix: "b" });
 
+test("bind buttons describe the full grant for every provider", () => {
+  for (const catalog of [picker, second]) {
+    const manager = sessionManager(catalog.controls, { getValue: () => null, setValue() {} },
+      { ownerId: 42, groupId: 1 }, Date.now);
+    for (const [models, files, compact, label] of [
+      [false, false, false, "Подключить обычный текст"],
+      [true, false, false, "Текст и модели"],
+      [false, true, false, "Текст и файлы"],
+      [false, false, true, "Текст и сжатие"],
+      [true, true, false, "Текст, модели, файлы"],
+      [false, true, true, "Текст, файлы, сжатие"],
+      [true, false, true, "Текст, модели, сжатие"],
+      [true, true, true, "Текст, модели, файлы, сжатие"],
+    ] as const) {
+      const view = manager.view("join", { kind: "bind", features: { models, files, compact } }, "session");
+      assert.deepEqual(view.buttons?.map(b => b.label), [label]);
+    }
+  }
+});
+
 test("the shared session manager separates recovery, creation and connection controls by current evidence", () => {
   const values = new Map<string, unknown>();
   const access = { ownerId: 42, groupId: 1 };

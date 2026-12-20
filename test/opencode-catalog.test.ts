@@ -419,7 +419,10 @@ test("hidden VK counters require one owner-approved marker and a positive receip
   assert.equal(checked, 1);
   assert.equal(openCodeJournal(store)!.byPeer(f.a.peerId)?.floor, floor);
   assert.equal(store.getValue("vk-inbound-cursor:" + f.a.peerId), floor);
-  assert.equal(f.sent.filter(m => m.view.text.startsWith("OpenCode подключён")).length, 1);
+  const notices = f.sent.filter(m => m.view.text.startsWith("OpenCode подключён"));
+  assert.deepEqual(notices.map(m => m.peerId).sort((a, b) => a - b), [press.peerId, f.a.peerId]);
+  assert.equal(notices.find(m => m.peerId === press.peerId)?.view.text, "OpenCode подключён.");
+  assert.match(notices.find(m => m.peerId === f.a.peerId)!.view.text, /\/status/u);
   assert.equal(store.pendingDeliveries().length, 0);
   f.reboot([f.a]);
   for (const pos of [floor - 1, floor, floor + 3, floor + 3])

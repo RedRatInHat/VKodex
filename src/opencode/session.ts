@@ -317,7 +317,11 @@ export const snapshotSchema = z.object({
   const ids = [...s.checkpoint.ids, ...s.checkpoint.observed.map(item => item.id)];
   const pairs = s.compact?.completed ?? [];
   const after = s.models?.after ?? s.compact?.after;
-  if (s.models && s.compact) return false;
+  // At a verified summary only model selection is offered. Otherwise
+  // concurrent controls have to address the very same finished answer.
+  const afterSummary = pairs.some(pair => pair.summary === after);
+  if (s.compact?.after && (s.compact.after !== after || afterSummary)) return false;
+  if (s.models && s.compact && !s.compact.after && !afterSummary) return false;
   if (after && (after !== ids.at(-1) || s.status !== "idle" || s.unresolved || s.count + 2 > limit))
     return false;
   if (pairs.some(({ marker, summary }) => !seen.get(marker) || !seen.get(summary) ||
@@ -452,7 +456,7 @@ export class OpenCodeSession {
   private pending?: InputProof;
   private readonly attempted = new Set<string>();
   private inFlight = false;
-  private ready?: { after: string; fingerprint: string };
+  private ready?: { after: string; fingerprint: string; offered: readonly string[]; compact: boolean };
   private legacyText?: ReadonlySet<string>;
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
     private readonly witness?: DesktopWitness | CreationWitness, private readonly shareProgress = false,
@@ -656,7 +660,14 @@ export class OpenCodeSession {
       }
       if (info.summary || info.agent === "compaction") {
         const marker = fresh[i - 1];
-        if (compact && marker && first[i] && manualSummary(marker, m, b.selection) &&
+        // A later prompt can change the model. Verify each historical
+        // summary against the last user selection before its own marker.
+        const prior = compact && marker && this.models
+          ? b.messages.slice(0, this.boundary.ids.length + i - 1).findLast(row => row.info.role === "user")
+          : undefined;
+        const selected = prior ? context.safeParse(prior.info).data : b.selection;
+        if (compact && marker && first[i] && selected && prior?.info.variant === undefined &&
+          (!this.models || permittedModel(this.models.grant, selected.model)) && manualSummary(marker, m, selected) &&
           digest(first[i - 1]) === digest(marker) && digest(first[i]) === digest(m)) {
           compact.completed.push({ marker: marker.info.id, summary: info.id });
           settled.set(marker.info.id, { id: marker.info.id, settled: digest(marker) });
@@ -731,14 +742,16 @@ export class OpenCodeSession {
     }
     const last = b.messages.at(-1);
     let models: SessionSnapshot["models"];
+    const summarized = !!last && !!compact?.completed.some(pair => pair.summary === last.info.id);
     if ((compact || choices.length) && !this.pending && !this.inFlight && !unresolved && !b.selection.model.variant &&
         !a.changed && !b.changed && hasTurnSpace(a) && hasTurnSpace(b) && a.status === "idle" && b.status === "idle" &&
-        last && finalText(last) && last.info.agent !== "compaction" &&
+        last && (summarized ? choices.length > 0 : finalText(last) && last.info.agent !== "compaction") &&
         last.info.parentID === b.messages.findLast(m => m.info.role === "user")?.info.id &&
         !this.attempted.has("compact:" + last.info.id) && digest(a.messages) === digest(b.messages)) {
-      if (compact) compact.after = last.info.id;
-      else models = { after: last.info.id, ids: choices };
-      this.ready = { after: last.info.id, fingerprint: this.fingerprint(b.messages) };
+      if (compact && !summarized) compact.after = last.info.id;
+      if (choices.length) models = { after: last.info.id, ids: choices };
+      this.ready = { after: last.info.id, fingerprint: this.fingerprint(b.messages), offered: [...choices],
+        compact: !!compact?.after };
     }
     this.boundary.observed = Array.from(settled.values());
     return { checkpoint: structuredClone(this.boundary), status: b.status, selection: b.selection, confirmed,
@@ -750,7 +763,7 @@ export class OpenCodeSession {
   // proof of completion nor a retry signal. Only an observed pair can settle it.
   async compact(after: string, authorized: () => boolean): Promise<boolean> {
     const ready = this.ready;
-    if (!this.allowCompact || !this.client.summarize || !ready || ready.after !== after ||
+    if (!this.allowCompact || !this.client.summarize || !ready?.compact || ready.after !== after ||
         this.pending || this.inFlight || this.attempted.has("compact:" + after)) return false;
     this.inFlight = true;
     delete this.ready;
@@ -778,14 +791,16 @@ export class OpenCodeSession {
     try {
       // An explicit model is valid for one idle history position. Recheck
       // the live catalog first, then read the session immediately before use.
-      if (after !== undefined && (!this.models || !ready || ready.after !== after ||
-          !permittedModel(this.models.grant, input.model) ||
-          !(await availableModels(this.models)).includes(input.model.modelID))) return false;
       const [, ...files] = input.parts;
-      if (files.length) {
+      const required = files.map(f => f.mime === "application/pdf" ? "pdf" as const : "image" as const);
+      if (after !== undefined) {
+        if (!this.models || !ready || ready.after !== after || !ready.offered.includes(input.model.modelID) ||
+            !permittedModel(this.models.grant, input.model) ||
+            (files.length && (!this.shareProgress || this.fileProvider !== this.models.provider)) ||
+            !(await availableModels(this.models, required)).includes(input.model.modelID)) return false;
+      } else if (files.length) {
         const grant = { providerID: input.model.providerID, ids: [input.model.modelID] };
-        const required = files.map(f => f.mime === "application/pdf" ? "pdf" as const : "image" as const);
-        if (!this.fileProvider || after !== undefined || !this.shareProgress ||
+        if (!this.fileProvider || !this.shareProgress ||
           !(await availableModels({ grant, provider: this.fileProvider }, required)).includes(input.model.modelID)) return false;
       }
       const current = await this.history();

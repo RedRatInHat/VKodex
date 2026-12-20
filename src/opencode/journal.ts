@@ -7,7 +7,8 @@ import type { InactiveMessage, StoredApplication } from "../bridge/applications.
 import type { SessionReceipt } from "../bridge/session-input.js";
 import type { ApplicationInputState } from "../bridge/input-route.js";
 import { fileCount } from "./attachments.js";
-import { modelGrant, type ModelGrant } from "./models.js";
+import type { ModelGrant } from "./models.js";
+import { validInputScope } from "./capabilities.js";
 import { inspectBinding, recordedInputs, requireIdle } from "./inspection.js";
 import { admissionRecord, readAdmission, readOpenCodeAccess } from "./access.js";
 import { HistoryGap, boundarySchema, inputProof, type InputProof, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
@@ -81,9 +82,7 @@ export class OpenCodeJournal {
       const conflict = this.db.prepare("SELECT 1 FROM bridge_bindings WHERE provider='opencode' " +
         "AND (source_id=? OR thread_id=? OR peer_id=?) LIMIT 1").get(source, target.sessionID, peerId);
       if (this.recoveryFailed || conflict || !this.admitted(value) || (value.ownerText && !this.catalog) ||
-        (value.compact && value.ownerText !== true) ||
-        (value.files !== undefined && (value.files !== true || value.ownerText !== true || value.models || value.compact)) ||
-        (value.models && (!value.ownerText || value.compact || !modelGrant.safeParse(value.models).success)) ||
+        !validInputScope(value) ||
         (!this.catalog && this.db.prepare("SELECT 1 FROM opencode_sessions LIMIT 1").get()))
         throw Error("OpenCode pilot already bound or unavailable");
       const { id } = this.store.bindApplication(provider, { peerId, sourceId: source, threadId: target.sessionID }, "OpenCode", floor);
@@ -172,10 +171,7 @@ export class OpenCodeJournal {
       try {
         const { binding: b } = readOpenCodeAccess(this.db, row.id, row.destination);
         if (b.id !== row.id || b.peerId !== row.peer_id || b.source !== row.source_id || b.target.sessionID !== row.thread_id ||
-          (b.compact !== undefined && (b.compact !== true || !b.ownerText)) ||
-          (b.files !== undefined && (b.files !== true || !b.ownerText || b.models || b.compact)) ||
-          (b.models !== undefined && (!b.ownerText || b.compact || !modelGrant.safeParse(b.models).success)) ||
-          b.revision !== 1 || (b.ownerText !== undefined && b.ownerText !== true) || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
+          b.revision !== 1 || !Number.isSafeInteger(b.floor) || b.floor < 1) throw Error("Pilot destination mismatch");
         valid.push(b);
       } catch { this.quarantined.add(row.id); }
     }

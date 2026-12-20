@@ -3,7 +3,8 @@ import path from "node:path";
 import { ordinaryInput } from "./text.js";
 import { desktopWait } from "./interaction.js";
 import { createOrCheck, createdSession, creationRecord, creationTicket, creationMode, creationResult, type CreationClient } from "./creation.js";
-import { modelGrant, permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
+import { permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
+import { combined, inputCapabilities } from "./capabilities.js";
 import { z } from "zod";
 import {
   HistoryGap, OpenCodeSession, boundarySchema, inputProofSchema, recoveryChecks, renewalEvidence, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
@@ -29,9 +30,8 @@ const marker = z.string().min(1).max(2048);
 const markers = z.array(marker).max(32);
 export const existingProjectID = z.string().regex(/^[a-f0-9]{40}$/u);
 const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v => v > 2_000_000_000),
-  ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive, compact: z.literal(true).optional(),
-  models: modelGrant.optional(), files: z.literal(true).optional(), createSession: z.literal(true).optional() }).strict()
-  .refine(a => [a.models, a.compact, a.files].filter(Boolean).length <= 1);
+  ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive, ...inputCapabilities.shape,
+  createSession: z.literal(true).optional() }).strict();
 const sessionID = z.string().regex(/^ses_[a-zA-Z0-9]+$/);
 const selection = z.object({ agent: label, model: z.object({ modelID: label, providerID: label }).strict() }).strict();
 export const desktopWitness = z.object({ prompt: marker, answer: marker,
@@ -52,6 +52,7 @@ export const pilotPin = z.object({
       !ownerText.createSession && witness.fromSessionID !== target.sessionID &&
       "sessionID" in witness.receipt.result && witness.receipt.result.sessionID === target.sessionID))
   .refine(pin => !pin.ownerText?.createSession || pin.expires === null)
+  .refine(pin => pin.expires === null || !pin.ownerText || !combined(pin.ownerText))
   .refine(pin => !pin.renewal || (pin.ownerText && (pin.target.projectID === "global" ||
     (pin.witness.prefixIds && existingProjectID.safeParse(pin.target.projectID).success))))
   .refine(pin => !pin.ownerText?.models || permittedModel(pin.ownerText.models, pin.witness.selection.model));
@@ -174,10 +175,11 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const prev = live.get(key);
   if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
   const grant = pin.ownerText?.models;
-  const models = grant && host.client.provider && { grant, provider: host.client.provider };
-  if ((grant || pin.ownerText?.files) && !host.client.provider) throw Error("Model catalog unavailable");
+  const provider = grant || pin.ownerText?.files ? host.client.provider : undefined;
+  const models = grant && provider && { grant, provider };
+  if ((grant || pin.ownerText?.files) && !provider) throw Error("Model catalog unavailable");
   let session = "receipt" in witness ? undefined : new OpenCodeSession(host.client.session, target, witness, !!pin.ownerText,
-    pin.ownerText?.compact === true, models, pin.renewal, pin.ownerText?.files ? host.client.provider : undefined);
+    pin.ownerText?.compact === true, models, pin.renewal, pin.ownerText?.files ? provider : undefined);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
   const expiry = pin.expires === null ? undefined : setTimeout(dispose, pin.expires - Date.now());
