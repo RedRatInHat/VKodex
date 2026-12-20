@@ -45,8 +45,9 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
 
   const inputReceipt = (id: string) => {
     const receipt = store.inputReceipt(id);
-    return receipt && (receipt.provider === provider || (receipt.provider === "unbound" && managerInput(id) &&
-      receipt.peerId === access.ownerId && receipt.senderId === access.ownerId)) ? receipt : null;
+    if (!receipt || receipt.senderId !== access.ownerId) return null;
+    return receipt.provider === provider || (receipt.provider === "unbound" && managerInput(id) &&
+      receipt.peerId === access.ownerId) ? receipt : null;
   };
   const check = (ids: readonly string[]) => {
     if (!ids.every(inputReceipt)) throw Error("Unknown application input");
@@ -65,7 +66,7 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
     getValue: <T>(key: string) => store.getValue<T>(valueKey(key)),
     setValue: (key: string, value: unknown) => store.setValue(valueKey(key), value),
     inputReceipt,
-    currentInput: (input: BridgeInput) => active() && (input.mergedEventIds ?? [input.eventId])
+    currentInput: (input: BridgeInput) => active() && [input.eventId, ...(input.mergedEventIds ?? [])]
       .every(event => inputReceipt(JSON.stringify([input.peerId, event]))) && store.currentInput(input),
     claimInput: (id: string) => active() && !!inputReceipt(id) && store.claimInput(id),
     inputState: (id: string) => inputReceipt(id) ? store.inputState(id) : null,

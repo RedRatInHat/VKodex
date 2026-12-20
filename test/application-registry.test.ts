@@ -6,6 +6,7 @@ import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { ApplicationStore } from "../src/bridge/application-store.js";
 import { TaskPanels } from "../src/bridge/panels.js";
+import { TaskManager } from "../src/bridge/manager.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { vkKeyboard } from "../src/platforms/vk/desktop-gateway.js";
 
@@ -259,6 +260,56 @@ test("the core addresses immutable application replies, isolates receipts and re
   assert.throws(() => red.outbox.owner("late", { text: "stale" }));
   assert.throws(() => red.outbox.session("late", a.id, { text: "stale" }));
   assert.ok(blue.outbox.owner("late", { text: "fresh" }));
+  await registry.stop();
+});
+
+test("the core settles unauthorized application events without sharing their payload or receipt", async t => {
+  const peerId = 2_000_000_062;
+  let scoped!: ApplicationStore;
+  const received: string[] = [];
+  const { registration } = fixture("one", {
+    inputState: () => ({ revision: 1 }),
+    async handle(event, id) {
+      received.push(event.eventId);
+      assert.ok(scoped.claimInput(id));
+      scoped.finishInput(id);
+    },
+  });
+  const app: ApplicationRegistration = {
+    ...registration, start(ctx) { scoped = ctx.store; return registration.start(ctx); },
+  };
+  const store = new BridgeStore(":memory:", { applications: [app] });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications: [app] });
+  scoped.bind({ peerId, threadId: "thread", sourceId: "local" }, "Test", 2);
+  const manager = new TaskManager(access, {} as CodexTasks, context.chat, store, new AccessGate(access, store),
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, registry);
+  const denied = { ...input, peerId, senderId: 111, text: "private" };
+  const click = { ...denied, eventId: "callback:denied", action: "menu", text: "" };
+  const owner = { ...input, peerId, eventId: "message:23", text: "confirmed" };
+  const ownerKey = JSON.stringify([peerId, owner.eventId]);
+  assert.ok(store.receiveInput(owner));
+  const mixed = { ...denied, eventId: "merged:foreign", mergedEventIds: [owner.eventId] };
+  for (const event of [denied, click, mixed]) {
+    await manager.handle(event);
+    await manager.handle(event);
+    const id = JSON.stringify([peerId, event.eventId]);
+    assert.equal(store.inputState(id), "done");
+    assert.equal(store.inputState(ownerKey), "received");
+    assert.deepEqual(received, []);
+    assert.equal(scoped.inputReceipt(id), null);
+    assert.equal(scoped.currentInput(event), false);
+    const impersonated = { ...event, senderId: access.ownerId };
+    const route = registry.route(impersonated, false, "one");
+    assert.equal(route.kind, "connected");
+    await assert.rejects(registry.dispatch(route, impersonated, id), /dispatch/u);
+    assert.deepEqual(received, []);
+  }
+  assert.equal(store.pendingDeliveries().length, 0);
+  await manager.handle(owner);
+  await manager.handle(owner);
+  assert.deepEqual(received, ["message:23"]);
+  assert.equal(registry.route(denied, false, "codex").kind, "native");
   await registry.stop();
 });
 

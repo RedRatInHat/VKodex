@@ -159,6 +159,14 @@ export class TaskManager {
       diagnosticEvent("input.started", { queueWaitMs: performance.now() - queuedAt });
       const key = JSON.stringify([input.peerId, input.eventId]);
       const route = this.applications.route(input, input.peerId === this.access.ownerId, this.store.inputReceipt(key)?.provider);
+      if (route.kind === "denied") {
+        // Only this event belongs to the rejected author. Its part IDs are
+        // not authority to settle other messages in the same conversation.
+        this.store.atomic(() => {
+          if (this.store.claimInput(key)) this.store.finishInput(key);
+        });
+        return;
+      }
       const current = this.store.currentInput(input);
       if (!current || route.kind === "declined") {
         const ids = [key, ...(input.mergedEventIds ?? []).map(event => JSON.stringify([input.peerId, event]))];

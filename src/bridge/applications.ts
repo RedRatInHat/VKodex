@@ -88,12 +88,12 @@ export interface ApplicationRegistration extends StoredApplication {
 }
 
 type Started = ReturnType<ApplicationRegistration["start"]>;
-type Route = { kind: "native" } | { kind: "declined"; reason?: string } |
+type Route = { kind: "native" } | { kind: "denied" } | { kind: "declined"; reason?: string } |
   { kind: "connected"; key: string; managerAction?: string };
 
 export class ApplicationRegistry {
   private readonly ownerId: number | undefined;
-  private readonly active = new Map<string, Started>();
+  private readonly active = new Map<string, { app: Started; currentInput: ApplicationStore["currentInput"] }>();
   private readonly registrations: readonly ApplicationRegistration[];
   private readonly failures = new Set<string>();
   private readonly releaseInputs = new Map<string, () => void>();
@@ -127,8 +127,9 @@ export class ApplicationRegistry {
         const scoped = applicationStore(store, app.key, access,
           () => !this.closing && !this.failures.has(app.key) && app.storage?.enabled !== false,
           id => this.managerInputs.get(id) === app.key);
+        const { currentInput } = scoped;
         const started = app.start({ access, store: scoped, now, chat: applicationChat(chat) });
-        this.active.set(app.key, started);
+        this.active.set(app.key, { app: started, currentInput });
         if (started.connection && app.storage?.enabled === false) throw Error("Inactive application");
         if (started.connection?.inputState) {
           const release = store.registerInputSource(app.key, address => {
@@ -144,7 +145,7 @@ export class ApplicationRegistry {
   }
 
   connection(key: string): ApplicationConnection | undefined {
-    return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.connection;
+    return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.app.connection;
   }
 
   historyRevision(provider: string, address: HistoryAddress): string | undefined {
@@ -167,6 +168,9 @@ export class ApplicationRegistry {
     // select another application, and never over a stored task address.
     if (provider !== undefined && provider !== "unbound") {
       if (provider === "codex") return { kind: "native" };
+      // Registered sessions have no member grants yet. Settle unauthorized
+      // events in the inbox without forwarding content or calling recovery.
+      if (this.ownerId !== undefined && input.senderId !== this.ownerId) return { kind: "denied" };
       const connection = this.connection(provider);
       return connection && !manager ? { kind: "connected", key: provider } : { kind: "declined" };
     }
@@ -192,12 +196,14 @@ export class ApplicationRegistry {
   // receipt to the selected handler, never during route or capability checks.
   async dispatch(route: Extract<Route, { kind: "connected" }>, input: BridgeInput, id: string) {
     const connection = this.connection(route.key);
-    if (!connection || id !== JSON.stringify([input.peerId, input.eventId])) throw Error("Stale application dispatch");
-    if (input.peerId !== this.ownerId) return connection.handle(input, id);
-    if (input.senderId !== this.ownerId || this.managerInputs.has(id)) throw Error("Invalid manager dispatch");
-    this.managerInputs.set(id, route.key);
-    try { await connection.handle(route.managerAction ? { ...input, action: route.managerAction } : input, id); }
-    finally { this.managerInputs.delete(id); }
+    const manager = input.peerId === this.ownerId;
+    if (!connection || input.senderId !== this.ownerId || id !== JSON.stringify([input.peerId, input.eventId]) ||
+        this.managerInputs.has(id) || (!manager && route.managerAction)) throw Error("Invalid application dispatch");
+    if (manager) this.managerInputs.set(id, route.key);
+    try {
+      if (!this.active.get(route.key)?.currentInput(input)) throw Error("Stale application dispatch");
+      await connection.handle(route.managerAction ? { ...input, action: route.managerAction } : input, id);
+    } finally { if (manager) this.managerInputs.delete(id); }
   }
 
   availableAction(input: BridgeInput, action: string): boolean {
@@ -210,7 +216,7 @@ export class ApplicationRegistry {
 
   health(): HealthCheckResult[] {
     const checks: HealthCheckResult[] = [];
-    for (const [key, app] of this.active) {
+    for (const [key, { app }] of this.active) {
       if (this.failures.has(key)) continue;
       try {
         const check = app.health();
@@ -237,7 +243,7 @@ export class ApplicationRegistry {
   // Retire a failed adapter synchronously. Its cleanup may finish later and
   // must not prevent the rest of the bridge from draining during shutdown.
   disconnect(key: string): Promise<void> {
-    const app = this.active.get(key);
+    const app = this.active.get(key)?.app;
     const previous = this.shutdowns.get(key);
     if (previous) return previous;
     const registrations = this.registrations.filter(item => item.key === key);
