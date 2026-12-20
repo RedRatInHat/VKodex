@@ -30,7 +30,8 @@ async function scenario(t: TestContext, approved = true) {
   const calls: TextInput[] = [];
   const events: unknown[] = [];
   const flags = { busy: false, connected: true, otherModel: false, list: 0, disappear: false, manual: false,
-    concurrent: false, approved, floor: undefined as number | "hidden" | undefined };
+    concurrent: false, approved, floor: undefined as number | "hidden" | undefined,
+    onFloor: undefined as (() => void) | undefined };
   const pair = (id: string, text: string, reply: string, modelID: string, partID = "prt_" + id) => {
     events.push({ info: { role: "user", sessionID, id, agent: initial.agent, model: { providerID, modelID } },
       parts: [{ id: partID, messageID: id, sessionID, type: "text", text }] },
@@ -50,7 +51,7 @@ async function scenario(t: TestContext, approved = true) {
   const published: { peer: number; view: View }[] = [];
   let id = 10, clock = Date.now();
   const chat = {
-    pilotMembers: async () => [42, -137], pilotFloor: async () => flags.floor ?? id,
+    pilotMembers: async () => [42, -137], pilotFloor: async () => { flags.onFloor?.(); return flags.floor ?? id; },
     sendChecked: async (peer: number, view: View, _id: number, before: () => Promise<void>) => {
       await before();
       published.push({ peer, view });
@@ -471,6 +472,29 @@ test("older model commands cannot replace a newer selection or arm after a later
   assert.match((await f.send("/model qa/v1", { eventId: "message:46" })).text, /устарел/iu);
   await f.send("second");
   assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2", "org/v2"]);
+});
+
+test("a model button rechecks the saved card and the latest submitted position after a delayed VK read", async t => {
+  for (const change of ["withdrawn", "submitted"]) {
+    const f = await scenario(t);
+    const menu = await f.send("/model");
+    const store = f.state.store;
+    const binding = openCodeJournal(store)!.byPeer(peerId)!;
+    let reads = 0;
+    f.flags.onFloor = () => {
+      reads++;
+      if (change === "withdrawn") store.setValue("oc-model-card:" + binding.id, null);
+      else store.setValue("oc-model-order:" + binding.id, { chosen: binding.floor, submitted: 50 });
+    };
+    const stale = await f.send("", { action: menu.buttons![1]!.action, eventId: "callback:delayed" });
+    assert.equal(reads, 1);
+    assert.match(stale.text, /устарел/iu);
+    assert.equal(store.getValue("oc-model-choice:" + binding.id), null);
+    if (change === "submitted")
+      assert.equal(store.getValue<{ submitted: number }>("oc-model-order:" + binding.id)?.submitted, 50);
+    await f.send("unchanged", { eventId: "message:60" });
+    assert.deepEqual(f.calls.map(c => c.model.modelID), ["v1"]);
+  }
 });
 
 test("a model button requires a VK history position no earlier than its delivered card", async t => {

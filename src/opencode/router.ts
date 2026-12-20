@@ -6,6 +6,7 @@ import { managerButtons, type ManagerControl, type ManagerRequest, type ManagerR
 import { sessionOutput } from "../bridge/session-output.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
+import { nextMessageModels, type ModelChoice } from "../bridge/session-next-model.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
 import { taskKeyboard } from "./task-controls.js";
@@ -39,10 +40,6 @@ export interface OpenCodePilot {
   readonly permitsOutput?: (text: string) => boolean;
 }
 type CompactButton = { bindingId: string; generation: number; epoch: string; after: string; until: number };
-type ModelChoice = { after: string; epoch: string; until: number; id: string };
-type ModelCard = Omit<ModelChoice, "id"> & { delivery: string; ids: string[]; actions: string[] };
-type ModelOrder = { chosen: number; submitted: number };
-
 function deliveryKey(b: OpenCodeBinding, key: string) {
   return ["oc", b.id, b.revision, key].join(":");
 }
@@ -386,10 +383,7 @@ class SessionRoute {
         this.journal.renew(b, this.pilot.renewal, floor);
         // Keep the session's actual model and the durable ordering fence.
         // A one-use VK choice and its buttons belong to the previous window.
-        if (b.models) {
-          this.store.setValue("oc-model-card:" + b.id, null);
-          this.store.setValue("oc-model-choice:" + b.id, null);
-        }
+        if (b.models) this.models(b).reset();
         this.status(b, "idle");
         this.queue(b, "resume:" + this.pilot.renewal.tag, { text: "Доступ OpenCode возобновлён. Принимаются только новые сообщения." +
           (b.models ? " Разовый выбор модели сброшен. Для смены модели отправь /model." : "") });
@@ -614,8 +608,7 @@ class SessionRoute {
       this.attached?.close();
       delete this.attached;
       this.lane.invalidate();
-      this.store.setValue("oc-model-card:" + b.id, null);
-      this.store.setValue("oc-model-choice:" + b.id, null);
+      this.models(b).reset();
       return this.manager(key, enable ? "Подключение включено. Жду связи с Desktop и сверю историю. Проверка — /opencode." : disconnected);
     }
     if (b && compact) return this.reviewCompact(input, context, b, compact, action.kind);
@@ -822,10 +815,8 @@ class SessionRoute {
       { text: "Проверяю завершение сжатия в OpenCode. До подтверждения ввод приостановлен. Повторять команду не нужно." });
   }
 
-  // Recovery can deliver older messages after a choice or a prompt. Keep
-  // these positions even after the choice is consumed or the bridge restarts.
-  private modelOrder(b: OpenCodeBinding): ModelOrder {
-    return this.store.getValue<ModelOrder>("oc-model-order:" + b.id) ?? { chosen: b.floor, submitted: b.floor };
+  private models(b: OpenCodeBinding) {
+    return nextMessageModels(this.store, b, this.now, "oc-");
   }
 
   private selectableModels(b: OpenCodeBinding, snap: SessionSnapshot) {
@@ -839,57 +830,26 @@ class SessionRoute {
       snap.models.ids.includes(choice.id) && b.models?.ids.includes(choice.id);
   }
 
-  // One short-lived choice for the next VK prompt. Never change Desktop
-  // defaults. Refreshing the card invalidates its old single-use buttons.
-  private async chooseModel(context: SessionContext, b: OpenCodeBinding, argument: string, button?: string) {
-    const { receipt: r } = context;
-    const grant = b.models!;
-    const cardKey = "oc-model-card:" + b.id;
-    const keyboard = taskKeyboard(b, this.journal.window(b)?.tag);
-    const reply = (text: string) => this.commandReply(b, context, keyboard.back(text));
-    const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
-    const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в OpenCode.");
-    const deadline = this.journal.dispatchDeadline(r);
-    const expired = () => reply("Срок команды /model истёк. Выбор модели не изменён.");
-    if (this.now() >= deadline) return expired();
-    const card = button && this.store.getValue<ModelCard>(cardKey);
-    if (button && (!card || !card.actions.includes(button) || card.until <= this.now())) return stale();
-    const requested = card ? card.ids[card.actions.indexOf(button!)] : argument || undefined;
-    const id = card ? requested : grant.ids.find(value => grant.providerID + "/" + value === requested);
-    if (requested && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
-    const { client, snap } = await this.observe(b, true);
-    const list = this.selectableModels(b, snap);
-    if (!list || (id && !list.ids.includes(id))) return unavailable();
-    await this.members();
-    const order = this.modelOrder(b);
-    // A VK callback has no message position of its own. Bound it by the
-    // visible card and the current end of the same owner's conversation.
-    const position = id && context.origin === "button" ? await this.chat.pilotFloor!(b.peerId) : context.position;
-    if (position === "hidden") return reply("VK не показывает позицию нажатия. Для выбора отправь /model " + grant.providerID + "/" + id);
-    if (id && (!Number.isSafeInteger(position) || position <= Math.max(order.chosen, order.submitted))) return stale();
-    if (card) {
-      if (!card.delivery || card.epoch !== client.epoch) return stale();
-      const handle = this.store.outbox.handle(card.delivery);
-      if (handle?.peerId !== b.peerId || !Number.isSafeInteger(handle.conversationMessageId) ||
-          handle.conversationMessageId <= (this.journal.window(b)?.floor ?? b.floor) || handle.conversationMessageId > position ||
-          (context.origin !== "button" && handle.conversationMessageId === position)) return stale();
-    }
-    this.requireLive(b, client, r);
-    if (this.now() >= deadline) return expired();
-    if (!context.current() || this.blocking(b) ||
-        (card && (card.after !== list.after || card.until <= this.now()))) return stale();
-    const stamp = { after: list.after, epoch: client.epoch, until: this.now() + 120_000 };
-    this.store.atomic(() => {
-      if (id) {
-        this.store.setValue("oc-model-order:" + b.id, { ...order, chosen: position } satisfies ModelOrder);
-        this.store.setValue(cardKey, null);
-        this.store.setValue("oc-model-choice:" + b.id, { ...stamp, id } satisfies ModelChoice);
-        return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
-          ". Отправь его в течение двух минут. Сверю модель по ответу OpenCode.");
-      }
-      const { view, actions } = keyboard.models(grant.providerID, snap.selection.model.modelID, list.ids);
-      this.store.setValue(cardKey, { ...stamp, delivery: deliveryKey(b, r.operationId), ids: list.ids, actions } satisfies ModelCard);
-      this.commandReply(b, context, view);
+  private chooseModel(context: SessionContext, b: OpenCodeBinding, request: Extract<SessionOperationRequest, { kind: "model" }>) {
+    const window = this.journal.window(b);
+    return this.models(b).choose(context, request, {
+      grant: b.models!, keyboard: taskKeyboard(b, window?.tag), floor: window?.floor ?? b.floor,
+      delivery: deliveryKey(b, context.receipt.operationId), deadline: this.journal.dispatchDeadline(context.receipt),
+      reply: view => this.commandReply(b, context, view),
+      position: () => this.chat.pilotFloor!(b.peerId),
+      observe: async () => {
+        const { client, snap } = await this.observe(b, true);
+        const list = this.selectableModels(b, snap);
+        if (!list) return;
+        await this.members();
+        return {
+          epoch: client.epoch, after: list.after, ids: list.ids, current: snap.selection.model.modelID,
+          valid: () => {
+            this.requireLive(b, client, context.receipt);
+            return !this.blocking(b);
+          },
+        };
+      },
     });
   }
 
@@ -921,7 +881,7 @@ class SessionRoute {
       ? model.providerID + "/" + model.modelID : undefined;
     const agent = selection?.agent;
     const project = projectLabel(this.pilot);
-    const choice = b.models && this.store.getValue<ModelChoice>("oc-model-choice:" + b.id);
+    const choice = b.models && this.models(b).choice();
     const canSend = snap && snap.count + 2 <= sessionHistoryLimit && !snap.selection.model.variant;
     return { info: {
       client: "OpenCode Desktop", version: b.target.version, manager: picker.controls.command,
@@ -973,18 +933,17 @@ class SessionRoute {
   private async execute(context: SessionContext, b: OpenCodeBinding, request: SessionOperationRequest) {
     const { key, receipt: r } = context;
     const refuse = (text: string) => this.decline(b, context, { text });
-    if (request.kind === "model") return this.chooseModel(context, b, request.argument, request.button);
+    if (request.kind === "model") return this.chooseModel(context, b, request);
     if (request.kind === "compact") return this.compact(context, b, request.button);
     const { text, files } = request;
     if (text.length > 8192 || this.pilot.permitsInput?.(text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
     const expired = "Срок отправки истёк. Запрос не отправлен.";
     if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(expired);
-    const order = b.models && this.modelOrder(b);
+    const models = b.models && this.models(b);
     const position = context.position;
-    if (order && position <= order.chosen)
+    if (models?.precedesChoice(position))
       return refuse("Сообщение пришло из истории до выбора модели. Запрос не отправлен.");
-    const choiceKey = "oc-model-choice:" + b.id;
-    const choice = b.models && this.store.getValue<ModelChoice>(choiceKey);
+    const choice = models?.choice() ?? null;
     const { client, snap } = await this.observe(b, !!choice);
     if (snap.status === "question" || snap.status === "permission") return refuse(waitingNotice(snap.status));
     const changed = "Выбор модели устарел. Запрос не отправлен. Сначала выбери модель через /model.";
@@ -1025,13 +984,8 @@ class SessionRoute {
       if (!context.current() || this.blocking(b) || this.journal.compaction(b.id) ||
         prepared.bindingId !== b.id || prepared.generation !== b.revision || prepared.input.parts[0].text !== text ||
         this.store.inputState(key) !== "preparing") throw Error("Stale dispatch");
-      if (choice) {
-        if (this.now() >= choice.until || !isDeepStrictEqual(choice, this.store.getValue(choiceKey))) return;
-        this.store.setValue(choiceKey, null);
-        this.store.setValue("oc-model-proof:" + b.id + ":" + prepared.input.messageID, choice.id);
-      }
-      if (order) this.store.setValue("oc-model-order:" + b.id,
-        { ...order, submitted: Math.max(order.submitted, position) } satisfies ModelOrder);
+      if (models && !models.submit(position, choice)) return;
+      if (choice) this.store.setValue("oc-model-proof:" + b.id + ":" + prepared.input.messageID, choice.id);
       this.store.markInputSending([key]);
       return this.journal.move(prepared, "dispatching", { epoch: client.epoch, until: this.now() + 20_000 });
     });
@@ -1049,7 +1003,7 @@ class SessionRoute {
       this.journal.move(op, "cancelled");
       if (choice) {
         this.store.setValue("oc-model-proof:" + b.id + ":" + op.input.messageID, null);
-        this.store.setValue(choiceKey, { ...choice, until: 0 });
+        models?.refused(position, choice);
       }
       if (result.reason === false)
         refuse(files ? "Запрос с файлами не отправлен. Проверь сессию, поддержку вложений у текущей модели и свободное место в истории OpenCode." :

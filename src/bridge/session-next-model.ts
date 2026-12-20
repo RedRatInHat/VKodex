@@ -1,0 +1,117 @@
+import { isDeepStrictEqual } from "node:util";
+import type { ApplicationStore } from "./application-store.js";
+import type { View } from "./contracts.js";
+import type { SessionContext } from "./session-input.js";
+import type { SessionRequest, sessionKeyboard } from "./session-keyboard.js";
+
+type Stamp = { after: string; epoch: string; until: number };
+export type ModelChoice = Stamp & { id: string };
+type ModelCard = Stamp & { delivery: string; ids: readonly string[]; actions: readonly string[] };
+type ModelOrder = { chosen: number; submitted: number };
+type ModelRequest = Extract<SessionRequest, { kind: "model" }>;
+
+interface NextModelMenu {
+  readonly keyboard: ReturnType<typeof sessionKeyboard>;
+  readonly grant: { providerID: string; ids: readonly string[] };
+  readonly deadline: number;
+  readonly delivery: string;
+  readonly floor: number;
+  reply(view: View): void;
+  position(): Promise<number | "hidden">;
+  // Only the adapter can name the current history boundary, attest to
+  // the live client, and supply a fresh subset of the permitted catalog.
+  observe(): Promise<{
+    epoch: string; after: string; current: string; ids: readonly string[];
+    valid(): boolean;
+  } | undefined>;
+}
+
+/** A one-use override for a VK prompt. It never edits client defaults.
+ * The adapter supplies its existing namespace so old cards retain their identity. */
+export function nextMessageModels(store: ApplicationStore, binding: { id: string; peerId: number; floor: number },
+  now: () => number, prefix = "") {
+  const cardKey = prefix + "model-card:" + binding.id;
+  const choiceKey = prefix + "model-choice:" + binding.id;
+  const orderKey = prefix + "model-order:" + binding.id;
+  const order = () => store.getValue<ModelOrder>(orderKey) ?? { chosen: binding.floor, submitted: binding.floor };
+  const choice = () => store.getValue<ModelChoice>(choiceKey);
+  const readCard = () => store.getValue<ModelCard>(cardKey);
+
+  async function choose(context: SessionContext, request: ModelRequest, menu: NextModelMenu) {
+    const { keyboard, grant, deadline } = menu;
+    const { argument, button } = request;
+    const reply = (text: string) => menu.reply(keyboard.back(text));
+    const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");
+    const expired = () => reply("Срок команды /model истёк. Выбор модели не изменён.");
+    const unavailable = () => reply("Выбор модели недоступен. Проверь подключение и дождись свободной сессии в " +
+      keyboard.application + ".");
+    if (!keyboard.modelsEnabled) return unavailable();
+    if (now() >= deadline) return expired();
+    const card = button ? readCard() : null;
+    const index = button && card ? card.actions.indexOf(button) : -1;
+    if (button && (!card || index < 0 || !card.ids[index] || card.until <= now())) return stale();
+    const id = card ? card.ids[index] : grant.ids.find(value => grant.providerID + "/" + value === argument);
+    if (card && (!id || !grant.ids.includes(id))) return stale();
+    if (argument && !id) return reply("Модель недоступна. Выбери точный идентификатор из /model без дополнительных параметров.");
+    const live = await menu.observe();
+    if (!live || !live.ids.length || live.ids.some(value => !grant.ids.includes(value)) ||
+        (id && !live.ids.includes(id))) return unavailable();
+
+    // VK callbacks have no message position. Read it before entering the
+    // transaction, then recheck the card, its delivery and the ordering fence.
+    const position = id && context.origin === "button" ? await menu.position() : context.position;
+    if (position === "hidden") return reply("VK не показывает позицию нажатия. Для выбора отправь /model " +
+      grant.providerID + "/" + id);
+    store.atomic(() => {
+      if (now() >= deadline) return expired();
+      if (!context.current() || !live.valid()) return stale();
+      const current = order();
+      if (id && (!Number.isSafeInteger(position) || position <= Math.max(current.chosen, current.submitted))) return stale();
+      if (card) {
+        if (!card.delivery || card.epoch !== live.epoch || card.after !== live.after ||
+            card.until <= now() || !isDeepStrictEqual(card, readCard())) return stale();
+        const handle = store.outbox.handle(card.delivery);
+        if (handle?.peerId !== binding.peerId || !Number.isSafeInteger(handle.conversationMessageId) ||
+            handle.conversationMessageId <= menu.floor || handle.conversationMessageId > position ||
+            (context.origin !== "button" && handle.conversationMessageId === position)) return stale();
+      }
+      const stamp = { after: live.after, epoch: live.epoch, until: now() + 120_000 };
+      if (id) {
+        store.setValue(orderKey, { ...current, chosen: position } satisfies ModelOrder);
+        store.setValue(cardKey, null);
+        store.setValue(choiceKey, { ...stamp, id } satisfies ModelChoice);
+        return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
+          ". Отправь его в течение двух минут. Сверю модель по ответу " + keyboard.application + ".");
+      }
+      const { view, actions } = keyboard.models(grant.providerID, live.current, live.ids);
+      store.setValue(cardKey, { ...stamp, delivery: menu.delivery, ids: live.ids, actions } satisfies ModelCard);
+      menu.reply(view);
+    });
+  }
+
+  return {
+    choose, choice,
+    precedesChoice: (position: number) => position <= order().chosen,
+    reset() {
+      // Preserve the ordering fence even if the temporary override was revoked.
+      store.setValue(cardKey, null);
+      store.setValue(choiceKey, null);
+    },
+    refused(position: number, previous: ModelChoice) {
+      // Keep an expired selection visible instead of silently reverting to
+      // the default model. A late refusal must not replace a newer choice.
+      const current = order();
+      if (current.submitted === position && current.chosen < position && !choice())
+        store.setValue(choiceKey, { ...previous, until: 0 });
+    },
+    /** Invoke inside the same transaction that reserves the native send. */
+    submit(position: number, expected: ModelChoice | null) {
+      const current = order();
+      if (!Number.isSafeInteger(position) || position <= current.chosen || (expected && expected.until <= now()) ||
+          !isDeepStrictEqual(expected, choice())) return false;
+      if (expected) store.setValue(choiceKey, null);
+      store.setValue(orderKey, { ...current, submitted: Math.max(current.submitted, position) } satisfies ModelOrder);
+      return true;
+    },
+  };
+}
