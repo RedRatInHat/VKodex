@@ -1,4 +1,5 @@
 import type { Database } from "better-sqlite3";
+import { applicationStore, type ApplicationStore } from "./application-store.js";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
 import type { ApplicationInputState, InputReceipt, InputSource } from "./input-route.js";
@@ -24,7 +25,7 @@ export function applicationChat(chat: BridgeChat): ApplicationChat {
 
 export interface ApplicationContext {
   readonly access: OwnerAccess;
-  readonly store: BridgeStore;
+  readonly store: ApplicationStore;
   readonly chat: ApplicationChat;
   readonly now: () => number;
 }
@@ -88,7 +89,7 @@ export interface ApplicationRegistration extends StoredApplication {
 
 type Started = ReturnType<ApplicationRegistration["start"]>;
 type Route = { kind: "native" } | { kind: "declined"; reason?: string } |
-  { kind: "connected"; connection: ApplicationConnection; managerAction?: string };
+  { kind: "connected"; key: string; managerAction?: string };
 
 export class ApplicationRegistry {
   private readonly ownerId: number | undefined;
@@ -96,10 +97,11 @@ export class ApplicationRegistry {
   private readonly registrations: readonly ApplicationRegistration[];
   private readonly failures = new Set<string>();
   private readonly releaseInputs = new Map<string, () => void>();
+  private readonly managerInputs = new Map<string, string>();
   private readonly shutdowns = new Map<string, Promise<void>>();
   private closing?: Promise<void>;
 
-  constructor(options?: Omit<ApplicationContext, "chat"> & { readonly chat: BridgeChat; readonly applications: readonly ApplicationRegistration[] }) {
+  constructor(options?: Omit<ApplicationContext, "chat" | "store"> & { readonly store: BridgeStore; readonly chat: BridgeChat; readonly applications: readonly ApplicationRegistration[] }) {
     this.ownerId = options?.access.ownerId;
     this.registrations = options ? [...options.applications] : [];
     if (!options) return;
@@ -120,8 +122,12 @@ export class ApplicationRegistry {
     for (const app of this.registrations) {
       if (this.failures.has(app.key)) { void this.disconnect(app.key); continue; }
       try {
-        const { access, store, chat, now } = options;
-        const started = app.start({ access, store, now, chat: applicationChat(chat) });
+        const { store, chat, now } = options;
+        const access = Object.freeze({ ownerId: options.access.ownerId, groupId: options.access.groupId });
+        const scoped = applicationStore(store, app.key, access,
+          () => !this.closing && !this.failures.has(app.key) && app.storage?.enabled !== false,
+          id => this.managerInputs.get(id) === app.key);
+        const started = app.start({ access, store: scoped, now, chat: applicationChat(chat) });
         this.active.set(app.key, started);
         if (started.connection && app.storage?.enabled === false) throw Error("Inactive application");
         if (started.connection?.inputState) {
@@ -162,7 +168,7 @@ export class ApplicationRegistry {
     if (provider !== undefined && provider !== "unbound") {
       if (provider === "codex") return { kind: "native" };
       const connection = this.connection(provider);
-      return connection && !manager ? { kind: "connected", connection } : { kind: "declined" };
+      return connection && !manager ? { kind: "connected", key: provider } : { kind: "declined" };
     }
     if (!manager) return { kind: "native" };
     if (this.ownerId !== undefined && (input.peerId !== this.ownerId || input.senderId !== this.ownerId))
@@ -179,7 +185,19 @@ export class ApplicationRegistry {
     const connection = this.connection(app.key);
     if (!connection) return { kind: "declined", reason: app.unavailable };
     return typed && typed === app.manager?.button.action
-      ? { kind: "connected", connection, managerAction: typed } : { kind: "connected", connection };
+      ? { kind: "connected", key: app.key, managerAction: typed } : { kind: "connected", key: app.key };
+  }
+
+  // The private manager has no persistent application binding. Only lend its
+  // receipt to the selected handler, never during route or capability checks.
+  async dispatch(route: Extract<Route, { kind: "connected" }>, input: BridgeInput, id: string) {
+    const connection = this.connection(route.key);
+    if (!connection || id !== JSON.stringify([input.peerId, input.eventId])) throw Error("Stale application dispatch");
+    if (input.peerId !== this.ownerId) return connection.handle(input, id);
+    if (input.senderId !== this.ownerId || this.managerInputs.has(id)) throw Error("Invalid manager dispatch");
+    this.managerInputs.set(id, route.key);
+    try { await connection.handle(route.managerAction ? { ...input, action: route.managerAction } : input, id); }
+    finally { this.managerInputs.delete(id); }
   }
 
   availableAction(input: BridgeInput, action: string): boolean {

@@ -1084,14 +1084,43 @@ export class BridgeStore {
     return undefined;
   }
 
+  applicationPeerReservation(provider: string, peerId: number): "codex" | "application" | undefined {
+    if (!this.inputs.durable) return this.byPeer(peerId) ? "codex" : undefined;
+    const existing = this.db.prepare("SELECT provider FROM bridge_bindings WHERE peer_id=? AND provider<>?")
+      .pluck().get(peerId, provider);
+    return existing === undefined ? undefined : existing === "codex" ? "codex" : "application";
+  }
+
+  // Resolve a session from its immutable address under the same writer lock
+  // that creates its delivery. Only a neutral pairing marker may name a peer.
+  enqueueApplication(provider: string, access: OwnerAccess, key: string, view: View,
+    target: { kind: "owner" } | { kind: "session"; bindingId: string } | { kind: "marker"; peerId: number }): string {
+    if (!this.enabledApplications.has(provider) || this.deliveryProvider(key) !== provider)
+      throw Error("Invalid application delivery");
+    return this.atomic(() => {
+      const bindingId = target.kind === "session" ? target.bindingId : null;
+      const peerId = target.kind === "owner" ? access.ownerId : target.kind === "marker" ? target.peerId :
+        this.db.prepare("SELECT peer_id FROM bridge_bindings WHERE id=? AND provider=? AND host_id=? AND attached=0")
+          .pluck().get(bindingId, provider, "@" + provider) as number | undefined;
+      if (!peerId || !Number.isSafeInteger(peerId) || (target.kind === "owner"
+        ? peerId <= 0 || peerId > 2_000_000_000 : peerId <= 2_000_000_000) ||
+        (target.kind === "marker" && this.applicationPeerReservation(provider, peerId)))
+        throw Error("Invalid application recipient");
+      if (this.db.prepare("SELECT 1 FROM bridge_delivery WHERE key=? AND (binding_id IS NOT ? OR peer_id<>? OR kind<>'send')").get(key, bindingId, peerId))
+        throw Error("Application delivery address changed");
+      this.enqueue(key, peerId, view, bindingId);
+      return key;
+    });
+  }
+
   // Registered applications issue immutable sends. Codex edits and activity
   // have their own revision rules and never enter this path.
   currentApplicationDelivery(d: Delivery, provider: string): boolean {
     if (d.kind !== "send" || d.revision !== 1 || d.handle || !provider || this.deliveryProvider(d.key) !== provider) return false;
     // An unbound marker may introduce a session or renew its own binding.
     // It cannot be used to write to a peer reserved by another application.
-    if (d.bindingId === null && d.peerId > 2_000_000_000 && (!hasProvider(this.db) ||
-        this.db.prepare("SELECT 1 FROM bridge_bindings WHERE peer_id=? AND provider<>?").get(d.peerId, provider))) return false;
+    if (d.bindingId === null && d.peerId > 2_000_000_000 &&
+        (!this.inputs.durable || this.applicationPeerReservation(provider, d.peerId))) return false;
     if (d.bindingId !== null && !this.db.prepare("SELECT 1 FROM bridge_bindings WHERE id=? AND peer_id=? " +
       "AND provider=? AND host_id=? AND attached=0").get(d.bindingId, d.peerId, provider, "@" + provider)) return false;
     return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +

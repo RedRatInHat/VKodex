@@ -1,3 +1,4 @@
+import { applicationStore } from "../src/bridge/application-store.js";
 import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
 import { ApplicationRegistry, applicationChat } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
@@ -621,7 +622,7 @@ test("a duplicate identity, peer or source cannot acquire a second session", t =
   const a = f.a.connect(), b = f.b.connect();
   for (const entry of [{ ...b, peerId: a.peerId }, { ...b, source: a.source }, { ...b, target: a.target }]) {
     const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
-    try { assert.throws(() => new OpenCodeRouter(access, store, applicationChat(f.chat), [a, entry])); }
+    try { assert.throws(() => new OpenCodeRouter(access, applicationStore(store, "opencode", access, () => true), applicationChat(f.chat), [a, entry])); }
     finally { store.close(); }
   }
 });

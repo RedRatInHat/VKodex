@@ -4,6 +4,7 @@ import { ApplicationRegistry, type ApplicationConnection, type ApplicationRegist
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import type { ApplicationStore } from "../src/bridge/application-store.js";
 import { TaskPanels } from "../src/bridge/panels.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { vkKeyboard } from "../src/platforms/vk/desktop-gateway.js";
@@ -45,7 +46,7 @@ test("a registered manager entry handles its own keyboard and typed token only f
   const typed = { ...input, text: "/button " + click.action };
   for (const request of [typed, click]) {
     const route = registry.route(request, true, "unbound");
-    assert.ok(route.kind === "connected" && route.connection === item.connection);
+    assert.ok(route.kind === "connected" && route.key === item.registration.key);
     assert.equal(route.managerAction ?? request.action, click.action);
     assert.equal(registry.route({ ...request, senderId: 111 }, true, "unbound").kind, "declined");
     assert.equal(registry.route({ ...request, peerId: 111 }, true, "unbound").kind, "declined");
@@ -99,8 +100,8 @@ test("the manager pages registered applications within one keyboard and retires 
 test("receipts override command text, an ambiguous private selection and unknown addresses never fall back", () => {
   const a = fixture("one"), b = fixture("two");
   const registry = new ApplicationRegistry({ ...context, applications: [a.registration, b.registration] });
-  assert.deepEqual(registry.route(input, false, "one"), { kind: "connected", connection: a.connection });
-  assert.deepEqual(registry.route(input, false, "two"), { kind: "connected", connection: b.connection });
+  assert.deepEqual(registry.route(input, false, "one"), { kind: "connected", key: "one" });
+  assert.deepEqual(registry.route(input, false, "two"), { kind: "connected", key: "two" });
   assert.equal(registry.route(input, true, "unbound").kind, "declined");
   assert.equal(registry.route(input, true, "one").kind, "declined");
   assert.equal(registry.route(input, false, "unknown").kind, "declined");
@@ -108,7 +109,7 @@ test("receipts override command text, an ambiguous private selection and unknown
   assert.equal(registry.route(input, false, "codex").kind, "native");
   assert.equal(registry.route(input, false, undefined).kind, "native");
   assert.deepEqual(registry.route({ ...input, text: "/two" }, true, "unbound"),
-    { kind: "connected", connection: b.connection });
+    { kind: "connected", key: "two" });
   assert.deepEqual(a.calls, ["start"]);
   assert.deepEqual(b.calls, ["start"]);
 });
@@ -185,15 +186,114 @@ test("the registry never gives a factory a VK writer or a receipt lookup", () =>
   const { registration } = fixture("other");
   const chat = { send: unreachable, edit: unreachable, sendChecked: unreachable, findSent: unreachable,
     verifyPilotMarker: unreachable, delete: unreachable, pilotMembers: async () => [99, -23] } as unknown as BridgeChat;
-  const registry = new ApplicationRegistry({ ...context, chat, applications: [{
+  const raw = new BridgeStore();
+  const registry = new ApplicationRegistry({ ...context, store: raw, chat, applications: [{
     ...registration, start(ctx) {
       for (const method of ["send", "edit", "delete", "sendChecked", "findSent", "verifyPilotMarker"])
         assert.equal(method in ctx.chat, false, method);
       assert.equal(typeof ctx.chat.pilotMembers, "function");
+      for (const method of ["enqueue", "delivered", "completed", "saveHandle", "claimApplicationDelivery", "db"])
+        assert.equal(method in ctx.store, false, method);
       return registration.start(ctx);
     },
   }] });
+  raw.close();
   assert.ok(registry.connection("other"));
+});
+
+test("the core addresses immutable application replies, isolates receipts and rejects a retired writer", async t => {
+  const views = new Map<string, ApplicationStore>();
+  const applications = ["red", "blue"].map(key => {
+    const { registration } = fixture(key, { inputState: () => ({ revision: 1 }) });
+    return { ...registration, start(ctx) { views.set(key, ctx.store); return registration.start(ctx); } } satisfies ApplicationRegistration;
+  });
+  const store = new BridgeStore(":memory:", { applications });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications });
+  const red = views.get("red")!, blue = views.get("blue")!;
+  const target = { peerId: 2_000_000_055, threadId: "common", sourceId: "local" };
+  const a = red.bind(target, "Red", 1);
+  const b = blue.bind({ ...target, peerId: target.peerId + 1 }, "Blue", 1);
+  const c = red.bind({ ...target, peerId: target.peerId + 2, threadId: "extra" }, "Red 2", 1);
+  assert.deepEqual(red.bindings(), [a, c].sort((x, y) => x.id.localeCompare(y.id)));
+  assert.equal(red.peerReserved(b.peerId), "application");
+  assert.equal(red.peerReserved(a.peerId), undefined);
+  assert.throws(() => red.outbox.session("wrong", b.id, { text: "not for blue" }));
+  assert.throws(() => red.outbox.marker("conflict", b.peerId, "occupied"));
+  assert.throws(() => red.outbox.marker("private", access.ownerId, "wrong"));
+  assert.deepEqual(store.pendingDeliveries(), []);
+  const id = red.outbox.session("reply", a.id, { text: "red" });
+  const other = blue.outbox.session("reply", b.id, { text: "blue" });
+  assert.notEqual(id, other);
+  red.outbox.session("reply", a.id, { text: "cannot overwrite" });
+  assert.throws(() => red.outbox.session("reply", c.id, { text: "changed" }));
+  red.outbox.owner("reply", { text: "owner" });
+  const marker = blue.outbox.marker("reply", b.peerId + 5, "pair");
+  red.outbox.retireMarker(marker);
+  blue.outbox.retireMarker(other);
+  assert.deepEqual(red.outbox.pending().map(d => [d.peerId, d.view.text]), [[a.peerId, "red"], [access.ownerId, "owner"]]);
+  assert.deepEqual(blue.outbox.pending().map(d => d.key), [other, marker]);
+  blue.outbox.retireMarker(marker);
+  assert.deepEqual(blue.outbox.pending().map(d => d.key), [other]);
+  const receipt = { peerId: a.peerId, conversationMessageId: 210 };
+  store.delivered(red.outbox.pending()[0]!, receipt);
+  assert.equal(blue.outbox.handle(id), null);
+  assert.deepEqual(red.outbox.handle(id), receipt);
+  red.setValue("identity", 7);
+  assert.equal(red.getValue("identity"), 7);
+  assert.equal(blue.getValue("identity"), null);
+  assert.equal(store.getValue("identity"), null);
+  const event = { ...input, peerId: a.peerId };
+  const inbox = JSON.stringify([event.peerId, event.eventId]);
+  store.receiveInput(event);
+  assert.equal(blue.inputReceipt(inbox), null);
+  assert.equal(blue.claimInput(inbox), false);
+  assert.throws(() => blue.finishInput(inbox));
+  assert.equal(red.claimInput(inbox), true);
+  red.markInputPreparing([inbox]);
+  await registry.disconnect("red");
+  assert.equal(red.currentInput(event), false);
+  assert.throws(() => red.markInputSending([inbox]));
+  red.finishInput(inbox);
+  assert.equal(store.inputState(inbox), "done");
+  assert.throws(() => red.outbox.owner("late", { text: "stale" }));
+  assert.throws(() => red.outbox.session("late", a.id, { text: "stale" }));
+  assert.ok(blue.outbox.owner("late", { text: "fresh" }));
+  await registry.stop();
+});
+
+test("an unbound owner event belongs only to its selected adapter for the duration of dispatch", async t => {
+  const views = new Map<string, ApplicationStore>();
+  const request = { ...input, text: "/one" };
+  const id = JSON.stringify([request.peerId, request.eventId]);
+  const applications = ["one", "two"].map(key => {
+    const { registration } = fixture(key, {
+      async handle(_, receiptId) {
+        assert.equal(key, "one");
+        assert.equal(receiptId, id);
+        assert.equal(views.get("two")!.claimInput(receiptId), false);
+        assert.equal(views.get("one")!.claimInput(receiptId), true);
+        await Promise.resolve();
+        assert.equal(views.get("one")!.currentInput(request), true);
+        assert.equal(views.get("two")!.currentInput(request), false);
+        views.get("one")!.finishInput(receiptId);
+        throw Error("after accounting");
+      },
+    });
+    return { ...registration, start(ctx) { views.set(key, ctx.store); return registration.start(ctx); } } satisfies ApplicationRegistration;
+  });
+  const store = new BridgeStore(":memory:", { applications });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications });
+  store.receiveInput(request);
+  const route = registry.route(request, true, store.inputReceipt(id)?.provider);
+  assert.equal(route.kind, "connected");
+  assert.equal(views.get("one")!.inputReceipt(id), null);
+  assert.equal(views.get("two")!.inputReceipt(id), null);
+  await assert.rejects(registry.dispatch(route, request, id), /after accounting/u);
+  assert.equal(store.inputState(id), "done");
+  assert.equal(views.get("one")!.inputReceipt(id), null);
+  await registry.stop();
 });
 
 test("the gateway obtains one send claim and only looks up the original receipt after a lost reply", async t => {

@@ -46,7 +46,7 @@ export function openCodeStorage(enabled: boolean): StoredApplication {
   } } };
 }
 
-export function openCodeJournal(store: BridgeStore) {
+export function openCodeJournal(store: Pick<BridgeStore, "applicationJournal">) {
   const journal = store.applicationJournal(provider);
   if (journal !== undefined && !(journal instanceof OpenCodeJournal)) throw Error("Unexpected OpenCode journal");
   return journal;

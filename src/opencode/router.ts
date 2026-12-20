@@ -12,7 +12,7 @@ import type { ApplicationChat, DeliveryScope } from "../bridge/applications.js";
 import type { BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "../bridge/contracts.js";
 import { isTaskMenuRequest, typedButton } from "../bridge/contracts.js";
 import { taskCardLines } from "../bridge/interactive-view.js";
-import type { BridgeStore } from "../bridge/store.js";
+import type { ApplicationStore } from "../bridge/application-store.js";
 import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Receipt, type Renewal } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
 import { encodeFile, fileBytes, fileCount } from "./attachments.js";
@@ -69,7 +69,10 @@ const checkingMarker = "Сверка служебной отметки VK зан
 const awaitingRenewal = "Срок прежнего доступа завершён. Подтверди новый допуск в личном менеджере через /opencode.";
 const disconnected = "Подключение OpenCode отключено владельцем. Сессия и история сохранены.";
 const conflicting = "Конфликт подключений OpenCode. Закрой лишний экземпляр проекта, затем отключи и снова подключи сессию в /opencode.";
-const reservedByCodex = "Эта беседа уже привязана к Codex. Для OpenCode нужна свободная беседа. Прежняя связь сохранена.";
+function reservationNotice(reserved: "codex" | "application") {
+  const name = reserved === "codex" ? "Codex" : "другому приложению";
+  return "Эта беседа уже привязана к " + name + ". Для OpenCode нужна свободная беседа. Прежняя связь сохранена.";
+}
 const desktopAction = {
   question: "агент задал вопрос. Ответь в OpenCode Desktop",
   permission: "инструмент запросил разрешение. Проверь запрос в OpenCode Desktop",
@@ -95,9 +98,9 @@ const unavailable = "OpenCode сейчас недоступен. Запрос н
 const notAdmitted = "При обработке сообщения подключение OpenCode было недоступно. Запрос не отправлен.";
 // This fixed owner receipt is independent of the revoked route. It contains
 // neither session data nor actions, and cannot unlock any prior delivery.
-function declineInactive(store: BridgeStore, access: OwnerAccess, input: BridgeInput, receipt: Receipt, reason = notAdmitted) {
+function declineInactive(store: ApplicationStore, access: OwnerAccess, input: BridgeInput, receipt: Receipt, reason = notAdmitted) {
   if (openCodeJournal(store)!.declineInactive(input, receipt, access))
-    store.enqueue("oc-private:inactive:" + access.groupId + ":" + receipt.operationId, access.ownerId, { text: reason });
+    store.outbox.owner("oc-private:inactive:" + access.groupId + ":" + receipt.operationId, { text: reason });
 }
 
 // An unsupported command is never a prompt. Do not echo its parameters.
@@ -158,7 +161,7 @@ class SessionRoute {
   private heldDelivery?: { id: number; reason: keyof typeof membershipIssues };
   private readonly observedEpochs = new Set<string>();
 
-  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: ApplicationChat,
+  constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, private readonly chat: ApplicationChat,
     readonly pilot: OpenCodePilot, private readonly notice: () => string, private readonly now: () => number = Date.now) {
     const journal = openCodeJournal(store);
     if (!journal?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.checkedDelivery ||
@@ -252,13 +255,13 @@ class SessionRoute {
   }
 
   private manager(key: string, text: string, buttons?: Button[]) {
-    this.store.enqueue("oc-private:" + this.code + ":" + key, this.access.ownerId, { text, ...(buttons ? { buttons } : {}) });
+    this.store.outbox.owner("oc-private:" + this.code + ":" + key, { text, ...(buttons ? { buttons } : {}) });
   }
 
   private queue(b: OpenCodeBinding, key: string, view: View, parent?: string) {
     const id = deliveryKey(b, key);
     this.store.atomic(() => {
-      this.store.enqueue(id, b.peerId, view, b.id);
+      this.store.outbox.session(id, b.id, view);
       if (parent) this.store.setValue("oc-parent:" + id, parent);
       const since = "oc-queued:" + id;
       if (this.store.getValue<number>(since) === null) this.store.setValue(since, this.now());
@@ -355,7 +358,8 @@ class SessionRoute {
   // local state and apply the full permission and freshness checks on use.
   catalogStatus() {
     try {
-      if (this.store.byPeer(this.pilot.peerId)) return "беседа занята Codex";
+      const reserved = this.store.peerReserved(this.pilot.peerId);
+      if (reserved) return reserved === "codex" ? "беседа занята Codex" : "беседа занята другим приложением";
       const b = this.binding();
       if (this.pairing) return "проверяется отметка VK";
       if (this.pilot.conflicting?.()) return "конфликт подключений";
@@ -370,7 +374,7 @@ class SessionRoute {
   }
 
   private deliveryStatus(b: OpenCodeBinding, now: number) {
-    const pending = this.store.pendingDeliveries().filter(d => d.bindingId === b.id);
+    const pending = this.store.outbox.pending().filter(d => d.bindingId === b.id);
     // OpenCode deliveries are all immutable sends ordered by their durable ID.
     const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
     const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
@@ -419,7 +423,7 @@ class SessionRoute {
 
   private async bind(action: string, until: number) {
     const b = this.binding(), grant = this.pilot.renewal;
-    if ((b && (!grant || this.active(b))) || this.store.byPeer(this.pilot.peerId)) throw Error("Bound peer");
+    if ((b && (!grant || this.active(b))) || this.store.peerReserved(this.pilot.peerId)) throw Error("Bound peer");
     const prior = b && grant ? this.journal.checkRenewal(b, grant) : undefined;
     await this.members();
     const floor = await this.chatBoundary();
@@ -435,7 +439,7 @@ class SessionRoute {
       // audience/cursor checks become the first publication of a new grant.
       if (prior) await this.confirmIdle(client, boundary);
       if (client !== this.pilot.connection() || !this.allowed() || this.now() >= until ||
-          this.binding()?.id !== b?.id || this.store.byPeer(this.pilot.peerId)) throw Error("Changed pilot");
+          this.binding()?.id !== b?.id || this.store.peerReserved(this.pilot.peerId)) throw Error("Changed pilot");
       if (floor === "hidden") {
         // No subscription or address is granted by a zero counter. The
         // ordinary worker sends one neutral, non-replayable service marker.
@@ -443,7 +447,7 @@ class SessionRoute {
         const text = "Проверка подключения OpenCode · " + randomUUID().slice(0, 12) + "\nДо подтверждения запросы не принимаются. Через 90 секунд проверь /opencode в личном менеджере.";
         this.store.atomic(() => {
           this.store.setValue(action, null);
-          this.store.enqueue(key, this.pilot.peerId, { text, silent: true });
+          this.store.outbox.marker(key, this.pilot.peerId, text);
         });
         this.pairing = { key, text, client, boundary, until: Math.min(until, this.now() + 90_000) };
         return;
@@ -484,7 +488,7 @@ class SessionRoute {
     const p = this.pairing;
     if (!p || p.key !== key || p.failed) return false;
     if (this.now() < p.until && p.client === this.pilot.connection() &&
-        this.allowed() && !this.store.byPeer(this.pilot.peerId)) {
+        this.allowed() && !this.store.peerReserved(this.pilot.peerId)) {
       const b = this.binding();
       if (b ? this.pilot.renewal && !this.active(b) : !this.pilot.renewal) return true;
     }
@@ -514,7 +518,7 @@ class SessionRoute {
     let reason = "Не удалось подтвердить отметку VK или состояние сессии.";
     try {
       if (!this.markerCurrent(p.key)) throw new ChatBoundaryUnavailable();
-      const receipt = this.store.deliveryHandle(p.key);
+      const receipt = this.store.outbox.handle(p.key);
       if (!receipt) return;
       if (receipt.peerId !== this.pilot.peerId) throw new ChatBoundaryUnavailable();
       await this.members();
@@ -524,8 +528,7 @@ class SessionRoute {
       this.activate(p.client, p.boundary, receipt.conversationMessageId);
     } catch (error) {
       if (error instanceof MembershipUnavailable) reason = error.notice;
-      const pending = this.store.pendingDeliveries().find(d => d.key === p.key);
-      if (pending) this.store.completed(pending);
+      this.store.outbox.retireMarker(p.key);
       p.client.close();
     }
     delete this.pairing;
@@ -627,7 +630,8 @@ class SessionRoute {
   }
 
   private async manage(input: BridgeInput, key: string) {
-    if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
+    const reserved = this.store.peerReserved(this.pilot.peerId);
+    if (reserved) return this.manager(key, reservationNotice(reserved));
     const b = this.binding();
     const code = buttonCommand(input);
     if (!code && newSessionCommand.test(input.text.trim())) return this.newSession(input, key, b);
@@ -700,7 +704,8 @@ class SessionRoute {
       catch (error) {
         if (this.pilot.renewal && error instanceof HistoryGap)
           return this.manager(key, "Не удалось подтвердить историю OpenCode, результаты запросов или границу VK. Новый допуск не включён. Нужна сверка.");
-        if (this.store.byPeer(this.pilot.peerId)) return this.manager(key, reservedByCodex);
+        const occupied = this.store.peerReserved(this.pilot.peerId);
+        if (occupied) return this.manager(key, reservationNotice(occupied));
         if (error instanceof ChatBoundaryUnavailable)
           return this.manager(key, "Не удалось подтвердить номер последнего сообщения VK. Беседа не подключена. Проверь доступ бота и наличие сообщения в свободной беседе. Во время подключения ничего туда не отправляй.");
         if (error instanceof MembershipUnavailable)
@@ -942,7 +947,7 @@ class SessionRoute {
     if (id && (!Number.isSafeInteger(position) || position <= Math.max(order.chosen, order.submitted))) return stale();
     if (card) {
       if (!card.delivery || card.epoch !== client.epoch) return stale();
-      const handle = this.store.deliveryHandle(card.delivery);
+      const handle = this.store.outbox.handle(card.delivery);
       if (handle?.peerId !== b.peerId || !Number.isSafeInteger(handle.conversationMessageId) ||
           handle.conversationMessageId <= (this.journal.window(b)?.floor ?? b.floor) || handle.conversationMessageId > position ||
           (!input.action && handle.conversationMessageId === position)) return stale();
@@ -1312,8 +1317,11 @@ class SessionRoute {
       if (b && this.pilot.control && !this.pilot.control.state().enabled)
         return { name: "opencode", state: "ok", detail: disconnected };
       if (b && !this.active(b)) return { name: "opencode", state: "degraded", detail: awaitingRenewal };
-      if (!b) return { name: "opencode", state: "degraded",
-        detail: this.store.byPeer(this.pilot.peerId) ? reservedByCodex : "Ожидается подключение в /opencode." };
+      if (!b) {
+        const reserved = this.store.peerReserved(this.pilot.peerId);
+        return { name: "opencode", state: "degraded",
+          detail: reserved ? reservationNotice(reserved) : "Ожидается подключение в /opencode." };
+      }
       return this.summary(b);
     } catch { return { name: "opencode", state: "failed", detail: "Назначение OpenCode требует проверки." }; }
   }
@@ -1339,7 +1347,7 @@ export class OpenCodeRouter {
   private readonly codes = new Map<string, SessionRoute>();
   private nextRoute = 0;
 
-  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, chat: ApplicationChat,
+  constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, chat: ApplicationChat,
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
@@ -1381,9 +1389,9 @@ export class OpenCodeRouter {
   }
 
   private denials() {
-    return this.store.pendingDeliveries().flatMap(d => {
+    return this.store.outbox.pending().flatMap(d => {
       if (!d.firstView || !this.accepts(d)) return [];
-      const denial = this.store.readbackDenial(d, this.access);
+      const denial = this.store.outbox.denial(d);
       return denial ? [{ ...denial, delivery: d }] : [];
     });
   }
@@ -1417,7 +1425,7 @@ export class OpenCodeRouter {
         // A grant can expire while the card is being rendered. Never tag
         // the earlier view with a different set of authorized sessions.
         if (renderedFor && current !== renderedFor) view = { text: "Список подключений изменился. Открой /opencode." };
-        this.store.enqueue(current + key, this.access.ownerId, view);
+        this.store.outbox.owner(current + key, view);
       }
       this.store.finishInput(key);
     });
@@ -1476,7 +1484,7 @@ export class OpenCodeRouter {
   }
 
   accepts(d: Delivery): boolean {
-    if (this.stopped || d.kind !== "send" || d.revision !== 1 || this.store.deliveryProvider(d.key) !== "opencode") return false;
+    if (this.stopped || d.kind !== "send" || d.revision !== 1 || !this.store.outbox.owns(d.key)) return false;
     if (d.key.startsWith("oc:pair:")) return d.bindingId === null && !!this.peers.get(d.peerId)?.ownsDelivery(d);
     if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.exchanging() ?? false;
     if (d.peerId !== this.access.ownerId || d.bindingId !== null) return false;

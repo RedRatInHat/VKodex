@@ -172,8 +172,7 @@ export class TaskManager {
         });
         return;
       }
-      if (route.kind === "connected")
-        return route.connection.handle(route.managerAction ? { ...input, action: route.managerAction } : input, key);
+      if (route.kind === "connected") return this.applications.dispatch(route, input, key);
       return this.watch(input);
     });
     const settled = work.catch(() => {});

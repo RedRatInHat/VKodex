@@ -13,7 +13,7 @@ export type CreationRecord = z.infer<typeof record>;
 // two writes. The head also invalidates older confirmation keyboards.
 export class CreationJournal {
   private readonly head: string;
-  constructor(private readonly store: BridgeStore, access: OwnerAccess, target: SessionTarget) {
+  constructor(private readonly store: Pick<BridgeStore, "getValue" | "setValue" | "atomic">, access: OwnerAccess, target: SessionTarget) {
     const directory = path.resolve(target.directory);
     const project = [access.groupId, access.ownerId, target.projectID,
       process.platform === "win32" ? directory.toLowerCase() : directory];

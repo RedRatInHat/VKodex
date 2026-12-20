@@ -1,0 +1,77 @@
+import type { BridgeInput, Delivery, HistoryAddress, OwnerAccess, View } from "./contracts.js";
+import { assertApplicationKey } from "./application-schema.js";
+import type { BridgeStore } from "./store.js";
+
+// The loader of a native journal is trusted database code. A running adapter
+// only gets this view. In particular it cannot claim or acknowledge VK sends.
+export type ApplicationStore = ReturnType<typeof applicationStore>;
+
+export function applicationStore(store: BridgeStore, provider: string, access: OwnerAccess,
+  active: () => boolean, managerInput: (id: string) => boolean = () => false) {
+  assertApplicationKey(provider);
+  const prefix = "application:" + provider + ":";
+  // Existing buttons, delivery proofs and unresolved sends use these exact
+  // durable keys. Never move them to a new identity on upgrade.
+  const legacy = provider === "opencode";
+  const valueKey = (key: string) => legacy && /^oc[:-]/u.test(key) ? key : prefix + key;
+  const owns = (key: string) => store.deliveryProvider(key) === provider;
+  const requireActive = () => { if (!active()) throw Error("Inactive application"); };
+  const deliveryKey = (kind: "owner" | "session" | "marker", key: string) => {
+    requireActive();
+    if (!key.trim() || key.includes("\0")) throw Error("Invalid delivery key");
+    if (legacy && key.startsWith("oc-private:") && kind === "owner") return key;
+    if (legacy && key.startsWith("oc:") && kind !== "owner" && key.startsWith("oc:pair:") === (kind === "marker")) return key;
+    return prefix + kind + ":" + key;
+  };
+  const pending = () => store.pendingDeliveries().filter(d => owns(d.key));
+  const outbox = {
+    owns, pending,
+    owner: (key: string, view: View) =>
+      store.enqueueApplication(provider, access, deliveryKey("owner", key), view, { kind: "owner" }),
+    session: (key: string, bindingId: string, view: View) =>
+      store.enqueueApplication(provider, access, deliveryKey("session", key), view, { kind: "session", bindingId }),
+    marker: (key: string, peerId: number, text: string) =>
+      store.enqueueApplication(provider, access, deliveryKey("marker", key), { text, silent: true }, { kind: "marker", peerId }),
+    handle: (id: string) => owns(id) ? store.deliveryHandle(id) : null,
+    denial: (d: Delivery) => owns(d.key) ? store.readbackDenial(d, access) : undefined,
+    retireMarker(id: string) {
+      if (!id.startsWith(prefix + "marker:") && !(legacy && id.startsWith("oc:pair:"))) return;
+      store.atomic(() => {
+        const marker = pending().find(d => d.key === id && d.bindingId === null && d.peerId > 2_000_000_000);
+        if (marker) store.completed(marker);
+      });
+    },
+  };
+
+  const inputReceipt = (id: string) => {
+    const receipt = store.inputReceipt(id);
+    return receipt && (receipt.provider === provider || (receipt.provider === "unbound" && managerInput(id) &&
+      receipt.peerId === access.ownerId && receipt.senderId === access.ownerId)) ? receipt : null;
+  };
+  const check = (ids: readonly string[]) => {
+    if (!ids.every(inputReceipt)) throw Error("Unknown application input");
+    return ids;
+  };
+  return {
+    outbox,
+    applicationJournal: (key: string) => key === provider ? store.applicationJournal(provider) : undefined,
+    bindings: () => store.applicationBindings(provider),
+    bind(target: Omit<HistoryAddress, "id">, title: string, floor: number) {
+      requireActive();
+      return store.bindApplication(provider, target, title, floor);
+    },
+    peerReserved: (peer: number) => store.applicationPeerReservation(provider, peer),
+    atomic: <T>(work: () => T) => store.atomic(work),
+    getValue: <T>(key: string) => store.getValue<T>(valueKey(key)),
+    setValue: (key: string, value: unknown) => store.setValue(valueKey(key), value),
+    inputReceipt,
+    currentInput: (input: BridgeInput) => active() && (input.mergedEventIds ?? [input.eventId])
+      .every(event => inputReceipt(JSON.stringify([input.peerId, event]))) && store.currentInput(input),
+    claimInput: (id: string) => active() && !!inputReceipt(id) && store.claimInput(id),
+    inputState: (id: string) => inputReceipt(id) ? store.inputState(id) : null,
+    inputSettled: (id: string) => !!inputReceipt(id) && store.inputSettled(id),
+    markInputPreparing(ids: readonly string[]) { requireActive(); store.markInputPreparing(check(ids)); },
+    markInputSending(ids: readonly string[]) { requireActive(); store.markInputSending(check(ids)); },
+    finishInput(id: string, uncertain = false) { check([id]); store.finishInput(id, uncertain); },
+  };
+}
