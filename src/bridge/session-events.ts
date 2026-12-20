@@ -1,3 +1,6 @@
+import type { Button, View } from "./contracts.js";
+import { sessionOutput } from "./session-output.js";
+
 /** A provider must classify public assistant output before constructing this
  * projection. No tool payloads, prompts or private model events are accepted. */
 interface Message {
@@ -75,4 +78,51 @@ export function reconcilePublicEvents<Final extends Message>(history: PublicHist
     } else journal.outcome(id, outcome!.state, parent);
     journal.record(id, fact);
   }
+}
+
+interface Publication<Final extends Message> extends Pick<PublicJournal<Final>, "previous" | "record" | "conflict"> {
+  readonly application: string;
+  readonly keyboard?: { finalButton(): Button } | undefined;
+  readonly exact: { maxParts: number; allow(text: string): boolean };
+  permitsOutput(text: string): boolean;
+  modelEvidence?(item: Final, parent: string): { selected: string; confirmed: boolean } | undefined;
+  enqueue(key: string, view: View, parent?: string): void;
+}
+
+/** A verified history uses immutable output fragments. The provider supplies
+ * the ordered facts and their native proof, never VK tokens or chunk IDs. */
+export function publishSessionEvents<Final extends Message>(history: PublicHistory<Final>, target: Publication<Final>) {
+  const { application, keyboard, exact } = target;
+  const output = { size: 3500, exact };
+  const outcomes = {
+    unresolved: "Результат " + application + " требует сверки.",
+    no_text: application + " завершил работу без текстового ответа.",
+    aborted: "Ход " + application + " прерван.",
+    failed: application + " сообщил об ошибке хода.",
+  };
+  reconcilePublicEvents(history, {
+    previous: id => target.previous(id),
+    record: (id, fact) => target.record(id, fact),
+    conflict: () => target.conflict(),
+    progress: (step, parent) => {
+      if (!target.permitsOutput(step.text)) return false;
+      const parts = sessionOutput(application + " · ход работы\n\n" + step.text, output);
+      parts.forEach((view, i) => target.enqueue(step.id + ":progress:" + i, view, parent));
+      return parts.length > 0;
+    },
+    final: (item, repeated, parent) => {
+      const model = parent && target.modelEvidence?.(item, parent);
+      if (model) target.enqueue(item.id + ":model", { text: model.confirmed
+        ? "Подтверждена модель " + model.selected + "."
+        : "Выбранная модель не подтверждена. Проверь ответ в " + application + "." }, parent);
+      const text = repeated ? application + " завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
+      const parts = target.permitsOutput(item.text) ? sessionOutput(text, {
+        ...output, lastButtons: keyboard ? () => [keyboard.finalButton()] : undefined,
+      }) : [];
+      if (!parts.length) target.enqueue(item.id + ":withheld",
+        { text: "Ответ оставлен в " + application + ". Проверка текста для VK не пройдена." }, parent);
+      parts.forEach((view, i) => target.enqueue(item.id + ":final:" + i, view, parent));
+    },
+    outcome: (id, state, parent) => target.enqueue(id + ":" + state, { text: outcomes[state] }, parent),
+  });
 }

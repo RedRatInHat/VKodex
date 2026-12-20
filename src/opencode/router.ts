@@ -5,8 +5,7 @@ import { SessionDirectory, SessionLane, type ManagerNotices } from "../bridge/se
 import type { ManagerControl, ManagerRequest } from "../bridge/manager-buttons.js";
 import { sessionManager, type SessionManagerState, type SessionDecision as Decision,
   type SessionDecisionReceipt as Action } from "../bridge/session-manager.js";
-import { sessionOutput } from "../bridge/session-output.js";
-import { reconcilePublicEvents } from "../bridge/session-events.js";
+import { publishSessionEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
 import { nextMessageModels, type ModelChoice } from "../bridge/session-next-model.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
@@ -72,16 +71,8 @@ type Status = {
   awaiting?: { id: string; idleSince?: number };
 };
 
-const outcomeText = {
-  unresolved: "Результат OpenCode требует сверки.",
-  no_text: "OpenCode завершил работу без текстового ответа.",
-  aborted: "Ход OpenCode прерван.",
-  failed: "OpenCode сообщил об ошибке хода.",
-};
 const unavailable = "OpenCode сейчас недоступен. Запрос не отправлен.";
 const notAdmitted = "При обработке сообщения подключение OpenCode было недоступно. Запрос не отправлен.";
-
-const publicOutput = { size: 3500, exact: { maxParts: 32, allow: (text: string) => !protectedText(text) } };
 
 // One dedicated owner-only peer per pilot. All SDK operations (including
 // event-driven resync) share a lane, independent of every Codex conversation.
@@ -684,7 +675,7 @@ class SessionRoute {
   private publish(b: OpenCodeBinding, snap: SessionSnapshot) {
     const window = this.journal.window(b);
     const factKey = (id: string) => "oc-fact:" + b.id + ":" + b.revision + ":" + id;
-    reconcilePublicEvents({
+    publishSessionEvents({
       ids: snap.checkpoint.observed.slice(window?.observed ?? 0).map(x => x.id),
       requireParent: !!window,
       finals: snap.finals, progress: b.ownerText ? snap.progress : [], outcomes: snap.outcomes,
@@ -692,33 +683,19 @@ class SessionRoute {
       previous: id => this.store.getValue<string>(factKey(id)),
       record: (id, fact) => this.store.setValue(factKey(id), fact),
       conflict() { throw new HistoryGap("Changed public history"); },
-      progress: (step, parent) => {
-        if (this.pilot.permitsOutput?.(step.text) === false) return false;
-        const parts = sessionOutput("OpenCode · ход работы\n\n" + step.text, publicOutput);
-        parts.forEach((view, i) => this.queue(b, step.id + ":progress:" + i, view, parent));
-        return parts.length > 0;
-      },
-      final: (item, repeated, parent) => {
-        const id = item.id;
+      application: picker.controls.name,
+      keyboard: b.ownerText ? taskKeyboard(b, window?.tag) : undefined,
+      exact: { maxParts: 32, allow: text => !protectedText(text) },
+      permitsOutput: text => this.pilot.permitsOutput?.(text) !== false,
+      enqueue: (key, view, parent) => this.queue(b, key, view, parent),
+      modelEvidence: (item, parent) => {
         const proofKey = "oc-model-proof:" + b.id + ":" + parent;
-        const chosen = b.models && parent && this.store.getValue<string>(proofKey);
-        if (chosen && b.models && b.models.ids.includes(chosen)) {
-          const verified = item.verifiedModel === chosen && this.journal.recordedIds(b.id).has(parent!);
-          this.queue(b, id + ":model", { text: verified
-            ? "Подтверждена модель " + b.models.providerID + "/" + chosen + "."
-            : "Выбранная модель не подтверждена. Проверь ответ в OpenCode." }, parent);
-          this.store.setValue(proofKey, null);
-        }
-        const text = repeated ?
-          "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
-        const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : sessionOutput(text, {
-          ...publicOutput,
-          lastButtons: b.ownerText ? () => [taskKeyboard(b, window?.tag).finalButton()] : undefined,
-        });
-        if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." }, parent);
-        parts.forEach((view, i) => this.queue(b, id + ":final:" + i, view, parent));
+        const chosen = b.models && this.store.getValue<string>(proofKey);
+        if (!chosen || !b.models?.ids.includes(chosen)) return;
+        const confirmed = item.verifiedModel === chosen && this.journal.recordedIds(b.id).has(parent);
+        this.store.setValue(proofKey, null);
+        return { selected: b.models.providerID + "/" + chosen, confirmed };
       },
-      outcome: (id, state, parent) => this.queue(b, id + ":" + state, { text: outcomeText[state] }, parent),
     });
   }
 

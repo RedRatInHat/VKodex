@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { reconcilePublicEvents, type PublicFact } from "../src/bridge/session-events.js";
+import { publishSessionEvents, reconcilePublicEvents, type PublicFact } from "../src/bridge/session-events.js";
+import type { View } from "../src/bridge/contracts.js";
 
 const step = { id: "s1", parentID: "p1", text: "same" };
 const message = { ...step, id: "f1" };
@@ -52,4 +53,41 @@ test("unresolved can become final once, conflicting terminal events fail before 
   assert.throws(() => reconcilePublicEvents({ ...pending, finals: [message] }, journal), /conflict/u);
   assert.throws(() => reconcilePublicEvents({ ...empty, ids: ["p1", "p1"] }, journal), /conflict/u);
   assert.deepEqual(events, ["f1-unresolved-", "f1"]);
+});
+
+test("an immutable publication preserves fragment origins and issues its menu only on an admitted last chunk", () => {
+  const { journal } = fixture();
+  const written: { key: string; view: View; parent: string | undefined }[] = [];
+  const checked: string[] = [];
+  let issued = 0;
+  const publish = () => publishSessionEvents({
+    requireParent: true, ids: ["p1", "s1", "f1", "p2", "f2", "p3", "f3", "p4", "f4"],
+    progress: [step],
+    finals: [{ ...message, text: "x".repeat(3501) }, { id: "f2", parentID: "p2", text: "sensitive" },
+      { id: "f3", parentID: "p3", text: "forbidden" }],
+    outcomes: [{ id: "f4", parentID: "p4", state: "aborted" }],
+  }, {
+    ...journal,
+    application: "Test",
+    keyboard: { finalButton: () => ({ label: "menu", action: "token-" + ++issued }) },
+    exact: { maxParts: 2, allow: text => text !== "sensitive" },
+    permitsOutput: text => text !== "forbidden",
+    modelEvidence(item, parent) {
+      checked.push(parent);
+      return item.id === "f1" ? { selected: "provider/model", confirmed: true } : undefined;
+    },
+    enqueue(key, view, parent) { written.push({ key, view, parent }); },
+  });
+  publish();
+  publish();
+  assert.deepEqual(checked, ["p1", "p2", "p3"]);
+  assert.deepEqual(written.map(row => [row.key, row.parent]), [
+    ["s1:progress:0", "p1"], ["f1:model", "p1"], ["f1:final:0", "p1"], ["f1:final:1", "p1"],
+    ["f2:withheld", "p2"], ["f3:withheld", "p3"], ["f4:aborted", "p4"],
+  ]);
+  assert.match(written[1]!.view.text, /provider\/model/u);
+  assert.equal(written[2]!.view.text + written[3]!.view.text, "x".repeat(3501));
+  assert.equal(issued, 1);
+  assert.deepEqual(written.filter(row => row.view.buttons).map(row => row.key), ["f1:final:1"]);
+  assert.doesNotMatch(JSON.stringify(written), /sensitive|forbidden/u);
 });
