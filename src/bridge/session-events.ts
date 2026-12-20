@@ -1,4 +1,5 @@
-import type { Button, View } from "./contracts.js";
+import type { View } from "./contracts.js";
+import { sessionHome, type SessionNavigation } from "./session-keyboard.js";
 import { sessionOutput } from "./session-output.js";
 
 /** A provider must classify public assistant output before constructing this
@@ -82,7 +83,7 @@ export function reconcilePublicEvents<Final extends Message>(history: PublicHist
 
 interface Publication<Final extends Message> extends Pick<PublicJournal<Final>, "previous" | "record" | "conflict"> {
   readonly application: string;
-  readonly keyboard?: { finalButton(): Button } | undefined;
+  readonly navigation?: SessionNavigation | undefined;
   readonly exact: { maxParts: number; allow(text: string): boolean };
   permitsOutput(text: string): boolean;
   modelEvidence?(item: Final, parent: string): { selected: string; confirmed: boolean } | undefined;
@@ -92,7 +93,7 @@ interface Publication<Final extends Message> extends Pick<PublicJournal<Final>, 
 /** A verified history uses immutable output fragments. The provider supplies
  * the ordered facts and their native proof, never VK tokens or chunk IDs. */
 export function publishSessionEvents<Final extends Message>(history: PublicHistory<Final>, target: Publication<Final>) {
-  const { application, keyboard, exact } = target;
+  const { application, navigation, exact } = target;
   const output = { size: 3500, exact };
   const outcomes = {
     unresolved: "Результат " + application + " требует сверки.",
@@ -117,7 +118,7 @@ export function publishSessionEvents<Final extends Message>(history: PublicHisto
         : "Выбранная модель не подтверждена. Проверь ответ в " + application + "." }, parent);
       const text = repeated ? application + " завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
       const parts = target.permitsOutput(item.text) ? sessionOutput(text, {
-        ...output, lastButtons: keyboard ? () => [keyboard.finalButton()] : undefined,
+        ...output, lastButtons: navigation ? () => [sessionHome(navigation)] : undefined,
       }) : [];
       if (!parts.length) target.enqueue(item.id + ":withheld",
         { text: "Ответ оставлен в " + application + ". Проверка текста для VK не пройдена." }, parent);

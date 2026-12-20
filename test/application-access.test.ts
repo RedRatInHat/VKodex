@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { matchesInputRoute } from "../src/bridge/input-route.js";
-import { taskKeyboard } from "../src/opencode/task-controls.js";
-import { sessionKeyboard } from "../src/bridge/session-keyboard.js";
+import { taskMenu } from "../src/opencode/task-controls.js";
+import { sessionHome, sessionKeyboard } from "../src/bridge/session-keyboard.js";
 import { entryCode } from "../src/opencode/catalog.js";
 
 const peerId = 2_000_000_051, senderId = 42;
@@ -11,6 +11,10 @@ const input = { eventId: "message:12", peerId, senderId, text: "" };
 const binding = { id: randomUUID(), revision: 1, ownerText: true as const, source: randomUUID(), peerId,
   owner: senderId, group: 99, floor: 5, models: { providerID: "test", ids: ["v1"] },
   target: { directory: process.cwd(), version: "1.18.21", projectID: "global", sessionID: "ses_Test" } };
+
+function taskKeyboard(scope: typeof binding & { permissionRevision?: number }, window?: string) {
+  return sessionKeyboard(taskMenu(scope), scope, window);
+}
 
 test("revoking and reissuing identical rights does not revive earlier receipts or batches", () => {
   const old = { provider: "opencode", bindingId: binding.id, revision: 1, address: JSON.stringify(binding),
@@ -31,6 +35,8 @@ test("a permission revision invalidates existing task, model and private session
   const pilot = { ...binding, ownerText: { source: binding.source, peerId, ownerId: senderId, groupId: binding.group, models: binding.models } };
   for (const tag of [undefined, "a".repeat(64)]) {
     const keyboard = taskKeyboard(current, tag);
+    const home = sessionHome({ ...current, prefix: "oc", window: tag });
+    assert.deepEqual(keyboard.request({ text: "", action: home.action }), { kind: "page", page: "home" });
     const controls = { selectable: true, compact: undefined };
     for (const previous of [binding, { ...binding, permissionRevision: 1 }]) {
       const old = taskKeyboard(previous, tag).page("home", controls).render("Old").buttons;
@@ -54,6 +60,7 @@ test("existing session navigation keeps its exact wire values across the keyboar
     const actions = ["oc:models:" + (tag ? "b".repeat(36) : binding.id),
       ...["home", "status", "session", "help"].map(key => "oc:" + key + ":" + suffix)];
     assert.deepEqual(buttons.map(b => b.action), actions);
+    assert.equal(sessionHome({ ...binding, prefix: "oc", window: tag }).action, "oc:home:" + suffix);
     for (const action of actions) {
       const clicked = keyboard.resolve({ text: "", action });
       assert.equal(clicked?.status, "ready");

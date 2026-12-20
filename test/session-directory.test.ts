@@ -3,7 +3,6 @@ import { test, type TestContext } from "node:test";
 import { applicationStore } from "../src/bridge/application-store.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { sessionCatalog } from "../src/bridge/session-catalog.js";
-import { sessionKeyboard } from "../src/bridge/session-keyboard.js";
 import type { SessionOperationRequest } from "../src/bridge/session-input.js";
 import type { View } from "../src/bridge/contracts.js";
 import type { ApplicationInputState } from "../src/bridge/input-route.js";
@@ -42,8 +41,7 @@ function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revisio
     session(context) {
       return {
         floor: 1, client: "Lab Desktop",
-        keyboard: sessionKeyboard({ application: "Lab", prefix: "ui", models: true, compact: true },
-          { id: binding.id, revision }),
+        menu: { application: "Lab", prefix: "ui", models: true, compact: true },
         panel: async () => ({
           info: {
             client: "Lab Desktop", version: "1", status: "ready", input: "text", activity: "idle",
@@ -236,6 +234,36 @@ test("the session executor receives normalized commands and original prompt text
   assert.equal(f.replies.length, 1);
   assert.equal(f.calls.filter(c => c === "issued").length, 1);
   await d.stop();
+});
+
+test("the core scopes session buttons to the admitted window and rights even if the adapter supplied neither", async t => {
+  const admission = { permissionRevision: 1, window: "a".repeat(64) };
+  const f = fixture(t, admission);
+  const d = f.directory(f.a);
+  t.after(() => d.stop());
+  let n = 10;
+  const send = async (action?: string) => {
+    const request = { eventId: "message:" + n++, peerId, senderId: access.ownerId, text: "/menu", ...(action && { action }) };
+    f.store.receiveInput(request);
+    await d.handle(request, key(peerId, request.eventId));
+  };
+  const open = async () => {
+    await send();
+    return f.replies.at(-1)!.buttons!.find(b => b.label === "Модель")!.action;
+  };
+  const first = await open();
+  admission.permissionRevision++;
+  await send(first);
+  assert.deepEqual(f.received, []);
+  const second = await open();
+  assert.notEqual(second, first);
+  admission.window = "b".repeat(64);
+  await send(second);
+  assert.deepEqual(f.received, []);
+  const third = await open();
+  assert.notEqual(third, second);
+  await send(third);
+  assert.deepEqual(f.received, [{ kind: "model", argument: "", button: undefined }]);
 });
 
 test("a delayed panel must not issue controls or publish facts for a rotated session", async t => {

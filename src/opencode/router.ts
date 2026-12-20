@@ -10,7 +10,7 @@ import type { SessionPage } from "../bridge/session-keyboard.js";
 import { nextMessageModels, type ModelChoice } from "../bridge/session-next-model.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
-import { taskKeyboard } from "./task-controls.js";
+import { taskMenu } from "./task-controls.js";
 import { checkCatalog, entryCode, ownerFeatures, picker, projectLabel, sessionEntry } from "./catalog.js";
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
@@ -684,7 +684,10 @@ class SessionRoute {
       record: (id, fact) => this.store.setValue(factKey(id), fact),
       conflict() { throw new HistoryGap("Changed public history"); },
       application: picker.controls.name,
-      keyboard: b.ownerText ? taskKeyboard(b, window?.tag) : undefined,
+      navigation: b.ownerText ? {
+        prefix: picker.controls.prefix, id: b.id, revision: b.revision, window: window?.tag,
+        ...(b.permissionRevision !== undefined && { permissionRevision: b.permissionRevision }),
+      } : undefined,
       exact: { maxParts: 32, allow: text => !protectedText(text) },
       permitsOutput: text => this.pilot.permitsOutput?.(text) !== false,
       enqueue: (key, view, parent) => this.queue(b, key, view, parent),
@@ -783,7 +786,7 @@ class SessionRoute {
   private chooseModel(context: SessionContext, b: OpenCodeBinding, request: Extract<SessionOperationRequest, { kind: "model" }>) {
     const window = this.journal.window(b);
     return this.models(b).choose(context, request, {
-      grant: b.models!, keyboard: taskKeyboard(b, window?.tag), floor: window?.floor ?? b.floor,
+      grant: b.models!, controls: taskMenu(b), floor: window?.floor ?? b.floor,
       delivery: deliveryKey(b, context.receipt.operationId), deadline: this.journal.dispatchDeadline(context.receipt),
       reply: view => this.commandReply(b, context, view),
       position: () => this.chat.pilotFloor!(b.peerId),
@@ -861,7 +864,7 @@ class SessionRoute {
     const window = this.journal.window(b);
     return {
       floor: window?.floor ?? b.floor, client: "OpenCode Desktop",
-      keyboard: taskKeyboard(b, window?.tag),
+      menu: taskMenu(b),
       ...(this.pilot.control && { connection: () => this.pilot.connection() }),
       pending: () => this.journal.compaction(b.id) ? "Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь."
         : this.blocking(b) ? "Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь." : undefined,

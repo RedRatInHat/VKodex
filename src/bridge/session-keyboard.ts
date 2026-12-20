@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { permissionTag, type PermissionSelection } from "./application-access.js";
 import type { BridgeInput, View } from "./contracts.js";
+import type { InputRoute } from "./input-route.js";
 import { sessionControls, unavailableCommand } from "./session-controls.js";
 import { sessionModelPage } from "./session-models.js";
 
@@ -14,7 +15,7 @@ export type SessionRequest =
   | { kind: "prompt" }
   | { kind: "decline"; text: string };
 
-interface SessionMenu {
+export interface SessionMenu {
   readonly application: string;
   readonly prefix: string;
   readonly models: boolean;
@@ -28,17 +29,38 @@ export interface Availability {
   readonly compact: ((token: string) => void) | undefined;
 }
 
-/** A session with revision-scoped navigation and journalled one-shot actions.
- * A decoded option is only a lookup key. The native handler must validate its
- * receipt, epoch and live history again before admitting the operation. */
-export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection, window?: string) {
-  if (!/^[a-z][a-z0-9_-]{0,47}$/u.test(menu.prefix)) throw Error("Invalid session prefix");
-  const prefix = menu.prefix + ":";
+export type SessionNavigation = PermissionSelection & { readonly prefix: string; readonly window?: string | undefined };
+
+function navigation(namespace: string, binding: PermissionSelection, window?: string) {
+  if (!/^[a-z][a-z0-9_-]{0,47}$/u.test(namespace)) throw Error("Invalid session prefix");
+  const prefix = namespace + ":";
   const scope = permissionTag(binding, window);
   // Existing messages retain the original unversioned and windowed encodings.
   const pageScope = scope ? scope.slice(0, 32) : binding.id + ":" + binding.revision;
   const action = (page: SessionPage) => prefix + page + ":" + pageScope;
   const list = prefix + "models:" + (scope?.slice(0, 36) ?? binding.id);
+  return { prefix, action, list };
+}
+
+export function sessionHome(target: SessionNavigation) {
+  const { action } = navigation(target.prefix, target, target.window);
+  return { label: "Меню", action: action("home") };
+}
+
+// User input always uses the scope saved at ingress, including the optional
+// legacy permission and history versions. An adapter supplies no decoder.
+export function inputKeyboard(menu: SessionMenu, receipt: Pick<InputRoute, "bindingId" | "revision" | "permissionRevision" | "window">) {
+  const { bindingId, revision, permissionRevision, window } = receipt;
+  if (!bindingId) return;
+  return sessionKeyboard(menu, { id: bindingId, revision,
+    ...(permissionRevision !== undefined && { permissionRevision }) }, window);
+}
+
+/** A session with revision-scoped navigation and journalled one-shot actions.
+ * A decoded option is only a lookup key. The native handler must validate its
+ * receipt, epoch and live history again before admitting the operation. */
+export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection, window?: string) {
+  const { prefix, action, list } = navigation(menu.prefix, binding, window);
   const back = { label: "Меню задачи", action: action("home") };
 
   function decode(token: string) {
@@ -109,7 +131,6 @@ export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection,
       };
     },
     refresh: (text: string, page: SessionPage): View => ({ text, buttons: [{ label: "Обновить", action: action(page) }] }),
-    finalButton: () => ({ label: "Меню", action: action("home") }),
     back: (text: string): View => ({ text, buttons: [back] }),
     models(provider: string, current: string, models: readonly string[]) {
       if (!menu.models) throw Error("Model selection unavailable");

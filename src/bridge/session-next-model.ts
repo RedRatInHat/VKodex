@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
+import type { PermissionSelection } from "./application-access.js";
 import type { ApplicationStore } from "./application-store.js";
 import type { View } from "./contracts.js";
 import type { SessionContext } from "./session-input.js";
-import type { SessionRequest, sessionKeyboard } from "./session-keyboard.js";
+import { inputKeyboard, type SessionMenu, type SessionRequest } from "./session-keyboard.js";
 
 type Stamp = { after: string; epoch: string; until: number };
 export type ModelChoice = Stamp & { id: string };
@@ -11,7 +12,7 @@ type ModelOrder = { chosen: number; submitted: number };
 type ModelRequest = Extract<SessionRequest, { kind: "model" }>;
 
 interface NextModelMenu {
-  readonly keyboard: ReturnType<typeof sessionKeyboard>;
+  readonly controls: SessionMenu;
   readonly grant: { providerID: string; ids: readonly string[] };
   readonly deadline: number;
   readonly delivery: string;
@@ -28,7 +29,7 @@ interface NextModelMenu {
 
 /** A one-use override for a VK prompt. It never edits client defaults.
  * The adapter supplies its existing namespace so old cards retain their identity. */
-export function nextMessageModels(store: ApplicationStore, binding: { id: string; peerId: number; floor: number },
+export function nextMessageModels(store: ApplicationStore, binding: PermissionSelection & { peerId: number; floor: number },
   now: () => number, prefix = "") {
   const cardKey = prefix + "model-card:" + binding.id;
   const choiceKey = prefix + "model-choice:" + binding.id;
@@ -38,7 +39,12 @@ export function nextMessageModels(store: ApplicationStore, binding: { id: string
   const readCard = () => store.getValue<ModelCard>(cardKey);
 
   async function choose(context: SessionContext, request: ModelRequest, menu: NextModelMenu) {
-    const { keyboard, grant, deadline } = menu;
+    const { receipt } = context;
+    if (receipt.provider !== store.provider || receipt.bindingId !== binding.id || receipt.peerId !== binding.peerId ||
+        receipt.revision !== binding.revision || receipt.permissionRevision !== binding.permissionRevision || !context.current()) return;
+    const keyboard = inputKeyboard(menu.controls, receipt);
+    if (!keyboard) return;
+    const { grant, deadline } = menu;
     const { argument, button } = request;
     const reply = (text: string) => menu.reply(keyboard.back(text));
     const stale = () => reply("Выбор модели устарел. Открой /model ещё раз.");

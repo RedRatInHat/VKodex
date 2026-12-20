@@ -59,7 +59,6 @@ test("an immutable publication preserves fragment origins and issues its menu on
   const { journal } = fixture();
   const written: { key: string; view: View; parent: string | undefined }[] = [];
   const checked: string[] = [];
-  let issued = 0;
   const publish = () => publishSessionEvents({
     requireParent: true, ids: ["p1", "s1", "f1", "p2", "f2", "p3", "f3", "p4", "f4"],
     progress: [step],
@@ -69,7 +68,7 @@ test("an immutable publication preserves fragment origins and issues its menu on
   }, {
     ...journal,
     application: "Test",
-    keyboard: { finalButton: () => ({ label: "menu", action: "token-" + ++issued }) },
+    navigation: { prefix: "ui", id: "binding", revision: 2, window: "a".repeat(64) },
     exact: { maxParts: 2, allow: text => text !== "sensitive" },
     permitsOutput: text => text !== "forbidden",
     modelEvidence(item, parent) {
@@ -87,7 +86,7 @@ test("an immutable publication preserves fragment origins and issues its menu on
   ]);
   assert.match(written[1]!.view.text, /provider\/model/u);
   assert.equal(written[2]!.view.text + written[3]!.view.text, "x".repeat(3501));
-  assert.equal(issued, 1);
+  assert.deepEqual(written[3]!.view.buttons, [{ label: "Меню", action: "ui:home:" + "a".repeat(32) }]);
   assert.deepEqual(written.filter(row => row.view.buttons).map(row => row.key), ["f1:final:1"]);
   assert.doesNotMatch(JSON.stringify(written), /sensitive|forbidden/u);
 });
