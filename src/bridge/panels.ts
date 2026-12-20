@@ -6,7 +6,7 @@ import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
 import { goalUuid, isGoalResumeProof, sameGoalProof } from "../core/goal-resume.js";
 import path from "node:path";
-import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, taskKey, type AccountUsage, type CodexTasks, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
+import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, taskKey, type AccountUsage, type CodexTasks, type DesktopCapabilities, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, OwnerAccess, PanelAction, TaskTransferRecord, View } from "./contracts.js";
 import { MENU_BUTTON, taskChatTitle } from "./contracts.js";
@@ -54,14 +54,18 @@ interface PanelState {
 // Follow-up screens inherit the permission of their entry point. Manager
 // and recovery operations have separate checks and must remain reachable
 // even if starting another operation is no longer possible.
-function panelControl(command: PanelAction["command"]): SessionControl | undefined {
+function requiredPanelControl(command: PanelAction["command"], options: DesktopCapabilities): SessionControl | undefined {
   switch (command) {
     case "applications": case "health": case "projects": case "renameVk":
     case "moveSourceResume": case "moveSourceCancel": case "moveSourceConflict": case "moveSourceConflictApply":
       return undefined;
     case "limitsReset": case "limitsResetApply": return "limits";
-    case "moveProject": case "moveProjectApply": case "moveSource": case "moveSourceSelect":
-    case "moveSourceProject": case "moveSourceConfirm": case "moveSourceApply": return "move";
+    case "moveProject": case "moveProjectApply":
+      if (!options.moveTask) throw new ActionRejectedError("Перенос между проектами недоступен в текущем подключении.");
+      return "move";
+    case "moveSource": case "moveSourceSelect": case "moveSourceProject": case "moveSourceConfirm": case "moveSourceApply":
+      if (!options.transferTask) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
+      return "move";
     case "efforts": return "models";
     case "goalObjective": case "goalBudget": case "goalBudgetInput": case "goalApply": case "goalPause":
     case "goalResume": case "goalClear": case "goalClearApply": return "goal";
@@ -396,9 +400,10 @@ export class TaskPanels {
       // snapshot. In particular the owner must be able to inspect a goal
       // whose previous continuation became uncertain across a reconnect.
       if (action.command !== "home" && action.command !== "goal") this.checkScreen(task, state);
-      const key = panelControl(action.command);
+      const options = this.taskOptions(task);
+      const key = requiredPanelControl(action.command, options);
       if (key) {
-        const control = this.taskControls(task, state.view).resolve(input, () => key);
+        const control = this.taskControls(task, state.view, options).resolve(input, () => key);
         if (control?.status !== "ready" || control.key !== key) this.unavailableAction(key);
       }
       this.checkTransfer(task, action.command);
@@ -526,7 +531,7 @@ export class TaskPanels {
       case "move":
         if (!first) { await run("move"); return true; }
         if (first === "project") {
-          if (!this.taskOptions(binding).moveTask) throw new ActionRejectedError("Перенос между проектами недоступен в текущем подключении.");
+          requiredPanelControl("moveProject", this.taskOptions(binding));
           const selector = raw.slice(first.length).trim();
           if (!selector) await run("moveProject");
           else {
@@ -539,7 +544,7 @@ export class TaskPanels {
         if (first === "source" && words.length <= 3) {
           if (!second) await run("moveSource");
           else {
-            if (!this.taskOptions(binding).transferTask) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
+            requiredPanelControl("moveSource", this.taskOptions(binding));
             const source = commandSource(this.desktop.listSources?.() ?? [], second);
             state.view = "moveSource";
             await run("moveSourceSelect", { sourceId: source.id }, third);
@@ -691,10 +696,11 @@ export class TaskPanels {
     }
     const binding = this.bound(input.peerId, state.bindingId);
     const generation = this.store.streamGeneration(binding.id);
-    const required = panelControl(action.command);
     const assertReady = (): void => {
       this.assertShortcutBinding(input.peerId, binding, generation);
-      if (required && !this.taskControls(binding, state.view).permitted(required, !!input.action))
+      const options = this.taskOptions(binding);
+      const required = requiredPanelControl(action.command, options);
+      if (required && !this.taskControls(binding, state.view, options).permitted(required, !!input.action))
         this.unavailableAction(required);
       this.checkTransfer(binding, action.command);
     };
@@ -726,8 +732,8 @@ export class TaskPanels {
         break;
       }
       case "moveProject": {
-        if (!this.taskOptions(binding).moveTask) throw new ActionRejectedError("Перенос между проектами недоступен в текущем подключении.");
         const projects = await this.desktop.listProjects(binding.sourceId ?? "");
+        assertReady();
         const page = Math.max(0, Math.min(Math.floor(action.page ?? 0), Math.max(0, Math.ceil(projects.length / 6) - 1)));
         const visible = projects.slice(page * 6, page * 6 + 6);
         const next = this.newState(input.peerId, binding.id, "moveProject");
@@ -743,7 +749,7 @@ export class TaskPanels {
         }); break;
       }
       case "moveProjectApply": {
-        if (!this.taskOptions(binding).moveTask || state.view !== "moveProject" || action.projectId === undefined) throw new ActionRejectedError("Выбор проекта устарел.");
+        if (state.view !== "moveProject" || action.projectId === undefined) throw new ActionRejectedError("Выбор проекта устарел.");
         consume(); this.waiting(binding, "Проверяю перенос задачи в Codex…");
         await this.desktop.moveTask(binding, action.projectId);
         const moved = (await this.desktop.listTasks()).find(task => sameTask(task, binding));
@@ -757,7 +763,6 @@ export class TaskPanels {
         break;
       }
       case "moveSource": {
-        if (!this.taskOptions(binding).transferTask) throw new ActionRejectedError("Перенос между каталогами Codex недоступен.");
         const sources = (this.desktop.listSources?.() ?? []).filter(source => source.id !== (binding.sourceId ?? ""));
         if (!sources.length) throw new ActionRejectedError("Других каталогов Codex в конфигурации нет.");
         const next = this.newState(input.peerId, binding.id, "moveSource");
@@ -775,11 +780,10 @@ export class TaskPanels {
           ? await this.desktop.transferProjectId(current) : current.projectId;
         if (sourceProjectId === undefined) throw new ActionRejectedError("Не удалось проверить проект исходной задачи. Перенос не начат.");
         if (sourceProjectId === null) {
-          if (projectSelector === undefined) await this.renderTransferProjects(binding, source.id, source.label, 0);
+          if (projectSelector === undefined) await this.renderTransferProjects(binding, assertReady, source.id, source.label, 0);
           else {
             const project = projectSelector === "none" ? null : commandProject(await this.desktop.listProjects(source.id), projectSelector);
-            assertReady();
-            await this.showTransferConfirmation(binding, source.id, source.label, project, undefined, project?.id ?? null, !input.action);
+            await this.showTransferConfirmation(binding, assertReady, source.id, source.label, project, undefined, project?.id ?? null, !input.action);
           }
           break;
         }
@@ -790,13 +794,12 @@ export class TaskPanels {
         const matches = (await this.desktop.listProjects(source.id)).filter(project => sameProject(sourceProject, project));
         if (matches.length > 1) throw new ActionRejectedError("В каталоге назначения несколько одинаковых проектов. Перенос не начат.");
         if (!matches.length && !this.desktop.createProject) throw new ActionRejectedError("Соответствующего проекта нет, а создание проекта в каталоге назначения недоступно.");
-        assertReady();
-        await this.showTransferConfirmation(binding, source.id, source.label, matches[0] ?? null, sourceProject, undefined, !input.action);
+        await this.showTransferConfirmation(binding, assertReady, source.id, source.label, matches[0] ?? null, sourceProject, undefined, !input.action);
         break;
       }
       case "moveSourceProject": {
         if (state.view !== "moveSourceProject" || state.targetSourceId === undefined || !state.targetSourceLabel) throw new ActionRejectedError("Выбор каталога устарел.");
-        await this.renderTransferProjects(binding, state.targetSourceId, state.targetSourceLabel, action.page ?? 0);
+        await this.renderTransferProjects(binding, assertReady, state.targetSourceId, state.targetSourceLabel, action.page ?? 0);
         break;
       }
       case "moveSourceConfirm": {
@@ -805,7 +808,7 @@ export class TaskPanels {
         const projects = await this.desktop.listProjects(state.targetSourceId);
         const project = action.projectId === null ? null : projects.find(item => item.id === action.projectId);
         if (action.projectId !== null && !project) throw new ActionRejectedError("Выбранный проект больше не доступен.");
-        await this.showTransferConfirmation(binding, state.targetSourceId, state.targetSourceLabel, project ?? null, undefined, action.projectId);
+        await this.showTransferConfirmation(binding, assertReady, state.targetSourceId, state.targetSourceLabel, project ?? null, undefined, action.projectId);
         break;
       }
       case "moveSourceApply": {
@@ -829,14 +832,25 @@ export class TaskPanels {
         }
         consume();
         let targetProjectId = state.targetProjectId;
+        let created = false;
         if (!existing || ["complete", "cancelled"].includes(existing.phase)) {
-          if (state.sourceProjectId) targetProjectId = await this.ensureTransferProject(binding, state);
+          if (state.sourceProjectId) {
+            const project = await this.ensureTransferProject(binding, state, assertReady);
+            targetProjectId = project.id;
+            created = project.created;
+          }
           else if (targetProjectId !== null) {
             const target = (await this.desktop.listProjects(state.targetSourceId)).find(project => project.id === targetProjectId);
             if (!target) throw new ActionRejectedError("Выбранный проект больше не доступен. Перенос не начат.");
           }
         } else targetProjectId = existing.targetProjectId;
         if (targetProjectId === undefined) throw new ActionRejectedError("Проект назначения не подтверждён. Перенос не начат.");
+        try { assertReady(); }
+        catch (error) {
+          if (created && error instanceof ActionRejectedError)
+            throw new ActionRejectedError("Проект создан в каталоге назначения. Перенос не начат. " + error.message);
+          throw error;
+        }
         const record: TaskTransferRecord = existing && !["complete", "cancelled"].includes(existing.phase) ? existing : {
           id: randomUUID(), bindingId: binding.id, startedAt: Date.now(), source: {
             hostId: binding.hostId, threadId: binding.threadId, title: binding.title,
@@ -1139,8 +1153,10 @@ export class TaskPanels {
     this.show(binding.peerId!, state, { text: [taskGoalText(goal), history, note, pending && !note?.includes("не подтверждён") ? pending : ""].filter(Boolean).join("\n\n"), buttons });
   }
 
-  private async renderTransferProjects(binding: Binding, sourceId: string, sourceLabel: string, requestedPage: number): Promise<void> {
+  private async renderTransferProjects(binding: Binding, assertReady: () => void, sourceId: string,
+    sourceLabel: string, requestedPage: number): Promise<void> {
     const projects = await this.desktop.listProjects(sourceId);
+    assertReady();
     const pageCount = Math.max(1, Math.ceil(projects.length / 6));
     const page = Math.max(0, Math.min(Math.floor(requestedPage), pageCount - 1));
     const visible = projects.slice(page * 6, page * 6 + 6);
@@ -1157,8 +1173,11 @@ export class TaskPanels {
     });
   }
 
-  private async showTransferConfirmation(binding: Binding, sourceId: string, sourceLabel: string,
+  private async showTransferConfirmation(binding: Binding, assertReady: () => void, sourceId: string, sourceLabel: string,
     targetProject: DesktopProject | null, sourceProject?: DesktopProject, projectlessSelection?: string | null, textConfirmation = false): Promise<void> {
+    assertReady();
+    const account = await this.targetAccount(sourceId);
+    assertReady();
     const next = this.newState(binding.peerId!, binding.id, "moveSourceConfirm");
     next.targetSourceId = sourceId; next.targetSourceLabel = sourceLabel;
     if (sourceProject) {
@@ -1169,7 +1188,6 @@ export class TaskPanels {
     } else if (projectlessSelection !== undefined) next.targetProjectId = projectlessSelection;
     next.targetProjectTitle = sourceProject?.title ?? targetProject?.title ?? "Без проекта";
     const projectNote = sourceProject && !targetProject ? " (будет создан в каталоге назначения)" : "";
-    const account = await this.targetAccount(sourceId);
     const confirm = this.button(binding.peerId!, next, "Перенести", "moveSourceApply", {
       sourceId, ...(next.targetProjectId !== undefined ? { projectId: next.targetProjectId } : {}),
     });
@@ -1179,7 +1197,7 @@ export class TaskPanels {
     }, textConfirmation ? confirm : undefined);
   }
 
-  private async ensureTransferProject(binding: Binding, state: PanelState): Promise<string> {
+  private async ensureTransferProject(binding: Binding, state: PanelState, assertReady: () => void) {
     if (!state.sourceProjectId || !state.sourceProjectTitle || !state.sourceProjectRoots || state.targetSourceId === undefined
       || !this.desktop.createProject) throw new ActionRejectedError("Сведения о проекте назначения недоступны. Перенос не начат.");
     const current = (await this.desktop.listTasks()).find(task => sameTask(task, binding));
@@ -1196,13 +1214,14 @@ export class TaskPanels {
     }
     const matches = (await this.desktop.listProjects(state.targetSourceId)).filter(project => sameProject(source, project));
     if (matches.length > 1) throw new ActionRejectedError("В каталоге назначения несколько одинаковых проектов. Перенос не начат.");
-    if (matches.length === 1) return matches[0]!.id;
+    if (matches.length === 1) return { id: matches[0]!.id, created: false };
+    assertReady();
     const created = await this.desktop.createProject(state.targetSourceId, source.title, projectRoots(source),
       projectCreationKey(binding.sourceId ?? "", state.targetSourceId, source));
     if (!sameProject(source, created)) throw new UncertainActionError();
     const visible = (await this.desktop.listProjects(state.targetSourceId)).find(project => project.id === created.id);
     if (!visible || !sameProject(source, visible)) throw new UncertainActionError();
-    return created.id;
+    return { id: created.id, created: true };
   }
 
   private async targetAccount(sourceId: string): Promise<string> {

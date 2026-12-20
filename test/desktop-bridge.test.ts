@@ -2510,6 +2510,77 @@ test("catalog transfer keeps an existing project without showing a project picke
   assert.equal(s.store.transfer(original.id)!.phase, "complete");
 });
 
+function moveControls(t: Parameters<typeof setup>[0]) {
+  const s = setup(t);
+  const binding = s.attach();
+  s.desktop.capabilities.transferTask = true;
+  s.desktop.sources = [{ id: "", label: ".codex" }, { id: "work", label: ".codex-work" }];
+  s.desktop.sourceProjects = { "": s.desktop.projects, work: [] };
+  const revoke = () => { s.desktop.capabilities.transferTask = false; };
+  const stopped = () => {
+    assert.equal(s.desktop.transfers.length, 0);
+    assert.equal(s.store.transfer(binding.id), null);
+    assert.equal(s.store.byPeer(peerId)?.threadId, task.threadId);
+    assert.equal(s.desktop.submissions.length, 0);
+  };
+  return { ...s, revoke, stopped };
+}
+
+test("move controls do not authorize a cross-catalog confirmation from project access", async t => {
+  const s = moveControls(t);
+  await s.handle("/move source work", peerId);
+  const message = s.chat.sent.at(-1)!;
+  const token = panelView(s).buttons!.find(button => button.label === "Перенести")!.action;
+  s.revoke();
+  await s.manager.handle({ ...s.input("/buttons", peerId), replyToMessageId: message.handle.conversationMessageId });
+  await s.worker.flush();
+  const hints = s.chat.sent.at(-1)!.view.text;
+  await s.handle("/button " + token, peerId);
+  await s.manager.panels.transfers.idle();
+  assert.equal(s.desktop.projectCreations.length, 0);
+  s.stopped();
+  assert.ok(!hints.includes(token));
+  await s.handle("/move project none", peerId);
+  assert.equal(s.desktop.moves.length, 1);
+});
+
+test("move controls recheck before creating a missing project and before dispatching a fork", async t => {
+  for (const phase of ["lookup", "creation"]) {
+    const s = moveControls(t);
+    await s.handle("/move source work", peerId);
+    if (phase === "lookup") {
+      const list = s.desktop.listProjects.bind(s.desktop);
+      s.desktop.listProjects = async source => {
+        const result = await list(source);
+        if (source === "work") s.revoke();
+        return result;
+      };
+    } else {
+      const create = s.desktop.createProject.bind(s.desktop);
+      s.desktop.createProject = async (...args) => {
+        const project = await create(...args);
+        s.revoke();
+        return project;
+      };
+    }
+    await clickPanel(s, "Перенести");
+    assert.equal(s.desktop.projectCreations.length, phase === "lookup" ? 0 : 1);
+    s.stopped();
+    if (phase === "creation") assert.match(s.chat.sent.at(-1)!.view.text, /проект создан.*перенос не начат/iu);
+  }
+});
+
+test("move controls discard a confirmation that lost permission while reading the destination account", async t => {
+  const s = moveControls(t);
+  s.desktop.accountUsage = async () => { s.revoke(); return []; };
+  await s.handle("/move source work", peerId);
+  const reply = s.chat.sent.at(-1)!.view;
+  assert.doesNotMatch(reply.text, /Перенести задачу/u);
+  assert.match(reply.text, /недоступен/u);
+  assert.ok(!reply.buttons?.some(b => b.label === "Перенести"));
+  s.stopped();
+});
+
 test("catalog transfer creates the missing source project through Codex before forking", async t => {
   const s = setup(t); const original = s.attach();
   s.desktop.capabilities.transferTask = true;
