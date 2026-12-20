@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { checkCatalog, entryCode } from "./catalog.js";
-import { readOpenCodeAccess } from "./access.js";
+import { matchesModelPin, readOpenCodeAccess } from "./access.js";
 import type { OwnerText } from "./pilot.js";
 import { boundarySchema, checkpointDigest, sessionHistoryLimit, type SessionTarget } from "./session.js";
 
@@ -33,12 +33,14 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
     throw Error("Wrong OpenCode route");
   const id = z.string().uuid().parse(row.id);
   const { binding, window, legacyTextCount } = readOpenCodeAccess(db, id, row.destination);
-  const code = entryCode({ peerId, source, target, ownerText: grant }, grant, binding.permissionRevision);
+  const code = entryCode({ peerId, source, target, ownerText: grant }, grant, binding);
   const expected = { id, revision: 1, peerId, source, target, owner: ownerId, group: groupId, floor: binding.floor,
-    ownerText: true, ...(grant.compact ? { compact: true } : {}), ...(grant.models ? { models: grant.models } : {}),
+    ownerText: true, ...(grant.compact ? { compact: true } : {}), ...(binding.models ? { models: binding.models } : {}),
+    ...(binding.modelCatalog ? { modelCatalog: binding.modelCatalog } : {}),
     ...(grant.files ? { files: true } : {}),
     ...(binding.permissionRevision ? { permissionRevision: binding.permissionRevision } : {}) };
-  if (!Number.isSafeInteger(binding.floor) || binding.floor < 1 || !isDeepStrictEqual(binding, expected))
+  if (!Number.isSafeInteger(binding.floor) || binding.floor < 1 || !matchesModelPin(binding, grant.models) ||
+      !isDeepStrictEqual(binding, expected))
     throw Error("Pilot address or scope changed");
   const checkpoint = boundarySchema.parse(JSON.parse(row.boundary));
   const ids = [...checkpoint.ids, ...checkpoint.observed.map(m => m.id)];

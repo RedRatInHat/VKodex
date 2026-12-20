@@ -177,6 +177,40 @@ test("a text-only chat can gain, lose and regain model access without rewriting 
   assert.deepEqual(f.published.map(m => m.view.text).filter(s => s.startsWith("reply ")), ["reply 1", "reply 2", "reply 3", "reply 4"]);
 });
 
+test("revoking VK model selection keeps the approved Desktop model and later manual input", async t => {
+  const f = await scenario(t);
+  const old = (await f.send("/menu")).buttons!.find(b => b.label === "Модель")!.action;
+  await f.send("/model qa/org/v2");
+  await f.send("use second");
+  assert.equal(f.calls.at(-1)?.model.modelID, "org/v2");
+  const journal = f.state.store.openCode!;
+  const expected = journal.byPeer(peerId)!;
+  const checkpoint = checkpointDigest(journal.boundary(expected.id));
+  const changed = replaceModelAccess(f.state.store["db"], { expected, checkpoint, window: null, models: null });
+  assert.equal(changed.models, undefined);
+  const lists = f.flags.list;
+  f.restart();
+  assert.deepEqual(f.state.store.openCode!.gatewayBindings().map(b => b.id), [expected.id]);
+  const manager = await f.send("/opencode", { peerId: access.ownerId });
+  assert.doesNotMatch(manager.text, /Выбор модели через/u);
+  const menu = await f.send("/menu");
+  assert.doesNotMatch(JSON.stringify(menu.buttons), /oc:models:/u);
+  assert.match(menu.text, /qa\/org\/v2/u);
+  assert.match((await f.send("", { action: old, eventId: "callback:older" })).text, /недоступна/u);
+  await f.send("/model qa/v1");
+  await f.send("/models");
+  await f.send("use current");
+  assert.deepEqual(f.calls.map(c => [c.parts[0].text, c.model.modelID]), [["use second", "org/v2"], ["use current", "org/v2"]]);
+  f.desktop();
+  await f.state.router.sync();
+  await f.state.worker.flush();
+  await f.send("use manual");
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.at(-1)?.model.modelID, "v1");
+  assert.equal(f.flags.list, lists);
+  assert.deepEqual(f.published.map(m => m.view.text).filter(s => s.startsWith("reply ")), ["reply 1", "reply 2", "reply 3"]);
+});
+
 test("a delayed VK model command cannot arm the next prompt or extend its own deadline", async t => {
   const s = await scenario(t);
   const old = { vkSentAtMs: Date.now() - 180_000, eventId: "message:80" };

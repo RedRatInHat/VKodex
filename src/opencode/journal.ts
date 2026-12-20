@@ -15,7 +15,11 @@ import { HistoryGap, boundarySchema, inputProof, type InputProof, type SessionBo
 export type Destination = {
   peerId: number; source: string; target: SessionTarget; owner: number; group: number; floor: number; ownerText?: true; compact?: true; models?: ModelGrant; files?: true;
 };
-export type OpenCodeBinding = Destination & { id: string; revision: number; permissionRevision?: number };
+export type OpenCodeBinding = Destination & {
+  id: string; revision: number; permissionRevision?: number;
+  /** After revocation this constrains the plugin, never a VK selection. */
+  modelCatalog?: ModelGrant;
+};
 export type Renewal = { bindingId: string; checkpoint: string; previous: string | null; tag: string;
   prefixIds?: readonly string[] | undefined };
 export type Operation = {

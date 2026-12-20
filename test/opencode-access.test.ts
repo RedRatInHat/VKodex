@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { BridgeStore } from "../src/bridge/store.js";
 import { migrateBindingProviders } from "../src/bridge/application-schema.js";
 import { replaceModelAccess } from "../src/opencode/model-access.js";
+import { inspectBinding } from "../src/opencode/inspection.js";
 import { checkpointDigest } from "../src/opencode/session.js";
 
 const models = { providerID: "qa", ids: ["v1", "v2"] };
@@ -46,7 +47,7 @@ test("the address and previous receipts survive permission changes, renewal and 
   store.setValue("oc-model-choice:" + b.id, { id: "v2" });
   store.setValue("oc-model-order:" + b.id, { chosen: 4, submitted: 5 });
   const off = replaceModelAccess(db, { ...request, expected: plus, models: null });
-  assert.deepEqual(off, { ...b, permissionRevision: 2 });
+  assert.deepEqual(off, { ...b, permissionRevision: 2, modelCatalog: models });
   assert.equal(store.getValue("oc-model-choice:" + b.id), null);
   assert.deepEqual(store.getValue("oc-model-order:" + b.id), { chosen: 4, submitted: 5 });
   assert.throws(() => replaceModelAccess(db, request));
@@ -71,6 +72,22 @@ test("the address and previous receipts survive permission changes, renewal and 
   assert.deepEqual(journal.byPeer(peerId), back);
   assert.equal(store.currentInput(input), false);
   assert.deepEqual(db.pragma("foreign_key_check"), []);
+});
+
+test("revocation never approves a broader provider catalog or an unpinned alternate model", t => {
+  const { journal, db, b, request } = fixture(t);
+  const scope = { ownerId: b.owner, groupId: b.group, peerId, source: b.source };
+  const inspect = (catalog?: typeof models) => inspectBinding(db, target, { ...scope, models: catalog }).binding;
+  assert.throws(() => inspect(models));
+  const plus = replaceModelAccess(db, request);
+  assert.throws(() => inspect());
+  const off = replaceModelAccess(db, { ...request, expected: plus, models: null });
+  assert.equal(off.models, undefined);
+  assert.deepEqual(inspect(), off);
+  assert.deepEqual(inspect(models), off);
+  assert.throws(() => inspect({ ...models, ids: [...models.ids, "v3"] }));
+  assert.throws(() => inspect({ ...models, providerID: "unknown" }));
+  assert.deepEqual(journal.window(off), window);
 });
 
 test("a stale plan, non-idle state, invalid models and a failed commit preserve the entire prior policy", t => {

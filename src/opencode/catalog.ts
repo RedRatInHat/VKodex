@@ -4,6 +4,7 @@ import { z } from "zod";
 import { sessionCatalog, type CatalogEntry as SessionEntry } from "../bridge/session-catalog.js";
 import type { OwnerAccess, View } from "../bridge/contracts.js";
 import type { OpenCodePilot } from "./router.js";
+import type { OpenCodeBinding } from "./journal.js";
 import { protectedText } from "./text.js";
 
 // An operator pin is the only discovery source. No listing of unapproved
@@ -38,10 +39,13 @@ export function ownerFeatures({ ownerText }: Pick<OpenCodePilot, "ownerText">) {
 }
 
 export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText">, access: OwnerAccess,
-  permissionRevision?: number) {
+  binding?: Pick<OpenCodeBinding, "permissionRevision" | "models">) {
   const { directory, projectID, sessionID, version } = pilot.target;
+  const permissionRevision = binding?.permissionRevision;
+  const features = permissionRevision && pilot.ownerText
+    ? ownerFeatures({ ownerText: { ...pilot.ownerText, models: binding.models } }) : ownerFeatures(pilot);
   const identity = [access.ownerId, access.groupId, pilot.peerId, pilot.source, directory, projectID, sessionID, version,
-    ...ownerFeatures(pilot), ...(permissionRevision ? ["permissions", permissionRevision] : [])];
+    ...features, ...(permissionRevision ? ["permissions", permissionRevision] : [])];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16);
 }
 

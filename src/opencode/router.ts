@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { matchesModelPin } from "./access.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
@@ -163,9 +164,11 @@ class SessionRoute {
     this.journal = store.openCode;
     // The catalog is fixed for the lifetime of this connection. A changed
     // permission record requires a fresh, independently approved route.
-    try { this.permissionRevision = this.journal.byPeer(pilot.peerId)?.permissionRevision; }
+    let binding: OpenCodeBinding | undefined;
+    try { binding = this.journal.byPeer(pilot.peerId); }
     catch { /* A damaged optional peer must not prevent loading its neighbours. */ }
-    this.code = entryCode(pilot, access, this.permissionRevision);
+    this.permissionRevision = binding?.permissionRevision;
+    this.code = entryCode(pilot, access, binding);
     this.destination = JSON.stringify([pilot.source, pilot.target, pilot.peerId, access.ownerId, access.groupId,
       ...ownerFeatures(pilot),
       ...(this.permissionRevision ? ["permissions", this.permissionRevision] : []),
@@ -188,7 +191,7 @@ class SessionRoute {
       b.peerId === this.pilot.peerId && b.owner === this.access.ownerId && b.group === this.access.groupId &&
       b.source === this.pilot.source && !!b.ownerText === !!this.pilot.ownerText &&
       !!b.files === !!this.pilot.ownerText?.files &&
-      !!b.compact === !!this.pilot.ownerText?.compact && isDeepStrictEqual(b.models, this.pilot.ownerText?.models) &&
+      !!b.compact === !!this.pilot.ownerText?.compact && matchesModelPin(b, this.pilot.ownerText?.models) &&
       isDeepStrictEqual(b.target, this.pilot.target);
   }
 
@@ -638,6 +641,7 @@ class SessionRoute {
         return this.manager(key, card + disconnected + " После подключения сверю пропущенные ответы. Ввод из VK за паузу не отправится.",
           [this.button("Подключить снова", "reconnect", undefined, b)]);
       if ((!b || !this.active(b)) && !this.readyToBind()) return this.manager(key, card + offlinePilot);
+      const models = b ? b.models : this.pilot.ownerText?.models;
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
           (this.pilot.ownerText.createSession ? (this.pilot.connection()?.createSession ?
@@ -645,8 +649,8 @@ class SessionRoute {
             " Сейчас плагин не подтвердил возможность создавать сессии.") : "") +
           (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "") +
           (this.pilot.ownerText.files ? " Прямые вложения с текстом (PNG, JPEG, WebP, PDF, до 10 файлов и 1 МБ суммарно) попадут в историю OpenCode и к провайдеру модели." : "") +
-          (this.pilot.ownerText.models ? " Выбор модели через /model у провайдера " +
-            this.pilot.ownerText.models.providerID + " — " + this.pilot.ownerText.models.ids.join(", ") + "." : "")
+          (models ? " Выбор модели через /model у провайдера " +
+            models.providerID + " — " + models.ids.join(", ") + "." : "")
         : "Разрешены только контрольные сообщения пилота.";
       if (b && !this.active(b)) return this.manager(key, card + mode +
         "\nВозобновить доступ к прежней сессии? Сообщения за паузу не отправятся. До подтверждения не пиши в беседу. Возможна проверочная отметка VK.",

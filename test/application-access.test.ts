@@ -37,5 +37,5 @@ test("a permission revision invalidates existing task, model and private session
     }
     assert.equal(taskControl({ ...input, action: modelMenuAction(current, tag) }, current, tag)?.status, "ready");
   }
-  assert.notEqual(entryCode(pilot, pilot.ownerText), entryCode(pilot, pilot.ownerText, 2));
+  assert.notEqual(entryCode(pilot, pilot.ownerText), entryCode(pilot, pilot.ownerText, current));
 });

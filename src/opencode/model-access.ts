@@ -28,7 +28,8 @@ export function replaceModelAccess(db: Database, change: Change): OpenCodeBindin
     requireIdle(summary);
     if (!isDeepStrictEqual(binding, b) || summary.checkpoint.digest !== change.checkpoint ||
         (window?.tag ?? null) !== change.window) throw Error("Stale OpenCode model permission change");
-    const revision = replacePermissions(db, accessScope(b.id, address), b.permissionRevision, { models });
+    const revision = replacePermissions(db, accessScope(b.id, address), b.permissionRevision,
+      { catalog: models ?? b.models, select: models !== null });
     // Only the original text-only prefix used the smaller history format.
     // Every later change retains this cut even when models are disabled.
     const prefix = legacyTextCount ?? (b.models ? 0 : checkpoint.ids.length + checkpoint.observed.length);
