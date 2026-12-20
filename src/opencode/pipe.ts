@@ -148,6 +148,25 @@ async function readPair(directory: string, signal?: AbortSignal) {
   } finally { raw.fill(0); }
 }
 
+// Local preflight. Confirm that the visible historical approval and the
+// protected registration agree. A later Desktop may use a different PID.
+// Only the program identities are checked here, not a live SDK session.
+export async function verifyModelSource(directory: string, approval: string, activation: string, hostPid: number) {
+  const pair = await readPair(directory);
+  try {
+    const { settings, approved, ready } = pair;
+    if (!approved || !ready || !settings.pin.renewal || !settings.directoryId ||
+        settings.activation !== activation || pinHash(settings.pin) !== approval)
+      throw Error("Changed OpenCode registration");
+    const control = readControl(ready);
+    if (!control.enabled) throw Error("Disabled OpenCode registration");
+    await verifyHost(hostPid, approved);
+    const current = readControl(ready);
+    if (!permitted(directory, settings) || !current.enabled || current.revision !== control.revision)
+      throw Error("Changed OpenCode registration");
+  } finally { pair.key.fill(0); }
+}
+
 // No certificate-based fallback: both endpoints must know the independently
 // provisioned key. Neither side sends that key or accepts unauthenticated JSON.
 const cipher = "DHE-PSK-AES256-GCM-SHA384";

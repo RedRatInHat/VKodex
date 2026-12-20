@@ -17,7 +17,7 @@ import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
-import { openPilot } from "../src/opencode/pipe.js";
+import { openPilot, verifyModelSource } from "../src/opencode/pipe.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
 import { pilotPin, pilotProtocol, pinHash, type PluginHost } from "../src/opencode/pilot.js";
 import { checkpointDigest, OpenCodeSession, prepareText } from "../src/opencode/session.js";
@@ -482,6 +482,12 @@ test("a renewal loaded before the next Desktop is identified waits for its verif
     } finally { store.close(); }
     await writeFile(file("proof.json"), "[]", { flag: "wx" });
     const { pairing } = await invoke("pair-renewal", stage.root, String(peerId), prior.root, file("fixture.sqlite"), file("proof.json"));
+    const activation = await readFile(candidate("detected"), "utf8");
+    const approved = pilotPin.parse(JSON.parse(await readFile(candidate("approval-" + activation + ".json"), "utf8")));
+    const digest = pinHash(approved);
+    await assert.rejects(verifyModelSource(pairing, digest, crypto.randomUUID(), replacement.pid));
+    await assert.rejects(verifyModelSource(pairing, pinHash({ ...approved, pid: 1 }), activation, replacement.pid));
+    await verifyModelSource(pairing, digest, activation, replacement.pid);
     const pipe = await openPilot(pairing);
     t.after(() => pipe.close());
     const active = await ready(pipe);
@@ -492,6 +498,7 @@ test("a renewal loaded before the next Desktop is identified waits for its verif
     for (let i = 0; i < 60 && pipe.pilot.connection() === active; i++) await delay(100);
     const resumed = await ready(pipe);
     assert.notEqual(active.epoch, resumed.epoch);
+    await verifyModelSource(pairing, digest, activation, reloaded.pid);
     assert.deepEqual(await resumed.attach(boundary), boundary);
   });
 

@@ -11,7 +11,7 @@ import { z } from "zod";
 import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-state.js";
 import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
-import { commission, directoryId, inspectPilotHost } from "../dist/src/opencode/pipe.js";
+import { commission, directoryId, inspectPilotHost, verifyModelSource } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
 
@@ -119,7 +119,7 @@ async function priorApproval(directory, peer) {
     target.projectID === (stage.existing?.projectID ?? "global"));
   if (stage.existing) check(target.sessionID === stage.existing.sessionID &&
     JSON.stringify(witness.prefixIds ?? []) === JSON.stringify(stage.existing.prefixIds));
-  return { pin, root, stage };
+  return { pin, root, stage, token };
 }
 
 async function inspect(file, directory, peer) {
@@ -146,20 +146,25 @@ async function verifyProjectEntry(root, stage) {
   check(Array.isArray(plugin) && plugin.filter(item => item === expected).length === 1);
 }
 
-// A journal preflight only. Never open the private pairing, start a listener,
-// write a grant, or imply that Desktop currently offers the requested models.
-async function inspectModels(file, directory, peer, providerID, ids) {
+// An optional host ID adds a protected registration check. Neither mode starts
+// a listener, grants permissions or asserts live provider availability.
+async function inspectModels(file, directory, peer, providerID, ids, hostId) {
   check(path.isAbsolute(file));
-  const { pin, root, stage } = await priorApproval(directory, peer);
+  const { pin, root, stage, token } = await priorApproval(directory, peer);
   check(stage.protocol === pilotProtocol && !await exists(path.join(root, "stopped")));
   check(stage.existing && directoryId(pin.target.directory) === stage.existing.directoryId);
   await verifyProjectEntry(root, stage);
+  if (hostId !== undefined) {
+    check(/^[1-9]\d{0,8}$/u.test(hostId));
+    await verifyModelSource(path.join(root, "private"), pinHash(pin), token, Number(hostId));
+  }
   const { planRenewedModelAccess } = await import("../dist/src/opencode/model-access.js");
   const { default: Database } = await import("better-sqlite3");
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
   try {
     const plan = planRenewedModelAccess(db, pin, { providerID, ids: ids.split(",") });
-    return { scope: "journal-only", checkpoint: plan.change.checkpoint, previous: plan.change.window,
+    return { scope: hostId ? "journal-and-registration" : "journal-only",
+      checkpoint: plan.change.checkpoint, previous: plan.change.window,
       candidate: pinHash(plan.pin), revision: plan.change.expected.permissionRevision ?? 0,
       modelCount: plan.change.models.ids.length };
   } finally { db.close(); }
@@ -356,7 +361,8 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
 try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare-project" && args.length === 7) ||
-    (["prepare-renewal", "pair-renewal", "inspect-models"].includes(command) && args.length === 5) ||
+    (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
+    (command === "inspect-models" && [5, 6].includes(args.length)) ||
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
     (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
