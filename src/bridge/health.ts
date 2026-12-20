@@ -31,6 +31,8 @@ export const QUEUE_OBSERVATION_INTERVAL_MS = 10 * 60_000;
 
 export interface RuntimeHealthState {
   readonly applicationChecks?: readonly HealthCheckResult[];
+  /** Read at admission and again before reporting an asynchronous check. */
+  readonly codexDisconnected?: boolean;
   readonly predecessorMaintenanceRestoration?: Readonly<{ state: "unchanged" | "binding-scope-changed" | "unavailable" }>;
   readonly predecessorExitObservation?: PredecessorExitObservationSummary;
   readonly startupAdmission?: Readonly<{ readonly kind: "predecessor-maintenance"; readonly fenceId: string;
@@ -570,12 +572,14 @@ export class BridgeHealthMonitor {
       { label: "vk", failureName: "vk", run: () => this.checkVk() },
       ...plan.probes,
     ], setPending);
-    checks.push(...external, ...plan.deferred);
+    for (const group of external) if (group.current?.() !== false) checks.push(...group.checks);
+    checks.push(...plan.deferred);
     // Alert streaks use check names as keys. Keep existing application names
     // unless a bridge or gateway check would otherwise share their counters.
-    if (runtime.applicationChecks?.length) {
+    const applications = runtime.applicationChecks;
+    if (applications?.length) {
       const reserved = new Set(checks.map(check => check.name));
-      checks.splice(applicationIndex, 0, ...runtime.applicationChecks.map(check =>
+      checks.splice(applicationIndex, 0, ...applications.map(check =>
         reserved.has(check.name) || Object.hasOwn(Object.prototype, check.name)
           ? { ...check, name: "application:" + check.name } : check));
     }

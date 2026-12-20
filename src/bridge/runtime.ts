@@ -442,8 +442,10 @@ export class BridgeRuntime {
   }
 
   private runtimeHealth(): RuntimeHealthState {
+    const registry = this.applications;
     const active = this.store.bindings().filter(binding => binding.attached && binding.peerId !== null);
-    const isConnected = (binding: Binding): boolean => !!this.desktop.isCreationActive?.(binding) || this.connections.connected(binding.id);
+    const isConnected = (binding: Binding): boolean => !registry.codexDisconnected &&
+      (!!this.desktop.isCreationActive?.(binding) || this.connections.connected(binding.id));
     const connected = active.filter(isConnected).length;
     const required = active.filter(binding => ["running", "approval"].includes(this.store.getValue<TaskDetails>(`task-details:${binding.id}`)?.status ?? ""));
     const bindings = active.map(binding => {
@@ -453,7 +455,7 @@ export class BridgeRuntime {
       const connectionHistory = this.store.connectionDiagnostics(binding.id, binding);
       const lastResume = connectionHistory.findLastIndex(event => event.phase === "resume" && event.outcome === "confirmed");
       const recentConnectionHistory = connectionHistory.slice(lastResume + 1);
-      const route = !this.desktop.isCreationActive?.(binding)
+      const route = !registry.codexDisconnected && !this.desktop.isCreationActive?.(binding)
         ? this.connections.connected(binding.id)
           ? this.connections.diagnostic(binding.id)
           : this.connections.lastFailureDiagnostic(binding.id)
@@ -464,7 +466,7 @@ export class BridgeRuntime {
           state: this.nativeObservationRecoveryStatus(binding)!,
           at: this.nativeObservationRecovery(binding)!.at,
         } } : {}),
-        legacyAcquisition: this.startupAdmission ? null : this.desktop.legacyAcquisitionState?.(binding) ?? null,
+        legacyAcquisition: this.startupAdmission || registry.codexDisconnected ? null : this.desktop.legacyAcquisitionState?.(binding) ?? null,
         lastConfirmedAt: this.connections.lastVerifiedAt(binding.id), failure: details?.failure ?? null,
         streamMode, lastEventAt: lease?.lastEventAt ?? null, leaseSince: lease?.leaseSince ?? null,
         lastConnectionDiagnostic: recentConnectionHistory.findLast(event => event.outcome === "failed" || event.outcome === "blocked")
@@ -477,7 +479,10 @@ export class BridgeRuntime {
     const actionableFailure = (binding: (typeof bindings)[number]): boolean => binding.failure !== null
       && (binding.connected || binding.streamMode !== "detached" || ["running", "approval"].includes(binding.status));
     return { startedAt: this.startedAt, lastTickAt: this.lastTickAt, updateStartedAt: this.updateStartedAt, stopped: this.stopped, stagedFilePilot: this.stagedFilePilot,
-      applicationChecks: this.applications.health(),
+      // Unlike the local counters, the connection may retire during the
+      // asynchronous probes. Resolve its verdict at publication.
+      get applicationChecks() { return registry.health(); },
+      get codexDisconnected() { return registry.codexDisconnected; },
       ...(this.startupAdmission ? { startupAdmission: this.startupAdmission,
         predecessorExitObservation: predecessorExitObservationSummary(this.store, this.startupAdmission),
         predecessorMaintenanceRestoration: predecessorMaintenanceRestorationSummary(this.store, this.startupAdmission) } : {}),
@@ -1766,7 +1771,7 @@ export class BridgeRuntime {
     this.activity.stop();
     // A full stop drains accepted inputs first. An explicit disconnect must
     // not wait for unrelated peers or for its own in-flight command.
-    if (this.stopped) await this.manager.idle();
+    if (!this.applications.codexDisconnected) await this.manager.idle();
     await this.operationReconciliation?.catch(() => {});
     await this.queueReconciliation?.catch(() => {});
     await this.managedReceiptReconciliation?.catch(() => {});

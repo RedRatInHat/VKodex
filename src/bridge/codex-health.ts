@@ -20,16 +20,18 @@ export class CodexHealth {
 
   plan(runtime: RuntimeHealthState, force: boolean, checkedAt: number):
     { probes: HealthProbe[]; deferred: HealthCheckResult[] } {
+    const current = () => !runtime.codexDisconnected;
+    if (!current()) return { deferred: [], probes: [] };
     if (runtime.startupAdmission) return { probes: [], deferred: [
       { name: "goals", state: "degraded", detail: "Native goal RPC отложен проверкой прежнего исполнителя." },
       { name: "codex_live_api", state: "degraded",
         detail: "Native readiness не проверяется профильным RPC в режиме predecessor maintenance." },
     ] };
     return { deferred: [], probes: [
-      { label: "catalog", failureName: "codex_catalog", run: () => this.checkCatalog() },
-      { label: "goals", failureName: "codex_goals", run: async () => [await this.checkGoals()] },
-      { label: "compatibility", failureName: "codex_live_api", run: async () => [await this.checkCompatibility(force, checkedAt)] },
-      { label: "owner-adapters", failureName: "codex_owner_adapter", run: () => this.checkOwnerAdapters(runtime) },
+      { label: "catalog", failureName: "codex_catalog", current, run: () => this.checkCatalog(current) },
+      { label: "goals", failureName: "codex_goals", current, run: async () => [await this.checkGoals(current)] },
+      { label: "compatibility", failureName: "codex_live_api", current, run: async () => [await this.checkCompatibility(force, checkedAt, current)] },
+      { label: "owner-adapters", failureName: "codex_owner_adapter", current, run: () => this.checkOwnerAdapters(runtime) },
     ] };
   }
 
@@ -93,9 +95,10 @@ export class CodexHealth {
     return [...connectedChecks, ...disconnectedChecks];
   }
 
-  private async checkCatalog(): Promise<readonly HealthCheckResult[]> {
+  private async checkCatalog(current: () => boolean): Promise<readonly HealthCheckResult[]> {
     try {
       const tasks = await withTimeout(this.desktop.listTasks(), 15_000);
+      if (!current()) return [];
       const warnings = this.desktop.catalogWarnings?.() ?? [];
       const missingWorkspaces = this.store.bindings().filter(binding => binding.attached).filter(binding => {
         const task = tasks.find(candidate => sameTask(candidate, binding));
@@ -127,20 +130,21 @@ export class CodexHealth {
     } catch { return [{ name: "codex_catalog", state: "failed", detail: "Каталог задач Codex не прочитан за 15 секунд." }]; }
   }
 
-  private async checkGoals(): Promise<HealthCheckResult> {
+  private async checkGoals(current: () => boolean): Promise<HealthCheckResult> {
     if (!this.desktop.capabilities.goals) return { name: "codex_goals", state: "ok", detail: "Управление целями не включено в этом адаптере." };
     if (!this.desktop.getGoal || !this.desktop.setGoal || !this.desktop.clearGoal) return { name: "codex_goals", state: "failed", detail: "Адаптер объявил цели, но не предоставил полный интерфейс управления." };
     try {
       const bound = this.store.bindings().find(binding => binding.attached);
       const task = bound ?? (await withTimeout(this.desktop.listTasks(), 15_000))[0];
       if (!task) return { name: "codex_goals", state: "ok", detail: "API целей подключён; задач для безопасного чтения пока нет." };
+      if (!current()) throw Error("Retired health probe");
       const readGoal = this.desktop.healthGoal ?? this.desktop.getGoal;
       const goal = await withTimeout(readGoal.call(this.desktop, task), 15_000);
       return { name: "codex_goals", state: "ok", detail: goal ? `API целей отвечает; прочитан статус ${goal.status}.` : "API целей отвечает; у проверенной задачи цели нет." };
     } catch { return { name: "codex_goals", state: "failed", detail: "Локальный API целей Codex не ответил за 15 секунд." }; }
   }
 
-  private async checkCompatibility(force: boolean, checkedAt: number): Promise<HealthCheckResult> {
+  private async checkCompatibility(force: boolean, checkedAt: number, current: () => boolean): Promise<HealthCheckResult> {
     if (!this.desktop.compatibility) return { name: "codex_live_api", state: "degraded", detail: "Адаптер не сообщает совместимость live API." };
     // Clients often finish starting after the bridge. On a failed probe only
     // refresh the read-only compatibility check on the next minute tick.
@@ -155,6 +159,7 @@ export class CodexHealth {
       } catch { this.compatibilityProbeFailed = true; }
     }
     if (this.compatibilityProbeFailed) return { name: "codex_live_api", state: "failed", detail: "Не удалось проверить подключение к клиенту Codex. Следующая проверка через минуту." };
+    if (!current()) throw Error("Retired health probe");
     return compatibilityCheck(this.desktop.compatibility());
   }
 }

@@ -3,6 +3,7 @@ import type { HealthCheckResult } from "./contracts.js";
 export interface HealthProbe {
   readonly label: string;
   readonly failureName: string;
+  readonly current?: () => boolean;
   run(): Promise<readonly HealthCheckResult[]>;
 }
 
@@ -32,13 +33,17 @@ export async function runHealthProbes(probes: readonly HealthProbe[], pending: (
   const report = () => pending([...active].map(probe => probe.label));
   report();
   const groups = await Promise.all(probes.map(async probe => {
-    try { return (await probe.run()).map(result => publicHealthResult(result)); }
-    catch {
+    try {
+      if (probe.current?.() === false) return [];
+      return (await probe.run()).map(result => publicHealthResult(result));
+    } catch {
       return [{ name: probe.failureName, state: "failed", detail: "Не удалось проверить подключение." } satisfies HealthCheckResult];
     } finally {
       active.delete(probe);
       report();
     }
   }));
-  return groups.flat();
+  // Keep the lifetime predicate until all probes, including unrelated
+  // slower clients, have finished. A revoked success must not clear an alert.
+  return groups.map((checks, index) => ({ checks, current: probes[index]!.current }));
 }

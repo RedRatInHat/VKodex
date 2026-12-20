@@ -352,13 +352,14 @@ export class ApplicationRegistry {
     if (previous) return previous;
     const registrations = this.registrations.filter(item => item.key === key);
     if (!registrations.length && !this.active.has(key)) return Promise.resolve();
+    const drainingNative = !!this.closing && key === "codex";
     if (!this.closing) this.failures.add(key);
     this.releaseInputs.get(key)?.();
     this.releaseInputs.delete(key);
     const stopped = Promise.resolve().then(async () => {
       try { await lifecycle?.stop(); } catch (error) {
         this.failures.add(key);
-        if (this.closing && key === "codex") throw error;
+        if (drainingNative) throw error;
       }
       for (const registration of registrations) {
         try { await registration.close?.(); } catch { this.failures.add(key); }

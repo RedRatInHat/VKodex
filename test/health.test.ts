@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BridgeHealthMonitor, HISTORICAL_QUEUE_ACK_AGE_MS, QUEUE_OBSERVATION_INTERVAL_MS, type RuntimeHealthState } from "../src/bridge/health.js";
+import { BridgeRuntime } from "../src/bridge/runtime.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { TaskMirror } from "../src/bridge/mirror.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "../src/bridge/config.js";
@@ -76,6 +77,52 @@ function setup(t: { after(fn: () => void): void }, stagedFilePilot: StagedFilePi
     connectedRequiredBindings: 0 });
   const monitor = new BridgeHealthMonitor(access, desktop, chat, store, runtime, undefined, () => now, undefined, () => true);
   return { store, chat, desktop, monitor, advance: (ms: number) => { now += ms; } };
+}
+
+for (const when of ["before", "catalog", "vk"]) {
+  test("Health isolates a disabled native client during " + when, async t => {
+    const { store, chat, desktop } = setup(t);
+    const fail = (): never => { throw Error("unexpected native subscription"); };
+    const runtime = new BridgeRuntime(access, desktop, chat, store, {
+      states: { subscribe: fail, close() {} }, observe: fail, history: { enable: fail, disable: fail, poll: fail },
+      applications: [{ key: "other", unavailable: "offline", start: () => ({
+        health: () => ({ name: "other", state: "ok", detail: "independent" }),
+      }) }],
+    });
+    const registry = runtime["applications"];
+    let reads = 0;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const list = desktop.listTasks.bind(desktop);
+    desktop.listTasks = async () => { reads++; if (when === "catalog") await pending; return list(); };
+    chat.health = async () => { if (when === "vk") await pending; return chat.checks; };
+    try {
+      if (when === "before") await registry.disconnect("codex");
+      const report = runtime["checkHealth"](true);
+      await new Promise(resolve => setImmediate(resolve));
+      if (when !== "before") {
+        assert.ok(reads > 0);
+        if (when === "vk") assert.ok(desktop.goalReads > 0);
+        await registry.disconnect("codex");
+      }
+      const count = reads;
+      release();
+      const first = await report;
+      const second = await runtime["checkHealth"](true);
+      if (when === "before") {
+        assert.equal(count, 0);
+        assert.equal(desktop.compatibilityChecks, 0);
+      }
+      if (when !== "vk") assert.equal(desktop.goalReads, 0);
+      assert.equal(reads, count);
+      for (const snapshot of [first, second]) {
+        assert.equal(snapshot.checks.find(c => c.name === "codex")?.state, "failed");
+        assert.equal(snapshot.checks.find(c => c.name === "other")?.state, "ok");
+        assert.equal(snapshot.checks.find(c => c.name === "vk_long_poll")?.state, "ok");
+        assert.ok(!snapshot.checks.some(c => ["codex_catalog", "codex_goals", "codex_live_api"].includes(c.name)));
+      }
+    } finally { release(); await runtime.stop(); }
+  });
 }
 
 test("an application named like a built-in health check keeps a separate incident", async t => {

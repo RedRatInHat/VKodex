@@ -146,6 +146,29 @@ for (const timing of ["catalog", "subscribed", "shutdown"]) {
   });
 }
 
+test("native retirement requested from a peer cannot deadlock a concurrent bridge shutdown", async t => {
+  const store = new BridgeStore(":memory:");
+  t.after(() => store.close());
+  let closing: Promise<void> | undefined;
+  let releases = 0;
+  const other = fixture("other", {
+    async handle() {
+      const retired = runtime["applications"].disconnect("codex");
+      closing = runtime.stop();
+      await retired;
+    },
+  });
+  const runtime = new BridgeRuntime(access, { capabilities: {} } as CodexTasks, context.chat, store, {
+    applications: [other.registration], observe: unreachable, history: { enable: unreachable, disable() {}, poll: unreachable },
+    states: { subscribe: unreachable, close() { releases++; } },
+  });
+  await runtime.handle({ ...input, text: "/other" });
+  assert.ok(closing);
+  await closing;
+  assert.equal(releases, 1);
+  assert.deepEqual(other.calls, ["start", "stop"]);
+});
+
 test("a registered manager entry handles its own keyboard and typed token only for the private owner", () => {
   const item = fixture("other");
   const registry = new ApplicationRegistry({ ...context, applications: [item.registration] });
