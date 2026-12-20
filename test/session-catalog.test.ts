@@ -92,6 +92,34 @@ function entry(n: number, project = 1): CatalogEntry {
     shortId: "same", code: n.toString(16).padStart(16, "0"), status: "idle" };
 }
 
+test("creation pages stay separate from browsing, with stable preview buttons and text alternatives", () => {
+  const p = sessionCatalog({ ...picker.controls, newSession: true });
+  const entries = Array.from({ length: 24 }, (_, i) => entry(i, i % 2));
+  const first = p.navigate(entries, { kind: "new-page", page: 1 });
+  assert.ok(first.buttons && first.buttons.length <= 10);
+  assert.doesNotMatch(JSON.stringify(first), /private-/);
+  const code = entries[0]!.code;
+  const button = first.buttons[0]!.action;
+  assert.equal(p.creation("", button)?.code, code);
+  assert.equal(p.creation("/button " + button)?.code, code);
+  assert.equal(picker.creation("", button), undefined);
+  assert.equal(p.creation("/one new project Team X")?.label, "Team X");
+  assert.equal(p.creation("/one new project Team X\nPrompt"), undefined);
+  assert.equal(p.creation("/new one project Team X"), undefined);
+  assert.equal(p.selection("", button), undefined);
+  assert.ok(first.text.includes("/one new " + code));
+  const page = p.selection("", first.buttons.at(-1)!.action);
+  assert.equal(page?.kind, "new-page");
+  assert.ok(page);
+  const second = p.navigate(entries, page);
+  assert.deepEqual(p.navigate(entries, p.selection("/one new page 2")!), second);
+  assert.equal(second.buttons?.length, 10);
+  assert.match(second.text, /\/one new page 3/);
+  assert.equal(p.navigate(entries.toReversed(), page).buttons, undefined);
+  assert.equal(p.navigate(entries.slice(1), page).buttons, undefined);
+  assert.equal(picker.navigate(entries, page).buttons, undefined);
+});
+
 test("one picker for commands and buttons, stale groups fail after session removal", () => {
   const entries = [entry(1), entry(2), entry(3, 2)];
   const view = picker.render(entries);

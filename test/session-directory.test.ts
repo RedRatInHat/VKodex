@@ -185,6 +185,57 @@ test("the private manager passes only the selected operation for a button and it
   await d.stop();
 });
 
+test("private creation offers only eligible projects and never substitutes a different route", async t => {
+  const f = fixture(t);
+  const opened: string[] = [];
+  const route = (source: SessionEndpoint, label: string) => ({
+    ...source, offersCreation: true,
+    card: () => ({ projectKey: "private/" + source.source, projectLabel: label, code: source.code,
+      shortId: source.source, title: "Session " + source.source, status: "ready" }),
+    async manage(_: unknown, request: { kind: string }) { opened.push(request.kind + " " + source.source); },
+  });
+  const a = route(f.a, "Lab A"), b = route(f.b, "Lab B");
+  const d = f.directory(a, b);
+  let n = 200;
+  const command = async (text: string, action?: string) => {
+    const input = { eventId: "message:" + n++, senderId: access.ownerId, peerId: access.ownerId,
+      text, ...(action && { action }) };
+    f.store.receiveInput(input);
+    await d.handle(input, key(input.peerId, input.eventId));
+    return f.scoped.outbox.pending().at(-1)!;
+  };
+  const menu = await command("/new lab");
+  assert.equal(menu.view.buttons?.length, 2);
+  assert.ok(d.accepts(menu));
+  assert.doesNotMatch(menu.view.text, /private\//);
+  const pick = menu.view.buttons![1]!.action;
+  const input = { eventId: "callback:1", senderId: access.ownerId, peerId: access.ownerId, text: "", action: pick };
+  assert.ok(d.availableAction(input, pick));
+  assert.equal(d.availableAction({ ...input, senderId: 7 }, pick), false);
+  assert.equal(d.availableAction({ ...input, peerId }, pick), false);
+  assert.deepEqual(opened, []);
+  await command("", pick);
+  await command("/lab new project lab a");
+  await command("/lab new " + b.code);
+  assert.deepEqual(opened, ["create b", "create a", "create b"]);
+  b.offersCreation = false;
+  assert.equal(d.accepts(menu), false);
+  assert.equal(d.availableAction(input, pick), false);
+  await command("/button " + pick);
+  await command("/lab new project Lab B");
+  await command("/lab new project missing");
+  assert.equal(opened.length, 3);
+  await command("/lab new");
+  assert.equal(opened.at(-1), "create a");
+  b.offersCreation = true;
+  const card = b.card;
+  b.card = () => ({ ...card(), projectLabel: "Lab A" });
+  const ambiguous = await command("/lab new project Lab A");
+  assert.equal(ambiguous.view.buttons?.length, 2);
+  assert.equal(opened.length, 4);
+  await d.stop();
+});
+
 test("the directory keeps stale and unsupported VK input out of the native task executor", async t => {
   const f = fixture(t);
   const d = f.directory(f.a);

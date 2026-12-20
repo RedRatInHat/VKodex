@@ -43,14 +43,18 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     }
   }
 
-  private visible() { return this.directory.sessions.filter(s => s.allowed()); }
+  private visible(creating = false) {
+    return this.directory.sessions.filter(s => s.allowed() && (!creating || s.offersCreation));
+  }
 
-  private listKey(entries: readonly CatalogSession[]) {
-    return this.listPrefix + entries.map(s => s.code).sort().join(",") + ":";
+  private listKey(entries: readonly CatalogSession[], creating = false) {
+    return this.listPrefix + (creating ? "new:" : "") + entries.map(s => s.code).sort().join(",") + ":";
   }
 
   currentList(key: string) {
-    return key.startsWith(this.store.outbox.ownerKey(this.listKey(this.visible())));
+    const creating = key.startsWith(this.store.outbox.ownerKey(this.listPrefix + "new:"));
+    return (!creating || !!this.directory.picker.controls.newSession) &&
+      key.startsWith(this.store.outbox.ownerKey(this.listKey(this.visible(creating), creating)));
   }
 
   currentSession(code: string) { return !!this.codes.get(code)?.allowed(); }
@@ -72,10 +76,12 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
   availableAction(input: BridgeInput, action: string) {
     if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId || !standaloneManagerInput(input)) return false;
     const { picker } = this.directory;
+    const create = picker.creation("", action);
+    if (create?.code) return this.visible(true).some(s => s.code === create.code);
     const target = picker.selection("", action);
     if (target?.kind === "home") return true;
     if (target?.kind === "session") return this.currentSession(target.code);
-    if (target) return !!picker.navigate(this.visible().map(s => s.card(false)), target).buttons?.length;
+    if (target) return !!picker.navigate(this.visible(target.kind === "new-page").map(s => s.card(false)), target).buttons?.length;
     return this.control(action)?.availableAction(managerControl({ ...input, action }, this.access)) ?? false;
   }
 
@@ -95,7 +101,7 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     return readbackHealth(this.directory.picker.controls.command, this.denials().length, current);
   }
 
-  private finish(input: BridgeInput, key: string, view: View, options: { verify?: string; renderedFor?: string } = {}) {
+  private finish(input: BridgeInput, key: string, view: View, options: { verify?: string; renderedFor?: string; creating?: boolean } = {}) {
     const { command } = this.directory.picker.controls;
     this.store.atomic(() => {
       if (!this.store.claimInput(key)) return;
@@ -107,7 +113,7 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
             view = { text: "Сверка квитанции разрешена. Сообщение не отправляется заново. Состояние — " + command + "." };
         }
         // Do not tag a rendered card with grants that changed during rendering.
-        const current = this.listKey(this.visible());
+        const current = this.listKey(this.visible(options.creating), options.creating);
         if (renderedFor && current !== renderedFor) view = { text: "Список подключений изменился. Открой " + command + "." };
         this.store.outbox.owner(current + key, view);
       }
@@ -126,17 +132,18 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     if (!standaloneManagerInput(input))
       return this.finish(input, key, { text: "Отправь " + command + " отдельным сообщением." });
     const create = picker.creation(input.text, action);
+    let target = picker.selection(input.text, action);
     if (create) {
-      const entries = this.visible().filter(s => s.offersCreation);
-      const selected = create.code ? entries.find(s => s.code === create.code) : entries.length === 1 ? entries[0] : undefined;
-      if (selected) return this.directory.dispatch(selected, input, key, { kind: "create" });
-      return this.finish(input, key, { text: !create.code && entries.length > 1
-        ? "Выбери проект в " + command + " и нажми «Новая сессия»."
-        : "Создание сессии " + name + " для этого проекта недоступно." });
+      const label = create.label?.toLowerCase();
+      const matches = this.visible(true).filter(s => create.code ? s.code === create.code
+        : !label || s.card(false).projectLabel.toLowerCase() === label);
+      if (matches.length === 1) return this.directory.dispatch(matches[0]!, input, key, { kind: "create" });
+      if (!matches.length)
+        return this.finish(input, key, { text: "Создание сессии " + name + " для этого проекта недоступно." });
+      target = { kind: "new-page", page: 1 };
     }
     const verify = action === undefined && picker.verify(input.text);
     if (verify) return this.finish(input, key, { text: "Сверка недоступна. Открой " + command + "." }, { verify });
-    const target = picker.selection(input.text, action);
     if (target?.kind === "session") {
       const selected = this.codes.get(target.code);
       if (selected?.allowed()) return this.directory.dispatch(selected, input, key, { kind: "home" });
@@ -146,9 +153,11 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     } else if (target?.kind === "home" && sessions.length === 1 && sessions[0]!.allowed()) {
       return this.directory.dispatch(sessions[0]!, input, key, { kind: "home" });
     } else if (target) {
-      const entries = this.visible();
+      const creating = target.kind === "new-page";
+      const entries = this.visible(creating);
+      const renderedFor = this.listKey(entries, creating);
       const view = picker.navigate(entries.map(s => s.card(true)), target);
-      return this.finish(input, key, { ...view, text: this.notice() + view.text }, { renderedFor: this.listKey(entries) });
+      return this.finish(input, key, { ...view, text: this.notice() + view.text }, { renderedFor, creating });
     }
     return this.finish(input, key, { text: "Выбор недоступен. Открой " + command + "." });
   }

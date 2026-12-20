@@ -51,7 +51,10 @@ export type CatalogSelection =
   | { kind: "home" }
   | { kind: "session"; code: string }
   | { kind: "project"; code: string }
-  | { kind: "page"; page: number; project?: string; version?: string };
+  | { kind: "page"; page: number; project?: string; version?: string }
+  | { kind: "new-page"; page: number; version?: string };
+
+interface CreationRequest { alias: boolean; code?: string | undefined; label?: string }
 
 // A VK button should still identify the same session after a restart in
 // a different catalog order. Never use the parent path to disambiguate.
@@ -91,6 +94,10 @@ export function sessionCatalog(controls: CatalogControls) {
   if (!validCatalog(controls)) throw Error("Invalid catalog controls");
   const { name, command, prefix } = controls;
   const home = catalogButton(controls).action;
+  const newTarget = new RegExp("^" + prefix + ":new:([a-f0-9]{16})$", "u");
+  const newProject = new RegExp("^" + command + " new project ([^\\r\\n]{1,50})$", "iu");
+  const newPage = new RegExp("^" + command + " new page ([1-9][0-9]{0,7})$", "iu");
+  const newJump = new RegExp("^" + prefix + ":newpage:([a-f0-9]{16}):([1-9][0-9]{0,7})$", "u");
   const choice = new RegExp("^" + prefix + ":(pick|project):([a-f0-9]{16})$", "u");
   const direct = new RegExp("^" + command + "\\s+(?:(project)\\s+)?([a-f0-9]{16})$", "iu");
   const pageAction = new RegExp("^" + prefix + ":page:(root|[a-f0-9]{16}):([a-f0-9]{16}):([1-9][0-9]{0,7})$", "u");
@@ -99,6 +106,10 @@ export function sessionCatalog(controls: CatalogControls) {
   /** Parsing a code does not imply that the target is still visible. */
   function selection(text: string, action?: string): CatalogSelection | undefined {
     action ??= typedButton(text);
+    if (controls.newSession) {
+      const nav = action === undefined ? newPage.exec(text.trim()) : newJump.exec(action);
+      if (nav) return { kind: "new-page", page: Number(nav.at(-1)), ...(action && { version: nav[1]! }) };
+    }
     if (action !== undefined) {
       const nav = pageAction.exec(action);
       if (nav) return { kind: "page", page: Number(nav[3]), version: nav[2]!,
@@ -121,14 +132,16 @@ export function sessionCatalog(controls: CatalogControls) {
   function navigate(entries: readonly CatalogEntry[], target: CatalogSelection): View {
     const stale = { text: "Выбор недоступен. Открой " + command + "." };
     if (target.kind === "session") return stale;
-    const page = target.kind === "page" ? target.page : 1;
+    const creating = target.kind === "new-page";
+    if (creating && !controls.newSession) return stale;
+    const page = "page" in target ? target.page : 1;
     const project = target.kind === "project" ? target.code : target.kind === "page" ? target.project : undefined;
     const groups = projects(entries);
     if (!groups.length) return target.kind === "home" ? { text: "Нет доступных подключений " + name + "." } : stale;
     const index = project === undefined ? -1 : groups.findIndex(p => p.code === project);
     if (project !== undefined && (index < 0 || groups.findLastIndex(p => p.code === project) !== index)) return stale;
     const sessions = groups[index]?.sessions ?? entries;
-    const grouped = project === undefined && groups.some(g => g.code);
+    const grouped = !creating && project === undefined && groups.some(g => g.code);
     const count = grouped ? groups.length : sessions.length;
     const size = pageSize(count, project !== undefined);
     const pages = Math.ceil(count / size);
@@ -136,14 +149,15 @@ export function sessionCatalog(controls: CatalogControls) {
     // Button offsets are valid only for this application and ordered
     // membership. Status and display labels can change between clicks.
     const order = createHash("sha256").update(JSON.stringify([prefix, command, entries.map(e => [e.projectKey, e.code])]));
-    const revision = (scope?: string) => order.copy().update(scope ?? "root").digest("hex").slice(0, 16);
-    if (target.kind === "page" && target.version !== undefined && target.version !== revision(project)) return stale;
-    const go = (n: number, scope?: string) => [prefix, "page", scope ?? "root", revision(scope), n].join(":");
+    const revision = (scope?: string) => order.copy().update(creating ? "new" : scope ?? "root").digest("hex").slice(0, 16);
+    if ("version" in target && target.version !== revision(project)) return stale;
+    const go = (n: number, scope?: string) => creating ? [prefix, "newpage", revision(), n].join(":")
+      : [prefix, "page", scope ?? "root", revision(scope), n].join(":");
     const offset = (page - 1) * size;
     const { lines, buttons } = grouped ? projectList(groups, offset, size)
-      : sessionList(sessions, offset, size, project === undefined ? undefined : sessions[0]!.projectLabel);
+      : sessionList(sessions, offset, size, project === undefined ? undefined : sessions[0]!.projectLabel, creating);
     if (pages > 1) {
-      const jump = command + (project ? " project " + project : "") + " page ";
+      const jump = command + (creating ? " new" : project ? " project " + project : "") + " page ";
       lines.push("", "Страница " + page + "/" + pages);
       if (page > 1) lines.push("Назад · " + jump + (page - 1));
       if (page < pages) lines.push("Далее · " + jump + (page + 1));
@@ -176,16 +190,18 @@ export function sessionCatalog(controls: CatalogControls) {
     return { lines, buttons };
   }
 
-  function sessionList(entries: readonly CatalogEntry[], offset: number, size: number, projectName?: string) {
-    const lines = [projectName ? name + " · " + shortName(projectName, 50) + " · выбери сессию" : name + " · выбери проект и сессию"];
+  function sessionList(entries: readonly CatalogEntry[], offset: number, size: number, projectName?: string, creating = false) {
+    const lines = creating ? [name + " · выбери проект для новой сессии", command + " new project <название проекта>"]
+      : [projectName ? name + " · " + shortName(projectName, 50) + " · выбери сессию" : name + " · выбери проект и сессию"];
     const suffixes = entries.map(entry => shortName(entry.shortId, 16));
     const repeated = duplicates(suffixes);
     const buttons: Button[] = entries.slice(offset, offset + size).map(({ projectLabel: project, code, status, title }, index) => {
       const suffix = suffixes[offset + index]!;
       const ref = repeated.has(suffix) ? "#" + code : suffix;
       const label = shortName(project, 40 - ref.length - 3) + " · " + ref;
-      lines.push("", shortName(project, 50) + " · " + shortName(title, 128) + " — " + shortName(status, 80), command + " " + code);
-      return { label, action: prefix + ":pick:" + code };
+      lines.push("", shortName(project, 50) + " · " + shortName(title, 128) + " — " + shortName(status, 80),
+        command + (creating ? " new " : " ") + code);
+      return { label, action: prefix + (creating ? ":new:" : ":pick:") + code };
     });
     return { lines, buttons };
   }
@@ -194,9 +210,17 @@ export function sessionCatalog(controls: CatalogControls) {
     return navigate(entries, projectCode === undefined ? { kind: "home" } : { kind: "project", code: projectCode });
   }
 
-  function creation(text: string, action?: string) {
-    const request = catalogRequest(text, action);
-    return controls.newSession && request?.command === command ? request.create : undefined;
+  function creation(text: string, action?: string): CreationRequest | undefined {
+    if (!controls.newSession) return;
+    action ??= typedButton(text);
+    if (action !== undefined) {
+      const code = newTarget.exec(action)?.[1];
+      return code ? { alias: false, code } : undefined;
+    }
+    const label = newProject.exec(text.trim())?.[1]?.trim();
+    if (label) return { alias: false, label };
+    const request = catalogRequest(text);
+    return request?.command === command ? request.create : undefined;
   }
 
   const verify = (text: string) => readbackCode(command, text);
