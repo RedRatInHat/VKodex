@@ -9,7 +9,7 @@ import { DefaultFilesystem, WindowsDpapiProtector } from "../desktop/managed-wor
 import { readWindowsProcessIdentityAsync, readWindowsProcessPair } from "../desktop/windows-process-identity.js";
 import { PilotClient } from "./pilot-client.js";
 import { readControl, type ConnectionControl } from "./connection-control.js";
-import { permitsInput, pilotHello, pilotPin, pinCurrent, pinHash } from "./pilot.js";
+import { permitsInput, pilotHello, pilotPin, pinCurrent, pinHash, renewalForPin } from "./pilot.js";
 import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
 import { catalogConflicts } from "./catalog.js";
@@ -339,8 +339,7 @@ async function listen(directory: string, { settings, approved, ready, key, pipe 
   const pilot: OpenCodePilot = {
     peerId, source, target: pin.target, authorized, conflicting: () => conflict, connection: () => enabled() ? current : undefined,
     ...(control ? { control } : {}),
-    ...(pin.renewal ? { renewal: { bindingId: pin.renewal.bindingId, checkpoint: pin.renewal.checkpoint,
-      previous: pin.renewal.previous, tag: pinHash(pin), prefixIds: pin.witness.prefixIds } } : {}),
+    ...(pin.renewal ? { renewal: renewalForPin(pin)! } : {}),
     ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
     permitsInput: text => permitsInput(pin, text),
     permitsOutput: text => pin.ownerText ? !protectedText(text) : settings.replies.includes(text),

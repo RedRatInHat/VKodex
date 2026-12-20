@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { availableModels, modelGrant } from "../src/opencode/models.js";
+import { pilotPin, pinHash, renewalForPin, type PilotPin } from "../src/opencode/pilot.js";
 import { replaceModelAccess } from "../src/opencode/model-access.js";
 import { checkpointDigest, OpenCodeSession, type TextInput } from "../src/opencode/session.js";
 import { BridgeStore } from "../src/bridge/store.js";
@@ -31,6 +32,8 @@ async function scenario(t: TestContext, approved = true) {
   const calls: TextInput[] = [];
   const events: unknown[] = [];
   const flags = { busy: false, connected: true, otherModel: false, list: 0, disappear: false, manual: false,
+    renewal: undefined as PilotPin["renewal"],
+    mismatch: undefined as "witness" | "project" | "peer" | "id" | undefined,
     concurrent: false, approved, floor: undefined as number | "hidden" | undefined,
     onFloor: undefined as (() => void) | undefined };
   const pair = (id: string, text: string, reply: string, modelID: string, partID = "prt_" + id) => {
@@ -59,6 +62,16 @@ async function scenario(t: TestContext, approved = true) {
       return { peerId: peer, conversationMessageId: ++id };
     }, findSent: async () => null,
   } as unknown as BridgeChat;
+  function pin(renewal: NonNullable<PilotPin["renewal"]>) {
+    return pilotPin.parse({
+      pid: 30, ppid: 40, expires: null, texts: [],
+      target: flags.mismatch === "project" ? { ...target, directory: tmpdir() } : target,
+      witness: { prompt: flags.mismatch === "witness" ? "changed" : "seed", answer: "ok", selection: initial },
+      renewal: flags.mismatch === "id" ? { ...renewal, bindingId: randomUUID() } : renewal,
+      ownerText: { ...access, source, peerId: flags.mismatch === "peer" ? peerId + 1 : peerId,
+        ...(flags.approved ? { models: grant } : {}) },
+    });
+  }
   function boot() {
     const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     store.recover();
@@ -72,7 +85,7 @@ async function scenario(t: TestContext, approved = true) {
         pair(body.messageID, body.parts[0].text, "reply " + calls.length, body.model.modelID, body.parts[0].id);
         return { response: { status: 204 } };
       },
-    }, target, { prompt: "seed", answer: "ok", selection: initial }, true, false, permission);
+    }, target, { prompt: "seed", answer: "ok", selection: initial }, true, false, permission, flags.renewal);
     const link = { epoch: randomUUID(), attach: session.attach.bind(session), read: session.read.bind(session),
       submit: (input: TextInput, after?: string) => {
         if (flags.disappear) flags.connected = false;
@@ -80,6 +93,7 @@ async function scenario(t: TestContext, approved = true) {
         return session.submit(input, () => true, after);
       }, close() {} };
     const pilot: OpenCodePilot = { peerId, source, target, connection: () => link,
+      ...(flags.renewal && { renewal: renewalForPin(pin(flags.renewal))! }),
       ownerText: { ...access, source, peerId, ...(permission ? { models: grant } : {}) } };
     const applications = new ApplicationRegistry({ access, store, chat: chat, now: () => clock,
       applications: [openCodeApplication({ pilots: [pilot] })] });
@@ -102,9 +116,65 @@ async function scenario(t: TestContext, approved = true) {
   };
   const menu = await send("/opencode", { peerId: 42 });
   await send("", { peerId: 42, eventId: "callback:activate", action: menu.buttons![0]!.action });
-  return { send, flags, calls, published, desktop, file, events, get state() { return state; },
+  return { send, flags, calls, published, desktop, file, events, pin, get state() { return state; },
     restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
 }
+
+test("model permissions on a renewed text session preserve its window, history and current Desktop model", async t => {
+  const f = await scenario(t, false);
+  const journal = () => openCodeJournal(f.state.store)!;
+  const b = journal().byPeer(peerId)!;
+  const base = journal().boundary(b.id);
+  const renewal = { bindingId: b.id, checkpoint: checkpointDigest(base), previous: null, observed: 0, legacy: [] };
+  const initialPin = f.pin(renewal);
+  const window = renewalForPin(initialPin)!;
+  journal().renew(b, window, 30);
+  const original = journal().window(b);
+  f.flags.renewal = renewal;
+  f.restart();
+  await f.send("prior text", { eventId: "message:40" });
+  assert.equal(f.calls.length, 1);
+  const oldHistory = journal().boundary(b.id);
+  const change = (select: boolean) => {
+    const expected = journal().byPeer(peerId)!;
+    replaceModelAccess(f.state.store["db"], { expected, checkpoint: checkpointDigest(journal().boundary(b.id)),
+      window: window.tag, models: select ? grant : null });
+    f.restart();
+    assert.deepEqual(journal().window(journal().byPeer(peerId)!), original);
+    assert.deepEqual(journal().gatewayBindings().map(x => x.id), [b.id]);
+  };
+  f.flags.approved = true;
+  const withModels = f.pin(renewal);
+  assert.notEqual(pinHash(initialPin), pinHash(withModels));
+  f.restart();
+  assert.equal(journal().gatewayBindings().length, 0, "the plugin alone does not grant model access");
+  change(true);
+  assert.deepEqual(journal().boundary(b.id), oldHistory);
+  for (const mismatch of ["witness", "project", "peer", "id"] as const) {
+    f.flags.mismatch = mismatch;
+    f.restart();
+    assert.deepEqual(journal().gatewayBindings(), [], mismatch);
+  }
+  f.flags.mismatch = undefined;
+  f.restart();
+  await f.state.router.sync();
+  const shown = await f.send("/menu");
+  assert.ok(shown.buttons?.some(button => button.label === "Модель"));
+  await f.send("/model qa/org/v2");
+  await f.send("selected");
+  assert.equal(f.calls.at(-1)?.model.modelID, "org/v2");
+  change(false);
+  assert.ok(!(await f.send("/menu")).buttons?.some(button => button.label === "Модель"));
+  await f.send("continue current");
+  change(true);
+  await f.send("/model qa/v1");
+  await f.send("back to first");
+  assert.deepEqual(f.calls.map(x => x.model.modelID), ["v1", "org/v2", "org/v2", "v1"]);
+  assert.deepEqual(f.published.map(m => m.view.text).filter(s => s.startsWith("reply ")),
+    ["reply 1", "reply 2", "reply 3", "reply 4"]);
+  const latest = journal().boundary(b.id);
+  assert.deepEqual({ ...latest, observed: latest.observed.slice(0, oldHistory.observed.length) }, oldHistory);
+});
 
 test("shared model controls on OpenCode", async t => {
   const f = await scenario(t);

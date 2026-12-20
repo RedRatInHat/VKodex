@@ -62,6 +62,18 @@ export function pinHash(pin: PilotPin) {
   return createHash("sha256").update(JSON.stringify(pilotPin.parse(pin))).digest("hex");
 }
 
+export function renewalForPin(pin: PilotPin) {
+  if (!pin.renewal) return;
+  // IPC always authenticates the complete current pin. A permanent text
+  // window can predate the model grant. Derive its exact former identity
+  // here, never from a tag supplied in the pairing file or by the peer.
+  const textWindow = pin.expires === null && pin.ownerText?.models
+    ? pinHash({ ...pin, ownerText: { ...pin.ownerText, models: undefined } }) : undefined;
+  return { bindingId: pin.renewal.bindingId, checkpoint: pin.renewal.checkpoint,
+    previous: pin.renewal.previous, tag: pinHash(pin), prefixIds: pin.witness.prefixIds,
+    ...(textWindow && { textWindow }) };
+}
+
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
 export const pilotProtocol = "vkodex.opencode/12";

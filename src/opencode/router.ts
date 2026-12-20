@@ -31,7 +31,7 @@ import { modelGrant } from "./models.js";
 type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact" | "connectedAt" | "createSession">>;
 export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
-  readonly renewal?: Renewal;
+  readonly renewal?: Renewal & { readonly textWindow?: string };
   readonly ownerText?: OwnerText;
   readonly control?: ConnectionControl;
   readonly conflicting?: () => boolean;
@@ -161,7 +161,14 @@ class SessionRoute {
   active(b: Destination) {
     const grant = this.pilot.renewal;
     if (!("id" in b)) return !grant;
-    return (!grant || grant.bindingId === b.id) && this.journal.window(b as OpenCodeBinding)?.tag === grant?.tag;
+    if (grant && grant.bindingId !== b.id) return false;
+    const binding = b as OpenCodeBinding;
+    const { window, legacyTextCount } = this.journal.admission(binding);
+    if (window?.tag === grant?.tag) return true;
+    // Only the explicit, journalled transition from a text-only session
+    // permits this window. Revocation still requires the original catalog.
+    return !!(window && grant?.textWindow === window.tag && binding.permissionRevision &&
+      legacyTextCount && this.pilot.ownerText?.models && this.matches(binding));
   }
 
   private async members() {
