@@ -78,6 +78,37 @@ function setup(t: { after(fn: () => void): void }, stagedFilePilot: StagedFilePi
   return { store, chat, desktop, monitor, advance: (ms: number) => { now += ms; } };
 }
 
+test("an application named like a built-in health check keeps a separate incident", async t => {
+  const { store, desktop, chat } = setup(t);
+  const monitor = new BridgeHealthMonitor(access, desktop, chat, store, () => ({
+    startedAt: 40_000, lastTickAt: 100_000, updateStartedAt: null, stopped: false,
+    activeBindings: 0, connectedBindings: 0, requiredBindings: 0, connectedRequiredBindings: 0,
+    applicationChecks: [{ name: "vk_api", state: "failed", detail: "unavailable" }],
+  }), undefined, () => 100_000, undefined, () => true);
+  const snapshot = await monitor.check(true);
+  assert.deepEqual(snapshot.checks.filter(item => item.name === "vk_api").map(item => item.state), ["ok"]);
+  assert.equal(snapshot.checks.find(item => item.name === "application:vk_api")?.state, "failed");
+  const incidents = store.getValue<Record<string, number>>("health:issue-runs")!;
+  assert.equal(incidents["application:vk_api:failed"], 1);
+  assert.equal(incidents["vk_api:failed"], undefined);
+});
+
+test("a failing client compatibility read cannot cancel the shared health snapshot", async t => {
+  const s = setup(t);
+  const failure = t.mock.method(s.desktop, "compatibility", () => { throw Error("sensitive native diagnostics"); });
+  const first = await s.monitor.check(true);
+  assert.equal(first.state, "failed");
+  assert.equal(first.checks.find(item => item.name === "codex_live_api")?.state, "failed");
+  for (const name of ["vk_api", "codex_goals", "codex_catalog", "sqlite"])
+    assert.equal(first.checks.find(item => item.name === name)?.state, "ok", name);
+  assert.doesNotMatch(JSON.stringify(first), /sensitive/iu);
+  assert.deepEqual(s.store.getValue("health:latest"), first);
+  failure.mock.restore();
+  s.advance(1_000);
+  const second = await s.monitor.check(true);
+  assert.equal(second.checks.find(item => item.name === "codex_live_api")?.state, "ok");
+});
+
 function setupWithBindings(t: { after(fn: () => void): void }, bindings: () => RuntimeHealthState["bindings"]) {
   const store = new BridgeStore(); t.after(() => store.close());
   const chat = new HealthChat(); const desktop = new HealthDesktop(); const now = 100_000;

@@ -146,6 +146,25 @@ test("the manager pages registered applications within one keyboard and retires 
   assert.ok(fixtures.every(f => f.calls.every(c => c === "start" || c === "stop")));
 });
 
+test("the application health snapshot cannot overwrite another check or publish extra fields", async t => {
+  const apps = ["broken", "working", "invalid"].map(key => {
+    const { registration } = fixture(key);
+    return { ...registration, start(context) {
+      return { ...registration.start(context), health: () => ({
+        name: key === "broken" ? "vk_api" : key, state: "ok" as const,
+        get detail() { if (key === "invalid") throw Error("private"); return "checked"; },
+        debug: "private",
+      }) };
+    } } satisfies ApplicationRegistration;
+  });
+  const registry = new ApplicationRegistry({ ...context, applications: apps });
+  t.after(() => registry.stop());
+  const checks = registry.health();
+  assert.deepEqual(checks.map(c => [c.name, c.state]), [["broken", "failed"], ["working", "ok"], ["invalid", "failed"]]);
+  assert.doesNotMatch(JSON.stringify(checks), /private/iu);
+  assert.ok(apps.every(app => registry.connection(app.key)));
+});
+
 test("receipts override command text and unknown task addresses never fall back", () => {
   const a = fixture("one"), b = fixture("two");
   const registry = new ApplicationRegistry({ ...context, applications: [a.registration, b.registration] });

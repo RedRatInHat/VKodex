@@ -8,6 +8,7 @@ import { catalogButton, catalogRequest, validCatalog, type CatalogControls } fro
 import { sessionCommands } from "./session-controls.js";
 import { checkSessionAudience, type MembershipIssue } from "./session-audience.js";
 import { sessionFileReader } from "./session-files.js";
+import { publicHealthResult } from "./health-probes.js";
 
 const managerCommands = new Set(["/apps", "/button", "/buttons", "/start", "/health", "/load", "/pc", "/list",
   "/sources", "/projects", "/attach", "/resume", "/detach", "/new", "/cancel", "/rename-vk"]);
@@ -293,7 +294,7 @@ export class ApplicationRegistry {
       if (!app || this.failures.has(key)) continue;
       try {
         const check = app.health();
-        if (check) checks.push(check);
+        if (check !== undefined) checks.push(publicHealthResult(check, key));
       } catch {
         checks.push({ name: key, state: "failed", detail: "Не удалось проверить подключение." });
       }
