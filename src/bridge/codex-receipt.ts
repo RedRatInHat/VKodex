@@ -129,15 +129,16 @@ export function observeCodexInputs(store: BridgeStore, binding: Binding, observa
   options: { observeOnly: true } | { observeOnly: false; files: TaskFiles | undefined }) {
   const pendingFiles = !options.observeOnly ? options.files?.pendingQueuedOperations(binding.id) : undefined;
   const pendingQueue = new Map(store.queuedInputs(binding.id).map(item => [item.operationId, item]));
+  const retiredInputs = store.retiredPromptIds(binding);
   const retired = new Set(store.acceptedTurns(binding.id).filter(item => item.nativeOnly).map(item => item.turnId));
   for (const id of retired) store.rememberRetiredTurn(binding, id); // Includes pre-existing nativeOnly receipts.
-  if (!pendingFiles?.size && !pendingQueue.size && !retired.size) return;
+  if (!pendingFiles?.size && !pendingQueue.size && !retired.size && !retiredInputs.size) return;
   for (const input of observation.inputs) {
     const terminal = ["completed", "failed", "interrupted"].includes(input.status);
     if (!options.observeOnly && terminal && retired.has(input.turnId)) store.settleAcceptedTurn(binding.id, input.turnId);
     for (const operationId of input.operationIds) {
       const queued = pendingQueue.get(operationId);
-      if (queued?.nativeOnly) store.rememberRetiredTurn(binding, input.turnId);
+      if (queued?.nativeOnly || retiredInputs.has(operationId)) store.rememberRetiredTurn(binding, input.turnId);
       if (options.observeOnly) continue;
       if (pendingFiles?.has(operationId)) {
         options.files?.associateTurn(binding.id, operationId, input.turnId);

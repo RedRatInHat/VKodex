@@ -1072,7 +1072,9 @@ class CodexInput implements NativeInputHandler {
       const { turnId, submissionId, notify } = this.store.atomic(() => {
         if (live && previousSuggestion) this.suggestions.retireAccepted(binding, previousSuggestion, operationId);
         if (live && (!queued || !direct)) this.store.setValue(`route-failure:${binding.id}`, null);
-        return settleCodexPrompt(this.store, this.files, live ? binding : null, operationId, result);
+        const settled = settleCodexPrompt(this.store, this.files, live ? binding : null, operationId, result);
+        if (!live && settled.turnId) this.store.rememberRetiredTurn(binding, settled.turnId);
+        return settled;
       });
       diagnosticEvent("input.result", { outcome: turnId || submissionId ? "accepted" : "adapter-returned",
         stage: !direct ? "history-reconciled" : submissionId ? "queue" : "receipt",

@@ -903,6 +903,14 @@ export class BridgeStore {
     // These receipts still block a transfer until Codex confirms completion.
     // A later VK stream may verify them but cannot recover the old answer.
     for (const turn of this.acceptedTurns(id)) this.rememberRetiredTurn(binding, turn.turnId);
+    // A native write may still be in flight. Its inbox will be settled
+    // independently, possibly without ever returning a native turn ID.
+    const unresolved = this.unresolvedPromptOperations(id);
+    if (unresolved.length) {
+      const inputs = new Set(this.retiredPromptIds(binding));
+      for (const input of unresolved) inputs.add(input.id);
+      this.setValue(this.retiredPromptKey(binding), [...inputs]);
+    }
     for (const key of [`accepted-turns:${id}`, `queued-inputs:${id}`]) {
       const receipts = this.getValue<unknown>(key);
       if (Array.isArray(receipts) && receipts.length)
@@ -2015,6 +2023,12 @@ export class BridgeStore {
 
   // Turn privacy survives the terminal event that clears its active receipt.
   // A different task in the same binding may reuse the native turn ID.
+  private retiredPromptKey(binding: Binding) {
+    return `retired-inputs:${binding.id}:${taskKey(binding)}`;
+  }
+  retiredPromptIds(binding: Binding): ReadonlySet<string> {
+    return new Set(this.getValue<string[]>(this.retiredPromptKey(binding)) ?? []);
+  }
   rememberRetiredTurn(binding: Binding, turnId: string): void {
     this.rememberEvent(binding.id, "retired-turn:" + JSON.stringify([taskKey(binding), turnId]));
   }

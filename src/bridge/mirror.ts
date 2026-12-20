@@ -49,7 +49,8 @@ export class TaskMirror {
     // History recovery can publish the input and answer in a single batch,
     // including in reverse order. Resolve their ownership before any delivery.
     if (events.some(event => event.type === "user" && event.operationId)) {
-      const retired = new Set(this.store.queuedInputs(binding.id).filter(item => item.nativeOnly).map(item => item.operationId));
+      const retired = new Set(this.store.retiredPromptIds(binding));
+      for (const item of this.store.queuedInputs(binding.id)) if (item.nativeOnly) retired.add(item.operationId);
       for (const event of events) if (event.type === "user" && event.operationId && retired.has(event.operationId))
         this.store.rememberRetiredTurn(binding, event.turnId);
     }

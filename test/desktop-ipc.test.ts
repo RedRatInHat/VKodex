@@ -2584,6 +2584,42 @@ for (const source of ["turn", "queue"] as const) {
   });
 }
 
+for (const outcome of ["accepted", "uncertain"] as const) {
+  test("Codex retired stream identifies an in-flight operation before any receipt " + outcome, async t => {
+    const s = runtimeSetup(t);
+    const id = "detached-mid-dispatch";
+    const key = JSON.stringify([s.peerId, "message:77"]);
+    const original = s.store.getBinding(s.binding.id)!;
+    s.store.claimInput(key);
+    s.store.markInputPreparing([key]);
+    s.store.beginPromptDispatch(id, original, [key], original.id);
+    s.store.setChat(original.id, s.peerId + 1, 18);
+    s.store.settlePromptDispatch(id, outcome);
+    s.store.recover();
+    assert.ok(s.store.retiredPromptIds(original).has(id));
+    assert.equal(s.store.retiredPromptIds({ ...original, sourceId: "another-client" }).size, 0);
+    s.server.dataState = state([{ type: "userMessage", id: "old", clientId: id,
+      content: [{ type: "text", text: "Earlier request" }] }]);
+    await s.runtime.tick();
+    s.server.dataState = state([{ type: "agentMessage", id: "late-final", phase: "final_answer", text: "Earlier response" }], "completed");
+    s.server.snapshot();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(s.store.operationState(id), outcome);
+    assert.deepEqual(s.store.finalDeliveries(original.id, "fixture-turn"), []);
+    const mirror = new TaskMirror(s.store);
+    mirror.acceptObservation(original.id, [
+      { type: "user", id: "earlier", turnId: "replayed", operationId: id, text: "Earlier request" },
+      { type: "final", id: "earlier-final", turnId: "replayed", text: "Earlier reply" },
+    ], ["replayed"]);
+    assert.deepEqual(s.store.finalDeliveries(original.id, "replayed"), []);
+    mirror.acceptObservation(original.id, [
+      { type: "user", id: "fresh", turnId: "current", operationId: "other", text: "Fresh" },
+      { type: "final", id: "fresh-final", turnId: "current", text: "Fresh reply" },
+    ], ["current"]);
+    assert.equal(s.store.finalDeliveries(original.id, "current").length, 1);
+  });
+}
+
 test("Codex retired stream resolves a queued input before a reversed history batch and later replay", t => {
   const s = runtimeSetup(t);
   const id = "retired-input";

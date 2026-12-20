@@ -7553,6 +7553,20 @@ test("Codex receipt boundary never delivers a late failure to a replacement stre
   });
 });
 
+test("Codex receipt boundary protects a turn first revealed after a peer change", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  s.desktop.submitHook = async () => { s.store.setChat(binding.id, peerId + 1, 18); };
+  await s.manager.handle({ ...s.input("old prompt", peerId), eventId: "message:60" });
+  assert.equal(s.desktop.submissions.length, 1);
+  assert.equal(s.store.operationState(s.desktop.submissions[0]!.operationId), "accepted");
+  const mirror = new TaskMirror(s.store);
+  mirror.acceptObservation(binding.id,
+    [{ type: "final", id: "late", turnId: "submitted-turn", text: "Earlier answer" }], []);
+  assert.deepEqual(s.store.finalDeliveries(binding.id, "submitted-turn"), []);
+  assert.deepEqual(s.store.acceptedTurns(binding.id), []);
+});
+
 test("a retired Codex stream keeps its dispatch result out of the new conversation", async t => {
   for (const mode of ["explicit", "queue", "start"] as const) await t.test(mode, async t => {
     const s = setup(t);
