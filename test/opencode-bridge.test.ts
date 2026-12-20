@@ -24,6 +24,7 @@ import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
 import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
 import { CreationJournal } from "../src/opencode/creation-journal.js";
+import { planCreatedAccess } from "../src/opencode/created-access.js";
 import { creationTitle, type CreationRecord } from "../src/opencode/creation.js";
 import { OpenCodeSession, prepareText, textInputSchema, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
@@ -183,6 +184,13 @@ test("private OpenCode creation reserves before sending and checks a lost receip
     return { state: "found", sessionID: "ses_New" };
   });
   const before = openCodeJournal(s.state.store)!.bindings();
+  const original = { target, pid: 8, ppid: 7, expires: null, texts: [],
+    witness: { selection, prompt: "seed", answer: "ok" },
+    ownerText: { ...access, peerId: peer, source: before[0]!.source, createSession: true as const } };
+  const db = new Database(s.file, { readonly: true, fileMustExist: true });
+  t.after(() => db.close());
+  const next = (destination = peer + 1) => planCreatedAccess(db, original,
+    new CreationJournal(s.state.store, access, target).current()!.ticket.id, destination);
   let pos = 20;
   const dm = async (text: string, action?: string) => {
     await s.send(++pos, text, { peerId: 42, ...(action ? { eventId: "callback:" + pos, action } : {}) });
@@ -203,9 +211,23 @@ test("private OpenCode creation reserves before sending and checks a lost receip
   s.reboot();
   await dm("", confirm.action);
   assert.equal(calls.length, 1);
+  assert.throws(() => next());
   const check = (await dm("/opencode new")).buttons!.find(b => b.label === "Проверить создание")!;
   assert.ok(check);
   assert.match((await dm("", check.action)).text, /ses_New/u);
+  await s.state.router.sync();
+  const proposed = next();
+  assert.deepEqual(proposed.target, { ...target, sessionID: "ses_New" });
+  assert.equal(proposed.ownerText!.peerId, peer + 1);
+  assert.notEqual(proposed.ownerText!.source, before[0]!.source);
+  assert.equal(proposed.ownerText!.createSession, undefined);
+  assert.equal(proposed.ownerText!.models, undefined);
+  assert.deepEqual(proposed.witness.selection, selection);
+  assert.deepEqual(next(), proposed);
+  assert.throws(() => next(peer));
+  assert.throws(() => planCreatedAccess(db, original, randomUUID(), peer + 1));
+  assert.throws(() => planCreatedAccess(db, { ...original, ownerText: { ...original.ownerText, createSession: undefined } },
+    proposed.ownerText!.source, peer + 1));
   assert.deepEqual(calls, [calls[0], calls[0]!.replace("create:", "check:")]);
   assert.deepEqual(openCodeJournal(s.state.store)!.bindings(), before);
   assert.equal(s.inputs.length, 0);
@@ -2000,6 +2022,16 @@ test("empty OpenCode session publishes the first answer once across restarts and
   const s = await scenario(t, false, true, false, false, true, undefined, "created");
   assert.equal(s.inputs.length, 0);
   const journal = new CreationJournal(s.state.store, access, target);
+  const receipt = journal.current()!;
+  const b = openCodeJournal(s.state.store)!.bindings()[0]!;
+  const grant = { ...access, source: b.source, peerId: peer };
+  const inspect = () => inspectOpenCodeJournal(s.file, target, grant, [], receipt);
+  assert.equal(inspect().checkpoint.observed, 0);
+  assert.throws(() => inspectOpenCodeJournal(s.file, target, grant));
+  assert.throws(() => inspectOpenCodeJournal(s.file, target, grant, ["msg_other"], receipt));
+  assert.throws(() => inspectOpenCodeJournal(s.file, target, grant, [], {
+    ...receipt, ticket: { ...receipt.ticket, at: receipt.ticket.at - 1 },
+  }));
   journal.reserve(journal.current()!.ticket.id, randomUUID(), Date.now());
   await s.send(9, "Первый запрос");
   assert.equal(s.inputs.length, 1);
@@ -2011,6 +2043,11 @@ test("empty OpenCode session publishes the first answer once across restarts and
   }
   assert.equal(s.inputs.length, 1);
   assert.deepEqual(s.vk.filter(m => m.peerId === peer && m.view.text.startsWith("Ответ")).map(m => m.view.text), ["Ответ 1"]);
+  assert.equal(inspect().operations.recorded, 1);
+  assert.equal(inspect().checkpoint.observed, 2);
+  s.state.store.setValue("oc-creation:" + b.id, null);
+  assert.throws(inspect);
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 0);
 });
 
 test("an empty boundary cannot replace Desktop proof or publish an input during VK confirmation", async t => {

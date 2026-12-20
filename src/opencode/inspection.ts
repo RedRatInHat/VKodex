@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { checkCatalog, entryCode } from "./catalog.js";
+import { creationHistory, type CreationRecord } from "./creation-journal.js";
 import { matchesModelPin, readOpenCodeAccess } from "./access.js";
 import type { OwnerText } from "./pilot.js";
 import { boundarySchema, checkpointDigest, sessionHistoryLimit, type SessionTarget } from "./session.js";
@@ -10,16 +11,18 @@ import { boundarySchema, checkpointDigest, sessionHistoryLimit, type SessionTarg
 // Diagnostic only. A journal cannot establish that the old client stopped,
 // the actual Desktop history matches, or today's VK audience is still safe.
 // Do not open BridgeStore here: even startup recovery changes the evidence.
-export function inspectOpenCodeJournal(file: string, target: SessionTarget, grant: OwnerText, prefix: readonly string[] = []) {
+export function inspectOpenCodeJournal(file: string, target: SessionTarget, grant: OwnerText, prefix: readonly string[] = [],
+  creation?: CreationRecord) {
   if (!path.isAbsolute(file)) throw Error("Invalid pilot inspection");
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
-  try { return db.transaction(() => inspectBinding(db, target, grant, prefix).summary)(); }
+  try { return db.transaction(() => inspectBinding(db, target, grant, prefix, creation).summary)(); }
   finally { db.close(); }
 }
 
 // Also check inside the activation transaction. The public report never
 // returns identifiers, old prompt hashes or a capability to activate.
-export function inspectBinding(db: Database.Database, target: SessionTarget, grant: OwnerText, prefix: readonly string[] = []) {
+export function inspectBinding(db: Database.Database, target: SessionTarget, grant: OwnerText, prefix: readonly string[] = [],
+  creation?: CreationRecord) {
   const { peerId, source, ownerId, groupId } = grant;
   checkCatalog([{ peerId, source, target }]);
   if (!Number.isSafeInteger(ownerId) || ownerId <= 0 || ownerId >= 2_000_000_000 ||
@@ -33,7 +36,7 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
     throw Error("Wrong OpenCode route");
   const id = z.string().uuid().parse(row.id);
   const { binding, window, legacyTextCount } = readOpenCodeAccess(db, id, row.destination);
-  const code = entryCode({ peerId, source, target, ownerText: grant }, grant, binding);
+  const code = entryCode({ peerId, source, target, ownerText: grant, ...(creation && { creation }) }, grant, binding);
   const expected = { id, revision: 1, peerId, source, target, owner: ownerId, group: groupId, floor: binding.floor,
     ownerText: true, ...(grant.compact ? { compact: true } : {}), ...(binding.models ? { models: binding.models } : {}),
     ...(binding.modelCatalog ? { modelCatalog: binding.modelCatalog } : {}),
@@ -43,8 +46,14 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
       !isDeepStrictEqual(binding, expected))
     throw Error("Pilot address or scope changed");
   const checkpoint = boundarySchema.parse(JSON.parse(row.boundary));
+  const stored = db.prepare("SELECT value FROM bridge_values WHERE key=?").pluck();
+  const read = (key: string) => JSON.parse((stored.get(key) as string | undefined) ?? "null");
+  if (!!checkpoint.created !== !!creation || read("oc-creation:" + id) !== (creation?.ticket.id ?? null) ||
+      (creation && (prefix.length || grant.createSession || grant.files || grant.compact || grant.models ||
+        window || binding.permissionRevision || !creationHistory(grant, target, read).confirms(creation, target.sessionID))))
+    throw Error("Unverified pilot creation");
   const ids = [...checkpoint.ids, ...checkpoint.observed.map(m => m.id)];
-  if (checkpoint.ids.length !== prefix.length + 2 || prefix.some((value, i) => value !== checkpoint.ids[i]) ||
+  if (checkpoint.ids.length !== (creation ? 0 : prefix.length + 2) || prefix.some((value, i) => value !== checkpoint.ids[i]) ||
       ids.length > sessionHistoryLimit || new Set(ids).size !== ids.length ||
       (legacyTextCount && (legacyTextCount < checkpoint.ids.length || legacyTextCount > ids.length)))
     throw Error("Inconsistent pilot checkpoint");

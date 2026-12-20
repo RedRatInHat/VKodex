@@ -8,31 +8,44 @@ import { creationRecord as record, creationTicket, type CreationRecord, type Cre
 
 export type { CreationRecord } from "./creation.js";
 
+// Both the operator's read-only inspection and the bridge use the same project key.
+export function creationHistory(access: OwnerAccess, target: SessionTarget, get: (key: string) => unknown) {
+  const directory = path.resolve(target.directory);
+  const project = [access.groupId, access.ownerId, target.projectID,
+    process.platform === "win32" ? directory.toLowerCase() : directory];
+  const head = "oc-new:" + createHash("sha256").update(JSON.stringify(project)).digest("hex");
+  function read(id: unknown) {
+    const key = creationTicket.shape.id.parse(id);
+    const op = record.parse(get(head + ":" + key));
+    if (op.ticket.id !== key) throw Error("Inconsistent creation receipt");
+    return op;
+  }
+  return {
+    head,
+    current() {
+      const id = get(head);
+      return id === null ? null : read(id);
+    },
+    // A later creation moves the project head, not the proof for an existing chat.
+    confirms(receipt: CreationRecord, sessionID: string) {
+      const { ticket, result } = record.parse(receipt);
+      return "sessionID" in result && result.sessionID === sessionID && isDeepStrictEqual(read(ticket.id), receipt);
+    },
+  };
+}
+
 // Two session cards in the same project must not independently authorize
 // two writes. The head also invalidates older confirmation keyboards.
 export class CreationJournal {
-  private readonly head: string;
+  private readonly history;
+  private get head() { return this.history.head; }
+
   constructor(private readonly store: Pick<BridgeStore, "getValue" | "setValue" | "atomic">, access: OwnerAccess, target: SessionTarget) {
-    const directory = path.resolve(target.directory);
-    const project = [access.groupId, access.ownerId, target.projectID,
-      process.platform === "win32" ? directory.toLowerCase() : directory];
-    this.head = "oc-new:" + createHash("sha256").update(JSON.stringify(project)).digest("hex");
+    this.history = creationHistory(access, target, key => store.getValue(key));
   }
 
-  current(): CreationRecord | null {
-    const id = this.store.getValue<string>(this.head);
-    if (id === null) return null;
-    const op = record.parse(this.store.getValue(this.head + ":" + id));
-    if (op.ticket.id !== id) throw Error("Inconsistent creation receipt");
-    return op;
-  }
-
-  // A later creation moves the project head, not the proof for an existing chat.
-  confirms(receipt: CreationRecord, sessionID: string) {
-    const { ticket, result } = record.parse(receipt);
-    return "sessionID" in result && result.sessionID === sessionID &&
-      isDeepStrictEqual(this.store.getValue(this.head + ":" + ticket.id), receipt);
-  }
+  current() { return this.history.current(); }
+  confirms(receipt: CreationRecord, sessionID: string) { return this.history.confirms(receipt, sessionID); }
 
   reserve(previous: string | null, id: string, now: number): CreationRecord {
     return this.store.atomic(() => {
