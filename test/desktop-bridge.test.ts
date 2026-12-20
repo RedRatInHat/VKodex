@@ -934,6 +934,9 @@ test("task limits keep the VK menu within ten buttons during transfer recovery",
   assert.ok(labels.includes("Продолжить перенос"));
   assert.ok(labels.includes("Отменить перенос"));
   assert.ok(labels.includes("Повторить для VK"));
+  for (const [label, command] of [["Поделиться", "/share"], ["Рабочая директория", "/path"], ["Открыть в Codex", "/open"]] as const) {
+    if (!labels.includes(label)) assert.ok(panelView(s).text.includes(command), command);
+  }
 });
 
 test("an unavailable limits read settles the VK command and Refresh recovers without consuming credit", async t => {

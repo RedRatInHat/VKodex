@@ -17,19 +17,18 @@ export function taskAction(b: OpenCodeBinding, tag: string | undefined, page: Ta
 }
 
 interface LiveMenu {
-  readonly page: "home" | "status";
+  readonly page: "home" | "status" | "session";
   readonly selectable: boolean;
   readonly compact: boolean;
 }
 
 export function taskControls(b: OpenCodeBinding, live?: LiveMenu) {
-  const home = live?.page !== "status";
   return sessionControls({
     models: () => !!b.models && (!live || live.selectable),
-    home: () => home,
+    home: () => true,
     status: () => true,
-    session: () => home,
-    help: () => home,
+    session: () => true,
+    help: () => true,
     compact: () => !!b.compact && (!live || live.compact),
   }, { application: "OpenCode", page: live?.page ?? "home", modelListAlias: true });
 }

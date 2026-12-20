@@ -8,11 +8,11 @@ import path from "node:path";
 import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskKey, type AccountUsage, type CodexTasks, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, OwnerAccess, PanelAction, TaskTransferRecord, View } from "./contracts.js";
-import { MENU_BUTTON, taskChatTitle, VK_MAX_INLINE_BUTTONS } from "./contracts.js";
+import { MENU_BUTTON, taskChatTitle } from "./contracts.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore } from "./store.js";
 import { formatHealthSummary } from "./health.js";
-import { boundedInteractiveView, pageSize, taskCardLines } from "./interactive-view.js";
+import { boundedInteractiveView, inlineMenu, pageSize, taskCardLines, type MenuItem } from "./interactive-view.js";
 import { TaskTransfers, transferStatus, type TransferredGoalUsage } from "./transfers.js";
 import { commandModel, commandPage, commandProject, commandSource, modelAlias } from "./command-selectors.js";
 
@@ -962,8 +962,8 @@ export class TaskPanels {
       }
       case "share": {
         const next = this.newState(input.peerId, binding.id, "share");
-        this.show(input.peerId, next, { text: "Можно явно открыть задачу в настроенном приложении Codex, получить локальную ссылку или файл с видимой перепиской.\n\nОбычные сообщения из VK никогда не выводят окно приложения поверх остальных. Публичную ссылку этот мост не создаёт — для неё используй «Поделиться» в десктопе.",
-          buttons: this.taskControls(binding, next.view).buttons((label, command) => this.button(input.peerId, next, label, command)) }); break;
+        this.show(input.peerId, next, this.taskControls(binding, next.view).render("Можно явно открыть задачу в настроенном приложении Codex, получить локальную ссылку или файл с видимой перепиской.\n\nОбычные сообщения из VK никогда не выводят окно приложения поверх остальных. Публичную ссылку этот мост не создаёт — для неё используй «Поделиться» в десктопе.",
+          (label, command) => this.button(input.peerId, next, label, command))); break;
       }
       case "path": {
         await this.refresh(binding);
@@ -1456,33 +1456,19 @@ export class TaskPanels {
   private renderTask(binding: Binding, state: PanelState): void {
     if (binding.peerId === null) return;
     const button = (label: string, command: PanelAction["command"]) => this.button(binding.peerId!, state, label, command);
-    const buttons = this.taskControls(binding).buttons(button);
+    const extra: MenuItem[] = [];
     const transfer = this.store.transfer(binding.id);
     if (transfer && !["complete", "cancelled"].includes(transfer.phase)) {
-      if (buttons.length >= 10) {
-        const index = buttons.findIndex(item => ["Рабочая директория", "Поделиться", "Открыть в Codex"].includes(item.label));
-        if (index >= 0) buttons.splice(index, 1);
-      }
       if (transfer.phase === "switched" && transfer.blockedReason === "sourceChanged") {
-        buttons.push(button("Разрешить конфликт", "moveSourceConflict"));
+        extra.push(button("Разрешить конфликт", "moveSourceConflict"));
       } else {
-        buttons.push(button(transfer.phase === "switched" ? "Повторить архивацию" : "Продолжить перенос", "moveSourceResume"));
+        extra.push(button(transfer.phase === "switched" ? "Повторить архивацию" : "Продолжить перенос", "moveSourceResume"));
       }
-      if (transfer.phase !== "switched") {
-        if (buttons.length >= 10) {
-          const index = buttons.findIndex(item => ["Рабочая директория", "Поделиться", "Открыть в Codex"].includes(item.label));
-          if (index >= 0) buttons.splice(index, 1);
-        }
-        buttons.push(button("Отменить перенос", "moveSourceCancel"));
-      }
+      if (transfer.phase !== "switched") extra.push(button("Отменить перенос", "moveSourceCancel"));
     }
     const rename = this.renameState(binding);
     if (rename && !rename.vkTitleUpdated) {
-      if (buttons.length >= 10) {
-        const index = buttons.findIndex(item => ["Рабочая директория", "Поделиться", "Открыть в Codex"].includes(item.label));
-        if (index >= 0) buttons.splice(index, 1);
-      }
-      buttons.push(this.button(binding.peerId, state, "Повторить для VK", "renameVk", { title: rename.title }));
+      extra.push(this.button(binding.peerId, state, "Повторить для VK", "renameVk", { title: rename.title }));
     }
     const renameStatus = rename ? [
       rename.liveTitleUpdated ? "Codex: новое имя подтверждено в открытой задаче." : "Codex: новое имя сохранено в каталоге, но открытая задача его ещё не подтвердила. Для немедленного обновления окна используй переименование в самом Codex.",
@@ -1490,9 +1476,9 @@ export class TaskPanels {
     ].join("\n") : "";
     const transferNote = transfer && !["complete", "cancelled"].includes(transfer.phase) ? transferStatus(transfer) : "";
     const suggestion = this.suggestions.menuButton(binding);
-    const shortcut = suggestion && buttons.length >= 10 ? "/suggest — следующий промт" : "";
-    if (suggestion && !shortcut) buttons.push(suggestion);
-    this.show(binding.peerId, state, { text: [taskCardText(binding, this.details(binding.id)), renameStatus, transferNote, state.note, shortcut].filter(Boolean).join("\n\n"), buttons });
+    if (suggestion) extra.push({ choices: [() => suggestion], fallback: "/suggest — следующий промт" });
+    const text = [taskCardText(binding, this.details(binding.id)), renameStatus, transferNote, state.note].filter(Boolean).join("\n\n");
+    this.show(binding.peerId, state, this.taskControls(binding).render(text, button, extra));
   }
   private applicationIndex() {
     const ids = this.applications.entries.map(entry => [entry.key, entry.button.action]);
@@ -1539,21 +1525,21 @@ export class TaskPanels {
       "Комментарии — тихо; готовые ответы — с уведомлением.", "Команды и изменения файлов не пересылаются.", "",
       "Выбери проект, затем задачу, чтобы открыть связанную VK-беседу. /menu — открыть меню снова.",
     ];
-    const buttons = [this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 }), this.token(this.access.ownerId, state, "Новая задача", { type: "new" }), this.button(this.access.ownerId, state, "Проекты", "projects")];
+    const buttons: MenuItem[] = [this.token(this.access.ownerId, state, "Задачи Codex", { type: "browseProjects", page: 0 }), this.token(this.access.ownerId, state, "Новая задача", { type: "new" }), this.button(this.access.ownerId, state, "Проекты", "projects")];
     const entries = this.applications.entries;
-    const reserved = 1 + Number(!!this.healthCheck) + Number(!!this.desktop.capabilities.accountUsage && !!this.desktop.accountUsage);
-    if (buttons.length + entries.length + reserved > VK_MAX_INLINE_BUTTONS) {
-      text.push("Другие приложения — /apps или кнопка «Приложения».");
-      state.applicationIndex = this.applicationIndex();
-      buttons.push(this.button(this.access.ownerId, state, "Приложения", "applications", { page: 0 }));
-    } else for (const entry of entries) {
-      text.push(entry.hint);
-      buttons.push(entry.button);
-    }
+    if (entries.length) buttons.push({
+      choices: entries.map(entry => () => entry.button),
+      hint: entries.map(entry => entry.hint).join("\n"),
+      fallback: "Другие приложения — /apps или кнопка «Приложения».",
+      more: () => {
+        state.applicationIndex = this.applicationIndex();
+        return this.button(this.access.ownerId, state, "Приложения", "applications", { page: 0 });
+      },
+    });
     if (this.desktop.capabilities.accountUsage && this.desktop.accountUsage) buttons.push(this.button(this.access.ownerId, state, "Лимиты Codex", "limits"));
     if (this.healthCheck) buttons.push(this.button(this.access.ownerId, state, "Проверить здоровье", "health"));
     buttons.push(this.button(this.access.ownerId, state, "Обновить", "home"));
-    this.show(this.access.ownerId, state, { text: text.join("\n"), buttons });
+    this.show(this.access.ownerId, state, inlineMenu(text.join("\n"), buttons));
   }
   private waiting(binding: Binding, note: string): void { const state = this.newState(binding.peerId!, binding.id, "home"); state.note = note; this.renderTask(binding, state); }
   private usageResetTask(peerId: number, bindingId: string | null, sourceId: string): Binding | { hostId: "local"; threadId: string; sourceId?: string } {

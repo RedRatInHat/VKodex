@@ -1,11 +1,12 @@
 import { MENU_BUTTON, typedButton, type BridgeInput, type Button } from "./contracts.js";
 import { sessionActions, type SessionAction } from "./session-actions.js";
+import { inlineMenu, type MenuItem } from "./interactive-view.js";
 
 type ControlDefinition = Omit<SessionAction<string>, "key" | "available">;
 
 interface Presentation {
   readonly application: string;
-  readonly page?: "home" | "status" | "share";
+  readonly page?: "home" | "status" | "session" | "share";
   readonly modelEffort?: boolean;
   readonly modelPages?: boolean;
   /** Keep clients where /model without a value has always shown the list. */
@@ -18,9 +19,10 @@ function controls(view: Presentation) {
   return {
     models: { command: "/models", label: view.modelEffort ? "Модель / рассуждение" : "Модель",
       description: "доступные модели", ...(view.modelPages ? { arguments: "optional" as const } : {}) },
-    home: { command: "/menu", label: view.page === "share" ? "Назад" : "Обновить", description: "меню задачи" },
+    home: { command: "/menu", label: view.page === "share" ? "Назад" :
+      view.page === "status" || view.page === "session" ? "Меню задачи" : "Обновить", description: "меню задачи" },
     status: { command: "/status", label: view.page === "status" ? "Обновить" : "Статус", description: "состояние связи и доставки" },
-    session: { command: "/session", label: "О сессии", description: "сведения о сессии" },
+    session: { command: "/session", label: view.page === "session" ? "Обновить" : "О сессии", description: "сведения о сессии" },
     help: { command: "/help", label: "Команды" },
     compact: { command: "/compact", label: "Сжать контекст", description: "сжать контекст свободной сессии" },
     limits: { command: "/limits", label: "Лимиты " + view.application, arguments: "optional", description: "лимиты аккаунта" },
@@ -46,7 +48,8 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
   const keys = (Object.keys(catalog) as Control[]).filter(supports);
   if (keys.length !== Object.keys(grants).length) throw Error("Unknown session control");
   const menu = sessionActions<K>(keys.map(key => ({ ...catalog[key], key, available: grants[key] })));
-  const layout: Control[] = view.page === "status" ? ["status", "models", "compact"]
+  const layout: Control[] = view.page === "status" ? ["status", "models", "compact", "home"]
+    : view.page === "session" ? ["session", "home"]
     : view.page === "share" ? ["openDesktop", "link", "export", "home"] : keys;
 
   // Selection needs a value from a command or a bound option token. Never
@@ -70,7 +73,11 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
   }
 
   return {
-    buttons: (issue: (label: string, key: K) => Button) => menu.buttons(issue, layout.filter(supports)),
+    render(text: string, issue: (label: string, key: K) => Button, extra: readonly MenuItem[] = []) {
+      const items = menu.buttons<MenuItem>((label, key, verb) => key === "home" ? issue(label, key)
+        : { choices: [() => issue(label, key)], fallback: verb + " — " + label }, layout.filter(supports));
+      return inlineMenu(text, [...items, ...extra]);
+    },
     help: () => [...menu.help(), ...(select?.help() ?? [])],
     // A callback is an opaque token, never a verb. A /button shortcut has
     // exactly the same authority as its VK counterpart.

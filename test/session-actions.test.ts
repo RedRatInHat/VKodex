@@ -1,15 +1,47 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { sessionActions } from "../src/bridge/session-actions.js";
+import { inlineMenu } from "../src/bridge/interactive-view.js";
 import { sessionControls } from "../src/bridge/session-controls.js";
 
 const button = (label: string, action: string) => ({ label, action });
+
+test("a fully capable application fits a VK keyboard without issuing invisible button tokens", () => {
+  const yes = () => true;
+  const controls = sessionControls({
+    models: yes, home: yes, status: yes, session: yes, help: yes, compact: yes, limits: yes, goal: yes,
+    rename: yes, archive: yes, move: yes, share: yes, path: yes, openDesktop: yes, link: yes, export: yes,
+  }, { application: "Example" });
+  const issued: string[] = [];
+  const { text, buttons } = controls.render("home", (label, key) => {
+    issued.push(key);
+    return { label, action: key };
+  });
+  assert.equal(buttons.length, 10);
+  assert.deepEqual(issued.sort(), buttons.map(b => b.action).sort());
+  assert.deepEqual(buttons.map(b => b.action), ["models", "home", "status", "session", "help", "compact", "limits", "goal", "rename", "archive"]);
+  assert.deepEqual(text.split("\n").slice(1).map(line => line.split(" ")[0]), ["/move", "/share", "/path", "/open", "/link", "/export"]);
+});
+
+test("menu reserves recovery and navigation before issuing tokens and never suggests disabled actions", () => {
+  const required = Array.from({ length: 9 }, (_, i) => button("required " + i, "r" + i));
+  const controls = sessionControls({ home: () => true, models: () => false, openDesktop: () => true },
+    { application: "Example" });
+  const view = controls.render("home", button, required);
+  assert.deepEqual(view.buttons, [button("Обновить", "home"), ...required]);
+  assert.equal(view.text, "home\n/open — Открыть в Example");
+  const more = button("More", "more");
+  const grouped = inlineMenu("A", [...required, { choices: [() => { throw Error("unused"); }, () => more],
+    hint: "unused hint", more: () => more, fallback: "/apps" }]);
+  assert.deepEqual(grouped, { text: "A\n/apps", buttons: [...required, more] });
+  assert.throws(() => inlineMenu("no truncation", [...required, ...required]), /mandatory/u);
+});
 
 test("session controls share model access across a direct choice, a list, help and options", () => {
   let approved = true;
   const controls = sessionControls({ status: () => true, home: () => true, models: () => approved },
     { application: "Example", modelListAlias: true });
-  assert.deepEqual(controls.buttons(button).map(b => b.action), ["models", "home", "status"]);
+  assert.deepEqual(controls.render("home", button).buttons.map(b => b.action), ["models", "home", "status"]);
   const command = (text: string) => controls.resolve({ text });
   const click = (action: string) => controls.resolve({ text: "/help", action }, token => token === "choice" ? "select" : "models");
   assert.deepEqual(command("/models"), command("/model"));
@@ -18,7 +50,7 @@ test("session controls share model access across a direct choice, a list, help a
   assert.deepEqual(command("/MODEL Vendor/CaseSensitive"), { key: "select", argument: "Vendor/CaseSensitive", status: "ready" });
   assert.equal(controls.help().filter(line => line.startsWith("/model")).length, 2);
   approved = false;
-  assert.deepEqual(controls.buttons(button).map(b => b.action), ["home", "status"]);
+  assert.deepEqual(controls.render("home", button).buttons.map(b => b.action), ["home", "status"]);
   assert.equal(controls.help().some(line => line.startsWith("/model")), false);
   for (const choice of [click("choice"), click("list"), command("/model"), command("/models"), command("/model Vendor/CaseSensitive")])
     assert.equal(choice?.status, "unavailable");
@@ -41,7 +73,7 @@ test("controls use the same verified action for a button and its typed token, ne
 
 test("common controls do not invent capabilities and preserve the paged and share layouts", () => {
   const only = sessionControls({ home: () => true }, { application: "Minimal" });
-  assert.deepEqual(only.buttons(button), [button("Обновить", "home")]);
+  assert.deepEqual(only.render("home", button).buttons, [button("Обновить", "home")]);
   assert.equal(only.resolve({ text: "/model x" }), undefined);
   assert.equal(only.resolve({ text: "/button x" }, () => "select")?.status, "stale");
   const controls = sessionControls({ home: () => true, models: () => true, openDesktop: () => "command" },
@@ -50,10 +82,10 @@ test("common controls do not invent capabilities and preserve the paged and shar
   assert.equal(controls.resolve({ text: "/models 2" })?.status, "ready");
   assert.equal(controls.resolve({ text: "/open" })?.status, "ready");
   assert.equal(controls.resolve({ text: "/button a" }, () => "openDesktop")?.status, "unavailable");
-  assert.deepEqual(controls.buttons(button).map(b => b.label), ["Модель / рассуждение", "Обновить"]);
+  assert.deepEqual(controls.render("home", button).buttons.map(b => b.label), ["Модель / рассуждение", "Обновить"]);
   const share = sessionControls({ home: () => true, models: () => true, link: () => true, openDesktop: () => true },
     { application: "Example", page: "share" });
-  assert.deepEqual(share.buttons(button).map(b => b.label), ["Открыть в Example", "Диплинк", "Назад"]);
+  assert.deepEqual(share.render("sharing", button).buttons.map(b => b.label), ["Открыть в Example", "Диплинк", "Назад"]);
 });
 
 test("the same policy removes buttons and denies stale callbacks and commands after permission loss", () => {

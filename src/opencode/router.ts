@@ -1020,24 +1020,21 @@ class SessionRoute {
       return { text: this.report(b) + "\nПосле ответа обнови состояние.", buttons: [refresh] };
     const snap = current?.snap;
     const { state, text, last } = this.currentStatus(b);
-    const buttons: Button[] = [];
     const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
     const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
     const selectable = idle && this.selectableModels(b, snap);
-    if (page !== "session") {
-      const after = current && !held && this.readyForCompact(b, current.client, current.snap);
-      const actions = taskControls(b, { page, selectable: !!selectable, compact: !!after });
-      buttons.push(...actions.buttons((label, target) => {
-        if (target === "models") return { label, action: modelMenuAction(b, tag) };
-        if (target !== "compact") return button(label, target);
-        if (!current || !after) throw Error("Missing compaction proof");
-        const action = "oc:compact:" + randomUUID();
-        this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
-          until: this.now() + 120_000 } satisfies CompactButton);
-        return { label, action };
-      }));
-      if (page === "status") return { text: this.report(b), buttons: [...buttons, back] };
-    }
+    const after = page !== "session" && current && !held && this.readyForCompact(b, current.client, current.snap);
+    const actions = taskControls(b, { page, selectable: !!selectable, compact: !!after });
+    const render = (content: string) => actions.render(content, (label, target) => {
+      if (target === "models") return { label, action: modelMenuAction(b, tag) };
+      if (target !== "compact") return button(label, target);
+      if (!current || !after) throw Error("Missing compaction proof");
+      const action = "oc:compact:" + randomUUID();
+      this.store.setValue(action, { bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch,
+        until: this.now() + 120_000 } satisfies CompactButton);
+      return { label, action };
+    });
+    if (page === "status") return render(this.report(b));
 
     const project = projectLabel(this.pilot);
     const selection = snap?.selection;
@@ -1054,7 +1051,7 @@ class SessionRoute {
       if (snap) lines.push("Сообщений в истории: " + snap.count, "Модель и агент указаны по последнему запросу.");
       if (snap) lines.push("Сессия: …" + b.target.sessionID.slice(4).slice(-8));
       else lines.push(this.report(b));
-      return { text: lines.join("\n"), buttons: [refresh, back] };
+      return render(lines.join("\n"));
     }
     const choice = b.models && this.store.getValue<ModelChoice>("oc-model-choice:" + b.id);
     const stale = choice && !(selectable && current && this.currentChoice(b, current.client, current.snap, choice));
@@ -1071,7 +1068,7 @@ class SessionRoute {
     else if (!detailed && idle) lines.push(b.ownerText ? "Сообщение в беседе продолжает эту задачу." : "Принимаются только контрольные сообщения.");
     if (b.ownerText && !b.models) lines.push("Смена модели из VK для этой сессии не включена.");
     else if (b.models && idle && !selectable && !stale) lines.push("Выбор модели сейчас недоступен. Обнови меню после проверки провайдера.");
-    return { text: lines.join("\n").trimEnd(), buttons };
+    return render(lines.join("\n").trimEnd());
   }
 
   private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {

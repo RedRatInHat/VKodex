@@ -1,5 +1,3 @@
-import type { Button } from "./contracts.js";
-
 export interface SessionAction<Key extends string> {
   readonly key: Key;
   readonly label: string;
@@ -46,9 +44,9 @@ export function sessionActions<const Key extends string>(definitions: readonly S
     if (!item) return;
     return { key: item.key, argument: "", status: permitted(item.key, true) ? "ready" : "unavailable" };
   }
-  function buttons(issue: (label: string, key: Key) => Button, order?: readonly Key[]): Button[] {
+  function buttons<T>(issue: (label: string, key: Key, command: string) => T, order?: readonly Key[]): T[] {
     const items = order ? order.map(key => keys.get(key)!) : definitions;
-    return items.flatMap(item => permitted(item.key, true) ? [issue(item.label, item.key)] : []);
+    return items.filter(item => permitted(item.key, true)).map(item => issue(item.label, item.key, item.command));
   }
   function help(): string[] {
     return definitions.flatMap(item => item.description && permitted(item.key, false) ? [item.command + " — " + item.description] : []);

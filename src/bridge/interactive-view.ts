@@ -1,4 +1,35 @@
-import { VK_MAX_INLINE_BUTTONS, type View } from "./contracts.js";
+import { VK_MAX_INLINE_BUTTONS, type Button, type View } from "./contracts.js";
+
+/** A button without a text alternative always gets a slot. A whole group
+ * can instead advertise its command or link to an existing paged catalog. */
+export type MenuItem = Button | {
+  readonly choices: readonly (() => Button)[];
+  readonly hint?: string;
+  readonly fallback: string;
+  readonly more?: () => Button;
+};
+
+export function inlineMenu(text: string, items: readonly MenuItem[]) {
+  const reserved = items.reduce((count, item) => count + ("choices" in item ? Number(!!item.more) : 1), 0);
+  let free = VK_MAX_INLINE_BUTTONS - reserved;
+  if (free < 0) throw Error("Too many mandatory VK controls");
+  const buttons: Button[] = [];
+  const notes: string[] = [];
+  for (const item of items) {
+    if (!("choices" in item)) { buttons.push(item); continue; }
+    if (!item.choices.length) throw Error("Empty VK control group");
+    const slots = item.choices.length - Number(!!item.more);
+    if (slots <= free) {
+      free -= slots;
+      buttons.push(...item.choices.map(issue => issue()));
+      if (item.hint) notes.push(item.hint);
+    } else {
+      if (item.more) buttons.push(item.more());
+      notes.push(item.fallback);
+    }
+  }
+  return { text: [text, ...notes].join("\n"), buttons };
+}
 
 export function pageSize(count: number, nested: boolean) {
   const budget = VK_MAX_INLINE_BUTTONS - Number(nested);
