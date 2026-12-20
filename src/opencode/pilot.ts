@@ -70,14 +70,18 @@ export function pinHash(pin: PilotPin) {
   return createHash("sha256").update(JSON.stringify(pilotPin.parse(pin))).digest("hex");
 }
 
-export function renewalForPin(pin: PilotPin, originalProcess?: Pick<PilotPin, "pid" | "ppid">) {
+export type TextOrigin = Pick<PilotPin, "pid" | "ppid"> & { beforeCreation?: true | undefined };
+export function renewalForPin(pin: PilotPin, originalProcess?: TextOrigin) {
+  if (originalProcess?.beforeCreation && (!pin.renewal || !pin.ownerText?.models || !pin.ownerText.createSession))
+    throw Error("Invalid creation predecessor");
   if (!pin.renewal) return;
   // IPC always authenticates the complete current pin. A permanent text
   // window can predate the model grant. Derive its exact former identity
   // here, never from a tag supplied in the pairing file or by the peer.
   const textWindow = pin.expires === null && pin.ownerText?.models
     ? pinHash({ ...pin, pid: originalProcess?.pid ?? pin.pid, ppid: originalProcess?.ppid ?? pin.ppid,
-      ownerText: { ...pin.ownerText, models: undefined } }) : undefined;
+      ownerText: { ...pin.ownerText, models: undefined,
+        ...(originalProcess?.beforeCreation && { createSession: undefined }) } }) : undefined;
   return { bindingId: pin.renewal.bindingId, checkpoint: pin.renewal.checkpoint,
     previous: pin.renewal.previous, tag: pinHash(pin), prefixIds: pin.witness.prefixIds,
     ...(textWindow && { textWindow }) };

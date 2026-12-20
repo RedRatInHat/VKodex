@@ -570,6 +570,46 @@ test("a renewal loaded before the next Desktop is identified keeps its history a
     assert.equal(await readFile(candidate("detected"), "utf8"), activation);
     await assert.rejects(invoke("pair-models", upgraded.root, ...args));
     assert.equal(nextPipe.pilot.connection(), modelClient);
+
+    const createArgs = [upgraded.root, String(peerId), db];
+    const inspect = (id: number) => invoke("inspect-creation", db, upgraded.root, String(peerId), String(id));
+    // A Node test worker and its parent can have the exact same image
+    // identities as the simulated Desktop pair. Use an exited host.
+    await assert.rejects(inspect(reloaded.pid));
+    const report = await inspect(newHost.pid);
+    assert.equal(report.createSession, true);
+    assert.equal(report.modelCount, 2);
+    assertBinding(true);
+    const parent3 = await mkdtemp(path.join(parent, "creation-"));
+    const staged = await invoke("prepare-creation", parent3, String(newHost.pid), String(process.pid), ...createArgs);
+    assert.equal(nextPipe.pilot.connection(), modelClient);
+    await newHost.stop();
+    nextPipe.close();
+    await writeFile(config, await readFile(staged.config));
+    const auto = projectHost(t);
+    assert.equal(await auto.load({ ...staged, privateCreation: false }), true);
+    await arm(auto.pid, process.pid, staged.root);
+    for (let i = 0; i < 50 && !(await readdir(staged.root)).includes("detected"); i++) await delay(100);
+    const registration = await invoke("pair-creation", staged.root, ...createArgs);
+    assert.equal(registration.enabled, false);
+    const enable = () => invoke("activate-creation", staged.root, ...createArgs);
+    await assert.rejects(enable());
+    const blocked = await openPilot(registration.pairing);
+    try { assert.equal(blocked.pilot.control!.state().enabled, false); } finally { blocked.close(); }
+    assertBinding(true);
+    assert.equal(await auto.load({ privateCreation: true }), true);
+    const held = acquireRuntimeLease(data);
+    try { await assert.rejects(enable()); } finally { held.close(); }
+    assert.deepEqual(await enable(), { enabled: true, revision: 1, modelCount: 2, createSession: true });
+    await assert.rejects(enable());
+    assertBinding(true);
+    const lastPipe = await openPilot(registration.pairing);
+    t.after(() => lastPipe.close());
+    assert.equal(lastPipe.pilot.renewal?.textWindow, digest);
+    const lastClient = await ready(lastPipe);
+    assert.ok(lastClient.createSession);
+    assert.deepEqual(await lastClient.attach(boundary), boundary);
+    assert.deepEqual((await lastClient.read(undefined, true)).models?.ids, ["v1", "v2"]);
   });
 
 test("owner pairing survives a Desktop PID change and either startup order without reapproval",

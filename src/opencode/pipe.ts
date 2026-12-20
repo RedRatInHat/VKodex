@@ -34,8 +34,9 @@ const config = z.object({ pin: pilotPin, host: identity, app: identity, source: 
 type Pair = z.infer<typeof config>;
 const programs = z.object({ host: z.string().min(1), app: z.string().min(1) }).strict();
 const sealed = z.object({ config, programs: programs.optional(), secret: z.string().regex(/^[a-f0-9]{64}$/),
-  textProcess: z.object({ pid: positive, ppid: positive }).strict().optional() })
-  .strict().refine(pair => (pair.config.pin.expires === null) === !!pair.programs &&
+  textProcess: z.object({ pid: positive, ppid: positive, beforeCreation: z.literal(true).optional() }).strict().optional() })
+  .strict().refine(pair => !pair.textProcess?.beforeCreation || pair.config.pin.ownerText?.createSession)
+  .refine(pair => (pair.config.pin.expires === null) === !!pair.programs &&
     (!pair.textProcess || (pair.programs && pair.config.pin.renewal && pair.config.pin.ownerText?.models)));
 const file = "opencode-pilot.v1.dpapi";
 
@@ -98,7 +99,7 @@ function checkPath(directory: string) {
 
 // Deliberately not exposed to VK. Never rotate/replace a live operator pin.
 export async function commission(directory: string, value: unknown,
-  original?: { directory: string; activation: string; approval: string }): Promise<void> {
+  original?: { directory: string; activation: string; approval: string; addCreation?: true }): Promise<void> {
   checkPath(directory);
   const pair = config.parse(value);
   await validate(pair);
@@ -106,7 +107,14 @@ export async function commission(directory: string, value: unknown,
   // Only a verified predecessor can supply the historical process IDs.
   // Recompute the complete old pin from the candidate before sealing it.
   let textProcess;
-  if (original) {
+  if (original?.addCreation) {
+    const prior = await verifyCreationUpgrade(original.directory, original.approval, original.activation, pair.host.pid);
+    const { pin } = pair;
+    if (!approved || !pin.ownerText?.createSession || !pin.ownerText.models || !pin.renewal ||
+        pinHash({ ...pin, ...prior.process, ownerText: { ...pin.ownerText, createSession: undefined } }) !== original.approval)
+      throw Error("Changed creation upgrade scope");
+    textProcess = { ...prior.history, beforeCreation: true as const };
+  } else if (original) {
     textProcess = await verifyModelSource(original.directory, original.approval, original.activation, pair.host.pid);
     if (!approved || renewalForPin(pair.pin, textProcess)?.textWindow !== original.approval)
       throw Error("Changed model upgrade scope");
@@ -165,18 +173,27 @@ async function readPair(directory: string, signal?: AbortSignal) {
 // protected registration agree. A later Desktop may use a different PID.
 // Only the program identities are checked here, not a live SDK session.
 export async function verifyModelSource(directory: string, approval: string, activation: string, hostPid: number) {
-  return verifySource(directory, approval, activation, hostPid, "model");
+  return (await verifySource(directory, approval, activation, hostPid, "model")).process;
 }
 
 export async function verifyCreationSource(directory: string, approval: string, activation: string, hostPid: number) {
-  return verifySource(directory, approval, activation, hostPid, "creation");
+  return (await verifySource(directory, approval, activation, hostPid, "creation")).process;
 }
 
-async function verifySource(directory: string, approval: string, activation: string, hostPid: number, use: "model" | "creation") {
+export async function verifyCreationUpgrade(directory: string, approval: string, activation: string, hostPid: number) {
+  const { process, history } = await verifySource(directory, approval, activation, hostPid, "add-creation");
+  if (!history || history.beforeCreation) throw Error("Missing original text process");
+  return { process, history };
+}
+
+async function verifySource(directory: string, approval: string, activation: string, hostPid: number,
+  use: "model" | "creation" | "add-creation") {
   const pair = await readPair(directory);
   try {
     const { settings, approved, ready } = pair;
-    const granted = use === "model" ? settings.pin.renewal && !settings.pin.ownerText?.models : settings.pin.ownerText?.createSession;
+    const { renewal, ownerText } = settings.pin;
+    const granted = use === "model" ? renewal && !ownerText?.models :
+      use === "add-creation" ? renewal && ownerText?.models && !ownerText.createSession : ownerText?.createSession;
     if (!approved || !ready || !settings.directoryId || !granted ||
         settings.activation !== activation || pinHash(settings.pin) !== approval)
       throw Error("Changed OpenCode registration");
@@ -186,7 +203,7 @@ async function verifySource(directory: string, approval: string, activation: str
     const current = readControl(ready);
     if (!permitted(directory, settings) || !current.enabled || current.revision !== control.revision)
       throw Error("Changed OpenCode registration");
-    return { pid: settings.pin.pid, ppid: settings.pin.ppid };
+    return { process: { pid: settings.pin.pid, ppid: settings.pin.ppid }, history: pair.textProcess };
   } finally { pair.key.fill(0); }
 }
 

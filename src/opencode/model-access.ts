@@ -7,6 +7,30 @@ import type { OpenCodeBinding } from "./journal.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { pilotPin, pinHash, renewalForPin, type PilotPin } from "./pilot.js";
 
+// The local creation upgrade changes only the protected pairing. The
+// original text window, catalog and model permission revision stay in place.
+export function planCreationUpgrade(db: Database, original: PilotPin, history: Pick<PilotPin, "pid" | "ppid">) {
+  const old = pilotPin.parse(original);
+  const owner = old.ownerText;
+  if (old.expires !== null || !old.renewal || !owner?.models || owner.createSession)
+    throw Error("Expected a renewed OpenCode model pairing");
+  const { models } = owner;
+  const pin = pilotPin.parse({ ...old, ownerText: { ...owner, createSession: true } });
+  const prior = renewalForPin(old, history)!;
+  const renewal = renewalForPin(pin, { ...history, beforeCreation: true })!;
+  if (!prior.textWindow || prior.textWindow !== renewal.textWindow) throw Error("Changed OpenCode text window");
+  return db.transaction(() => {
+    const prefixIds = old.witness.prefixIds ?? [];
+    const { summary, binding, window, legacyTextCount } = inspectBinding(db, old.target, owner, prefixIds);
+    requireIdle(summary);
+    if (!binding.permissionRevision || !legacyTextCount || !isDeepStrictEqual(binding.models, models) ||
+        binding.id !== prior.bindingId || !window || window.tag !== prior.textWindow)
+      throw Error("Changed OpenCode registration or model permission");
+    return { pin, change: { expected: binding, checkpoint: summary.checkpoint.digest, window: window.tag,
+      prefixIds, models, createSession: true as const } };
+  })();
+}
+
 export type ModelAccessChange = {
   expected: OpenCodeBinding;
   checkpoint: string;

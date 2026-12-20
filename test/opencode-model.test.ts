@@ -164,7 +164,25 @@ test("model permissions on a renewed text session preserve its window, history a
   assert.notEqual(pinHash(initialPin), pinHash(withModels));
   f.restart();
   assert.equal(journal().gatewayBindings().length, 0, "the plugin alone does not grant model access");
+  const history = { pid: initialPin.pid, ppid: initialPin.ppid };
+  const reloaded = { ...withModels, pid: 38, ppid: 48 };
+  const creating = pilotPin.parse({ ...reloaded, ownerText: { ...reloaded.ownerText, createSession: true } });
+  assert.notEqual(renewalForPin(creating, history)?.textWindow, window.tag);
+  assert.equal(renewalForPin(creating, { ...history, beforeCreation: true })?.textWindow, window.tag);
+  const { planCreationUpgrade } = await import("../src/opencode/model-access.js");
+  const upgrade = () => planCreationUpgrade(db, reloaded, history);
+  assert.throws(upgrade);
   change(true);
+  const approved = upgrade();
+  assert.equal(approved.pin.ownerText!.createSession, true);
+  assert.deepEqual(approved.pin.ownerText!.models, grant);
+  assert.equal(approved.change.window, window.tag);
+  assert.equal(approved.change.expected.permissionRevision, 1);
+  assert.deepEqual(approved.pin, creating);
+  assert.throws(() => planCreationUpgrade(db, reloaded, { ...history, pid: 39 }));
+  assert.throws(() => planCreationUpgrade(db, approved.pin, history));
+  assert.throws(() => planCreationUpgrade(db, { ...reloaded, target: { ...reloaded.target, projectID: "other" } }, history));
+  assert.equal(db.prepare("SELECT total_changes()").pluck().get(), before);
   assert.deepEqual(journal().boundary(b.id), oldHistory);
   for (const mismatch of ["witness", "project", "peer", "id"] as const) {
     f.flags.mismatch = mismatch;
@@ -180,6 +198,7 @@ test("model permissions on a renewed text session preserve its window, history a
   await f.send("selected");
   assert.equal(f.calls.at(-1)?.model.modelID, "org/v2");
   change(false);
+  assert.throws(upgrade);
   assert.ok(!(await f.send("/menu")).buttons?.some(button => button.label === "Модель"));
   await f.send("continue current");
   change(true);
