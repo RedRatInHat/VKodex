@@ -15,6 +15,16 @@ export type InputReceipt = InputRoute & {
   blocked: boolean; inactive?: true; connection?: string | null;
 };
 
+/** Local transport metadata, separate from the user-controlled VK payload.
+ * The gateway only needs the file limit and passes the receipt back unchanged. */
+export interface IngressReceipt {
+  readonly eventId: string;
+  readonly receipt: Readonly<InputReceipt>;
+  /** Absent for regular uploads. Zero rejects files without resolving any URLs. */
+  readonly deferredFileLimit?: number;
+}
+export type InputIdentity = Pick<BridgeInput, "eventId" | "senderId" | "peerId" | "vkSentAtMs">;
+
 // Keep the original Codex-only schema loadable by older binaries. While an
 // input can still be replayed its receipt lives in the existing key store.
 // The first provider migration moves these same bytes to bridge_input_routes.

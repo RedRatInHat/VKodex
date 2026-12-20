@@ -3,6 +3,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { VK } from "vk-io";
+import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
+import { DesktopVkGateway } from "../src/platforms/vk/desktop-gateway.js";
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { AccessGate } from "../src/bridge/delivery.js";
 import type { TaskFiles } from "../src/bridge/files.js";
@@ -213,3 +216,53 @@ test("a corrupt stream revision blocks only the affected Codex destination", asy
   assert.equal(store.inputState(key), "done");
   assert.deepEqual(attempts, ["two original"]);
 });
+
+test("an ingress receipt cannot reserve a different event, peer or sender", t => {
+  const { store } = fixture(t);
+  attach(store);
+  const ingress = store.prepareIngress(input);
+  for (const change of [{ eventId: "message:19" }, { peerId: peerId + 1 }, { senderId: 77 }]) {
+    const other = { ...input, ...change };
+    assert.throws(() => store.receiveInput(other, Date.now(), ingress), /Mismatched/u);
+    assert.equal(store.inputState(JSON.stringify([other.peerId, other.eventId])), null);
+  }
+  assert.equal(store.receiveInput(input, Date.now(), ingress), true);
+  assert.deepEqual(store.originalInput(input), input);
+});
+
+for (const event of ["message", "button"]) {
+  test("a live VK " + event + " retains its original peer destination while awaiting VK", async t => {
+    const { store, manager, attempts } = fixture(t, true);
+    const initial = attach(store);
+    const vk = new VK({ token: "unit-only" });
+    t.mock.method(vk.updates, "startPolling", async () => {});
+    t.mock.method(vk.updates, "stop", async () => {});
+    let changed = false;
+    const rebind = () => { if (!changed) { replace(store); changed = true; } };
+    t.mock.method(vk.api, "callWithRequest", async () => { if (event === "button") rebind(); return 1; });
+    const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "unit-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+    const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => { rebind(); return "Owner"; });
+    await gateway.start((received, source) => manager.handle(received, source), store);
+    try {
+      const emit = () => vk.updates.handleWebhookUpdate(event === "message" ? {
+        type: "message_new", group_id: 101, event_id: "vk-18", v: "5.199", object: { client_info: {}, message: {
+          peer_id: peerId, from_id: 42, conversation_message_id: 18, id: 0, text: input.text,
+          date: Math.floor(Date.now() / 1000), out: 0, attachments: [],
+        } },
+      } : {
+        type: "message_event", group_id: 101, event_id: "vk-18", v: "5.199", object: {
+          user_id: 42, peer_id: peerId, event_id: "vk-18", conversation_message_id: 18, payload: { action: "menu" },
+        },
+      });
+      await emit();
+      await emit();
+      await manager.idle();
+      const id = event === "message" ? key : JSON.stringify([peerId, "callback:vk-18"]);
+      assert.equal(changed, true);
+      assert.equal(store.openCode!.receipt(id)?.bindingId, initial.id);
+      assert.deepEqual(attempts, []);
+      assert.equal(store.inputState(id), "done");
+      assert.deepEqual(store.pendingDeliveries().map(d => d.peerId), [access.ownerId]);
+    } finally { await gateway.stop(); }
+  });
+}

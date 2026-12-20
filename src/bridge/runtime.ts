@@ -9,6 +9,7 @@ import { TaskManager, type TaskInputMode, type TaskInputScope } from "./manager.
 import { TaskMirror } from "./mirror.js";
 import { TaskSuggestions, type SuggestionSampling } from "./suggestions.js";
 import { BridgeStore } from "./store.js";
+import type { IngressReceipt } from "./input-route.js";
 import { ActionRejectedError, DesktopUnavailableError, TaskNotOpenError, sameTask, taskKey, type CodexTasks, type TaskCreationUpdate, type TaskDetails, type TaskRef } from "../core/codex-tasks.js";
 import { TaskActivity } from "./activity.js";
 import { TaskFiles, type InboundFileLimits } from "./files.js";
@@ -708,7 +709,7 @@ export class BridgeRuntime {
   applicationChanged(key: string, source?: string): void { this.applications.invalidate(key, source); }
   get gatewayHistory(): Pick<ApplicationRegistry, "historyRevision"> { return this.applications; }
 
-  async handle(input: BridgeInput): Promise<void> {
+  async handle(input: BridgeInput, ingress?: IngressReceipt): Promise<void> {
     if (this.stopped) return;
     if (this.startupAdmission) {
       // Match TaskManager's authorization but never claim/finish an input.
@@ -716,10 +717,10 @@ export class BridgeRuntime {
       if (input.peerId === this.access.ownerId && input.senderId !== this.access.ownerId
         || input.peerId !== this.access.ownerId && [this.access.groupId, -this.access.groupId].includes(input.senderId)
         || input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input, this.store)) return;
-      this.store.receiveInput(input, this.now());
+      this.store.receiveInput(input, this.now(), ingress);
       return;
     }
-    await this.manager.handle(input);
+    await this.manager.handle(input, ingress);
     this.closeInactiveSubscriptions();
     if (!this.stopped) await this.delivery.flush();
   }

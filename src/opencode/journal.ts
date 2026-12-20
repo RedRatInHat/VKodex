@@ -4,7 +4,8 @@ import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput, HistoryAddress, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
-import { inputRoute, matchesInputRoute, pendingRoutePrefix, type InputReceipt, type InputRoute } from "../bridge/input-route.js";
+import { inputRoute, matchesInputRoute, pendingRoutePrefix, type InputIdentity, type InputReceipt, type InputRoute } from "../bridge/input-route.js";
+import { fileCount } from "./attachments.js";
 import { hasProvider, installProviderColumn } from "../bridge/application-schema.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { inspectBinding, requireIdle } from "./inspection.js";
@@ -197,7 +198,7 @@ export class OpenCodeJournal {
     });
   }
 
-  capture(id: string, input: BridgeInput, receivedAt: number) {
+  prepareReceipt(input: InputIdentity, receivedAt: number): Receipt {
     const route = this.route(input.peerId);
     // Old inbox records and callbacks have only the local receipt time.
     // A VK timestamp can shorten the existing deadline, never extend it.
@@ -208,9 +209,18 @@ export class OpenCodeJournal {
     const blocked = route.provider === "opencode" && (inactive ||
       !!this.compaction(route.bindingId!) || this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
     const connection = route.provider === "opencode" ? this.connection?.(input.peerId) : undefined;
-    const receipt: Receipt = { ...route, ...(inactive ? { inactive: true } : {}),
+    return { ...route, ...(inactive ? { inactive: true } : {}),
       ...(connection === undefined ? {} : { connection }), blocked,
       peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
+  }
+
+  deferredFileLimit(receipt: Receipt): number {
+    if (receipt.provider !== "opencode" || receipt.inactive || receipt.blocked) return 0;
+    const b = this.byPeer(receipt.peerId);
+    return b?.files && b.id === receipt.bindingId ? fileCount : 0;
+  }
+
+  saveReceipt(id: string, receipt: Receipt) {
     this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(id, JSON.stringify(receipt));
   }
 

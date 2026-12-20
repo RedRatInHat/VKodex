@@ -231,7 +231,7 @@ process.once("uncaughtException", error => fatalShutdown("uncaught_exception", e
 process.once("unhandledRejection", reason => fatalShutdown("unhandled_rejection", reason));
 try {
   logger.info("VKodex desktop bridge is starting");
-  await gateway.start(input => runtime.handle(input), store);
+  await gateway.start((input, ingress) => runtime.handle(input, ingress), store);
   gateway.startReconciliation(store, runtime.gatewayHistory);
   runtime.start();
   if (!startupAdmission) {

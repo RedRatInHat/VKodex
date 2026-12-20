@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { InputBatcher } from "./input-batcher.js";
+import type { IngressReceipt } from "./input-route.js";
 import { ApplicationRegistry } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
@@ -147,12 +148,12 @@ export class TaskManager {
     this.questions = new TaskQuestions(desktop, store, gate, access.ownerId);
   }
 
-  handle(input: BridgeInput): Promise<void> {
+  handle(input: BridgeInput, ingress?: IngressReceipt): Promise<void> {
     const managerPeer = input.peerId === this.access.ownerId;
     if (managerPeer && input.senderId !== this.access.ownerId) return Promise.resolve();
     if (!managerPeer && [this.access.groupId, -this.access.groupId].includes(input.senderId)) return Promise.resolve();
     const key = JSON.stringify([input.peerId, input.eventId]);
-    if (this.activeInputs.has(key) || !this.store.receiveInput(input)) return Promise.resolve();
+    if (this.activeInputs.has(key) || !this.store.receiveInput(input, Date.now(), ingress)) return Promise.resolve();
     input = this.store.originalInput(input);
     diagnosticEvent("input.received", { peerId: input.peerId, eventId: input.eventId });
     this.activeInputs.add(key);

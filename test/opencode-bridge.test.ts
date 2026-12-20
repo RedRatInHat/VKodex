@@ -968,7 +968,7 @@ test("late VK prompts cannot start a fresh OpenCode turn via Long Poll or histor
   const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
   const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
   const { manager, store } = s.state;
-  await gateway.start(e => manager.handle(e), store);
+  await gateway.start((e, ingress) => manager.handle(e, ingress), store);
   try {
     gateway.startReconciliation(store, s.state.applications);
     const cursor = "vk-inbound-cursor:" + peer;
@@ -1034,7 +1034,7 @@ test("VK file batch is consumed once, survives a late OpenCode receipt and leave
   t.after(() => gateway.stop());
   s.loadUsing(e => gateway.pilotFiles(e));
   const received: BridgeInput[] = [];
-  await gateway.start(async e => { received.push(e); await s.state.manager.handle(e); }, s.state.store);
+  await gateway.start(async (e, ingress) => { received.push(e); await s.state.manager.handle(e, ingress); }, s.state.store);
   const doc = { type: "doc", doc: { id: 1, owner_id: 42, title: "private-name.pdf", url: fileUrl + "2",
     size: Buffer.byteLength(vkPdf), ext: "pdf", type: 1, date: 123 } };
   const photo = { type: "photo", photo: { id: 2, owner_id: 42, date: 123, album_id: -3,
@@ -1183,7 +1183,7 @@ test("real VK event parser and history recovery share a single operation and ign
   t.after(() => gateway.stop());
   const { manager, store } = s.state;
   const received: BridgeInput[] = [];
-  await gateway.start(async e => { received.push(e); await manager.handle(e); }, store);
+  await gateway.start(async (e, ingress) => { received.push(e); await manager.handle(e, ingress); }, store);
   const update = { type: "message_new", group_id: 101, event_id: "lp", v: "5.199",
     object: { message: incoming, client_info: {} } };
   await vk.updates.handleWebhookUpdate(update);
@@ -1939,7 +1939,7 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
     };
     t.after(shutdown);
     runtime.start();
-    await gateway.start(input => runtime.handle(input), store);
+    await gateway.start((input, ingress) => runtime.handle(input, ingress), store);
     const send = (id: number, text: string, where = peer) => vk.updates.handleWebhookUpdate({
       type: "message_new", group_id: 101, event_id: "e" + id, v: "5.199", object: { client_info: {}, message: {
         id: 0, date: Math.floor(Date.now() / 1000), conversation_message_id: id, peer_id: where, from_id: 42, text, out: 0, attachments: [],

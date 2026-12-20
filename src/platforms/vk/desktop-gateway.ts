@@ -13,7 +13,7 @@ import type { RemoteAttachment } from "../../domain/models.js";
 import { safeFileName } from "../../lib/files.js";
 import { checkVkReadiness } from "./readiness.js";
 import { createHash, randomUUID } from "node:crypto";
-import { fileCount } from "../../opencode/attachments.js";
+import type { IngressReceipt } from "../../bridge/input-route.js";
 import { readProtectedVkToken } from "./document-token.js";
 
 export function vkKeyboard(view: View): string {
@@ -298,13 +298,15 @@ export class DesktopVkGateway implements BridgeChat {
     return batch.load();
   }
 
-  async start(onInput: (input: BridgeInput) => Promise<void>, actions?: Pick<BridgeStore, "scopedAction" | "openCode">): Promise<void> {
+  async start(onInput: (input: BridgeInput, ingress?: IngressReceipt) => Promise<void>,
+    actions?: Pick<BridgeStore, "scopedAction" | "prepareIngress">): Promise<void> {
     // Membership service messages are irrelevant: a linked task chat accepts
     // prompts from every sender except the community itself.
     this.receiveMessage = async (context: MessageContext, current?: () => boolean) => {
       // History reads may outlive the binding while VK resolves names or files.
       // The final check and entry into the durable inbox must be synchronous.
-      const dispatch = (input: BridgeInput) => !current || current() ? onInput(input) : Promise.resolve();
+      let ingress: IngressReceipt | undefined;
+      const dispatch = (input: BridgeInput) => !current || current() ? onInput(input, ingress) : Promise.resolve();
       if (context.eventType === "chat_title_update") {
         const title = context.eventText?.replace(/[\x00-\x1f]+/gu, " ").replace(/\s+/gu, " ").trim();
         if (!title) return;
@@ -319,21 +321,24 @@ export class DesktopVkGateway implements BridgeChat {
       const id = context.conversationMessageId;
       if (!Number.isSafeInteger(id) || !id || id <= 0) return;
       const edited = context.is(["message_edit"]);
-      // Both Long Poll and history recovery enter here. A missing VK date
-      // must not give an old pilot message a fresh dispatch window.
-      const timing = !edited && actions?.openCode?.ownsPeer(context.peerId)
-        ? { vkSentAtMs: Number.isSafeInteger(context.createdAt) ? context.createdAt * 1_000 : 0 }
-        : undefined;
+      // Freeze the address before awaiting VK. A timestamp used by a timed
+      // admission may shorten the dispatch window, never extend it.
+      const eventId = edited ? editEventId(id, context.updatedAt ?? 0, context.text ?? "") : `message:${id}`;
+      const vkSentAtMs = Number.isSafeInteger(context.createdAt) ? context.createdAt * 1_000 : 0;
+      ingress = actions?.prepareIngress({ eventId, peerId: context.peerId, senderId: context.senderId,
+        ...(!edited ? { vkSentAtMs } : {}) });
+      const limit = ingress?.deferredFileLimit;
+      const timing = !edited && limit !== undefined ? { vkSentAtMs } : undefined;
       // Only a live, direct owner event may carry a batch. Defer VK metadata
       // and downloads until the route has verified its grant and membership.
       const missing = timing && !completeVkParts(context, context.attachments.length);
       if (timing && (missing || context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
-        const input: BridgeInput = { ...timing, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId,
+        const input: BridgeInput = { ...timing, eventId, peerId: context.peerId, senderId: context.senderId,
           text: context.text ?? "", hasAttachments: true };
         const count = context.attachments.length;
         if (missing || input.senderId !== this.config.access.ownerId || context.forwards.length || context.replyMessage ||
-            !count || count > fileCount || !context.attachments.every(a => ["photo", "doc", "document"].includes(a.type)) ||
-            !input.text.trim() || input.text.trimStart().startsWith("/") || !actions?.openCode?.byPeer(context.peerId)?.files)
+            !count || !limit || count > limit || !context.attachments.every(a => ["photo", "doc", "document"].includes(a.type)) ||
+            !input.text.trim() || input.text.trimStart().startsWith("/"))
           return dispatch(input);
         const key = randomUUID();
         this.pilotBatches.set(key, { input, load: async () => {
@@ -350,7 +355,7 @@ export class DesktopVkGateway implements BridgeChat {
       if (edited) {
         const text = context.text ?? "";
         const updated = context.updatedAt ?? 0;
-        await dispatch({ eventId: editEventId(id, updated, text), peerId: context.peerId, senderId: context.senderId, senderName, text,
+        await dispatch({ eventId, peerId: context.peerId, senderId: context.senderId, senderName, text,
           ...(Number.isSafeInteger(updated) && updated > 0 ? { vkEditedAt: updated } : {}),
           ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
           editOfMessageId: id, ...(hasVkAttachments(context) ? { hasAttachments: true } : {}) });
@@ -364,7 +369,7 @@ export class DesktopVkGateway implements BridgeChat {
         && Number.isSafeInteger(context.createdAt) && context.createdAt > 0
         ? { vkSentAtMs: context.createdAt * 1_000, ...(context.updatedAt ? { vkEditedAt: context.updatedAt } : {}) }
         : undefined;
-      await dispatch({ ...timing, ...version, eventId: `message:${id}`, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
+      await dispatch({ ...timing, ...version, eventId, peerId: context.peerId, senderId: context.senderId, senderName, text: context.text ?? "", attachments,
         ...(context.replyMessage?.conversationMessageId ? { replyToMessageId: context.replyMessage.conversationMessageId } : {}),
         ...(attachmentError ? { hasAttachments: true, attachmentError } : {}) });
       this.logger?.info({ peerId: context.peerId, messageId: id }, "VK ingress handler completed");
@@ -378,10 +383,11 @@ export class DesktopVkGateway implements BridgeChat {
         senderId: context.userId, text: "", action: payload.action };
       if (context.userId !== this.config.access.ownerId &&
         (context.peerId < 2_000_000_000 || !isSharedTaskCallback(input, actions))) return;
+      const ingress = actions?.prepareIngress(input);
       // Acknowledgment closes the VK spinner; it does not claim that the action succeeded.
       await context.answer({ type: "show_snackbar", text: "Проверяю запрос…" }).catch(() => {});
       await onInput(suggestionCallback(input.action)?.kind === "send"
-        ? { ...input, senderName: await this.senderName(input.senderId) } : input);
+        ? { ...input, senderName: await this.senderName(input.senderId) } : input, ingress);
     });
     try {
       await this.vk.updates.startPolling();

@@ -51,8 +51,8 @@ async function checkHistory(t: TestContext, change: "none" | "access" | "generat
     return "Tester";
   });
   const captured: string[] = [];
-  await gateway.start(async input => {
-    if (!store.receiveInput(input)) return;
+  await gateway.start(async (input, ingress) => {
+    if (!store.receiveInput(input, Date.now(), ingress)) return;
     const key = JSON.stringify([peer, input.eventId]);
     if (!store.claimInput(key)) return;
     captured.push(input.eventId);

@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { OpenCodeJournal } from "../opencode/journal.js";
 import { bindingColumns, hasProvider } from "./application-schema.js";
-import { inputRoute, matchesInputRoute, pendingRoutePrefix, type InputReceipt } from "./input-route.js";
+import { inputRoute, matchesInputRoute, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputReceipt } from "./input-route.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
@@ -979,8 +979,20 @@ export class BridgeStore {
     });
   }
 
-  receiveInput(input: BridgeInput, now = Date.now()): boolean {
-    return this.atomic(() => this.insertInput(input, now));
+  prepareIngress(input: InputIdentity, now = Date.now()): IngressReceipt {
+    const receipt = this.openCode?.prepareReceipt(input, now) ?? {
+      ...inputRoute(this.db, this, input.peerId), peerId: input.peerId, senderId: input.senderId,
+      at: now, operationId: randomUUID(), blocked: false,
+    };
+    const ordinary = receipt.provider === "codex" || receipt.provider === "unbound";
+    return { eventId: input.eventId, receipt,
+      ...(ordinary ? {} : { deferredFileLimit: this.openCode?.deferredFileLimit(receipt) ?? 0 }) };
+  }
+
+  receiveInput(input: BridgeInput, now = Date.now(), ingress?: IngressReceipt): boolean {
+    if (ingress && (ingress.eventId !== input.eventId || ingress.receipt.peerId !== input.peerId ||
+        ingress.receipt.senderId !== input.senderId)) throw Error("Mismatched incoming VK event");
+    return this.atomic(() => this.insertInput(input, now, ingress));
   }
   currentInput(input: BridgeInput): boolean {
     if (this.openCode) return this.openCode.current(input);
@@ -1006,17 +1018,15 @@ export class BridgeStore {
     return JSON.parse(row.payload) as BridgeInput;
   }
 
-  private insertInput(input: BridgeInput, now: number): boolean {
+  private insertInput(input: BridgeInput, now: number, ingress?: IngressReceipt): boolean {
     const id = JSON.stringify([input.peerId, input.eventId]);
     const payload = JSON.stringify(input);
     if (Buffer.byteLength(payload) > 256 * 1024) throw new Error("VK input exceeds the durable journal limit");
     if (this.db.prepare(`INSERT OR IGNORE INTO bridge_inbox(id, state, payload, received_at, replay_after)
       VALUES (?, 'received', ?, ?, ?)`).run(id, payload, now, now + 10_000).changes === 1) {
-      if (this.openCode) this.openCode.capture(id, input, now);
-      else this.setValue(pendingRoutePrefix + id, {
-        ...inputRoute(this.db, this, input.peerId), peerId: input.peerId, senderId: input.senderId,
-        at: now, operationId: randomUUID(), blocked: false,
-      } satisfies InputReceipt);
+      const receipt = (ingress ?? this.prepareIngress(input, now)).receipt;
+      if (this.openCode) this.openCode.saveReceipt(id, receipt);
+      else this.setValue(pendingRoutePrefix + id, receipt);
       return true;
     }
     const state = this.inputState(id);
