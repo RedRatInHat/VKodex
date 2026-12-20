@@ -3,6 +3,7 @@ import { ApplicationRegistry } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { exerciseInputContract } from "./support/application-input-contract.js";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -628,6 +629,46 @@ test("near the V1 byte limit a refused VK input stays cancelled and a shorter en
   assert.equal(s.inputs.length, 1);
   assert.equal(s.inputs[0]!.parts[0].text, "a".repeat(5000));
   assert.equal(traceOpenCode(s.file, peer, 10)?.state, "recorded");
+});
+
+test("the common inbox isolates both Codex profiles and OpenCode across duplicate delivery, disconnect and recovery", async t => {
+  const s = await scenario(t, true, true);
+  const submissions: SubmitTaskRequest[] = [];
+  let lost = false;
+  function connect() {
+    Object.assign(s.state.desktop, {
+      async submitWithReceipt(request: SubmitTaskRequest) {
+        await request.beforeSend?.();
+        submissions.push(request);
+        if (lost) throw Error("Lost client response");
+        return { mode: "start", turnId: "turn-" + request.operationId };
+      },
+    });
+  }
+  connect();
+  const others = ["", "vscode"].map((sourceId, index) => {
+    const binding = s.state.store.ensureBinding({ hostId: "local", sourceId, threadId: sessionID,
+      title: "Same thread", workspace: target.directory, updatedAt: 1 });
+    const peerId = peer + 1 + index;
+    s.state.store.setChat(binding.id, peerId, peerId - 2_000_000_000);
+    return { provider: "codex", peerId, binding: binding.id,
+      submitted: () => submissions.filter(item => item.task.hostId === "local" && item.task.threadId === sessionID &&
+        (item.task.sourceId ?? "") === sourceId).map(item => item.text) };
+  });
+  await exerciseInputContract({
+    owner: access.ownerId, current: () => s.state,
+    targets: [{ provider: "opencode", peerId: peer, binding: openCodeJournal(s.state.store)!.byPeer(peer)!.id,
+      submitted: () => s.inputs.map(body => body.parts[0].text) }, ...others],
+    async restart() {
+      await s.state.manager.idle();
+      await s.state.applications.stop();
+      s.reboot();
+      connect();
+      await s.state.router.sync();
+    },
+    loseConfirmation() { s.flags.record = false; lost = true; },
+  });
+  assert.equal(submissions.length, others.reduce((n, target) => n + target.submitted().length, 0));
 });
 
 test("one gateway isolates OpenCode, deduplicates by event and never merges two long identical prompts", async t => {
