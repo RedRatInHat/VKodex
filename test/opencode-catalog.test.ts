@@ -244,6 +244,29 @@ test("OpenCode project picker rejects stale or revoked membership even when the 
   assert.equal(f.state.store.openCode!.bindings().length, 0);
 });
 
+test("OpenCode can navigate an eleventh admission through the core without opening any client", async t => {
+  const f = fixture(t);
+  const entries = Array.from({ length: 11 }, (_, n) => endpoint("Large" + n, 2000000100 + n));
+  const { pilotDirectories } = await import("../src/opencode/pipe.js");
+  const dirs = entries.map((_, i) => join(process.cwd(), "folder" + i));
+  assert.deepEqual(pilotDirectories(undefined, JSON.stringify(dirs)), dirs);
+  f.reboot(entries);
+  const first = await f.menu();
+  const next = first.buttons!.find(b => b.label === "Далее →")!;
+  const owner = { senderId: 42, peerId: 42, text: "", eventId: "message:99" };
+  assert.equal(f.state.router.availableAction(owner, next.action), true);
+  const second = await f.menu("", next.action);
+  assert.deepEqual(await f.menu("/button " + next.action), second);
+  assert.deepEqual(await f.menu("/opencode page 2"), second);
+  assert.match(second.text, /ses_Large10/u);
+  assert.ok(entries.every(e => !e.flags.reads && !e.inputs.length));
+  f.reboot(entries.slice(0, 1));
+  assert.equal(f.state.router.availableAction(owner, next.action), false);
+  assert.match((await f.menu("", next.action)).text, /недоступен/iu);
+  assert.doesNotMatch((await f.menu("/opencode page 2")).text, /ses_Large0/u);
+  assert.equal(f.state.store.openCode!.bindings().length, 0);
+});
+
 test("OpenCode project picker distinguishes project IDs and fits nine sessions plus back on one keyboard", async t => {
   const f = fixture(t);
   const entries = Array.from({ length: 10 }, (_, n) => endpoint("Z".repeat(90) + n + "SAMEENDING", 2000000080 + n));
@@ -642,12 +665,14 @@ test("catalog quarantines both sides of every conflicting identity and reports t
 });
 
 test("startup has no implicit precedence between two different operator configurations", async () => {
-  const { pilotDirectories } = await import("../src/opencode/pipe.js");
+  const { pilotDirectories, MAX_PILOT_CONNECTIONS } = await import("../src/opencode/pipe.js");
   const first = join(process.cwd(), "one");
   const both = JSON.stringify([first, join(process.cwd(), "two")]);
   assert.throws(() => pilotDirectories(first, both));
   assert.throws(() => pilotDirectories(undefined, JSON.stringify([])));
-  assert.throws(() => pilotDirectories(undefined, JSON.stringify(Array(11).fill(first))));
+  const maximum = Array.from({ length: MAX_PILOT_CONNECTIONS }, (_, i) => first + i);
+  assert.deepEqual(pilotDirectories(undefined, JSON.stringify(maximum)), maximum);
+  assert.throws(() => pilotDirectories(undefined, JSON.stringify([...maximum, first])));
   assert.deepEqual(pilotDirectories(first), [first]);
   assert.deepEqual(pilotDirectories(undefined, both), JSON.parse(both));
 });

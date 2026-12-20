@@ -32,11 +32,76 @@ test("one picker for commands and buttons, stale groups fail after session remov
   assert.equal(picker.render(entries.slice(1), project.code).buttons, undefined);
 });
 
-test("an ambiguous choice, unbounded catalog or malformed action cannot create a selector", () => {
+test("an ambiguous choice or malformed action cannot create a selector", () => {
   assert.throws(() => picker.render([entry(1), entry(1, 2)]));
   assert.throws(() => picker.render([{ ...entry(1), code: "bad" }]));
-  assert.throws(() => picker.render(Array.from({ length: 11 }, (_, i) => entry(i))));
+  assert.throws(() => picker.render([...Array.from({ length: 11 }, (_, i) => entry(i)), entry(0)]));
   assert.throws(() => sessionCatalog({ name: "One", command: "/one|two", prefix: "a" }));
   assert.equal(picker.selection("/one 0000000000000001 extra"), undefined);
   assert.equal(picker.selection("", "a:pick:"), undefined);
+});
+
+test("the keyboard budget applies per page, with command and scoped callback parity across 54 sessions", () => {
+  const entries = Array.from({ length: 54 }, (_, i) => entry(i));
+  const seen: string[] = [];
+  let view = picker.render(entries);
+  for (let page = 1; page <= 54; page++) {
+    assert.ok(view.buttons && view.buttons.length <= 10 && view.buttons.every(b => b.action.length <= 100 && b.label.length <= 40));
+    assert.doesNotMatch(JSON.stringify(view), /private-/u);
+    assert.ok(view.text.length < 3700);
+    assert.deepEqual(view, picker.navigate(entries, picker.selection("/one page " + page)!));
+    const next = view.buttons.find(b => b.label === "Далее →");
+    for (const button of view.buttons) {
+      const choice = picker.selection("", button.action);
+      if (choice?.kind === "session") seen.push(choice.code);
+    }
+    if (!next) break;
+    assert.equal(second.selection("", next.action), undefined);
+    const target = picker.selection("", next.action)!;
+    assert.equal(target.kind, "page");
+    assert.deepEqual(picker.selection("/button " + next.action), target);
+    assert.equal(picker.navigate(entries.slice(1), target).buttons, undefined);
+    assert.equal(picker.navigate([...entries].reverse(), target).buttons, undefined);
+    const following = picker.navigate(entries, target);
+    const back = following.buttons!.find(b => b.label === "← Назад")!;
+    assert.deepEqual(picker.navigate(entries, picker.selection("", back.action)!), view);
+    view = following;
+  }
+  assert.deepEqual(seen, entries.map(e => e.code));
+  assert.equal(picker.navigate(entries, picker.selection("/one page 500")!).buttons, undefined);
+  assert.equal(picker.selection("/one page 0"), undefined);
+  assert.equal(picker.selection("/one page 2 extra"), undefined);
+});
+
+test("a paginated project returns to its original page and never leaks another project's sessions", () => {
+  const entries = Array.from({ length: 13 }, (_, p) => Array.from({ length: 17 }, (_, n) => entry(100 * p + n, p))).flat();
+  const root = picker.navigate(entries, picker.selection("/one page 2")!);
+  const choice = picker.selection("", root.buttons![0]!.action);
+  assert.ok(choice?.kind === "project");
+  const page = picker.navigate(entries, picker.selection("/one project " + choice.code + " page 2")!);
+  assert.ok(page.buttons && page.buttons.length <= 10);
+  const picks = page.buttons.map(b => picker.selection("", b.action)).filter(c => c?.kind === "session");
+  assert.ok(picks.length > 0 && picks.every(pick => entries.find(e => e.code === pick.code)?.projectKey === "private-8"));
+  const back = picker.selection("", page.buttons.find(b => b.label === "Все проекты")!.action)!;
+  assert.deepEqual(picker.navigate(entries, back), root);
+  assert.equal(picker.navigate(entries.slice(17), back).buttons, undefined);
+  const down = page.buttons.find(b => b.label === "Далее →")!.action;
+  assert.equal(picker.navigate(entries, picker.selection("", down.replace(choice.code, "root"))!).buttons, undefined);
+});
+
+test("exact fit, long display fields and a status refresh do not invalidate catalog navigation", () => {
+  const items = Array.from({ length: 11 }, (_, i) => ({ ...entry(i), projectLabel: "🚀".repeat(200),
+    title: "🌞".repeat(200), status: "!".repeat(400) }));
+  const ten = picker.render(items.slice(0, 10));
+  assert.equal(ten.buttons?.length, 10);
+  assert.ok(ten.buttons?.every(b => b.action.startsWith("a:pick:") && b.label.length <= 40));
+  assert.ok(ten.text.length < 3700);
+  assert.doesNotMatch(ten.text, /\p{Cs}/u);
+  const next = picker.render(items).buttons!.find(b => b.label === "Далее →")!;
+  const changed = items.map(e => ({ ...e, status: "ready" }));
+  const nav = picker.selection("", next.action)!;
+  assert.match(picker.navigate(changed, nav).text, /ready/u);
+  assert.equal(picker.navigate(items.map(e => ({ ...e, projectKey: "new" })), nav).buttons, undefined);
+  assert.equal(picker.selection("", next.action + " extra"), undefined);
+  assert.equal(picker.selection("/one page 2", "invalid"), undefined);
 });

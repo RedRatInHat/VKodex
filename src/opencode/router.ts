@@ -3,7 +3,7 @@ import { reconcilePublicEvents } from "../bridge/session-events.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
 import { modelMenuAction, taskAction, taskControl, taskControls, type TaskPage } from "./task-controls.js";
-import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures, picker, projectLabel } from "./catalog.js";
+import { checkCatalog, entryCode, ownerFeatures, picker, projectLabel, sessionEntry } from "./catalog.js";
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
@@ -127,7 +127,9 @@ function publicParts(text: string): string[] {
 }
 
 function buttonCommand(input: BridgeInput) {
-  return input.action ?? /^\/button\s+(oc:(?:menu|(?:pick|project):[0-9a-f]{16}|[0-9a-f-]{36}))$/u.exec(input.text.trim())?.[1];
+  if (input.action !== undefined) return input.action;
+  const action = /^\/button\s+(oc:\S+)$/u.exec(input.text.trim())?.[1];
+  return action && (picker.selection("", action) || /^oc:[0-9a-f-]{36}$/u.test(action)) ? action : undefined;
 }
 
 const newSessionCommand = /^\/(?:opencode new|new opencode)(?: ([0-9a-f]{16}))?$/iu;
@@ -1357,7 +1359,7 @@ export class OpenCodeRouter {
     const target = picker.selection("", action);
     if (target?.kind === "home") return true;
     if (target?.kind === "session") return !!this.codes.get(target.code)?.allowed();
-    if (target?.kind === "project") return hasCatalogProject(this.entries(), target.code);
+    if (target) return !!picker.navigate(this.entries().map(({ pilot, code }) => sessionEntry({ pilot, code })), target).buttons?.length;
     return this.control(action)?.availableAction(input, action) ?? false;
   }
 
@@ -1441,22 +1443,21 @@ export class OpenCodeRouter {
         !input.mergedEventIds && input.replyToMessageId === undefined)
       return this.finish(input, key, { text: "Сверка недоступна. Открой /opencode." }, { verify });
     const target = picker.selection(input.text, action);
-    const project = target?.kind === "project" ? target.code : undefined;
     if (target?.kind === "session") {
       const selected = this.codes.get(target.code);
       if (selected?.allowed()) return selected.handle({ ...input, action: picker.home }, key);
     } else if (action && !target) {
       const selected = this.control(action);
       if (selected) return selected.handle(input, key);
-    } else if (!project && this.routes.length === 1 && this.routes[0]!.allowed()) {
+    } else if (target?.kind === "home" && this.routes.length === 1 && this.routes[0]!.allowed()) {
       return this.routes[0]!.handle(input, key);
     } else if (target) {
       if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
         return this.finish(input, key, { text: "Отправь /opencode отдельным сообщением." });
       const entries = this.entries();
-      const view = catalogView(entries.map(route => ({
+      const view = picker.navigate(entries.map(route => sessionEntry({
         pilot: route.pilot, code: route.code, status: route.catalogStatus(),
-      })), project);
+      })), target);
       return this.finish(input, key, { ...view, text: this.readbackNotice() + view.text }, { renderedFor: this.listKey(entries) });
     }
     return this.finish(input, key, { text: "Выбор недоступен. Открой /opencode." });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { VK_MAX_INLINE_BUTTONS, type View } from "./contracts.js";
+import { VK_MAX_INLINE_BUTTONS, type Button, type View } from "./contracts.js";
 
 export interface CatalogEntry {
   /** Private opaque identity. Never included in rendered text or VK callbacks. */
@@ -18,6 +18,12 @@ export interface CatalogControls {
   readonly prefix: string;
 }
 
+export type CatalogSelection =
+  | { kind: "home" }
+  | { kind: "session"; code: string }
+  | { kind: "project"; code: string }
+  | { kind: "page"; page: number; project?: string; version?: string };
+
 // A VK button should still identify the same session after a restart in
 // a different catalog order. Never use the parent path to disambiguate.
 function shortName(name: string, limit: number) {
@@ -26,7 +32,7 @@ function shortName(name: string, limit: number) {
 }
 
 function projects(entries: readonly CatalogEntry[]) {
-  if (entries.length > VK_MAX_INLINE_BUTTONS || new Set(entries.map(e => e.code)).size !== entries.length ||
+  if (new Set(entries.map(e => e.code)).size !== entries.length ||
       entries.some(e => !e.projectKey || !/^[a-f0-9]{16}$/u.test(e.code))) throw Error("Invalid session catalog");
   const folders = new Map<string, CatalogEntry[]>();
   for (const entry of entries) {
@@ -43,19 +49,46 @@ function projects(entries: readonly CatalogEntry[]) {
   });
 }
 
+function duplicates(values: readonly string[]) {
+  const seen = new Set<string>(), repeated = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) repeated.add(value);
+    seen.add(value);
+  }
+  return repeated;
+}
+
+function pageSize(count: number, nested: boolean) {
+  const budget = VK_MAX_INLINE_BUTTONS - Number(nested);
+  // Reserve both directions even on the first and last pages, so the
+  // offset of each item is independent of which direction we navigate.
+  return count <= budget ? budget : budget - 2;
+}
+
 export function sessionCatalog({ name, command, prefix }: CatalogControls) {
-  if (!/^\/[a-z][a-z0-9_-]*$/u.test(command) || !/^[a-z][a-z0-9_-]*$/u.test(prefix))
+  if (!/^\/[a-z][a-z0-9_-]{0,47}$/u.test(command) || !/^[a-z][a-z0-9_-]{0,47}$/u.test(prefix))
     throw Error("Invalid catalog controls");
   const home = prefix + ":menu";
   const choice = new RegExp("^" + prefix + ":(pick|project):([a-f0-9]{16})$", "u");
   const direct = new RegExp("^" + command + "\\s+(?:(project)\\s+)?([a-f0-9]{16})$", "iu");
+  const pageAction = new RegExp("^" + prefix + ":page:(root|[a-f0-9]{16}):([a-f0-9]{16}):([1-9][0-9]{0,7})$", "u");
+  const pageCommand = new RegExp("^" + command + "\\s+(?:project\\s+([a-f0-9]{16})\\s+)?page\\s+([1-9][0-9]{0,7})$", "iu");
 
   /** Parsing a code does not imply that the target is still visible. */
-  function selection(text: string, action?: string) {
+  function selection(text: string, action?: string): CatalogSelection | undefined {
+    action ??= /^\/button\s+(\S+)$/u.exec(text.trim())?.[1];
+    if (action !== undefined) {
+      const nav = pageAction.exec(action);
+      if (nav) return { kind: "page", page: Number(nav[3]), version: nav[2]!,
+        ...(nav[1] === "root" ? {} : { project: nav[1]! }) };
+    } else {
+      const nav = pageCommand.exec(text.trim());
+      if (nav) return { kind: "page", page: Number(nav[2]), ...(nav[1] ? { project: nav[1].toLowerCase() } : {}) };
+    }
     const match = action === undefined ? direct.exec(text.trim()) : choice.exec(action);
-    if (match) return { kind: match[1]?.toLowerCase() === "project" ? "project" as const : "session" as const,
+    if (match) return { kind: match[1]?.toLowerCase() === "project" ? "project" : "session",
       code: match[2]!.toLowerCase() };
-    if (action === home || (action === undefined && text.trim() === command)) return { kind: "home" as const };
+    if (action === home || (action === undefined && text.trim() === command)) return { kind: "home" };
     return undefined;
   }
 
@@ -63,15 +96,46 @@ export function sessionCatalog({ name, command, prefix }: CatalogControls) {
     return projects(entries).filter(p => p.code === code).length === 1;
   }
 
-  function render(entries: readonly CatalogEntry[], projectCode?: string): View {
+  function navigate(entries: readonly CatalogEntry[], target: CatalogSelection): View {
+    const stale = { text: "Выбор недоступен. Открой " + command + "." };
+    if (target.kind === "session") return stale;
+    const page = target.kind === "page" ? target.page : 1;
+    const project = target.kind === "project" ? target.code : target.kind === "page" ? target.project : undefined;
     const groups = projects(entries);
-    if (projectCode !== undefined) {
-      const matches = groups.filter(p => p.code === projectCode);
-      if (matches.length !== 1) return { text: "Выбор недоступен. Открой " + command + "." };
-      const sessions = matches[0]!.sessions;
-      return sessionList(sessions, sessions[0]!.projectLabel);
+    if (!groups.length) return target.kind === "home" ? { text: "Нет доступных подключений " + name + "." } : stale;
+    const index = project === undefined ? -1 : groups.findIndex(p => p.code === project);
+    if (project !== undefined && (index < 0 || groups.findLastIndex(p => p.code === project) !== index)) return stale;
+    const sessions = groups[index]?.sessions ?? entries;
+    const grouped = project === undefined && groups.some(g => g.code);
+    const count = grouped ? groups.length : sessions.length;
+    const size = pageSize(count, project !== undefined);
+    const pages = Math.ceil(count / size);
+    if (!Number.isSafeInteger(page) || page < 1 || page > pages) return stale;
+    // Button offsets are valid only for this application and ordered
+    // membership. Status and display labels can change between clicks.
+    const order = createHash("sha256").update(JSON.stringify([prefix, command, entries.map(e => [e.projectKey, e.code])]));
+    const revision = (scope?: string) => order.copy().update(scope ?? "root").digest("hex").slice(0, 16);
+    if (target.kind === "page" && target.version !== undefined && target.version !== revision(project)) return stale;
+    const go = (n: number, scope?: string) => [prefix, "page", scope ?? "root", revision(scope), n].join(":");
+    const offset = (page - 1) * size;
+    const { lines, buttons } = grouped ? projectList(groups, offset, size)
+      : sessionList(sessions, offset, size, project === undefined ? undefined : sessions[0]!.projectLabel);
+    if (pages > 1) {
+      const jump = command + (project ? " project " + project : "") + " page ";
+      lines.push("", "Страница " + page + "/" + pages);
+      if (page > 1) lines.push("Назад · " + jump + (page - 1));
+      if (page < pages) lines.push("Далее · " + jump + (page + 1));
+      if (page > 1) buttons.push({ label: "← Назад", action: go(page - 1, project) });
+      if (page < pages) buttons.push({ label: "Далее →", action: go(page + 1, project) });
     }
-    if (!groups.some(g => g.code)) return sessionList(entries);
+    if (project !== undefined) {
+      const rootPage = Math.floor(index / pageSize(groups.length, false)) + 1;
+      buttons.push({ label: "Все проекты", action: rootPage === 1 ? home : go(rootPage) });
+    }
+    return { text: lines.join("\n"), buttons };
+  }
+
+  function projectList(groups: ReturnType<typeof projects>, offset: number, size: number) {
     const lines = [name + " · выбери проект", "В скобках указано число сессий."];
     const rows = groups.map(({ sessions, code }) => {
       const first = sessions[0]!;
@@ -79,31 +143,34 @@ export function sessionCatalog({ name, command, prefix }: CatalogControls) {
       const label = shortName(first.projectLabel, 40 - suffix.length) + suffix;
       return { first, code, label };
     });
-    const buttons = rows.map(({ first, code, label }, i) => {
-      if (rows.some((row, j) => i !== j && row.label === label))
+    const repeated = duplicates(rows.map(row => row.label));
+    const buttons: Button[] = rows.slice(offset, offset + size).map(({ first, code, label }) => {
+      if (repeated.has(label))
         label = shortName(label, 20) + " · #" + (code ?? first.code);
-      lines.push("", label + (code ? "" : " — " + first.status),
+      lines.push("", label + (code ? "" : " — " + shortName(first.status, 80)),
         code ? command + " project " + code : command + " " + first.code);
       return { label, action: code ? prefix + ":project:" + code : prefix + ":pick:" + first.code };
     });
-    return { text: lines.join("\n"), buttons };
+    return { lines, buttons };
   }
 
-  function sessionList(entries: readonly CatalogEntry[], projectName?: string): View {
-    if (!entries.length) return { text: "Нет доступных подключений " + name + "." };
-    const lines = [projectName ? name + " · " + projectName + " · выбери сессию" : name + " · выбери проект и сессию"];
+  function sessionList(entries: readonly CatalogEntry[], offset: number, size: number, projectName?: string) {
+    const lines = [projectName ? name + " · " + shortName(projectName, 50) + " · выбери сессию" : name + " · выбери проект и сессию"];
     const suffixes = entries.map(entry => shortName(entry.shortId, 16));
-    const buttons = entries.map(({ projectLabel: project, code, status, title }, index) => {
-      const suffix = suffixes[index]!;
-      const ref = suffixes.indexOf(suffix) === suffixes.lastIndexOf(suffix) ? suffix : "#" + code;
+    const repeated = duplicates(suffixes);
+    const buttons: Button[] = entries.slice(offset, offset + size).map(({ projectLabel: project, code, status, title }, index) => {
+      const suffix = suffixes[offset + index]!;
+      const ref = repeated.has(suffix) ? "#" + code : suffix;
       const label = shortName(project, 40 - ref.length - 3) + " · " + ref;
-      lines.push("", shortName(project, 50) + " · " + title + " — " + status, command + " " + code);
+      lines.push("", shortName(project, 50) + " · " + shortName(title, 128) + " — " + shortName(status, 80), command + " " + code);
       return { label, action: prefix + ":pick:" + code };
     });
-    // At least one entry is in another project, leaving room for Back.
-    if (projectName) buttons.push({ label: "Все проекты", action: home });
-    return { text: lines.join("\n"), buttons };
+    return { lines, buttons };
   }
 
-  return { render, hasProject, selection, home };
+  function render(entries: readonly CatalogEntry[], projectCode?: string) {
+    return navigate(entries, projectCode === undefined ? { kind: "home" } : { kind: "project", code: projectCode });
+  }
+
+  return { render, navigate, hasProject, selection, home };
 }

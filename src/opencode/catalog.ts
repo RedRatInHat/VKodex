@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
 import { z } from "zod";
 import { sessionCatalog, type CatalogEntry as SessionEntry } from "../bridge/session-catalog.js";
-import { VK_MAX_INLINE_BUTTONS, type OwnerAccess, type View } from "../bridge/contracts.js";
+import type { OwnerAccess, View } from "../bridge/contracts.js";
 import type { OpenCodePilot } from "./router.js";
 import { protectedText } from "./text.js";
 
@@ -11,16 +11,18 @@ import { protectedText } from "./text.js";
 type CatalogEntry = Pick<OpenCodePilot, "source" | "target" | "peerId">;
 export function catalogConflicts(pilots: readonly CatalogEntry[]) {
   const conflicts = new Set<number>();
-  if (!pilots.length || pilots.length > VK_MAX_INLINE_BUTTONS) throw Error("Invalid OpenCode catalog size");
+  if (!pilots.length) throw Error("Invalid OpenCode catalog size");
+  // Count even entries rejected for a different reason, so transitive
+  // collisions cannot select a winner by changing configuration order.
+  const counts = new Map<string, number>();
+  const identities = pilots.map(p => ["peer:" + p.peerId, "source:" + p.source, "session:" + p.target.sessionID]);
+  for (const keys of identities) for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
   for (const [index, pilot] of pilots.entries()) {
     const { peerId, source, target } = pilot;
     if (!Number.isSafeInteger(peerId) || peerId <= 2_000_000_000 || !z.string().uuid().safeParse(source).success ||
         !isAbsolute(target.directory) || !target.projectID || target.version !== "1.18.21" ||
         !/^ses_[a-zA-Z0-9]{1,124}$/u.test(target.sessionID)) throw Error("Invalid OpenCode catalog");
-    // The catalog is limited to one VK keyboard. Check every entry, even
-    // rejected ones, so transitive collisions cannot select a winner.
-    if (pilots.some((p, j) => index !== j && (p.peerId === peerId || p.source === source ||
-        p.target.sessionID === target.sessionID))) conflicts.add(index);
+    if (identities[index]!.some(key => counts.get(key)! > 1)) conflicts.add(index);
   }
   return conflicts;
 }
@@ -51,7 +53,7 @@ type Entry = { pilot: OpenCodePilot; code: string };
 
 // "global" can designate unrelated folders. Keep the complete project key
 // private and provide only approved display values to the common picker.
-function sessionEntry({ pilot, code, status }: Entry & { status?: string }): SessionEntry {
+export function sessionEntry({ pilot, code, status }: Entry & { status?: string }): SessionEntry {
   const { directory, projectID, version, sessionID } = pilot.target;
   return {
     projectKey: JSON.stringify([directory, projectID, version]), projectLabel: projectLabel(pilot),
@@ -60,10 +62,6 @@ function sessionEntry({ pilot, code, status }: Entry & { status?: string }): Ses
 }
 
 export const picker = sessionCatalog({ name: "OpenCode", command: "/opencode", prefix: "oc" });
-
-export function hasCatalogProject(entries: readonly Entry[], code: string) {
-  return picker.hasProject(entries.map(sessionEntry), code);
-}
 
 export function catalogView(entries: readonly (Entry & { status: string })[], projectCode?: string): View {
   return picker.render(entries.map(sessionEntry), projectCode);

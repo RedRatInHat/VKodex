@@ -13,7 +13,6 @@ import { permitsInput, pilotHello, pilotPin, pinCurrent, pinHash } from "./pilot
 import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
 import { catalogConflicts } from "./catalog.js";
-import { VK_MAX_INLINE_BUTTONS } from "../bridge/contracts.js";
 
 // One Windows commissioning, separate from both providers' credentials.
 // The inherited child and the bridge read the same user-protected local pin.
@@ -178,16 +177,20 @@ function transport(socket: TLSSocket, receive: (value: unknown) => void) {
   };
 }
 
+// Each loaded pair reserves a listener and holds a key. Bound only the
+// local listener pool, independently of catalog size and VK keyboards.
+export const MAX_PILOT_CONNECTIONS = 64;
+
 export function pilotDirectories(single?: string, list?: string): string[] {
   if (single && list) throw Error("Conflicting OpenCode configuration");
   const dirs = list ? JSON.parse(list) as unknown : single ? [single] : [];
-  return z.array(z.string().min(1)).min(1).max(VK_MAX_INLINE_BUTTONS).parse(dirs);
+  return z.array(z.string().min(1)).min(1).max(MAX_PILOT_CONNECTIONS).parse(dirs);
 }
 
 type LoadedPair = Awaited<ReturnType<typeof readPair>>;
 
 export async function openPilotSet(directories: readonly string[], deadline = AbortSignal.timeout(10_000)) {
-  if (!directories.length || directories.length > VK_MAX_INLINE_BUTTONS) throw Error("Invalid OpenCode pilot paths");
+  if (!directories.length || directories.length > MAX_PILOT_CONNECTIONS) throw Error("Invalid OpenCode pilot paths");
   const paths = directories.map(d => path.resolve(d).toLowerCase());
   const collisions = new Set<number>();
   paths.forEach((p, i) => { if (paths.indexOf(p) !== paths.lastIndexOf(p)) collisions.add(i); });
