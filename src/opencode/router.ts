@@ -94,6 +94,7 @@ class SessionRoute {
 
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, private readonly chat: ApplicationChat,
     readonly pilot: OpenCodePilot, private readonly notices: ManagerNotices, private readonly controls: Controls,
+    private readonly created: ReadonlyMap<string, SessionRoute>,
     private readonly now: () => number = Date.now) {
     const journal = openCodeJournal(store);
     if (!journal?.enabled || !chat.checkAudience || !chat.pilotFloor || !chat.checkedDelivery ||
@@ -481,11 +482,16 @@ class SessionRoute {
   }
 
   private creationState(op: CreationRecord | null, preview = false) {
+    const sessionID = op && "sessionID" in op.result ? op.result.sessionID : undefined;
+    const child = op && sessionID ? this.created.get(op.ticket.id) : undefined;
+    const visible = child && isDeepStrictEqual(child.pilot.creation, op) &&
+      isDeepStrictEqual(child.pilot.target, { ...this.pilot.target, sessionID }) &&
+      child.allowed() && !this.store.peerReserved(child.peerId);
     return { epoch: this.pilot.connection()!.epoch, previous: op?.ticket.id ?? null,
-      pending: op?.result.state === "unknown", preview };
+      pending: op?.result.state === "unknown", preview, ...(visible && { createdCode: child.code }) };
   }
 
-  private creationReport(op: CreationRecord) {
+  private creationReport(op: CreationRecord, createdCode?: string) {
     const { ticket, result } = op;
     if (result.state === "refused")
       return "Создание недоступно. Проверь поддержку плагина и настройку автопубликации в OpenCode. Запрос не отправлен.";
@@ -493,7 +499,9 @@ class SessionRoute {
     if (!("sessionID" in result))
       return "Создание не подтверждено. Повторного запуска не будет. Проверь в OpenCode сессию «" + name + "».";
     return (result.state === "created" ? "Создана сессия «" : "В OpenCode найдена сессия «") + name + "».\n" +
-      result.sessionID + "\nОткрой её в проекте OpenCode. Для связи с VK нужно отдельное подключение. Прежняя беседа сохранена.";
+      result.sessionID + (createdCode ? "\n" :
+        "\nДля подключения нужна отдельная беседа VK и локальное подтверждение владельца. После настройки открой /opencode. ") +
+      "Прежняя беседа сохранена.";
   }
 
   private async newSession(context: SessionContext, b?: OpenCodeBinding, confirmation?: { input: ManagerControl; action: Action }) {
@@ -504,10 +512,11 @@ class SessionRoute {
     const last = journal.current();
     const project = "OpenCode · " + projectLabel(this.pilot) + " · #" + this.code + "\n";
     if (!confirmation || confirmation.action.kind === "new-ask") {
-      const prior = last ? this.creationReport(last) + "\n\n" : "";
+      const creation = this.creationState(last, true);
+      const prior = last ? this.creationReport(last, creation.createdCode) + "\n\n" : "";
       const question = last?.result.state === "unknown" ? "" :
         "Создать пустую сессию в этом проекте? Модель не запустится. Привязка VK не изменится.";
-      return this.manager(key, project + prior + question, { kind: "active", binding: b, creation: this.creationState(last, true) });
+      return this.manager(key, project + prior + question, { kind: "active", binding: b, creation });
     }
     const { input, action } = confirmation;
     const check = action.kind === "new-check";
@@ -525,8 +534,9 @@ class SessionRoute {
       this.requireLive(b, client);
       if (!check || result.state === "found") updated = journal.finish(op, result);
     } catch { /* The durable unknown receipt remains available in /opencode. */ }
-    return this.manager(key, project + this.creationReport(updated), this.creationEnabled(b)
-      ? { kind: "active", binding: b, creation: this.creationState(updated) } : undefined);
+    const creation = this.creationEnabled(b) ? this.creationState(updated) : undefined;
+    return this.manager(key, project + this.creationReport(updated, creation?.createdCode),
+      creation ? { kind: "active", binding: b, creation } : undefined);
   }
 
   async manage(context: SessionContext, input: ManagerRequest) {
@@ -1089,9 +1099,14 @@ export class OpenCodeRouter extends SessionDirectory<SessionRoute> {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
     const controls = sessionManager(picker.controls, store, access, now);
+    const created = new Map<string, SessionRoute>();
     super(access, store, {
       picker, files: chat.readFiles, destination: controls.destination, inactive: [notAdmitted, disconnected, conflicting],
-      sessions: notices => pilots.map(pilot => new SessionRoute(access, store, chat, pilot, notices, controls, now)),
+      sessions: notices => pilots.map(pilot => {
+        const route = new SessionRoute(access, store, chat, pilot, notices, controls, created, now);
+        if (pilot.creation) created.set(pilot.source, route);
+        return route;
+      }),
     }, now);
     openCodeJournal(store)!.scopeToCatalog(destination => {
       const route = this.route(destination.peerId);

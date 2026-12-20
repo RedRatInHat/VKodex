@@ -1,7 +1,7 @@
 import type { ApplicationStore } from "./application-store.js";
 import type { Button, OwnerAccess, View } from "./contracts.js";
 import { managerButtons, type ManagerReceipt } from "./manager-buttons.js";
-import type { CatalogControls } from "./session-catalog.js";
+import { sessionButton, type CatalogControls } from "./session-catalog.js";
 
 const labels = {
   "compact-warn": "Сверить сжатие", "compact-release": "Закрыть без повтора",
@@ -24,7 +24,7 @@ export type SessionManagerState =
   | { kind: "review"; recovery: Recovery; confirm?: boolean }
   | { kind: "active"; binding: Binding; disconnect?: boolean;
       recovery?: Recovery | undefined;
-      creation?: (Creation & { pending: boolean; preview: boolean }) | undefined };
+      creation?: (Creation & { pending: boolean; preview: boolean; createdCode?: string }) | undefined };
 
 /** The adapter attests to native state. Only the core constructs controls
  * and persists their proofs. Old callbacks retain the same flat receipts. */
@@ -60,7 +60,12 @@ export function sessionManager(catalog: CatalogControls, store: Pick<Application
     if (state.kind === "active") {
       const target = bound(state.binding);
       if (state.creation) {
-        const { epoch, previous, pending, preview } = state.creation;
+        const { epoch, previous, pending, preview, createdCode } = state.creation;
+        if (createdCode && previous && !pending) {
+          // Navigation uses the current catalog, never a second creation receipt.
+          buttons.push(sessionButton(catalog, createdCode, "Открыть созданную"));
+          text += "\nКарточка созданной сессии — " + catalog.command + " " + createdCode;
+        }
         const action = pending ? "new-check" : preview ? "new-confirm" : "new-ask";
         buttons.push(tokens.issue(action, target, { creation: { epoch, previous } }));
       }

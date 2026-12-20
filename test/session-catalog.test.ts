@@ -40,6 +40,16 @@ test("the shared session manager separates recovery, creation and connection con
   assert.deepEqual(compact.buttons!.map(button => resolve(button.action).kind), ["compact-release"]);
   const create = controls.view("confirm", { kind: "active", binding, creation: { ...creation, pending: false } }, "one", "rev");
   assert.deepEqual(create.buttons!.map(button => resolve(button.action).kind), ["new-confirm"]);
+  const approved = { ...creation, pending: false, createdCode: "0123456789abcdef" };
+  const result = controls.view("created", { kind: "active", binding, creation: approved }, "one", "rev");
+  const jump = result.buttons!.find(button => button.label === "Открыть созданную");
+  assert.ok(jump);
+  assert.deepEqual(picker.selection("", jump.action), { kind: "session", code: approved.createdCode });
+  assert.equal(second.selection("", jump.action), undefined);
+  assert.equal(values.has(jump.action), false);
+  assert.match(result.text, /\/one 0123456789abcdef/u);
+  assert.equal(controls.view("pending", { kind: "active", binding, creation: { ...approved, pending: true } },
+    "one").buttons!.length, 1);
   assert.deepEqual(controls.view("no rights", { kind: "active", binding }, "one"), { text: "no rights" });
 });
 

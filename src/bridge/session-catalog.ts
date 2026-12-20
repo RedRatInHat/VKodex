@@ -43,6 +43,11 @@ export function catalogButton({ name, prefix }: CatalogControls): Button {
   return { label: name, action: prefix + ":menu" };
 }
 
+export function sessionButton({ prefix }: CatalogControls, code: string, label: string): Button {
+  if (!/^[a-f0-9]{16}$/u.test(code)) throw Error("Invalid catalog selection");
+  return { label, action: prefix + ":pick:" + code };
+}
+
 export function validCatalog({ command, prefix }: CatalogControls) {
   return /^\/[a-z][a-z0-9_-]{0,47}$/u.test(command) && /^[a-z][a-z0-9_-]{0,47}$/u.test(prefix);
 }
@@ -201,7 +206,7 @@ export function sessionCatalog(controls: CatalogControls) {
       const label = shortName(project, 40 - ref.length - 3) + " · " + ref;
       lines.push("", shortName(project, 50) + " · " + shortName(title, 128) + " — " + shortName(status, 80),
         command + (creating ? " new " : " ") + code);
-      return { label, action: prefix + (creating ? ":new:" : ":pick:") + code };
+      return creating ? { label, action: prefix + ":new:" + code } : sessionButton(controls, code, label);
     });
     return { lines, buttons };
   }

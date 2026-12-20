@@ -113,7 +113,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     assert.equal(revision, stateOfPair.revision);
     stateOfPair = { enabled, revision: randomUUID() };
   } };
-  const boot = () => {
+  const boot = (extra: readonly OpenCodePilot[] = []) => {
     const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     store.recover();
     if (first && first !== "unapproved" && !creation) {
@@ -135,7 +135,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}),
         ...(files ? { files: true as const } : {}), ...(createSession ? { createSession: true as const } : {}) } } : {}),
       ...(persistent ? { control } : {}),
-      connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }] })] });
+      connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }, ...extra] })] });
     const router = applications.connection("opencode");
     assert.ok(router instanceof OpenCodeRouter);
     const gate = new AccessGate(access, store);
@@ -173,7 +173,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       state = boot();
       return renewal.tag;
     },
-    reboot() { state.store.close(); state = boot(); } };
+    reboot(...extra: OpenCodePilot[]) { state.store.close(); state = boot(extra); } };
 }
 
 test("private OpenCode creation reserves before sending and checks a lost receipt after reboot without changing the route", async t => {
@@ -230,6 +230,53 @@ test("private OpenCode creation reserves before sending and checks a lost receip
     proposed.ownerText!.source, peer + 1));
   assert.deepEqual(calls, [calls[0], calls[0]!.replace("create:", "check:")]);
   assert.deepEqual(openCodeJournal(s.state.store)!.bindings(), before);
+  assert.equal(s.inputs.length, 0);
+});
+
+test("the creation preview opens only the approved child card and never creates or binds on navigation", async t => {
+  const s = await scenario(t, false, true, false, false, true, async () => assert.fail("unexpected creation"));
+  const journal = new CreationJournal(s.state.store, access, target);
+  const source = randomUUID();
+  const creation = journal.finish(journal.reserve(null, source, Date.now()), { state: "created", sessionID: "ses_Child" });
+  const original = openCodeJournal(s.state.store)!.bindings();
+  let pos = 50, allowed = true;
+  const dm = async (text: string, action?: string) => {
+    await s.send(++pos, text, { peerId: 42, ...(action ? { eventId: "callback:" + pos, action } : {}) });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  const preview = () => dm("/opencode new");
+  const jump = (v: View) => v.buttons?.find(button => button.label === "Открыть созданную");
+  const pendingSetup = await preview();
+  assert.equal(jump(pendingSetup), undefined);
+  assert.match(pendingSetup.text, /локальное подтверждение/u);
+  const state = { revision: randomUUID(), enabled: true };
+  const child: OpenCodePilot = {
+    source, creation, target: { ...target, sessionID: "ses_Child" }, peerId: peer + 1,
+    ownerText: { ...access, source, peerId: peer + 1 }, authorized: () => allowed,
+    control: { state: () => state, set: () => assert.fail("unexpected control change") },
+    connection: () => ({ epoch: source, close() {}, attach: async () => assert.fail("unexpected bind"),
+      submit: async () => assert.fail("unexpected input"), read: async () => assert.fail("unexpected read") }),
+  };
+  s.reboot({ ...child, target: { ...child.target, projectID: "other" } });
+  assert.equal(jump(await preview()), undefined);
+  s.reboot({ ...child, creation: { ...creation, ticket: { ...creation.ticket, at: creation.ticket.at - 1 } } });
+  assert.equal(jump(await preview()), undefined);
+  s.reboot(child);
+  const view = await preview();
+  const button = jump(view);
+  assert.ok(button);
+  assert.doesNotMatch(view.text, /локальное подтверждение/u);
+  const cmd = view.text.match(/\/opencode [a-f0-9]{16}/u)?.[0];
+  assert.ok(cmd);
+  for (const card of [await dm("", button.action), await dm(cmd)]) {
+    assert.match(card.text, /Сессия ses_Child/u);
+    assert.ok(card.buttons?.some(b => b.label === "Подключить обычный текст"));
+  }
+  allowed = false;
+  assert.equal(jump(await preview()), undefined);
+  assert.match((await dm("", button.action)).text, /Выбор недоступен/u);
+  assert.deepEqual(openCodeJournal(s.state.store)!.bindings(), original);
   assert.equal(s.inputs.length, 0);
 });
 
