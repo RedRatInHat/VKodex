@@ -205,6 +205,12 @@ export type ManagerAction =
   | { readonly type: "list"; readonly page: number; readonly filter?: TaskListFilter }
   | { readonly type: "open"; readonly task: DesktopTask }
   | { readonly type: "new" }
+  | { readonly type: "create"; readonly draftId: string }
+  | { readonly type: "resume"; readonly bindingId: string }
+  | { readonly type: "detach"; readonly bindingId: string }
+  | (DraftAction & { readonly draftId?: string });
+
+export type DraftAction =
   | { readonly type: "newSources"; readonly page: number }
   | { readonly type: "newSource"; readonly sourceId: string }
   | { readonly type: "newProjects"; readonly page: number }
@@ -220,10 +226,7 @@ export type ManagerAction =
   | { readonly type: "newModels"; readonly page: number }
   | { readonly type: "newModel"; readonly model: string }
   | { readonly type: "newEffort"; readonly model: string; readonly effort: string }
-  | { readonly type: "create"; readonly draftId: string }
-  | { readonly type: "cancel" }
-  | { readonly type: "resume"; readonly bindingId: string }
-  | { readonly type: "detach"; readonly bindingId: string };
+  | { readonly type: "cancel" };
 
 export interface PanelAction {
   readonly type: "panel";

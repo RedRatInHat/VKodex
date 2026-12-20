@@ -1,8 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { acceptsSender, BridgeInbox, replyToManager } from "./inbox.js";
 import { ApplicationRegistry, type ApplicationInput, type InputScheduling } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
-import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
+import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, DraftAction, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
 import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, taskChatTitle, typedButton } from "./contracts.js";
 import { TaskSuggestions } from "./suggestions.js";
 import { readbackCode, resumeNativeReadback } from "./delivery-readback.js";
@@ -67,6 +68,19 @@ export interface TaskInputScope {
 }
 export type TaskInputMode = "prompt" | "queue" | "edit";
 type PromptDeliveryMode = "send" | "queue" | "native-queue";
+
+// New buttons carry their draft identity. The old manual picker only
+// opens a read-only list and can safely issue fresh controls.
+const draftSteps: Record<DraftAction["type"], readonly NewTaskDraft["stage"][]> = {
+  newSources: ["source"], newSource: ["source"], newProjects: ["project"], project: ["project"],
+  newProjectless: ["project"], newWorkspaces: ["title"], newWorkspace: ["title"], newWorkspaceAuto: ["title"],
+  newWorkspaceManual: ["title"], newWorkspacePath: ["title"], newEnvironment: ["environment"],
+  newModels: ["model", "effort"], newModel: ["model"], newEffort: ["effort"], cancel: [],
+};
+
+function draftStep(action: ManagerAction): action is DraftAction & { readonly draftId?: string } {
+  return Object.hasOwn(draftSteps, action.type);
+}
 
 class ChangedInputRoute extends ActionRejectedError {}
 
@@ -375,7 +389,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       if (action === MENU_BUTTON.action || this.applications.availableAction(input, action) ||
           (available && suggestionCallback(action)?.id === available)) return true;
       const saved = this.store.scopedAction(action, input.peerId, input.peerId === this.access.ownerId);
-      return saved?.type === "panel" ? this.panels.availableAction({ ...input, text: "", action }, saved) : !!saved && !this.applications.codexDisconnected;
+      if (saved?.type === "panel") return this.panels.availableAction({ ...input, text: "", action }, saved);
+      return !!saved && !this.applications.codexDisconnected && this.availableManagerAction(saved);
     }) ?? [];
     if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
@@ -479,6 +494,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       this.reply(input, { text: this.managerHelp(true) });
       return;
     }
+    if (draft && ["workspace", "title", "prompt"].includes(draft.stage)) this.assertCreation(draft);
     if (draft?.stage === "workspace") {
       // Drafts created by the previous mobile-hostile wizard did not carry an
       // explicit manual marker. Treat their next non-path message as the title
@@ -538,9 +554,39 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     return selected[0]!;
   }
 
-  private button(label: string, action: ManagerAction): Button { return { label: label.slice(0, 40), action: this.store.action(action, Date.now(), this.access.ownerId) }; }
+  private assertCreation(expected: NewTaskDraft | null): void {
+    this.applications.requireCodex();
+    if (!this.desktop.capabilities.createTask)
+      throw new ActionRejectedError("Создание задач недоступно в текущем подключении.");
+    if (!isDeepStrictEqual(this.store.getDraft(), expected))
+      throw new ActionRejectedError("Черновик изменился. Выбор устарел.");
+  }
+
+  private availableManagerAction(action: ManagerAction): boolean {
+    if (action.type === "new") return this.desktop.capabilities.createTask;
+    if (action.type === "create") {
+      const draft = this.store.getDraft();
+      return draft?.id === action.draftId && (draft.stage === "created" && !!draft.task ||
+        draft.stage === "confirm" && !!this.desktop.capabilities.createTask);
+    }
+    if (!draftStep(action)) return true;
+    const draft = this.store.getDraft();
+    if (!draft || (action.draftId !== draft.id && !(action.type === "newWorkspaceManual" && !action.draftId))) return false;
+    if (action.type === "cancel") return !["creating", "uncertain", "created"].includes(draft.stage);
+    return !!this.desktop.capabilities.createTask && draftSteps[action.type].includes(draft.stage);
+  }
+
+  private button(label: string, action: ManagerAction): Button {
+    if (draftStep(action)) {
+      const draft = this.store.getDraft();
+      if (!draft) throw new ActionRejectedError("Черновик устарел. Начни создание через /new.");
+      action = { ...action, draftId: draft.id };
+    }
+    return { label: label.slice(0, 40), action: this.store.action(action, Date.now(), this.access.ownerId) };
+  }
 
   private async handleAction(input: BridgeInput, action: ManagerAction): Promise<void> {
+    if (!this.availableManagerAction(action)) throw new ActionRejectedError("Действие недоступно или кнопка устарела. Проверь /menu.");
     switch (action.type) {
       case "panel": await this.panels.action(input, action); break;
       case "browseProjects": await this.chooseProject(input, action.page); break;
@@ -572,6 +618,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         if (draft?.stage !== "project") throw new ActionRejectedError("Этот шаг уже пройден. Используй /new или /cancel.");
         const project = this.catalogChoice(await this.desktop.listProjects(draft.sourceId),
           project => project.id === action.id, "Проект больше не доступен.");
+        this.assertCreation(draft);
         this.store.saveDraft({ ...draft, stage: "environment", projectId: project.id, projectTitle: project.title });
         this.reply(input, this.environmentView({ ...draft, stage: "environment", projectId: project.id, projectTitle: project.title }));
         break;
@@ -594,7 +641,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       }
       case "newWorkspace": {
         const draft = this.projectlessTitleDraft();
-        const selected = (await this.workspaceChoices(draft.sourceId)).find(choice => comparablePath(choice.workspace) === comparablePath(action.workspace));
+        const selected = (await this.workspaceChoices(draft)).find(choice => comparablePath(choice.workspace) === comparablePath(action.workspace));
+        this.assertCreation(draft);
         if (!selected) throw new ActionRejectedError("Папка больше не доступна в списке. Обнови выбор папок.");
         const next = { ...draft, stage: "environment" as const, workspace: selected.workspace, automaticWorkspace: false };
         this.store.saveDraft(next);
@@ -621,8 +669,9 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       case "newModel": {
         const draft = this.store.getDraft();
         if (draft?.stage !== "model" || !draft.prompt) throw new ActionRejectedError("Этот шаг уже пройден. Используй /new или /cancel.");
-        const model = (await this.desktop.listModels(this.draftSource(draft))).find(item => item.id === action.model);
-        if (!model) throw new ActionRejectedError("Модель больше не доступна. Обнови список.");
+        const model = this.catalogChoice(await this.desktop.listModels(this.draftSource(draft)), item => item.id === action.model,
+          "Модель больше не доступна. Обнови список.");
+        this.assertCreation(draft);
         this.store.saveDraft({ ...draft, stage: "effort", model: model.id });
         const buttons = model.efforts.slice(0, 8).map(effort => this.button(effort, { type: "newEffort", model: model.id, effort }));
         buttons.push(this.button("Назад к моделям", { type: "newModels", page: 0 }), this.button("Отмена", { type: "cancel" }));
@@ -632,8 +681,10 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       case "newEffort": {
         const draft = this.store.getDraft();
         if (draft?.stage !== "effort" || draft.model !== action.model || !draft.prompt) throw new ActionRejectedError("Этот шаг уже пройден. Используй /new или /cancel.");
-        const model = (await this.desktop.listModels(this.draftSource(draft))).find(item => item.id === action.model);
-        if (!model?.efforts.includes(action.effort)) throw new ActionRejectedError("Модель или уровень рассуждения больше не доступны.");
+        const model = this.catalogChoice(await this.desktop.listModels(this.draftSource(draft)), item => item.id === action.model,
+          "Модель больше не доступна. Обнови список.");
+        this.assertCreation(draft);
+        if (!model.efforts.includes(action.effort)) throw new ActionRejectedError("Модель или уровень рассуждения больше не доступны.");
         const confirmed = { ...draft, stage: "confirm" as const, effort: action.effort };
         this.store.saveDraft(confirmed);
         this.reply(input, { text: `Каталог: ${draft.sourceLabel}\nПроект: ${draft.projectTitle}${draft.workspace ? `\nРабочая папка: ${draft.workspace}` : ""}\nСреда: ${draft.environment === "worktree" ? "отдельный worktree" : "локальная папка"}\nНазвание: ${draft.title}\nМодель: ${draft.model}\nРассуждение: ${action.effort}\n\n${draft.prompt.slice(0, 2_000)}${draft.prompt.length > 2_000 ? "\n… (промпт сохранён полностью)" : ""}`,
@@ -787,11 +838,13 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     const environment = match[3] === "worktree" ? "worktree" : "local";
     const automaticWorkspace = match[2] === "none";
     if (automaticWorkspace && environment !== "local") throw new ActionRejectedError("Для отдельного worktree выбери существующий проект.");
-    const source = commandSource(this.sources(), match[1]!);
-    const project = automaticWorkspace ? null : commandProject(await this.desktop.listProjects(source.id), match[2]!);
-    const selection = commandModel(await this.desktop.listModels({ hostId: "local", threadId: "", sourceId: source.id }), match[4]!, match[5]!);
     const existing = this.store.getDraft();
     if (existing && !["created", "source"].includes(existing.stage)) throw new ActionRejectedError("Сначала заверши текущий ввод или отправь /cancel.");
+    const source = commandSource(this.sources(), match[1]!);
+    const project = automaticWorkspace ? null : commandProject(await this.desktop.listProjects(source.id), match[2]!);
+    this.assertCreation(existing);
+    const selection = commandModel(await this.desktop.listModels({ hostId: "local", threadId: "", sourceId: source.id }), match[4]!, match[5]!);
+    this.assertCreation(existing);
     const id = randomUUID();
     this.store.saveDraft({ id, stage: "confirm", sourceId: source.id, sourceLabel: source.label,
       projectId: project?.id ?? null, projectTitle: project?.title ?? "Без проекта", environment, title, prompt, ...selection,
@@ -817,6 +870,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     const draft = this.store.getDraft();
     if (draft?.stage !== "project") throw new ActionRejectedError("Сначала выбери каталог через /new.");
     const projects = await this.desktop.listProjects(draft.sourceId);
+    this.assertCreation(draft);
     const page = Math.max(0, Math.min(Math.floor(requestedPage), Math.max(0, Math.ceil(projects.length / NEW_PROJECT_PAGE_SIZE) - 1)));
     const visible = projects.slice(page * NEW_PROJECT_PAGE_SIZE, page * NEW_PROJECT_PAGE_SIZE + NEW_PROJECT_PAGE_SIZE);
     const buttons = visible.map(project => this.button(project.title, { type: "project", id: project.id, title: project.title }));
@@ -833,7 +887,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     return draft as NewTaskDraft & { readonly stage: "title"; readonly projectId: null };
   }
 
-  private async workspaceChoices(sourceId?: string): Promise<WorkspaceChoice[]> {
+  private async workspaceChoices(draft: NewTaskDraft): Promise<WorkspaceChoice[]> {
+    const sourceId = draft.sourceId;
     const key = sourceId ?? "";
     const choices = new Map<string, WorkspaceChoice>();
     const add = (workspace: string, label: string, updatedAt: number): void => {
@@ -847,6 +902,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     let projects: readonly DesktopProject[] = [];
     try { projects = await this.desktop.listProjects(sourceId); }
     catch { /* Existing task workspaces still provide a useful mobile picker. */ }
+    this.assertCreation(draft);
     for (const project of projects) add(project.workspace, project.title || path.basename(project.workspace), Number.MAX_SAFE_INTEGER);
     for (const task of await this.desktop.listTasks()) {
       if ((task.sourceId ?? "") !== key) continue;
@@ -857,7 +913,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
 
   private async newWorkspaces(input: BridgeInput, requestedPage: number): Promise<void> {
     const draft = this.projectlessTitleDraft();
-    const choices = await this.workspaceChoices(draft.sourceId);
+    const choices = await this.workspaceChoices(draft);
+    this.assertCreation(draft);
     const pageCount = Math.max(1, Math.ceil(choices.length / NEW_WORKSPACE_PAGE_SIZE));
     const page = Math.max(0, Math.min(Math.floor(requestedPage), pageCount - 1));
     const start = page * NEW_WORKSPACE_PAGE_SIZE;
@@ -874,6 +931,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     const draft = this.store.getDraft();
     if (!draft || !["model", "effort"].includes(draft.stage) || !draft.prompt) throw new ActionRejectedError("Сначала начни создание через /new.");
     const models = await this.desktop.listModels(this.draftSource(draft));
+    this.assertCreation(draft);
     if (!models.length) throw new ActionRejectedError("Codex не сообщил доступные модели.");
     const page = Math.max(0, Math.min(Math.floor(requestedPage), Math.ceil(models.length / 6) - 1));
     const { model, effort, ...rest } = draft;

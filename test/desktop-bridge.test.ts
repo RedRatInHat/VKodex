@@ -5484,6 +5484,95 @@ async function draft(s: ReturnType<typeof setup>): Promise<string> {
   return s.chat.sent.at(-1)!.view.buttons![0]!.action;
 }
 
+for (const at of ["projects", "models", "permission", "replaced draft"]) test("manager creation rejects a late direct lookup on " + at, async t => {
+  const s = setup(t);
+  let modelReads = 0;
+  s.desktop.listProjects = async () => {
+    if (at === "projects") await s.registry.disconnect("codex");
+    if (at === "permission") s.desktop.capabilities.createTask = false;
+    return s.desktop.projects;
+  };
+  s.desktop.listModels = async () => {
+    modelReads++;
+    if (at === "models") await s.registry.disconnect("codex");
+    if (at === "replaced draft") s.store.saveDraft({ id: "replacement", stage: "source" });
+    return s.desktop.models;
+  };
+  await s.handle("/new .codex project-a local model-b high\nTask from VK\nFirst line");
+  assert.equal(modelReads, at === "models" || at === "replaced draft" ? 1 : 0);
+  assert.deepEqual(s.store.getDraft(), at === "replaced draft" ? { id: "replacement", stage: "source" } : null);
+  assert.equal(s.desktop.creations.length + s.chat.creates, 0);
+  assert.match(s.chat.sent.at(-1)!.view.text, /отключено|недоступно|устарел|изменил/iu);
+});
+
+for (const at of ["model", "effort", "workspace", "permission", "source"]) test("manager creation invalidates a wizard selection on " + at, async t => {
+  const s = setup(t);
+  const click = async (name: string) => s.handle("", access.ownerId,
+    s.chat.sent.at(-1)!.view.buttons!.find(b => b.label === name)!.action);
+  await s.handle("/new");
+  await click(".codex");
+  if (at === "workspace") {
+    await click("Без проекта");
+    let reads = 0;
+    s.desktop.listProjects = async () => { await s.registry.disconnect("codex"); return []; };
+    s.desktop.listTasks = async () => { reads++; return []; };
+    await click("Выбрать папку");
+    assert.equal(reads, 0);
+  } else if (at === "source") {
+    const oldProject = s.chat.sent.at(-1)!.view.buttons!.find(b => b.label === "Project")!;
+    await s.handle("/cancel");
+    await s.handle("/new");
+    await click(".codex");
+    const current = s.store.getDraft();
+    await s.handle("/button " + oldProject.action);
+    assert.deepEqual(s.store.getDraft(), current);
+  } else {
+    await click("Project"); await click("Локально");
+    await s.handle("Title"); await s.handle("Prompt");
+    if (at === "effort") await click("Model A");
+    const current = s.store.getDraft();
+    s.desktop.listModels = async () => {
+      if (at === "permission") s.desktop.capabilities.createTask = false;
+      else await s.registry.disconnect("codex");
+      return s.desktop.models;
+    };
+    await click(at === "effort" ? "medium" : "Model A");
+    assert.deepEqual(s.store.getDraft(), current);
+  }
+  assert.match(s.chat.sent.at(-1)!.view.text, /отключено|недоступно|устарел|изменил/iu);
+  assert.equal(s.desktop.creations.length + s.chat.creates, 0);
+});
+
+for (const route of ["button", "command"]) test("private project overview drops a retired " + route + " result", async t => {
+  const s = setup(t);
+  await s.handle("/menu");
+  const action = panelView(s, access.ownerId).buttons!.find(button => button.label === "Проекты")!.action;
+  s.desktop.listProjects = async () => { await s.registry.disconnect("codex"); return s.desktop.projects; };
+  if (route === "button") await s.handle("", access.ownerId, action);
+  else await s.handle("/projects");
+  assert.match(s.chat.sent.at(-1)!.view.text, /отключено/u);
+  assert.doesNotMatch(s.chat.sent.at(-1)!.view.text, /Project/u);
+});
+
+test("manager creation can return to the model picker without authorizing an old effort", async t => {
+  const s = setup(t);
+  const button = (name: string) => s.chat.sent.at(-1)!.view.buttons!.find(b => b.label === name)!.action;
+  const click = (name: string) => s.handle("", access.ownerId, button(name));
+  await s.handle("/new");
+  await click(".codex"); await click("Project"); await click("Локально");
+  await s.handle("Title"); await s.handle("Prompt");
+  await click("Model A");
+  const stale = button("medium");
+  await click("Назад к моделям");
+  await click("Model B");
+  const effort = button("high");
+  await s.handle("", access.ownerId, stale);
+  assert.equal(s.store.getDraft()?.stage, "effort");
+  await s.handle("", access.ownerId, effort);
+  await click("Создать");
+  assert.deepEqual(s.desktop.creations.map(req => [req.model, req.effort]), [["model-b", "high"]]);
+});
+
 test("new-task wizard creates a desktop task once even when VK chat creation fails", async t => {
   const s = setup(t); const action = await draft(s); s.chat.createError = new Error("timeout");
   await s.handle("", access.ownerId, action); await s.handle("", access.ownerId, action);

@@ -456,7 +456,10 @@ export class TaskPanels {
     if (verb === "/projects" && words.length <= 1) {
       const page = commandPage(words[0]);
       const binding = this.store.byPeer(input.peerId);
+      const generation = binding ? this.store.streamGeneration(binding.id) : 0;
       const projects = await this.desktop.listProjects(binding ? binding.sourceId ?? "" : undefined);
+      if (binding) this.assertShortcutBinding(input.peerId, binding, generation);
+      else this.applications.requireCodex();
       this.reply(input, { text: `Проекты Codex · ${projects.length}\n\n${projects.slice(page * 10, page * 10 + 10)
         .map(project => `${short(project.title)}\n${project.id}`).join("\n\n").slice(0, 3_500) || "На этой странице проектов нет."}` });
       return true;
@@ -701,7 +704,10 @@ export class TaskPanels {
       return;
     }
     if (action.command === "projects" && input.peerId === this.access.ownerId) {
+      const scope = this.panelScope(input.peerId, state);
       const projects = await this.desktop.listProjects();
+      this.applications.requireCodex();
+      scope.check();
       const next = this.newState(input.peerId, null, "projects");
       this.show(input.peerId, next, { text: `Проекты Codex · ${projects.length}\n\n${projects.map(project => `${short(project.title)}\n${project.workspace}`).join("\n\n").slice(0, 3_000)}\n\n${this.desktop.capabilities.createTask ? "Новая задача создаётся через меню менеджера." : "Создание новых задач через это подключение пока недоступно."}`, buttons: [this.button(input.peerId, next, "Меню", "home")] }); return;
     }
