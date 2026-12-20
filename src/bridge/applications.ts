@@ -1,10 +1,27 @@
-import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, MessageHandle, OwnerAccess } from "./contracts.js";
+import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
+
+// Give factories the reads needed for admission and input preparation.
+// Only the gateway can issue a write or decide how to recover its receipt.
+export interface ApplicationChat extends Pick<BridgeChat, "pilotMembers" | "pilotFloor" | "pilotFiles"> {
+  readonly checkedDelivery: boolean;
+  readonly markerVerification: boolean;
+}
+
+export function applicationChat(chat: BridgeChat): ApplicationChat {
+  return {
+    get checkedDelivery() { return !!chat.sendChecked && !!chat.findSent; },
+    get markerVerification() { return !!chat.verifyPilotMarker; },
+    ...(chat.pilotMembers && { pilotMembers: (peer: number) => chat.pilotMembers!(peer) }),
+    ...(chat.pilotFloor && { pilotFloor: (peer: number) => chat.pilotFloor!(peer) }),
+    ...(chat.pilotFiles && { pilotFiles: (input: BridgeInput) => chat.pilotFiles!(input) }),
+  };
+}
 
 export interface ApplicationContext {
   readonly access: OwnerAccess;
   readonly store: BridgeStore;
-  readonly chat: BridgeChat;
+  readonly chat: ApplicationChat;
   readonly now: () => number;
 }
 
@@ -14,8 +31,11 @@ export interface ManagerEntry {
   readonly help: string;
 }
 
-// The bridge owns the inbox, peer ordering, delivery retries and rate limit.
-// A connection must prove the destination again before writing or reading back.
+export type DeliveryScope = { kind: "owner" } | ({
+  current(conversationMessageId?: number): boolean;
+  checkAudience(): Promise<void>;
+} & ({ kind: "session" } | { kind: "marker"; verified(): void; failed(): void }));
+
 export interface ApplicationConnection {
   handle(input: BridgeInput, receiptId: string): Promise<void>;
   /** Omit for live-only connections. Rotate on revoke/regrant. No I/O or new subscription. */
@@ -23,8 +43,7 @@ export interface ApplicationConnection {
   availableAction(input: BridgeInput, action: string): boolean;
   accepts(delivery: Delivery): boolean;
   deliveryLane(delivery: Delivery): string;
-  readbackBlocked(delivery: Delivery): boolean;
-  deliver(delivery: Delivery): Promise<MessageHandle>;
+  deliveryScope(delivery: Delivery): DeliveryScope;
   tick(): void;
   invalidate(source?: string): void;
   stop(): Promise<void>;
@@ -54,7 +73,7 @@ export class ApplicationRegistry {
   private readonly shutdowns = new Map<string, Promise<void>>();
   private closing?: Promise<void>;
 
-  constructor(options?: ApplicationContext & { readonly applications: readonly ApplicationRegistration[] }) {
+  constructor(options?: Omit<ApplicationContext, "chat"> & { readonly chat: BridgeChat; readonly applications: readonly ApplicationRegistration[] }) {
     this.ownerId = options?.access.ownerId;
     this.registrations = options ? [...options.applications] : [];
     if (!options) return;
@@ -75,7 +94,10 @@ export class ApplicationRegistry {
     }
     for (const app of this.registrations) {
       if (this.failures.has(app.key)) continue;
-      try { this.active.set(app.key, app.start(options)); }
+      try {
+        const { access, store, chat, now } = options;
+        this.active.set(app.key, app.start({ access, store, now, chat: applicationChat(chat) }));
+      }
       catch { this.failures.add(app.key); }
     }
   }

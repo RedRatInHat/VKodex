@@ -775,6 +775,28 @@ test("VK accepted a final but lost its acknowledgment, restart checks the receip
   assert.equal(s.state.store.pendingDeliveries().some(d => d.view.text === "Ответ 1"), false);
 });
 
+test("OpenCode Health and verify ignore pending VK receipts from earlier providers on the same peer", async t => {
+  const s = await scenario(t);
+  const { store, router } = s.state;
+  const before = router.health();
+  const add = (key: string) => {
+    store.enqueue(key, peer, { text: "old" });
+    store.sending(store.pendingDeliveries().find(d => d.key === key)!);
+    return store.pendingDeliveries().find(d => d.key === key)!;
+  };
+  const other = add("application:other:history");
+  store.denyReadback(other, access);
+  const denial = store.readbackDenial(other, access)!;
+  assert.ok(denial);
+  assert.equal(router.accepts(other), false);
+  assert.deepEqual(router.health(), before);
+  await s.send(12, "/opencode verify " + denial.nonce, { peerId: access.ownerId });
+  assert.deepEqual(store.readbackDenial(other, access), denial);
+  const native = add("reply:previous");
+  assert.equal(router.accepts(native), false);
+  assert.deepEqual(router.health(), before);
+});
+
 test("manager history access denial survives restart, never suppresses a new reply and requires a fresh owner decision", async t => {
   const s = await scenario(t);
   s.flags.loseVK = true;
@@ -791,7 +813,9 @@ test("manager history access denial survives restart, never suppresses a new rep
   assert.equal(s.flags.reads, 1);
   const pending = s.state.store.pendingDeliveries().find(d => d.id === original);
   assert.ok(pending);
-  await assert.rejects(s.state.router.deliver(pending), /Inactive OpenCode delivery/);
+  assert.ok(s.state.store.readbackDenial(pending, access));
+  await s.state.worker.flush();
+  assert.ok(s.state.store.pendingDeliveries().some(d => d.id === original));
   assert.equal(s.flags.reads, 1);
   assert.equal(s.state.router.health().state, "degraded");
   assert.match(s.state.router.health().detail, /VK.+код 15/u);

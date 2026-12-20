@@ -1,10 +1,10 @@
-import type { BridgeChat, Delivery, OwnerAccess } from "./contracts.js";
-import { ChatRateLimitError } from "./contracts.js";
+import type { BridgeChat, Delivery, MessageHandle, OwnerAccess } from "./contracts.js";
+import { ChatHistoryDeniedError, ChatRateLimitError } from "./contracts.js";
 import { BridgeStore } from "./store.js";
-import { ApplicationRegistry } from "./applications.js";
+import { ApplicationRegistry, type ApplicationConnection } from "./applications.js";
 
 export class AccessGate {
-  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore) {}
+  constructor(readonly access: OwnerAccess, private readonly store: BridgeStore) {}
 
   async check(peerId: number, _fresh = false): Promise<boolean> {
     if (peerId === this.access.ownerId) return true;
@@ -59,6 +59,57 @@ export class DeliveryWorker {
     return !!binding?.attached && binding.peerId === delivery.peerId;
   }
 
+  private async deliverApplication(d: Delivery, provider: string, connection: ApplicationConnection): Promise<void> {
+    const scope = connection.deliveryScope(d);
+    const current = (cmid?: number) => {
+      if (this.applications.connection(provider) !== connection || !this.store.currentApplicationDelivery(d, provider) ||
+          !connection.accepts(d) || this.store.readbackDenial(d, this.gate.access)) return false;
+      if (scope.kind === "owner") return d.bindingId === null && d.peerId === this.gate.access.ownerId;
+      return d.peerId > 2_000_000_000 && (scope.kind === "marker" ? d.bindingId === null && !d.firstView : d.bindingId !== null) &&
+        scope.current(cmid);
+    };
+    if (!current() || !this.chat.sendChecked || !this.chat.findSent ||
+        (scope.kind === "marker" && !this.chat.verifyPilotMarker)) throw Error("Unavailable application delivery");
+
+    try {
+      let receipt: MessageHandle | null;
+      if (d.firstView) {
+        // A previous write may have reached VK. A lost receipt only
+        // authorizes a lookup, including on restart and after access returns.
+        if (scope.kind !== "owner") await scope.checkAudience();
+        if (!current()) throw Error("Stale delivery lookup");
+        receipt = await this.chat.findSent(d.peerId, d.firstView, d.id).catch((error: unknown) => {
+          if (error instanceof ChatHistoryDeniedError) this.store.denyReadback(d, this.gate.access);
+          throw error;
+        });
+      } else {
+        let claimed = false;
+        receipt = await this.chat.sendChecked(d.peerId, d.view, d.id, async () => {
+          // This callback runs inside the VK write queue after rate limiting.
+          if (scope.kind !== "owner") {
+            if (!current()) throw Error("Stale application delivery");
+            await scope.checkAudience();
+          }
+          if (!current() || !this.store.claimApplicationDelivery(d, provider)) throw Error("Already attempted");
+          claimed = true;
+        });
+        if (!claimed) throw Error("VK gateway skipped authorization");
+      }
+      if (receipt?.peerId !== d.peerId || !Number.isSafeInteger(receipt.conversationMessageId) ||
+          receipt.conversationMessageId <= 0 || !current(receipt.conversationMessageId)) throw Error("Unconfirmed VK delivery");
+      if (scope.kind === "marker") {
+        await scope.checkAudience();
+        if (!current() || !await this.chat.verifyPilotMarker!(receipt, d.view.text, d.id) || !current(receipt.conversationMessageId))
+          throw Error("Unconfirmed VK marker");
+        scope.verified();
+      }
+      this.store.delivered(d, receipt);
+    } catch (error) {
+      if (scope.kind === "marker") scope.failed();
+      throw error;
+    }
+  }
+
   private async deliver(): Promise<void> {
     if (this.now() < (this.store.getValue<number>("vk-delivery-paused-until") ?? 0)) return;
     let attempted = 0;
@@ -75,25 +126,20 @@ export class DeliveryWorker {
           if (held.has(lane)) continue;
           // A denied readback keeps its lane ordered without consuming a
           // delivery attempt or polling VK again after a process restart.
-          if (connection.readbackBlocked(delivery)) { held.add(lane); continue; }
+          if (this.store.readbackDenial(delivery, this.gate.access)) { held.add(lane); continue; }
         } catch { void this.applications.disconnect(provider); continue; }
         if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(lane); continue; }
         if (attempted >= this.maxDeliveriesPerFlush) return;
         attempted++;
         try {
           if (delivery.id > 2_147_483_647) throw Error("VK random_id range exhausted");
-          const handle = await connection.deliver(delivery);
-          if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0)
-            throw Error("Invalid VK receipt");
-          this.store.delivered(delivery, handle);
+          await this.deliverApplication(delivery, provider, connection);
           this.store.recordDeliverySuccess(this.now());
           this.retries.delete(delivery.id);
         } catch (error) {
           held.add(lane);
-          try {
-            if (connection.readbackBlocked(delivery)) this.retries.delete(delivery.id);
-            else this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
-          } catch { void this.applications.disconnect(provider); }
+          if (this.store.readbackDenial(delivery, this.gate.access)) this.retries.delete(delivery.id);
+          else this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
           if (error instanceof ChatRateLimitError) {
             this.store.setValue("vk-delivery-paused-until", this.now() + error.retryAfterMs);
             return;

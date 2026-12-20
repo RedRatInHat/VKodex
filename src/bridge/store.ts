@@ -1011,6 +1011,47 @@ export class BridgeStore {
     if (key.startsWith("application:")) return key.split(":", 2)[1] ?? "";
     return undefined;
   }
+
+  // Registered applications issue immutable sends. Codex edits and activity
+  // have their own revision rules and never enter this path.
+  currentApplicationDelivery(d: Delivery, provider: string): boolean {
+    if (d.kind !== "send" || d.revision !== 1 || d.handle || !provider || this.deliveryProvider(d.key) !== provider) return false;
+    // An unbound marker may introduce a session or renew its own binding.
+    // It cannot be used to write to a peer reserved by another application.
+    if (d.bindingId === null && d.peerId > 2_000_000_000 && (!hasProvider(this.db) ||
+        this.db.prepare("SELECT 1 FROM bridge_bindings WHERE peer_id=? AND provider<>?").get(d.peerId, provider))) return false;
+    if (d.bindingId !== null && !this.db.prepare("SELECT 1 FROM bridge_bindings WHERE id=? AND peer_id=? " +
+      "AND provider=? AND host_id=? AND attached=0").get(d.bindingId, d.peerId, provider, "@" + provider)) return false;
+    return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
+      "AND kind='send' AND revision=? AND delivered_revision<revision AND handle IS NULL AND view=? AND (first_view IS NULL OR first_view=view)")
+      .get(d.id, d.key, d.bindingId, d.peerId, d.revision, JSON.stringify(d.view));
+  }
+
+  claimApplicationDelivery(d: Delivery, provider: string): boolean {
+    return this.atomic(() => this.currentApplicationDelivery(d, provider) &&
+      this.db.prepare("UPDATE bridge_delivery SET first_view=view WHERE id=? AND first_view IS NULL").run(d.id).changes === 1);
+  }
+
+  private readbackKey(d: Delivery, access: OwnerAccess) {
+    // Keep the durable key for previously denied OpenCode receipts.
+    const provider = this.deliveryProvider(d.key);
+    if (!provider) throw Error("Unknown application delivery");
+    const prefix = provider === "opencode" ? "oc-readback" : "application-readback:" + provider;
+    return [prefix, access.groupId, access.ownerId, d.peerId, d.bindingId, d.id, d.revision].join(":");
+  }
+
+  readbackDenial(d: Delivery, access: OwnerAccess) {
+    if (!d.firstView) return undefined;
+    const key = this.readbackKey(d, access);
+    const nonce = this.getValue<string>(key);
+    return nonce ? { key, nonce } : undefined;
+  }
+
+  denyReadback(d: Delivery, access: OwnerAccess) {
+    if (d.firstView && this.isPending(d) && !this.readbackDenial(d, access))
+      this.setValue(this.readbackKey(d, access), randomUUID().replaceAll("-", "").slice(0, 16));
+  }
+
   originalInput(input: BridgeInput): BridgeInput {
     const id = JSON.stringify([input.peerId, input.eventId]);
     const row = this.db.prepare("SELECT payload FROM bridge_inbox WHERE id=?").get(id) as { payload: string | null } | undefined;

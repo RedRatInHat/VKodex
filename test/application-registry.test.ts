@@ -14,11 +14,15 @@ const context = { access, chat: {} as BridgeChat, store: {} as BridgeStore, now:
 const input: BridgeInput = { senderId: 99, peerId: 99, text: "/pick", eventId: "message:22" };
 const unreachable = (): never => { throw Error("no dispatch expected"); };
 
+function deliveryChat(chat: Pick<BridgeChat, "sendChecked" | "findSent" | "verifyPilotMarker"> & Partial<Pick<BridgeChat, "send">>) {
+  return chat as BridgeChat;
+}
+
 function fixture(key: string, overrides: Partial<ApplicationConnection> = {}) {
   const calls: string[] = [];
   const connection: ApplicationConnection = {
     handle: unreachable, accepts: () => true, availableAction: () => false,
-    deliveryLane: () => "1", readbackBlocked: () => false, deliver: unreachable,
+    deliveryLane: () => "1", deliveryScope: () => ({ kind: "owner" }),
     tick() { calls.push("tick"); },
     invalidate(source) { calls.push("changed " + source); },
     async stop() { calls.push("stop"); }, ...overrides,
@@ -149,19 +153,148 @@ test("adapter errors never publish native exception text or stop another adapter
   assert.deepEqual(other.calls, ["start", "tick", "changed only-here", "tick", "stop"]);
 });
 
+test("the registry never gives a factory a VK writer or a receipt lookup", () => {
+  const { registration } = fixture("other");
+  const chat = { send: unreachable, edit: unreachable, sendChecked: unreachable, findSent: unreachable,
+    verifyPilotMarker: unreachable, delete: unreachable, pilotMembers: async () => [99, -23] } as unknown as BridgeChat;
+  const registry = new ApplicationRegistry({ ...context, chat, applications: [{
+    ...registration, start(ctx) {
+      for (const method of ["send", "edit", "delete", "sendChecked", "findSent", "verifyPilotMarker"])
+        assert.equal(method in ctx.chat, false, method);
+      assert.equal(typeof ctx.chat.pilotMembers, "function");
+      return registration.start(ctx);
+    },
+  }] });
+  assert.ok(registry.connection("other"));
+});
+
+test("the gateway obtains one send claim and only looks up the original receipt after a lost reply", async t => {
+  const store = new BridgeStore();
+  t.after(() => store.close());
+  const sent: number[] = [], reads: number[] = [];
+  const chat = deliveryChat({
+    async sendChecked(_peer, _view, id, authorize) {
+      await authorize();
+      sent.push(id);
+      throw Error("reply lost");
+    },
+    async findSent(peerId, view, id) {
+      reads.push(id);
+      assert.deepEqual(view, { text: "once" });
+      return { peerId, conversationMessageId: 11 };
+    },
+  });
+  const boot = () => {
+    const registry = new ApplicationRegistry({ ...context, store, chat, applications: [fixture("two").registration] });
+    return new DeliveryWorker(chat, store, new AccessGate(access, store), 0, Date.now, 50, registry);
+  };
+  const key = "application:two:lost";
+  store.enqueue(key, access.ownerId, { text: "once" });
+  const id = store.pendingDeliveries()[0]!.id;
+  await boot().flush();
+  assert.deepEqual(sent, [id]);
+  assert.deepEqual(store.pendingDeliveries()[0]!.firstView, { text: "once" });
+  await boot().flush();
+  assert.deepEqual(reads, [id]);
+  assert.deepEqual(sent, [id]);
+  assert.deepEqual(store.deliveryHandle(key), { peerId: 99, conversationMessageId: 11 });
+});
+
+test("a stale application cannot write after disconnection in the VK queue or claim a late receipt", async t => {
+  for (const when of ["queued", "accepted", "readback"]) {
+    const store = new BridgeStore();
+    t.after(() => store.close());
+    const key = "application:two:" + when;
+    store.enqueue(key, access.ownerId, { text: "reply" });
+    if (when === "readback") store.sending(store.pendingDeliveries()[0]!);
+    let sent = 0, reads = 0;
+    const chat = deliveryChat({
+      async sendChecked(peerId, _view, _id, authorize) {
+        if (when === "queued") await registry.disconnect("two");
+        await authorize();
+        sent++;
+        if (when === "accepted") await registry.disconnect("two");
+        return { peerId, conversationMessageId: 12 };
+      },
+      async findSent(peerId) {
+        reads++;
+        await registry.disconnect("two");
+        return { peerId, conversationMessageId: 12 };
+      },
+    });
+    const registry = new ApplicationRegistry({ ...context, store, chat, applications: [fixture("two").registration] });
+    await new DeliveryWorker(chat, store, new AccessGate(access, store), 0, Date.now, 50, registry).flush();
+    assert.equal(sent, when === "accepted" ? 1 : 0);
+    assert.equal(reads, when === "readback" ? 1 : 0);
+    assert.equal(registry.connection("two"), undefined);
+    assert.equal(store.deliveryHandle(key), null);
+    assert.equal(!!store.pendingDeliveries()[0]!.firstView, when !== "queued");
+  }
+});
+
+test("provider, audience and the original peer must still match inside a registered VK write", async t => {
+  const store = new BridgeStore(":memory:", { openCode: true });
+  t.after(() => store.close());
+  const db = store["db"];
+  migrateBindingProviders(db, "applications");
+  const peer = 2_000_000_221;
+  db.prepare("INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached) " +
+    "VALUES ('a', 'one', '@one', 'root', 'session', 'Fixture', ?, 0)").run(peer);
+  const written: number[] = [], authorized: string[] = [];
+  let checked = 0;
+  const app = fixture("one", { deliveryScope: () => ({
+    kind: "session", current: () => true,
+    async checkAudience() {
+      checked++;
+      db.prepare("UPDATE bridge_bindings SET peer_id = ? WHERE id = 'a'").run(peer + 1);
+    },
+  }) });
+  const foreign = fixture("two", { deliveryScope: app.connection.deliveryScope });
+  const marker = fixture("marker", { deliveryScope: () => ({
+    kind: "marker", current: () => true, checkAudience: async () => {}, verified: unreachable, failed: unreachable,
+  }) });
+  const chat = deliveryChat({
+    async sendChecked(peerId, view, _id, authorize) {
+      authorized.push(view.text);
+      await authorize();
+      written.push(peerId);
+      return { peerId, conversationMessageId: 11 };
+    },
+    findSent: unreachable,
+    verifyPilotMarker: async () => true,
+  });
+  const registry = new ApplicationRegistry({ ...context, store, chat, applications: [
+    app.registration, foreign.registration, marker.registration, fixture("private").registration,
+  ] });
+  store.enqueue("application:two:other", peer, { text: "foreign" }, "a");
+  store.enqueue("application:marker:wrong", peer, { text: "marker" });
+  store.enqueue("application:private:wrong", peer, { text: "private" });
+  store.enqueue("application:one:bound", peer, { text: "moved" }, "a");
+  await new DeliveryWorker(chat, store, new AccessGate(access, store), 0, Date.now, 50, registry).flush();
+  assert.deepEqual(written, []);
+  assert.deepEqual(authorized, ["moved"]);
+  assert.equal(checked, 1);
+  assert.equal(store.pendingDeliveries().filter(d => !d.firstView).length, 4);
+});
+
 test("disabled, unrecognized and stale deliveries stay in their own lane while ordinary VK delivery continues", async t => {
   const store = new BridgeStore();
   t.after(() => store.close());
   const sent: string[] = [];
-  const chat = { async send(peerId: number, view: { text: string }) {
-    sent.push(view.text);
-    return { peerId, conversationMessageId: 12 };
-  } } as unknown as BridgeChat;
+  const chat = deliveryChat({
+    async send(peerId, view) {
+      sent.push(view.text);
+      return { peerId, conversationMessageId: 12 };
+    },
+    async sendChecked(peerId, view, _id, authorize) {
+      await authorize();
+      sent.push(view.text);
+      return { peerId, conversationMessageId: 11 };
+    },
+    findSent: unreachable,
+  });
   const rejected = fixture("one", { accepts: () => false });
-  const valid = fixture("two", { async deliver(d) {
-    sent.push(d.view.text);
-    return { peerId: d.peerId, conversationMessageId: 11 };
-  } });
+  const valid = fixture("two");
   const faulty = fixture("faulty", { accepts: unreachable });
   const registry = new ApplicationRegistry({ ...context, store, chat,
     applications: [rejected.registration, valid.registration, faulty.registration] });

@@ -1,4 +1,4 @@
-import { ApplicationRegistry } from "../src/bridge/applications.js";
+import { ApplicationRegistry, applicationChat } from "../src/bridge/applications.js";
 import { openCodeApplication } from "../src/opencode/application.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -620,7 +620,7 @@ test("a duplicate identity, peer or source cannot acquire a second session", t =
   const a = f.a.connect(), b = f.b.connect();
   for (const entry of [{ ...b, peerId: a.peerId }, { ...b, source: a.source }, { ...b, target: a.target }]) {
     const store = new BridgeStore(":memory:", { openCode: true });
-    try { assert.throws(() => new OpenCodeRouter(access, store, f.chat, [a, entry])); }
+    try { assert.throws(() => new OpenCodeRouter(access, store, applicationChat(f.chat), [a, entry])); }
     finally { store.close(); }
   }
 });

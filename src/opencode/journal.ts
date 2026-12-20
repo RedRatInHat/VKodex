@@ -433,12 +433,6 @@ export class OpenCodeJournal {
     }
   }
 
-  claimDelivery(id: number, revision: number, bindingId: string | null, peerId: number): boolean {
-    return this.db.prepare("UPDATE bridge_delivery SET first_view=view WHERE id=? AND revision=? AND delivered_revision<revision " +
-      "AND binding_id IS ? AND peer_id=? AND first_view IS NULL AND handle IS NULL AND kind='send'")
-      .run(id, revision, bindingId, peerId).changes === 1;
-  }
-
   current(input: BridgeInput): boolean {
     return matchesInputRoute(input, this.route(input.peerId), key => this.receipt(key));
   }

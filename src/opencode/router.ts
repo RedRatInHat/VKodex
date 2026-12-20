@@ -8,8 +8,9 @@ import { checkCatalog, entryCode, ownerFeatures, picker, projectLabel, sessionEn
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
-import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "../bridge/contracts.js";
-import { ChatHistoryDeniedError, isTaskMenuRequest } from "../bridge/contracts.js";
+import type { ApplicationChat, DeliveryScope } from "../bridge/applications.js";
+import type { BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "../bridge/contracts.js";
+import { isTaskMenuRequest } from "../bridge/contracts.js";
 import { taskCardLines } from "../bridge/interactive-view.js";
 import type { BridgeStore } from "../bridge/store.js";
 import type { CompactAttempt, Destination, OpenCodeBinding, OpenCodeJournal, Operation, Receipt, Renewal } from "./journal.js";
@@ -157,9 +158,9 @@ class SessionRoute {
   private heldDelivery?: { id: number; reason: keyof typeof membershipIssues };
   private readonly observedEpochs = new Set<string>();
 
-  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
+  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: ApplicationChat,
     readonly pilot: OpenCodePilot, private readonly notice: () => string, private readonly now: () => number = Date.now) {
-    if (!store.openCode?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.sendChecked || !chat.findSent ||
+    if (!store.openCode?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.checkedDelivery ||
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
     this.journal = store.openCode;
     // The catalog is fixed for the lifetime of this connection. A changed
@@ -409,7 +410,7 @@ class SessionRoute {
 
   private async chatBoundary() {
     const floor = await this.chat.pilotFloor!(this.pilot.peerId).catch(() => 0);
-    if (floor === "hidden" && this.chat.verifyPilotMarker) return floor;
+    if (floor === "hidden" && this.chat.markerVerification) return floor;
     if (typeof floor !== "number") throw new ChatBoundaryUnavailable();
     if (!Number.isSafeInteger(floor) || floor < 1) throw new ChatBoundaryUnavailable();
     return floor;
@@ -1340,7 +1341,7 @@ export class OpenCodeRouter {
   private readonly codes = new Map<string, SessionRoute>();
   private nextRoute = 0;
 
-  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, private readonly chat: BridgeChat,
+  constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore, chat: ApplicationChat,
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
@@ -1381,20 +1382,11 @@ export class OpenCodeRouter {
     return "oc-private:list:" + routes.map(r => r.code).sort().join(",") + ":";
   }
 
-  private readbackKey(d: Delivery) {
-    return ["oc-readback", this.access.groupId, this.access.ownerId, d.peerId, d.bindingId, d.id, d.revision].join(":");
-  }
-
-  readbackBlocked(d: Delivery) {
-    return !!d.firstView && !!this.store.getValue<string>(this.readbackKey(d));
-  }
-
   private denials() {
     return this.store.pendingDeliveries().flatMap(d => {
       if (!d.firstView || !this.accepts(d)) return [];
-      const key = this.readbackKey(d);
-      const nonce = this.store.getValue<string>(key);
-      return nonce ? [{ key, nonce, delivery: d }] : [];
+      const denial = this.store.readbackDenial(d, this.access);
+      return denial ? [{ ...denial, delivery: d }] : [];
     });
   }
 
@@ -1486,7 +1478,7 @@ export class OpenCodeRouter {
   }
 
   accepts(d: Delivery): boolean {
-    if (this.stopped || d.kind !== "send" || d.revision !== 1) return false;
+    if (this.stopped || d.kind !== "send" || d.revision !== 1 || this.store.deliveryProvider(d.key) !== "opencode") return false;
     if (d.key.startsWith("oc:pair:")) return d.bindingId === null && !!this.peers.get(d.peerId)?.ownsDelivery(d);
     if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.exchanging() ?? false;
     if (d.peerId !== this.access.ownerId || d.bindingId !== null) return false;
@@ -1498,39 +1490,16 @@ export class OpenCodeRouter {
     return this.codes.get(d.key.split(":", 3)[1] ?? "")?.allowed() ?? false;
   }
 
-  async deliver(d: Delivery) {
-    const route = d.key.startsWith("oc-private:") ? undefined : this.peers.get(d.peerId);
-    const active = () => this.accepts(d) && this.store.isPending(d) && (!route || route.ownsDelivery(d));
-    if (!active() || this.readbackBlocked(d)) throw Error("Inactive OpenCode delivery");
-    const check = async () => {
-      await route?.checkDeliveryMembers(d);
-      if (!active()) throw Error("Stale delivery");
+  deliveryScope(d: Delivery): DeliveryScope {
+    if (d.key.startsWith("oc-private:")) return { kind: "owner" };
+    const route = this.peers.get(d.peerId);
+    if (!route) throw Error("Missing OpenCode destination");
+    const audience = {
+      current: (cmid?: number) => route.ownsDelivery(d, cmid),
+      checkAudience: () => route.checkDeliveryMembers(d),
     };
-    const send = () => this.chat.sendChecked!(d.peerId, d.view, d.id, async () => {
-      await check();
-      if (!this.store.openCode!.claimDelivery(d.id, d.revision, d.bindingId, d.peerId)) throw Error("Already attempted");
-    });
-    if (route && d.bindingId === null) {
-      try {
-        const receipt = await send();
-        await check();
-        if (receipt.peerId !== d.peerId || !route.ownsDelivery(d, receipt.conversationMessageId) ||
-            !await this.chat.verifyPilotMarker!(receipt, d.view.text, d.id) || !active()) throw new ChatBoundaryUnavailable();
-        route.invalidate();
-        return receipt;
-      } catch (error) {
-        route.markerFailed(d.key);
-        throw error;
-      }
-    }
-    if (d.firstView) await check();
-    const receipt = d.firstView ? await this.chat.findSent!(d.peerId, d.firstView, d.id).catch((error: unknown) => {
-      if (error instanceof ChatHistoryDeniedError && this.store.isPending(d))
-        this.store.setValue(this.readbackKey(d), randomUUID().replaceAll("-", "").slice(0, 16));
-      throw error;
-    }) : await send();
-    if (!receipt || (route && !route.ownsDelivery(d, receipt.conversationMessageId))) throw Error("Unconfirmed VK delivery");
-    return receipt;
+    if (d.bindingId !== null) return { kind: "session", ...audience };
+    return { kind: "marker", ...audience, verified: () => route.invalidate(), failed: () => route.markerFailed(d.key) };
   }
 
   async sync() {
