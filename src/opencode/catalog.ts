@@ -32,13 +32,13 @@ export function checkCatalog(pilots: readonly CatalogEntry[]) {
   if (catalogConflicts(pilots).size) throw Error("Ambiguous or invalid OpenCode catalog");
 }
 
-export function ownerFeatures({ ownerText }: Pick<OpenCodePilot, "ownerText">) {
+export function ownerFeatures({ ownerText, creation }: Pick<OpenCodePilot, "ownerText" | "creation">) {
   return [...(ownerText ? ["owner-text"] : []), ...(ownerText?.compact ? ["compact"] : []),
     ...(ownerText?.models ? ["models", ownerText.models] : []), ...(ownerText?.files ? ["files"] : []),
-    ...(ownerText?.createSession ? ["new-session"] : [])];
+    ...(ownerText?.createSession ? ["new-session"] : []), ...(creation ? ["created", creation.ticket.id] : [])];
 }
 
-export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText">, access: OwnerAccess,
+export function entryCode(pilot: Pick<OpenCodePilot, "source" | "target" | "peerId" | "ownerText" | "creation">, access: OwnerAccess,
   binding?: Pick<OpenCodeBinding, "permissionRevision" | "models">) {
   const { directory, projectID, sessionID, version } = pilot.target;
   const permissionRevision = binding?.permissionRevision;

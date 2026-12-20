@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { BridgeStore } from "../bridge/store.js";
 import type { OwnerAccess } from "../bridge/contracts.js";
 import type { SessionTarget } from "./session.js";
@@ -24,6 +25,13 @@ export class CreationJournal {
     const op = record.parse(this.store.getValue(this.head + ":" + id));
     if (op.ticket.id !== id) throw Error("Inconsistent creation receipt");
     return op;
+  }
+
+  // A later creation moves the project head, not the proof for an existing chat.
+  confirms(receipt: CreationRecord, sessionID: string) {
+    const { ticket, result } = record.parse(receipt);
+    return "sessionID" in result && result.sessionID === sessionID &&
+      isDeepStrictEqual(this.store.getValue(this.head + ":" + ticket.id), receipt);
   }
 
   reserve(previous: string | null, id: string, now: number): CreationRecord {

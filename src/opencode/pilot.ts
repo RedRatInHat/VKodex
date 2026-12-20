@@ -2,7 +2,7 @@ import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
 import { ordinaryInput } from "./text.js";
 import { desktopWait } from "./interaction.js";
-import { createOrCheck, creationTicket, creationMode, creationResult, type CreationClient } from "./creation.js";
+import { createOrCheck, createdSession, creationRecord, creationTicket, creationMode, creationResult, type CreationClient } from "./creation.js";
 import { modelGrant, permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
 import { z } from "zod";
 import {
@@ -19,7 +19,7 @@ export const renewalScope = renewalEvidence.extend({
   bindingId: z.string().uuid(), previous: z.string().regex(/^[0-9a-f]{64}$/u).nullable(),
 });
 export type PilotPin = {
-  pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness;
+  pid: number; ppid: number; target: SessionTarget; witness: DesktopWitness | z.infer<typeof createdWitness>;
   expires: number | null; texts: readonly string[]; ownerText?: OwnerText | undefined;
   renewal?: z.infer<typeof renewalScope> | undefined;
 };
@@ -32,17 +32,25 @@ const audience = z.object({ source: z.string().uuid(), peerId: positive.refine(v
   ownerId: positive.refine(v => v < 2_000_000_000), groupId: positive, compact: z.literal(true).optional(),
   models: modelGrant.optional(), files: z.literal(true).optional(), createSession: z.literal(true).optional() }).strict()
   .refine(a => [a.models, a.compact, a.files].filter(Boolean).length <= 1);
+const sessionID = z.string().regex(/^ses_[a-zA-Z0-9]+$/);
+const selection = z.object({ agent: label, model: z.object({ modelID: label, providerID: label }).strict() }).strict();
+export const desktopWitness = z.object({ prompt: marker, answer: marker,
+    prefixIds: z.array(z.string().regex(/^msg_[a-zA-Z0-9_]+$/u).max(128)).min(1).max(sessionHistoryLimit - 4)
+      .refine(ids => new Set(ids).size === ids.length).optional(),
+    selection }).strict();
+const createdWitness = z.object({ receipt: creationRecord, fromSessionID: sessionID, selection,
+  prefixIds: z.never().optional() }).strict();
 export const pilotPin = z.object({
   pid: positive, ppid: positive, expires: positive.nullable(), texts: markers, ownerText: audience.optional(),
   renewal: renewalScope.optional(),
-  target: z.object({ sessionID: z.string().regex(/^ses_[a-zA-Z0-9]+$/), projectID: label,
+  target: z.object({ sessionID, projectID: label,
     directory: z.string().refine(v => path.isAbsolute(v)), version: z.literal("1.18.21") }).strict(),
-  witness: z.object({ prompt: marker, answer: marker,
-    prefixIds: z.array(z.string().regex(/^msg_[a-zA-Z0-9_]+$/u).max(128)).min(1).max(sessionHistoryLimit - 4)
-      .refine(ids => new Set(ids).size === ids.length).optional(),
-    selection: z.object({ agent: label,
-    model: z.object({ modelID: label, providerID: label }).strict() }).strict() }).strict(),
+  witness: z.union([desktopWitness, createdWitness]),
 }).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0 && pin.expires !== null)
+  .refine(({ witness, ownerText, renewal, expires, target }) => !("receipt" in witness) ||
+    (!!ownerText && expires === null && !renewal && !ownerText.models && !ownerText.compact && !ownerText.files &&
+      !ownerText.createSession && witness.fromSessionID !== target.sessionID &&
+      "sessionID" in witness.receipt.result && witness.receipt.result.sessionID === target.sessionID))
   .refine(pin => !pin.ownerText?.createSession || pin.expires === null)
   .refine(pin => !pin.renewal || (pin.ownerText && (pin.target.projectID === "global" ||
     (pin.witness.prefixIds && existingProjectID.safeParse(pin.target.projectID).success))))
@@ -143,12 +151,14 @@ function refuseChangedScope(error: unknown): false {
 
 export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink) {
   const pin = pilotPin.parse(config);
-  const { target } = pin;
+  const { target, witness } = pin;
+  const privateProject = () => host.project.id === target.projectID && path.isAbsolute(host.directory) &&
+    !path.relative(target.directory, host.directory) && host.privateCreation?.() === true;
   if (!link.available() || target.version !== "1.18.21" || process.pid !== pin.pid || process.ppid !== pin.ppid ||
     !pinCurrent(pin) ||
     !path.isAbsolute(target.directory) || !path.isAbsolute(host.directory) ||
     path.relative(target.directory, host.directory) !== "" || host.project.id !== target.projectID ||
-    !/^ses_[a-zA-Z0-9]+$/.test(target.sessionID) || !pin.witness.prompt || !pin.witness.answer) {
+    ("receipt" in witness && (!host.client.session.list || !privateProject()))) {
     throw Error("unpaired host");
   }
   // Do not change the hello of an existing /12 pairing. Seeing /12 alone
@@ -161,7 +171,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const grant = pin.ownerText?.models;
   const models = grant && host.client.provider && { grant, provider: host.client.provider };
   if ((grant || pin.ownerText?.files) && !host.client.provider) throw Error("Model catalog unavailable");
-  const session = new OpenCodeSession(host.client.session, target, pin.witness, !!pin.ownerText,
+  let session = "receipt" in witness ? undefined : new OpenCodeSession(host.client.session, target, witness, !!pin.ownerText,
     pin.ownerText?.compact === true, models, pin.renewal, pin.ownerText?.files ? host.client.provider : undefined);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
@@ -177,11 +187,12 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
     link.close();
   }
   function valid() {
-    return !closed && !failed && live.get(key) === dispose && link.available() && pinCurrent(pin);
+    return !closed && !failed && live.get(key) === dispose && link.available() && pinCurrent(pin) &&
+      (!("receipt" in witness) || privateProject());
   }
   function event(raw: unknown) {
     if (closed) return;
-    const notice = session.notice(raw);
+    const notice = session?.notice(raw);
     if (dirty || (!notice && !concerns(raw, key))) return;
     dirty = true;
     if (attached && valid()) {
@@ -208,6 +219,12 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         if (attached || (op.uncertain && (!permitsInput(pin, op.uncertain.parts[0].text) ||
           (op.uncertain.parts.length > 1 && !pin.ownerText?.files)))) return dispose();
         dirty = false;
+        if ("receipt" in witness) {
+          if (op.legacyTextCount !== undefined || (op.saved && !op.saved.created)) return dispose();
+          session = await createdSession(host.client.session, { ...target, sessionID: witness.fromSessionID },
+            witness.receipt, witness.selection, authorized);
+        }
+        if (!session) return dispose();
         const boundary = await session.attach(op.saved, op.uncertain, op.legacyTextCount);
         if (!authorized() || (dirty && !op.saved)) return dispose();
         attached = true;
@@ -215,7 +232,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         if (dirty) link.post({ epoch, kind: "changed" });
         return;
       }
-      if (!attached) return dispose();
+      if (!attached || !session) return dispose();
       if (op.kind === "new-session") {
         if (!canCreate) return dispose();
         const result = await createOrCheck(host.client.session, target, op.ticket, op.mode, () =>

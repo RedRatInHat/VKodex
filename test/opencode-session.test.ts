@@ -632,6 +632,37 @@ test("a confirmed empty OpenCode session accepts the first VK input without send
   await assert.rejects(again.read(), HistoryGap);
 });
 
+test("a dedicated private pilot checks a creation receipt on attach without a second create or a prompt", async t => {
+  const f = blankProject();
+  const wire = pilot();
+  const ownerText = { source: crypto.randomUUID(), peerId: 2_000_000_001, ownerId: 42, groupId: 101 };
+  const witness = { receipt: f.receipt, fromSessionID: f.parent.sessionID, selection: { agent, model } };
+  const pin = { ...wire.pin, expires: null, texts: [], ownerText, witness };
+  const host = { ...wire.host, client: { session: f.client }, privateCreation: () => true };
+  assert.throws(() => connectPilot(host, { ...pin, target: f.parent }, wire.link));
+  assert.throws(() => connectPilot(host, { ...pin, ownerText: undefined }, wire.link));
+  assert.throws(() => connectPilot(host, { ...pin, ownerText: { ...ownerText, createSession: true } }, wire.link));
+  assert.throws(() => connectPilot(host, { ...pin, ownerText: { ...ownerText, files: true } }, wire.link));
+  assert.throws(() => connectPilot({ ...host, privateCreation: () => false }, pin, wire.link));
+  let canRead = true;
+  const server = connectPilot({ ...host, privateCreation: () => canRead }, pin, wire.link);
+  t.after(server.dispose);
+  const client = new PilotClient(server.hello, req => {
+    void server.receive(req).then(() => {
+      for (const frame of wire.frames.splice(0)) client.receive(frame);
+      if (!wire.link.available()) client.close();
+    });
+  }, () => {}, 2000, process.pid);
+  assert.equal(client.createSession, undefined);
+  assert.equal((await client.attach()).created, true);
+  assert.equal((await client.read()).count, 0);
+  assert.equal(f.sent(), 0);
+  await client.submit(input);
+  assert.equal(f.sent(), 1);
+  canRead = false;
+  await assert.rejects(client.read());
+});
+
 test("an empty session needs its exact private root and rejects a competing first input", async () => {
   const f = blankProject();
   const connect = () => f.open().then(s => s.attach());

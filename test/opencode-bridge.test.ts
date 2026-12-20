@@ -23,6 +23,8 @@ import { TaskManager } from "../src/bridge/manager.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
 import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
+import { CreationJournal } from "../src/opencode/creation-journal.js";
+import { creationTitle, type CreationRecord } from "../src/opencode/creation.js";
 import { OpenCodeSession, prepareText, textInputSchema, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
@@ -44,14 +46,17 @@ function admitted(body: TextInput) {
 }
 
 async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false, persistent = false,
-  createSession?: NonNullable<ReturnType<OpenCodePilot["connection"]>>["createSession"], empty = false) {
+  createSession?: NonNullable<ReturnType<OpenCodePilot["connection"]>>["createSession"],
+  first?: "created" | "concurrent" | "unapproved") {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
   let vkFloor = 1000;
   const baseline = answer("msg_before", "do not deliver");
-  const witness = empty ? { title: "VKodex · " + randomUUID(), created: Date.now(), selection } : undefined;
-  const messages: unknown[] = empty ? [] : [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
+  const ticket = { id: randomUUID(), at: Date.now() };
+  const witness = first ? { title: creationTitle(ticket), created: ticket.at, selection } : undefined;
+  const messages: unknown[] = first ? [] : [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
+  let creation: CreationRecord | undefined;
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
   const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true,
@@ -79,6 +84,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     pilotFiles: (input: BridgeInput) => loader!(input),
     pilotMembers: async () => {
       ++flags.memberChecks;
+      if (first === "concurrent" && flags.memberChecks === 2) messages.push(initial());
       onMembers?.();
       return flags.allowed ? [42, -101] : [42, -101, 3];
     },
@@ -109,6 +115,10 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   const boot = () => {
     const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     store.recover();
+    if (first && first !== "unapproved" && !creation) {
+      const journal = new CreationJournal(store, access, target);
+      creation = journal.finish(journal.reserve(null, ticket.id, ticket.at), { state: "created", sessionID });
+    }
     const provider = { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa", models: {
       small: { id: "small", attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
     } }] } }) };
@@ -120,6 +130,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     const gateway = chat as unknown as BridgeChat;
     const applications = new ApplicationRegistry({ access, store, chat: gateway, now: () => clock,
       applications: [openCodeApplication({ pilots: [{ source, target, peerId: peer, ...(renewal ? { renewal } : {}),
+      ...(creation && { creation }),
       ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}),
         ...(files ? { files: true as const } : {}), ...(createSession ? { createSession: true as const } : {}) } } : {}),
       ...(persistent ? { control } : {}),
@@ -144,7 +155,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   assert.ok(button);
   await send(2, "", { peerId: 42, eventId: "callback:bind", action: button.action });
   await state.worker.flush();
-  assert.equal(openCodeJournal(state.store)!.bindings().length, 1);
+  assert.equal(openCodeJournal(state.store)!.bindings().length, first && first !== "created" ? 0 : 1);
   assert.equal(state.store.bindings().length, 0);
   return { get state() { return state; }, file, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     onMembers(check: () => void) { onMembers = check; },
@@ -1986,8 +1997,10 @@ test("shared publication on OpenCode", async t => {
 });
 
 test("empty OpenCode session publishes the first answer once across restarts and repeated VK input", async t => {
-  const s = await scenario(t, false, true, false, false, false, undefined, true);
+  const s = await scenario(t, false, true, false, false, true, undefined, "created");
   assert.equal(s.inputs.length, 0);
+  const journal = new CreationJournal(s.state.store, access, target);
+  journal.reserve(journal.current()!.ticket.id, randomUUID(), Date.now());
   await s.send(9, "Первый запрос");
   assert.equal(s.inputs.length, 1);
   for (let i = 0; i < 2; i++) {
@@ -1998,6 +2011,16 @@ test("empty OpenCode session publishes the first answer once across restarts and
   }
   assert.equal(s.inputs.length, 1);
   assert.deepEqual(s.vk.filter(m => m.peerId === peer && m.view.text.startsWith("Ответ")).map(m => m.view.text), ["Ответ 1"]);
+});
+
+test("an empty boundary cannot replace Desktop proof or publish an input during VK confirmation", async t => {
+  for (const first of ["unapproved", "concurrent"] as const) {
+    const s = await scenario(t, false, true, false, false, true, undefined, first);
+    await s.state.router.sync();
+    assert.equal(openCodeJournal(s.state.store)!.bindings().length, 0);
+    assert.equal(s.inputs.length, 0);
+    assert.equal(s.vk.filter(m => m.peerId === peer).length, 0);
+  }
 });
 
 test("owner route publishes a verified preamble before the final and neither hidden parts nor duplicates on recovery", async t => {

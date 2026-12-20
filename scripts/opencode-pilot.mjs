@@ -13,7 +13,7 @@ import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
 import { commission, directoryId, inspectPilotHost, verifyModelSource } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
-import { existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
+import { desktopWitness, existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
 const fs = new DefaultFilesystem();
@@ -23,7 +23,7 @@ const shape = z.object({ pid: z.number().int().positive(), birthTicks: z.string(
 const projectScope = z.object({
   directory: z.string(), directoryId: z.string().regex(/^\d+:\d+$/u),
   projectID: existingProjectID, sessionID: pilotPin.shape.target.shape.sessionID,
-  prefixIds: pilotPin.shape.witness.shape.prefixIds.unwrap(),
+  prefixIds: desktopWitness.shape.prefixIds.unwrap(),
 }).strict();
 const renewedProject = projectScope.extend({ projectID: z.literal("global"),
   prefixIds: z.union([z.tuple([]), projectScope.shape.prefixIds]) });

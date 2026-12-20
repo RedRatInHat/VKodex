@@ -371,6 +371,7 @@ async function listen(directory: string, { settings, approved, textProcess, read
   const pilot: OpenCodePilot = {
     peerId, source, target: pin.target, authorized, conflicting: () => conflict, connection: () => enabled() ? current : undefined,
     ...(control ? { control } : {}),
+    ...("receipt" in pin.witness ? { creation: pin.witness.receipt } : {}),
     ...(pin.renewal ? { renewal: renewalForPin(pin, textProcess)! } : {}),
     ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
     permitsInput: text => permitsInput(pin, text),

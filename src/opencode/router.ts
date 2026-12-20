@@ -33,6 +33,7 @@ export interface OpenCodePilot {
   readonly peerId: number; readonly source: string; readonly target: SessionTarget;
   readonly renewal?: Renewal & { readonly textWindow?: string };
   readonly ownerText?: OwnerText;
+  readonly creation?: CreationRecord;
   readonly control?: ConnectionControl;
   readonly conflicting?: () => boolean;
   readonly connection: () => Link | undefined;
@@ -116,7 +117,12 @@ class SessionRoute {
     const matches = !scope || (scope.peerId === this.pilot.peerId && scope.source === this.pilot.source &&
       scope.ownerId === this.access.ownerId && scope.groupId === this.access.groupId);
     try {
-      if (matches && !this.stopped && this.pilot.authorized?.() !== false) return true;
+      if (matches && !this.stopped && this.pilot.authorized?.() !== false) {
+        const { creation, target } = this.pilot;
+        if (!creation || (scope && this.pilot.control && !this.pilot.renewal && !scope.createSession &&
+            !scope.models && !scope.files && !scope.compact &&
+            new CreationJournal(this.store, this.access, target).confirms(creation, target.sessionID))) return true;
+      }
     } catch { /* Unavailable permission is a denial. */ }
     if (this.pairing) this.markerFailed(this.pairing.key);
     return false;
@@ -163,6 +169,7 @@ class SessionRoute {
     if (!("id" in b)) return !grant;
     if (grant && grant.bindingId !== b.id) return false;
     const binding = b as OpenCodeBinding;
+    if (this.store.getValue("oc-creation:" + binding.id) !== (this.pilot.creation?.ticket.id ?? null)) return false;
     const { window, legacyTextCount } = this.journal.admission(binding);
     if (window?.tag === grant?.tag) return true;
     // Only the explicit, journalled transition from a text-only session
@@ -324,12 +331,13 @@ class SessionRoute {
     this.observedEpochs.add(client.epoch);
     try {
       const boundary = await client.attach(prior, undefined, b && this.journal.admission(b).legacyTextCount);
+      if (!!boundary.created !== !!this.pilot.creation) throw new HistoryGap("Unconfirmed origin");
       if (prior && !isDeepStrictEqual(boundary, prior)) throw new HistoryGap("Changed checkpoint");
       await this.members();
       if (floor !== await this.chatBoundary()) throw new ChatBoundaryUnavailable();
       // Last async operation, after VK. Do not let Desktop input during
       // audience/cursor checks become the first publication of a new grant.
-      if (prior) await this.confirmIdle(client, boundary);
+      if (prior || boundary.created) await this.confirmIdle(client, boundary);
       if (client !== this.pilot.connection() || !this.allowed() || this.now() >= until ||
           this.binding()?.id !== b?.id || this.store.peerReserved(this.pilot.peerId)) throw Error("Changed pilot");
       if (floor === "hidden") {
@@ -362,11 +370,14 @@ class SessionRoute {
           (b.models ? " Разовый выбор модели сброшен. Для смены модели отправь /model." : "") });
         return;
       }
+      if (this.pilot.creation && (!this.allowed() || !boundary.created || boundary.ids.length || boundary.observed.length))
+        throw new HistoryGap("Changed creation receipt");
       const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
         target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
         ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}),
         ...(this.pilot.ownerText?.files ? { files: true } : {}),
         ...(this.pilot.ownerText?.models ? { models: this.pilot.ownerText.models } : {}) });
+      if (this.pilot.creation) this.store.setValue("oc-creation:" + b.id, this.pilot.creation.ticket.id);
       this.status(b, "idle");
       this.queue(b, "start", { text: "OpenCode подключён. Пересылаются новые ответы этой сессии. Состояние — /status." });
     });
@@ -413,6 +424,7 @@ class SessionRoute {
       await this.members();
       await this.confirmIdle(p.client, p.boundary);
       if (!this.pilot.renewal) await this.members();
+      if (p.boundary.created) await this.confirmIdle(p.client, p.boundary);
       if (!this.markerCurrent(p.key)) throw new ChatBoundaryUnavailable();
       this.activate(p.client, p.boundary, receipt.conversationMessageId);
     } catch (error) {
