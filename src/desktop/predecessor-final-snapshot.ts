@@ -5,6 +5,7 @@ import { access, lstat, mkdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
+import { hasProvider } from "../bridge/application-schema.js";
 
 const HASH = /^[a-f0-9]{64}$/u;
 const MAX_SOURCE_IDS = 64;
@@ -98,11 +99,12 @@ async function canonicalDirectory(directoryPath: string): Promise<string> {
 
 function bindingVector(db: Database, sources: readonly string[]): readonly PredecessorFinalBindingGeneration[] {
   const placeholders = sources.map(() => "?").join(",");
+  const native = hasProvider(db) ? "b.provider='codex'" : "b.host_id <> '@opencode'";
   const rows = db.prepare(`
     SELECT b.id, b.host_id, b.thread_id, b.source_id, v.value AS generation_value
     FROM bridge_bindings AS b
     LEFT JOIN bridge_values AS v ON v.key = 'stream-generation:' || b.id
-    WHERE b.host_id <> '@opencode' AND b.source_id IN (${placeholders})
+    WHERE ${native} AND b.source_id IN (${placeholders})
     ORDER BY b.id
   `).all(...sources) as BindingRow[];
   return Object.freeze(rows.map(row => {

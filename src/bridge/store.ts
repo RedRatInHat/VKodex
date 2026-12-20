@@ -3,7 +3,8 @@ import path from "node:path";
 import { statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
-import { hasProvider, OpenCodeJournal } from "../opencode/journal.js";
+import { OpenCodeJournal } from "../opencode/journal.js";
+import { bindingColumns, hasProvider } from "./application-schema.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
@@ -11,12 +12,6 @@ import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { comparablePath } from "../core/paths.js";
 import type { LocalInputFile } from "../domain/models.js";
 import type { TaskObservationCheckpoint } from "../core/task-observation.js";
-
-const bindingColumns = `id TEXT PRIMARY KEY, host_id TEXT NOT NULL, thread_id TEXT NOT NULL, title TEXT NOT NULL,
-  peer_id INTEGER UNIQUE, chat_id INTEGER, chat_state TEXT NOT NULL DEFAULT 'planned',
-  attached INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0,
-  source_id TEXT NOT NULL DEFAULT '', source_label TEXT, rollout_path TEXT,
-  UNIQUE(host_id, thread_id, source_id)`;
 
 /** @internal Keep the per-tick transfer scan on the indexed key prefix. */
 export const TRANSFER_SCAN_SQL = "SELECT value FROM bridge_values WHERE key GLOB 'transfer:*'";

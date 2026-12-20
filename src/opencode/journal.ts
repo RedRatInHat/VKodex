@@ -4,6 +4,7 @@ import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
+import { hasProvider, installProviderColumn } from "../bridge/application-schema.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { inspectBinding, requireIdle } from "./inspection.js";
 import { HistoryGap, boundarySchema, inputProof, type InputProof, type SessionBoundary, type SessionTarget, type TextInput } from "./session.js";
@@ -36,17 +37,9 @@ export type Receipt = InputRoute & { inactive?: true; connection?: string | null
 
 // No schema changes on the default path. A disabled installation that has
 // previously opted in still needs to recognise its peers and reject replay.
-export function hasProvider(db: Database): boolean {
-  return (db.pragma("table_info(bridge_bindings)") as { name: string }[]).some(c => c.name === "provider");
-}
-
 function install(db: Database) {
-  if (db.prepare("SELECT 1 FROM bridge_bindings WHERE host_id = '@opencode'").get()) throw Error("Reserved host in use");
+  installProviderColumn(db);
   db.exec(
-    "ALTER TABLE bridge_bindings ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex' " +
-    "CHECK ((provider = 'codex' AND host_id <> '@opencode') OR (provider = 'opencode' AND host_id = '@opencode' AND attached = 0));" +
-    "CREATE TRIGGER protect_provider BEFORE UPDATE ON bridge_bindings WHEN OLD.provider <> NEW.provider OR OLD.provider = 'opencode' " +
-    "BEGIN SELECT RAISE(ABORT, 'Immutable OpenCode binding'); END;" +
     "CREATE TABLE bridge_input_routes (inbox_id TEXT PRIMARY KEY REFERENCES bridge_inbox(id), receipt TEXT NOT NULL);" +
     "CREATE TABLE opencode_sessions (binding_id TEXT PRIMARY KEY REFERENCES bridge_bindings(id), destination TEXT NOT NULL, boundary TEXT NOT NULL);"
   );
