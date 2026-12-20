@@ -241,10 +241,10 @@ export class BridgeHealthMonitor {
     const stageStorage = this.store.stageStorageStats();
     const stagedPilot = runtime.stagedFilePilot ?? STAGED_FILE_PILOT_DISABLED;
     checks.push({ name: "stage_pilot", state: "ok", detail: stagedPilot.mode === "single-chat"
-      ? `Изолированная staging-пилот включена только для VK peer ${stagedPilot.peerId}; автоматическая уборка staged-копий отключена.`
+      ? `Подготовка копий файлов включена только для беседы VK ${stagedPilot.peerId}. Автоматическая очистка копий отключена.`
       : stagedPilot.mode === "all-chats"
-        ? "Подготовка неизменных staged-копий включена для всех бесед; автоматическая уборка staged-копий отключена."
-      : "Изолированная staging-пилот отключена; новые файлы отправляются из исходных байтов, автоматическая уборка staged-копий отключена." });
+        ? "Подготовка неизменных копий файлов включена для всех бесед. Автоматическая очистка копий отключена."
+      : "Подготовка копий файлов отключена. Новые файлы отправляются из исходных байтов. Автоматическая очистка копий отключена." });
     const pendingAge = stageStorage.oldestPendingAt === null ? 0 : Math.max(0, checkedAt - stageStorage.oldestPendingAt);
     const atStageQuota = stageStorage.chargedBytes >= 2 * 1024 * 1024 * 1024 || stageStorage.chargedCount >= 2_048;
     const stageState: HealthState = stageStorage.legacyUnaccounted || atStageQuota || pendingAge > 10 * 60_000 ? "degraded" : "ok";

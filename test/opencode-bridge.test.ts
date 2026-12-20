@@ -469,7 +469,7 @@ test("renewing an expired OpenCode pilot fences old inputs, late replies and cal
   await s.send(12, "/opencode", { peerId: 42 });
   await s.state.worker.flush();
   const button = s.vk.at(-1)!.view.buttons![0]!;
-  assert.equal(button.label, "Возобновить пилот");
+  assert.equal(button.label, "Возобновить доступ");
   await s.send(13, "", { peerId: 42, eventId: "callback:resume", action: button.action });
   await s.state.worker.flush();
   assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), [before]);

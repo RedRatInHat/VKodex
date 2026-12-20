@@ -77,7 +77,7 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
   if ((hasFiles && !canRead) || input.attachments?.length || input.attachmentError || context.origin === "edit" || input.mergedEventIds)
     return reject(grant
       ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. " + grant.hint
-      : "Пилот " + task.menu.application + " принимает отдельные текстовые сообщения. Запрос не отправлен.");
+      : task.menu.application + " в этой беседе принимает только текст. Запрос не отправлен.");
 
   const keyboard = inputKeyboard(task.menu, context.receipt);
   if (!keyboard) return;

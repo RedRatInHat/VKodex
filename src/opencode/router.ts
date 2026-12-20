@@ -447,7 +447,7 @@ class SessionRoute {
       p.client.close();
     }
     delete this.pairing;
-    this.manager(p.key, this.attached === p.client ? "Пилот OpenCode подключён." :
+    this.manager(p.key, this.attached === p.client ? "OpenCode подключён." :
       "Подключение отменено. " + reason + " Автоматического повтора не будет. Проверь /opencode.");
   }
 
@@ -579,7 +579,7 @@ class SessionRoute {
           (this.pilot.ownerText.files ? " Прямые вложения с текстом (PNG, JPEG, WebP, PDF, до 10 файлов и 1 МБ суммарно) попадут в историю OpenCode и к провайдеру модели." : "") +
           (models ? " Выбор модели через /model у провайдера " +
             models.providerID + " — " + models.ids.join(", ") + "." : "")
-        : "Разрешены только контрольные сообщения пилота.";
+        : "В этой беседе разрешены только контрольные сообщения.";
       if (b && !this.active(b)) return this.manager(key, card + mode +
         "\nВозобновить доступ к прежней сессии? Сообщения за паузу не отправятся. До подтверждения не пиши в беседу. Возможна проверочная отметка VK.",
         { kind: "bind", previous: b });
@@ -637,7 +637,7 @@ class SessionRoute {
       }
       // The marker's outcome gets a single private reply when it settles.
       // An interim instruction to wait must not survive an aborted attempt.
-      if (!this.pairing) this.manager(key, "Пилот OpenCode подключён.");
+      if (!this.pairing) this.manager(key, "OpenCode подключён.");
       return;
     }
     if (!b || !op) throw Error("Missing operation");
@@ -936,7 +936,8 @@ class SessionRoute {
     if (request.kind === "model") return this.chooseModel(context, b, request);
     if (request.kind === "compact") return this.compact(context, b, request.button);
     const { text, files } = request;
-    if (text.length > 8192 || this.pilot.permitsInput?.(text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
+    if (text.length > 8192) return refuse("Сообщение длиннее 8192 символов. Сократи его и отправь снова.");
+    if (this.pilot.permitsInput?.(text) === false) return refuse("Такая команда или тип сообщения недоступны в этой сессии OpenCode.");
     const expired = "Срок отправки истёк. Запрос не отправлен.";
     if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(expired);
     const models = b.models && this.models(b);

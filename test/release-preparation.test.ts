@@ -93,6 +93,25 @@ async function fixture(name: string, sdkVersion = "0.177.4", externalDependencie
     dependenciesRoot, mode: "prepare" };
 }
 
+test("production guard rejects diagnostic text in the shipped output without printing the payload", async () => {
+  const cwd = path.join(root, "build-check");
+  const dir = path.join(cwd, "dist", "src", "opencode");
+  await mkdir(dir, { recursive: true });
+  const check = () => execFile(process.execPath, [path.resolve("scripts/assert-production-build.mjs")], { cwd });
+  const file = path.join(dir, "answer.js");
+  await writeFile(file, 'export const reply = "OpenCode подключён.";');
+  await check();
+  for (const text of ["VKOC-P4-OK", "VKOC_IND21_OK", "Пилот OpenCode подключён.", "[DEBUG] internal"]) {
+    await writeFile(file, 'export const reply = "' + text + '";');
+    await assert.rejects(check(), (error: Error) => error.message.includes("answer.js") && !error.message.includes(text));
+  }
+  await writeFile(file, "console.debug('private output');");
+  await assert.rejects(check(), /answer\.js/u);
+  await writeFile(file, 'export const reply = "OpenCode подключён.";');
+  await writeFile(file + ".map", JSON.stringify({ sourcesContent: ["VKOC-P4-OK"] }));
+  await assert.rejects(check(), /answer\.js\.map/u);
+});
+
 test("release preparation validates a pinned, secret-free release and refuses overwrite", async () => {
   const options = await fixture("success");
   const dry = await prepareRelease({ ...options, mode: "dry-run" }, noopBuild);

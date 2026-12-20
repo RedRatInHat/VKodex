@@ -6,7 +6,7 @@ import { openCodeHealth, OpenCodeRouter, type OpenCodePilot } from "./router.js"
 
 const manager: ManagerEntry = {
   hint: "Сессии и статус OpenCode — кнопка «OpenCode» или /opencode.",
-  help: "/opencode — подключение и статус пилота OpenCode",
+  help: "/opencode — подключение и статус сессий OpenCode",
 };
 
 export function desktopOpenCode(env: NodeJS.ProcessEnv): DesktopApplication {

@@ -37,7 +37,7 @@ export function sessionManager(catalog: CatalogControls, store: Pick<Application
     const bound = (binding: Binding) => ({ ...scope, bindingId: binding.id, generation: binding.revision });
     if (state.kind === "bind") {
       const grant = state.features;
-      const label = state.previous ? "Возобновить пилот" : grant?.models ? "Текст и модели" :
+      const label = state.previous ? "Возобновить доступ" : grant?.models ? "Текст и модели" :
         grant?.compact ? "Текст и сжатие" : grant?.files ? "Текст и файлы" : grant ? "Подключить обычный текст" : labels.bind;
       return { text, buttons: [tokens.issue("bind", state.previous ? bound(state.previous) : scope, {}, label)] };
     }
