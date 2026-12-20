@@ -1537,6 +1537,25 @@ test("owner text OpenCode menu navigates the bound task without submitting to ei
   assert.equal(s.inputs.length, 1);
 });
 
+test("registered help stops advertising prompts and files when the source is offline and recovers after reading it", async t => {
+  const s = await scenario(t, false, true, false, true, true);
+  const help = async (id: number) => {
+    await s.send(id, "/help");
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  assert.match((await help(10)).text, /файлов PNG/u);
+  s.flags.offline = true;
+  const offline = await help(11);
+  assert.match(offline.text, /^\/status\b/mu);
+  assert.doesNotMatch(offline.text, /продолжает сессию|передаётся как уточнение|файлов PNG/u);
+  assert.match(offline.text, /недоступен|приостановлен/u);
+  assert.deepEqual(offline.buttons?.map(b => b.label), ["Меню задачи"]);
+  s.flags.offline = false;
+  assert.match((await help(12)).text, /продолжает сессию/u);
+  assert.equal(s.inputs.length, 0);
+});
+
 test("OpenCode menu hides actions without a fresh session and never reveals unsafe selection metadata", async t => {
   const s = await scenario(t, false, true, true);
   const last = initial();

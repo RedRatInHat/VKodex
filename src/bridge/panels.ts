@@ -216,12 +216,14 @@ export function accountUsageText(usages: readonly AccountUsage[]): string {
 
 export function taskCardText(binding: Binding, details: TaskDetails): string {
   const context = details.context ? `${details.context.percent.toFixed(1)}% · ${number(details.context.used)} / ${number(details.context.window)} токенов` : "нет данных";
-  const lines = taskCardLines(short(binding.title), statuses[details.status], details.model, binding.sourceLabel);
-  lines.push(`Рассуждение: ${details.effort ?? "нет данных"}`);
-  const failure = taskFailureText(details.failure);
-  if (failure && details.status === "failed") lines.push(failure);
-  if (details.nextModel && (details.nextModel !== details.model || details.nextEffort !== details.effort)) lines.push(`Следующий ход: ${details.nextModel} · ${details.nextEffort ?? "по умолчанию"}`);
-  lines.push(`Контекст: ${context}`, "Контекст — по последним данным Codex, не суммарный расход за задачу.", "", "Сообщение в беседе продолжает эту задачу. /menu — открыть меню снова.");
+  const next = details.nextModel && (details.nextModel !== details.model || details.nextEffort !== details.effort)
+    ? { model: details.nextModel, detail: details.nextEffort ?? "по умолчанию" } : undefined;
+  const lines = taskCardLines({
+    title: short(binding.title), status: statuses[details.status], model: details.model, catalog: binding.sourceLabel,
+    effort: details.effort ?? "нет данных", failure: details.status === "failed" ? taskFailureText(details.failure) : undefined,
+    next, context: { value: context, source: "Контекст — по последним данным Codex, не суммарный расход за задачу." },
+  });
+  lines.push("", "Сообщение в беседе продолжает эту задачу. /menu — открыть меню снова.");
   return lines.join("\n");
 }
 

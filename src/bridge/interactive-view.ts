@@ -39,8 +39,28 @@ export function pageSize(count: number, nested: boolean) {
 }
 
 /** Only presentation is shared. Each provider supplies its own verified data and actions. */
-export function taskCardLines(title: string, status: string, model: string | null | undefined, catalog?: string): string[] {
-  return [title, ...(catalog ? [`Каталог: ${catalog}`] : []), `Статус: ${status}`, `Модель: ${model ?? "нет данных"}`];
+export interface TaskCard {
+  readonly title: string;
+  readonly status: string;
+  readonly model?: string | null | undefined;
+  readonly catalog?: string | undefined;
+  readonly agent?: string | undefined;
+  readonly effort?: string | undefined;
+  readonly failure?: string | null | undefined;
+  readonly next?: { model: string; detail: string } | undefined;
+  readonly context?: { value: string; source: string };
+}
+
+export function taskCardLines(card: TaskCard): string[] {
+  const lines = [card.title];
+  if (card.catalog) lines.push("Каталог: " + card.catalog);
+  lines.push("Статус: " + card.status, "Модель: " + (card.model ?? "нет данных"));
+  if (card.agent) lines.push("Агент: " + card.agent);
+  if (card.effort) lines.push("Рассуждение: " + card.effort);
+  if (card.failure) lines.push(card.failure);
+  if (card.next) lines.push("Следующий ход: " + card.next.model + " · " + card.next.detail);
+  if (card.context) lines.push("Контекст: " + card.context.value, card.context.source);
+  return lines;
 }
 
 /** Bound only the read-only manager dashboard, never prompts or confirmations. */

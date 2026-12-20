@@ -15,7 +15,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { ApplicationChat } from "../bridge/applications.js";
 import type { BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { isTaskMenuRequest, typedButton } from "../bridge/contracts.js";
-import { taskCardLines } from "../bridge/interactive-view.js";
+import { sessionPanel } from "../bridge/session-panel.js";
 import type { ApplicationStore } from "../bridge/application-store.js";
 import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Receipt, type Renewal } from "./journal.js";
 import { HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
@@ -951,69 +951,45 @@ class SessionRoute {
   }
 
   private async taskMenu(b: OpenCodeBinding, tag: string | undefined, page: SessionPage, blocked: boolean): Promise<View> {
-    const keyboard = taskKeyboard(b, tag);
-    // Help needs a fresh observation only for commands that depend on session state.
-    const staticHelp = page === "help" && (blocked || (!b.models && !b.compact));
-    const current = staticHelp ? undefined
+    // A help screen which advertises text, files or mutations needs the same
+    // current state as the home screen. A blocked receipt cannot enable them.
+    const current = page === "help" && blocked ? undefined
       : await this.observe(b, !!b.models && page !== "session").catch(error => this.lost(b, error));
-    if (page !== "help" && current && (current.snap.status === "question" || current.snap.status === "permission"))
-      return keyboard.refresh(this.report(b) + "\nПосле ответа обнови состояние.", page);
     const snap = current?.snap;
     const { state, text, last } = this.currentStatus(b);
     const held = blocked || this.blocking(b) || this.journal.compaction(b.id) || last?.issue;
     const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
     const selectable = idle && this.selectableModels(b, snap);
-    const after = page !== "session" && current && !held && this.readyForCompact(b, current.client, current.snap);
-    const { render, help } = keyboard.page(page, {
+    const after = page !== "session" && current && idle && this.readyForCompact(b, current.client, current.snap);
+    const activity = snap?.status === "question" || snap?.status === "permission" ? "waiting"
+      : held || !current || (state === "idle" && !idle) ? "held"
+      : idle ? "idle" : state === "busy" ? "busy" : "other";
+    const selection = snap?.selection;
+    const model = selection?.model;
+    const name = model && modelGrant.safeParse({ providerID: model.providerID, ids: [model.modelID] }).success
+      ? model.providerID + "/" + model.modelID : undefined;
+    const agent = selection?.agent;
+    const project = projectLabel(this.pilot);
+    const choice = b.models && this.store.getValue<ModelChoice>("oc-model-choice:" + b.id);
+    const canSend = snap && snap.count + 2 <= sessionHistoryLimit && !snap.selection.model.variant;
+    return sessionPanel(taskKeyboard(b, tag), page, {
+      client: "OpenCode Desktop", version: b.target.version, manager: picker.controls.command,
+      status: text[state], activity, model: name,
+      agent: agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent) ? agent : undefined,
+      catalog: current && !protectedText(project) ? project : undefined,
+      history: snap ? { count: snap.count, shortId: b.target.sessionID.slice(4).slice(-8) } : undefined,
+      create: page === "help" && this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
+      files: b.files ? "К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ." : undefined,
+      input: !b.ownerText ? "control" : canSend ? "steer" : "desktop",
+      choice: !choice || !b.models ? undefined : selectable && current && this.currentChoice(b, current.client, current.snap, choice)
+        ? { model: b.models.providerID + "/" + choice.id } : "stale",
+      report: () => this.report(b), delivery: () => this.notices.deliveryStatus(b.id).detail,
+    }, {
       selectable: !!selectable,
       compact: current && after ? token => this.store.setValue(token, {
         bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch, until: this.now() + 120_000,
       } satisfies CompactButton) : undefined,
     });
-    if (page === "help") {
-      const commands = ["OpenCode · Команды", ...help()];
-      if (b.files) commands.push("К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ.");
-      commands.push(b.ownerText ? "Обычное сообщение продолжает сессию. Во время работы оно передаётся как уточнение."
-        : "В этой беседе принимаются только контрольные сообщения.");
-      commands.push("Управление подключением — /opencode в личном чате с ботом.");
-      if (this.creationEnabled(b)) commands.push("Новая сессия — /opencode new " + this.code + " в личном чате с ботом.");
-      return render(commands.join("\n"));
-    }
-    if (page === "status") return render(this.report(b));
-
-    const project = projectLabel(this.pilot);
-    const selection = snap?.selection;
-    const model = selection?.model;
-    // A session without model selection can still report its last request.
-    // Apply the same public ID limits even when no catalog was granted.
-    const name = model && modelGrant.safeParse({ providerID: model.providerID, ids: [model.modelID] }).success
-      ? model.providerID + "/" + model.modelID : undefined;
-    const agent = selection?.agent;
-    const title = page === "session" ? "OpenCode " + b.target.version + " · Сессия" : "OpenCode · Меню задачи";
-    const lines = taskCardLines(title, text[state], name, current && !protectedText(project) ? project : undefined);
-    if (agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent)) lines.push("Агент: " + agent);
-    if (page === "session") {
-      if (snap) lines.push("Сообщений в истории: " + snap.count, "Модель и агент указаны по последнему запросу.");
-      if (snap) lines.push("Сессия: …" + b.target.sessionID.slice(4).slice(-8));
-      else lines.push(this.report(b));
-      return render(lines.join("\n"));
-    }
-    const choice = b.models && this.store.getValue<ModelChoice>("oc-model-choice:" + b.id);
-    const stale = choice && !(selectable && current && this.currentChoice(b, current.client, current.snap, choice));
-    if (choice && b.models && !stale)
-      lines.push("Следующий ход: " + b.models.providerID + "/" + choice.id + " · только для одного сообщения из VK");
-    const detailed = held || !current || (state === "idle" && !idle);
-    if (!detailed) lines.push("OpenCode Desktop подключён.", this.notices.deliveryStatus(b.id).detail);
-    lines.push("");
-    if (detailed) lines.push(this.report(b));
-    if (stale) lines.push("Выбор модели устарел. Перед отправкой выбери модель заново через /model.");
-    else if (current && !detailed && (current.snap.count + 2 > sessionHistoryLimit || current.snap.selection.model.variant))
-      lines.push("Продолжи в OpenCode Desktop. Ввод из VK для этой сессии сейчас недоступен.");
-    else if (!detailed && state === "busy" && b.ownerText) lines.push("Отправь уточнение сообщением в эту беседу.");
-    else if (!detailed && idle) lines.push(b.ownerText ? "Сообщение в беседе продолжает эту задачу." : "Принимаются только контрольные сообщения.");
-    if (b.ownerText && !b.models) lines.push("Смена модели из VK для этой сессии не включена.");
-    else if (b.models && idle && !selectable && !stale) lines.push("Выбор модели сейчас недоступен. Обнови меню после проверки провайдера.");
-    return render(lines.join("\n").trimEnd());
   }
 
   private async send(input: BridgeInput, key: string, r: Receipt, b: OpenCodeBinding) {

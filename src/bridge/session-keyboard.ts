@@ -15,7 +15,7 @@ interface SessionMenu {
   readonly modelListAlias?: boolean;
 }
 
-interface Availability {
+export interface Availability {
   readonly selectable: boolean;
   /** Bind a visible one-shot action to the verified native history. */
   readonly compact: ((token: string) => void) | undefined;
@@ -53,6 +53,8 @@ export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection,
   }
 
   return {
+    application: menu.application,
+    modelsEnabled: menu.models,
     resolve: (input: Pick<BridgeInput, "action" | "text">) => controls("home", "admission").resolve(input, decode),
     page(page: SessionPage, live: Availability) {
       const actions = controls(page, live);
