@@ -3,6 +3,7 @@ import type { ApplicationStore } from "./application-store.js";
 import type { BridgeInput, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "./contracts.js";
 import type { InputReceipt } from "./input-route.js";
 import { ManagerCatalog, type CatalogSession } from "./manager-catalog.js";
+import { membershipIssues, type MembershipIssue } from "./session-audience.js";
 import type { sessionCatalog } from "./session-catalog.js";
 
 // Foreground requests and observations share one sequence per session.
@@ -42,7 +43,6 @@ export interface SessionEndpoint extends CatalogSession {
   /** An unfinished pairing may still require cleanup after access expires. */
   readonly pairingPending?: boolean;
   ownsDelivery(delivery: Delivery, cmid?: number): boolean;
-  checkDeliveryMembers(delivery: Delivery): Promise<void>;
   markerFailed?(key: string): void;
   sync(): Promise<void>;
   stop(): Promise<void>;
@@ -53,6 +53,7 @@ export interface ManagerNotices {
   notice(): string;
   owner(code: string, key: string, view: View): void;
   inactive(input: BridgeInput, receipt: InputReceipt, reason?: string): void;
+  deliveryStatus(bindingId: string): { detail: string; ok: boolean };
 }
 
 interface DirectoryOptions<Route> {
@@ -68,6 +69,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
   private readonly routes: readonly Route[];
   private readonly manager: ManagerCatalog<Route>;
   private readonly peers = new Map<number, Route>();
+  private readonly held = new Map<number, { id: number; reason: MembershipIssue }>();
   private readonly privatePrefix: string;
   private readonly notices: ManagerNotices;
   private nextRoute = 0;
@@ -79,6 +81,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     const inactive = this.privatePrefix + "inactive:" + access.groupId + ":";
     this.notices = {
       notice: () => this.manager.notice(),
+      deliveryStatus: id => this.deliveryStatus(id),
       owner: (code, key, view) => store.outbox.owner(this.privatePrefix + code + ":" + key, view),
       inactive: (input, receipt, reason = options.inactive[0]) => {
         if (receipt.provider === store.provider && options.inactive.includes(reason) &&
@@ -186,10 +189,30 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     if (!route) throw Error("Missing session destination");
     const audience = {
       current: (cmid?: number) => route.ownsDelivery(d, cmid),
-      checkAudience: () => route.checkDeliveryMembers(d),
+      audienceChecked: (reason?: MembershipIssue) => {
+        if (d.bindingId === null) return;
+        if (reason) this.held.set(d.peerId, { id: d.id, reason });
+        else if (this.held.get(d.peerId)?.id === d.id) this.held.delete(d.peerId);
+      },
     };
     if (address.kind === "session") return { kind: "session", ...audience };
     return { kind: "marker", ...audience, verified: () => route.lane.invalidate(), failed: () => route.markerFailed!(d.key) };
+  }
+
+  private deliveryStatus(bindingId: string) {
+    const pending = this.store.outbox.pending().filter(d => d.bindingId === bindingId);
+    const first = pending[0];
+    const since = first && this.store.outbox.queuedAt(first.key);
+    const now = this.now();
+    const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
+    const unconfirmed = pending.some(d => d.firstView);
+    // A successful native observation cannot clear a held VK write.
+    const current = first && this.held.get(first.peerId);
+    const hold = current && current.id === first?.id ? current : undefined;
+    const detail = (hold ? "Доставка приостановлена — " + membershipIssues[hold.reason] + ". " : "") +
+      (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
+      (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "");
+    return { detail, ok: !unconfirmed && !hold && (!first || (age !== undefined && age < 30_000)) };
   }
 
   private async observe(route: Route) {

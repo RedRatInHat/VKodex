@@ -6,22 +6,24 @@ import type { ApplicationInputState, InputReceipt, InputSource } from "./input-r
 import { assertApplicationKey } from "./application-schema.js";
 import { catalogButton, catalogRequest, validCatalog, type CatalogControls } from "./session-catalog.js";
 import { sessionCommands } from "./session-controls.js";
+import { checkSessionAudience, type MembershipIssue } from "./session-audience.js";
 
 const managerCommands = new Set(["/apps", "/button", "/buttons", "/start", "/health", "/load", "/pc", "/list",
   "/sources", "/projects", "/attach", "/resume", "/detach", "/new", "/cancel", "/rename-vk"]);
 
 // Give factories the reads needed for admission and input preparation.
 // Only the gateway can issue a write or decide how to recover its receipt.
-export interface ApplicationChat extends Pick<BridgeChat, "pilotMembers" | "pilotFloor" | "pilotFiles"> {
+export interface ApplicationChat extends Pick<BridgeChat, "pilotFloor" | "pilotFiles"> {
+  checkAudience?(peer: number): Promise<void>;
   readonly checkedDelivery: boolean;
   readonly markerVerification: boolean;
 }
 
-export function applicationChat(chat: BridgeChat): ApplicationChat {
+export function applicationChat(chat: BridgeChat, access: OwnerAccess): ApplicationChat {
   return {
     get checkedDelivery() { return !!chat.sendChecked && !!chat.findSent; },
     get markerVerification() { return !!chat.verifyPilotMarker; },
-    ...(chat.pilotMembers && { pilotMembers: (peer: number) => chat.pilotMembers!(peer) }),
+    ...(chat.pilotMembers && { checkAudience: (peer: number) => checkSessionAudience(chat, access, peer) }),
     ...(chat.pilotFloor && { pilotFloor: (peer: number) => chat.pilotFloor!(peer) }),
     ...(chat.pilotFiles && { pilotFiles: (input: BridgeInput) => chat.pilotFiles!(input) }),
   };
@@ -41,7 +43,7 @@ export interface ManagerEntry {
 
 export type DeliveryScope = { kind: "owner" } | ({
   current(conversationMessageId?: number): boolean;
-  checkAudience(): Promise<void>;
+  audienceChecked?(issue?: MembershipIssue): void;
 } & ({ kind: "session" } | { kind: "marker"; verified(): void; failed(): void }));
 
 export interface ApplicationConnection {
@@ -138,9 +140,9 @@ export class ApplicationRegistry {
         const access = Object.freeze({ ownerId: options.access.ownerId, groupId: options.access.groupId });
         const scoped = applicationStore(store, app.key, access,
           () => !this.closing && !this.failures.has(app.key) && app.storage?.enabled !== false,
-          id => this.managerInputs.get(id) === app.key, app.catalog?.command);
+          id => this.managerInputs.get(id) === app.key, app.catalog?.command, now);
         const { currentInput } = scoped;
-        const started = app.start({ access, store: scoped, now, chat: applicationChat(chat) });
+        const started = app.start({ access, store: scoped, now, chat: applicationChat(chat, access) });
         this.active.set(app.key, { app: started, currentInput });
         if (started.connection && app.storage?.enabled === false) throw Error("Inactive application");
         if (started.connection?.inputState) {

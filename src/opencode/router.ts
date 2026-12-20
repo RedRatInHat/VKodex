@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
+import { membershipIssues, MembershipUnavailable } from "../bridge/session-audience.js";
 import { SessionDirectory, SessionLane, type ManagerNotices } from "../bridge/session-directory.js";
 import { managerButtons, type ManagerReceipt } from "../bridge/manager-buttons.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
@@ -60,17 +61,6 @@ type Decision = keyof typeof managerLabels;
 type Proof = { creation?: { epoch: string; previous: string | null }; operation?: string; revision?: number };
 type Action = ManagerReceipt<Decision, Proof>;
 type Buttons = ReturnType<typeof managerButtons<Decision, Proof>>;
-const membershipIssues = {
-  lookup: "не удалось получить список участников из VK",
-  audience: "состав беседы не подтверждён",
-};
-class MembershipUnavailable extends Error {
-  constructor(readonly reason: keyof typeof membershipIssues) {
-    super(membershipIssues[reason]);
-  }
-
-  get notice() { return "Проверка доступа — " + membershipIssues[this.reason] + "."; }
-}
 class ChatBoundaryUnavailable extends Error {}
 const offlinePilot = "Нет связи с плагином OpenCode. Подключение не выполнено. После восстановления связи открой /opencode.";
 const checkingMarker = "Сверка служебной отметки VK занимает до 90 секунд. Состояние подключения — /opencode.";
@@ -149,14 +139,13 @@ class SessionRoute {
   private pairing?: { key: string; text: string; client: Link; boundary: SessionBoundary; until: number; failed?: true };
   private stopped = false;
   private membershipIssue: keyof typeof membershipIssues = "audience";
-  private heldDelivery?: { id: number; reason: keyof typeof membershipIssues };
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, private readonly chat: ApplicationChat,
     readonly pilot: OpenCodePilot, private readonly notices: ManagerNotices, private readonly buttons: Buttons,
     private readonly now: () => number = Date.now) {
     const journal = openCodeJournal(store);
-    if (!journal?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.checkedDelivery ||
+    if (!journal?.enabled || !chat.checkAudience || !chat.pilotFloor || !chat.checkedDelivery ||
       !Number.isSafeInteger(pilot.peerId) || pilot.peerId <= 2_000_000_000) throw Error("OpenCode prerequisites unavailable");
     this.journal = journal;
     // The catalog is fixed for the lifetime of this connection. A changed
@@ -226,22 +215,8 @@ class SessionRoute {
   }
 
   private async members() {
-    let result: readonly number[];
-    try { result = await this.chat.pilotMembers!(this.pilot.peerId); }
-    catch { throw new MembershipUnavailable("lookup"); }
-    if (!this.allowed() || result.length !== 2 || !result.includes(this.access.ownerId) || !result.includes(-this.access.groupId))
-      throw new MembershipUnavailable("audience");
-  }
-
-  async checkDeliveryMembers(d: Delivery) {
-    // A successful session poll cannot confirm a different, pending VK write.
-    try { await this.members(); }
-    catch (error) {
-      if (d.bindingId !== null && error instanceof MembershipUnavailable)
-        this.heldDelivery = { id: d.id, reason: error.reason };
-      throw error;
-    }
-    if (this.heldDelivery?.id === d.id) delete this.heldDelivery;
+    await this.chat.checkAudience!(this.pilot.peerId);
+    if (!this.allowed()) throw new MembershipUnavailable("audience");
   }
 
   private manager(key: string, text: string, buttons?: Button[]) {
@@ -253,8 +228,6 @@ class SessionRoute {
     this.store.atomic(() => {
       this.store.outbox.session(id, b.id, view);
       if (parent) this.store.setValue("oc-parent:" + id, parent);
-      const since = "oc-queued:" + id;
-      if (this.store.getValue<number>(since) === null) this.store.setValue(since, this.now());
     });
   }
 
@@ -339,7 +312,7 @@ class SessionRoute {
       compacting: "идёт сжатие контекста, ввод приостановлен",
       offline: "связь с приложением потеряна" + (this.pilot.control ? ", жду автоматического подключения" : ""),
       permissions: membershipIssues[this.membershipIssue], checking: "проверяется связь" };
-    return { state, text, last, fresh, link, now };
+    return { state, text, last, fresh, link };
   }
 
   private readyToBind() {
@@ -366,24 +339,11 @@ class SessionRoute {
     } catch { return "назначение требует проверки"; }
   }
 
-  private deliveryStatus(b: OpenCodeBinding, now: number) {
-    const pending = this.store.outbox.pending().filter(d => d.bindingId === b.id);
-    // OpenCode deliveries are all immutable sends ordered by their durable ID.
-    const since = pending[0] && this.store.getValue<number>("oc-queued:" + pending[0].key);
-    const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
-    const unconfirmed = pending.some(d => d.firstView);
-    const hold = this.heldDelivery && pending[0]?.id === this.heldDelivery.id ? this.heldDelivery : undefined;
-    const detail = (hold ? "Доставка приостановлена — " + membershipIssues[hold.reason] + ". " : "") +
-      (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
-      (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "");
-    return { detail, ok: !unconfirmed && !hold && (!pending.length || (age !== undefined && age < 30_000)) };
-  }
-
   private summary(b: OpenCodeBinding): HealthCheckResult {
-    const { state, text, last, fresh, link, now } = this.currentStatus(b);
+    const { state, text, last, fresh, link } = this.currentStatus(b);
     const unknown = this.blocking(b);
     const compact = this.journal.compaction(b.id);
-    const delivery = this.deliveryStatus(b, now);
+    const delivery = this.notices.deliveryStatus(b.id);
     const waiting = !unknown && last && !last.issue && fresh && !!link && link === this.attached && last.awaiting;
     // Count time only up to the latest successful read. A stale timer cannot
     // by itself promote an unobserved idle transition to a missing result.
@@ -1043,7 +1003,7 @@ class SessionRoute {
     if (choice && b.models && !stale)
       lines.push("Следующий ход: " + b.models.providerID + "/" + choice.id + " · только для одного сообщения из VK");
     const detailed = held || !current || (state === "idle" && !idle);
-    if (!detailed) lines.push("OpenCode Desktop подключён.", this.deliveryStatus(b, this.now()).detail);
+    if (!detailed) lines.push("OpenCode Desktop подключён.", this.notices.deliveryStatus(b.id).detail);
     lines.push("");
     if (detailed) lines.push(this.report(b));
     if (stale) lines.push("Выбор модели устарел. Перед отправкой выбери модель заново через /model.");

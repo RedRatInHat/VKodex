@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { ManagerCatalog } from "../src/bridge/manager-catalog.js";
 import { sessionCatalog } from "../src/bridge/session-catalog.js";
-import { ApplicationRegistry, type ApplicationConnection, type ApplicationRegistration } from "../src/bridge/applications.js";
+import { ApplicationRegistry, applicationChat, type ApplicationConnection, type ApplicationRegistration } from "../src/bridge/applications.js";
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { BridgeStore } from "../src/bridge/store.js";
@@ -17,7 +17,7 @@ const context = { access, chat: {} as BridgeChat, store: {} as BridgeStore, now:
 const input: BridgeInput = { senderId: 99, peerId: 99, text: "/pick", eventId: "message:22" };
 const unreachable = (): never => { throw Error("no dispatch expected"); };
 
-function deliveryChat(chat: Pick<BridgeChat, "sendChecked" | "findSent" | "verifyPilotMarker"> & Partial<Pick<BridgeChat, "send">>) {
+function deliveryChat(chat: Pick<BridgeChat, "sendChecked" | "findSent" | "verifyPilotMarker" | "pilotMembers"> & Partial<Pick<BridgeChat, "send">>) {
   return chat as BridgeChat;
 }
 
@@ -250,9 +250,9 @@ test("the registry never gives a factory a VK writer or a receipt lookup", () =>
   const raw = new BridgeStore();
   const registry = new ApplicationRegistry({ ...context, store: raw, chat, applications: [{
     ...registration, start(ctx) {
-      for (const method of ["send", "edit", "delete", "sendChecked", "findSent", "verifyPilotMarker"])
+      for (const method of ["send", "edit", "delete", "sendChecked", "findSent", "verifyPilotMarker", "pilotMembers"])
         assert.equal(method in ctx.chat, false, method);
-      assert.equal(typeof ctx.chat.pilotMembers, "function");
+      assert.equal(typeof ctx.chat.checkAudience, "function");
       for (const method of ["enqueue", "delivered", "completed", "saveHandle", "claimApplicationDelivery", "db"])
         assert.equal(method in ctx.store, false, method);
       return registration.start(ctx);
@@ -534,6 +534,73 @@ test("a stale application cannot write after disconnection in the VK queue or cl
   }
 });
 
+test("application membership checks fail closed without exposing user IDs or VK errors", async () => {
+  const peer = 2_000_000_338;
+  const chat = deliveryChat({ pilotMembers: unreachable });
+  const api = applicationChat(chat, access);
+  assert.equal("pilotMembers" in api, false);
+  const check = api.checkAudience!;
+  await assert.rejects(check(access.ownerId), /состав беседы/u);
+  await assert.rejects(check(peer), /не удалось получить список/u);
+  for (const users of [[], [99], [-23], [99, 99], [-23, 98], [99, -23, 100]]) {
+    chat.pilotMembers = async () => users;
+    await assert.rejects(check(peer), /состав беседы/u);
+  }
+  chat.pilotMembers = async () => [99, -23];
+  assert.equal(await check(peer), undefined);
+  delete chat.pilotMembers;
+  await assert.rejects(check(peer), /не удалось получить список/u);
+  assert.equal(applicationChat(chat, access).checkAudience, undefined);
+});
+
+test("the VK worker enforces the registered audience independently of the adapter before send and readback", async t => {
+  const peerId = 2_000_000_339;
+  const app = fixture("lab", { deliveryScope: () => ({
+    kind: "session", current: () => true,
+  }) });
+  const applications = [app.registration];
+  const store = new BridgeStore(":memory:", { applications });
+  t.after(() => store.close());
+  const b = store.bindApplication("lab", { sourceId: "here", threadId: "one", peerId }, "Test", 1);
+  const key = "application:lab:session:answer";
+  store.enqueueApplication("lab", access, key, { text: "private" }, { kind: "session", bindingId: b.id });
+  let now = 0, writes = 0, lookups = 0, checks = 0;
+  let members = [99, -23];
+  let changeInQueue = true;
+  const chat = deliveryChat({
+    async pilotMembers(peer) {
+      assert.equal(peer, peerId);
+      checks++;
+      return members;
+    },
+    async sendChecked(_, _view, _id, authorize) {
+      if (changeInQueue) members = [99, -23, 33];
+      await authorize();
+      writes++;
+      throw Error("lost response");
+    },
+    async findSent() { lookups++; return { peerId, conversationMessageId: 87 }; },
+  });
+  const registry = new ApplicationRegistry({ ...context, store, chat, applications });
+  const worker = new DeliveryWorker(chat, store, new AccessGate(access, store), 0, () => now, 5, registry);
+  await worker.flush();
+  assert.equal(writes, 0);
+  assert.equal(checks, 1);
+  assert.ok(!store.pendingDeliveries()[0]!.firstView);
+  changeInQueue = false;
+  members = [-23, 99]; now += 10_001;
+  await worker.flush();
+  assert.equal(writes, 1);
+  assert.ok(store.pendingDeliveries()[0]!.firstView);
+  members = [99, -24]; now += 10_001;
+  await worker.flush();
+  assert.equal(lookups, 0);
+  members = [99, -23]; now += 10_001;
+  await worker.flush();
+  assert.deepEqual([checks, writes, lookups], [4, 1, 1]);
+  assert.equal(store.deliveryHandle(key)?.conversationMessageId, 87);
+});
+
 test("provider, audience and the original peer must still match inside a registered VK write", async t => {
   const store = new BridgeStore(":memory:", { applications: [{ key: "one" }] });
   t.after(() => store.close());
@@ -545,16 +612,17 @@ test("provider, audience and the original peer must still match inside a registe
   let checked = 0;
   const app = fixture("one", { deliveryScope: () => ({
     kind: "session", current: () => true,
-    async checkAudience() {
-      checked++;
-      db.prepare("UPDATE bridge_bindings SET peer_id = ? WHERE id = 'a'").run(peer + 1);
-    },
   }) });
   const foreign = fixture("two", { deliveryScope: app.connection.deliveryScope });
   const marker = fixture("marker", { deliveryScope: () => ({
-    kind: "marker", current: () => true, checkAudience: async () => {}, verified: unreachable, failed: unreachable,
+    kind: "marker", current: () => true, verified: unreachable, failed: unreachable,
   }) });
   const chat = deliveryChat({
+    async pilotMembers() {
+      checked++;
+      db.prepare("UPDATE bridge_bindings SET peer_id = ? WHERE id = 'a'").run(peer + 1);
+      return [99, -23];
+    },
     async sendChecked(peerId, view, _id, authorize) {
       authorized.push(view.text);
       await authorize();

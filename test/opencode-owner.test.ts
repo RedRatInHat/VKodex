@@ -288,7 +288,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     } as unknown as BridgeChat;
     for (const other of [{ ownerId: 99, groupId: 101 }, { ownerId: 42, groupId: 100 }]) {
       const store = new BridgeStore(":memory:", { applications: [openCodeStorage(true)] });
-      const invalid = new OpenCodeRouter(other, applicationStore(store, "opencode", other, () => true), applicationChat(chat), pipe.pilot);
+      const invalid = new OpenCodeRouter(other, applicationStore(store, "opencode", other, () => true), applicationChat(chat, other), pipe.pilot);
       assert.equal(invalid.health().state, "degraded");
       assert.match(invalid.health().detail, /допуск|полномочия/iu);
       store.close();

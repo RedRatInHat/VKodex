@@ -2,6 +2,7 @@ import type { BridgeChat, Delivery, MessageHandle, OwnerAccess } from "./contrac
 import { ChatHistoryDeniedError, ChatRateLimitError } from "./contracts.js";
 import { BridgeStore } from "./store.js";
 import { ApplicationRegistry, type ApplicationConnection } from "./applications.js";
+import { checkSessionAudience, MembershipUnavailable } from "./session-audience.js";
 
 export class AccessGate {
   constructor(readonly access: OwnerAccess, private readonly store: BridgeStore) {}
@@ -61,6 +62,15 @@ export class DeliveryWorker {
 
   private async deliverApplication(d: Delivery, provider: string, connection: ApplicationConnection): Promise<void> {
     const scope = connection.deliveryScope(d);
+    const checkAudience = async () => {
+      if (scope.kind === "owner") return;
+      try { await checkSessionAudience(this.chat, this.gate.access, d.peerId); }
+      catch (error) {
+        scope.audienceChecked?.(error instanceof MembershipUnavailable ? error.reason : "lookup");
+        throw error;
+      }
+      scope.audienceChecked?.();
+    };
     const current = (cmid?: number) => {
       if (this.applications.connection(provider) !== connection || !this.store.currentApplicationDelivery(d, provider) ||
           !connection.accepts(d) || this.store.readbackDenial(d, this.gate.access)) return false;
@@ -76,7 +86,7 @@ export class DeliveryWorker {
       if (d.firstView) {
         // A previous write may have reached VK. A lost receipt only
         // authorizes a lookup, including on restart and after access returns.
-        if (scope.kind !== "owner") await scope.checkAudience();
+        if (scope.kind !== "owner") await checkAudience();
         if (!current()) throw Error("Stale delivery lookup");
         receipt = await this.chat.findSent(d.peerId, d.firstView, d.id).catch((error: unknown) => {
           if (error instanceof ChatHistoryDeniedError) this.store.denyReadback(d, this.gate.access);
@@ -88,7 +98,7 @@ export class DeliveryWorker {
           // This callback runs inside the VK write queue after rate limiting.
           if (scope.kind !== "owner") {
             if (!current()) throw Error("Stale application delivery");
-            await scope.checkAudience();
+            await checkAudience();
           }
           if (!current() || !this.store.claimApplicationDelivery(d, provider)) throw Error("Already attempted");
           claimed = true;
@@ -98,7 +108,7 @@ export class DeliveryWorker {
       if (receipt?.peerId !== d.peerId || !Number.isSafeInteger(receipt.conversationMessageId) ||
           receipt.conversationMessageId <= 0 || !current(receipt.conversationMessageId)) throw Error("Unconfirmed VK delivery");
       if (scope.kind === "marker") {
-        await scope.checkAudience();
+        await checkAudience();
         if (!current() || !await this.chat.verifyPilotMarker!(receipt, d.view.text, d.id) || !current(receipt.conversationMessageId))
           throw Error("Unconfirmed VK marker");
         scope.verified();

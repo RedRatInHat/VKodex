@@ -7,7 +7,7 @@ import type { BridgeStore } from "./store.js";
 export type ApplicationStore = ReturnType<typeof applicationStore>;
 
 export function applicationStore(store: BridgeStore, provider: string, access: OwnerAccess,
-  active: () => boolean, managerInput: (id: string) => boolean = () => false, managerCommand?: string) {
+  active: () => boolean, managerInput: (id: string) => boolean = () => false, managerCommand?: string, now = Date.now) {
   assertApplicationKey(provider);
   const prefix = "application:" + provider + ":";
   // Existing buttons, delivery proofs and unresolved sends use these exact
@@ -24,6 +24,7 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
     return prefix + kind + ":" + key;
   };
   const pending = () => store.pendingDeliveries().filter(d => owns(d.key));
+  const queuedKey = (id: string) => legacy ? "oc-queued:" + id : prefix + "queued:" + id;
   const outbox = {
     owns, pending,
     // Decode the persisted channel before any catalog or audience decision.
@@ -41,8 +42,13 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
     ownerKey: (key: string) => deliveryKey("owner", key),
     owner: (key: string, view: View) =>
       store.enqueueApplication(provider, access, deliveryKey("owner", key), view, { kind: "owner" }),
-    session: (key: string, bindingId: string, view: View) =>
-      store.enqueueApplication(provider, access, deliveryKey("session", key), view, { kind: "session", bindingId }),
+    session: (key: string, bindingId: string, view: View) => store.atomic(() => {
+      const id = store.enqueueApplication(provider, access, deliveryKey("session", key), view, { kind: "session", bindingId });
+      const since = queuedKey(id);
+      if (store.getValue<number>(since) === null) store.setValue(since, now());
+      return id;
+    }),
+    queuedAt: (id: string) => owns(id) ? store.getValue<number>(queuedKey(id)) : null,
     marker: (key: string, peerId: number, text: string) =>
       store.enqueueApplication(provider, access, deliveryKey("marker", key), { text, silent: true }, { kind: "marker", peerId }),
     handle: (id: string) => owns(id) ? store.deliveryHandle(id) : null,

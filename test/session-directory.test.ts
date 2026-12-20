@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { applicationStore } from "../src/bridge/application-store.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { sessionCatalog } from "../src/bridge/session-catalog.js";
-import { SessionDirectory, SessionLane, type SessionEndpoint } from "../src/bridge/session-directory.js";
+import { SessionDirectory, SessionLane, type ManagerNotices, type SessionEndpoint } from "../src/bridge/session-directory.js";
 
 const access = { ownerId: 42, groupId: 83 };
 const peerId = 2_000_000_010;
@@ -14,23 +14,24 @@ const key = (peer: number, id: string) => JSON.stringify([peer, id]);
 function fixture(t: TestContext) {
   const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }, { key: "other" }] });
   t.after(() => store.close());
-  const scoped = applicationStore(store, "lab", access, () => true, () => true);
   const calls: string[] = [];
   let now = 110_000, revision = 1;
+  const scoped = applicationStore(store, "lab", access, () => true, () => true, "/lab", () => now);
   store.registerInputSource("lab", () => ({ revision }));
   const session = (peer: number, source: string): SessionEndpoint => ({
     lane: new SessionLane(), code: source.repeat(16), destination: source, peerId: peer,
     source, offersCreation: false, exchanging: () => true, allowed: () => true,
     availableAction: () => true, card() { throw Error("not expected"); },
-    ownsDelivery: d => d.peerId === peer, checkDeliveryMembers: async () => {},
+    ownsDelivery: d => d.peerId === peer,
     async sync() { calls.push("read " + source); },
     async handle(input) { calls.push(source + " " + input.eventId); },
     async stop() { calls.push("stop " + source); },
     health: () => ({ name: "lab", state: "ok", detail: source }),
   });
+  let notices!: ManagerNotices;
   function directory(...routes: SessionEndpoint[]) {
     return new SessionDirectory(access, scoped, {
-      picker, sessions: () => routes, inactive: ["unavailable"], destination: () => undefined,
+      picker, sessions(manager) { notices = manager; return routes; }, inactive: ["unavailable"], destination: () => undefined,
     }, () => now);
   }
   const a = session(peerId, "a"), b = session(peerId + 1, "b");
@@ -42,6 +43,7 @@ function fixture(t: TestContext) {
     return [request, key(request.peerId, request.eventId)] as const;
   }
   return { a, b, calls, store, scoped, directory, binding, input, rotate: () => ++revision,
+    status: (id: string) => notices.deliveryStatus(id),
     advance: (delta: number) => { now += delta; } };
 }
 
@@ -148,6 +150,39 @@ test("a lost result after a registered write cannot be replayed by the session d
   await d.handle(...chat);
   assert.deepEqual(f.calls, ["write"]);
   assert.equal(f.store.inputState(chat[1]), "uncertain");
+  await d.stop();
+});
+
+test("a held receipt stays visible until its own VK check succeeds and a duplicate never resets its age", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a, f.b);
+  const { id } = f.binding;
+  const another = f.scoped.bind({ sourceId: "source", threadId: "other", peerId: peerId + 1 }, "other", 1);
+  const enqueue = () => f.scoped.outbox.session("result", id, { text: "original" });
+  const key = enqueue();
+  f.scoped.outbox.session("next", another.id, { text: "second" });
+  const [one, two] = f.scoped.outbox.pending();
+  const a = d.deliveryScope(one!), b = d.deliveryScope(two!);
+  assert.ok(a.kind === "session" && b.kind === "session");
+  assert.equal(f.status(id).ok, true);
+  a.audienceChecked!("lookup");
+  await d.sync();
+  b.audienceChecked!();
+  assert.equal(f.status(id).ok, false);
+  assert.match(f.status(id).detail, /не удалось получить список/u);
+  assert.equal(f.status(another.id).ok, true);
+  a.audienceChecked!();
+  assert.equal(f.status(id).ok, true);
+  f.advance(29_999);
+  assert.equal(enqueue(), key);
+  assert.equal(f.status(id).ok, true);
+  f.advance(1);
+  assert.equal(f.status(id).ok, false);
+  assert.match(f.status(id).detail, /30 с/u);
+  f.store.sending(one!);
+  assert.match(f.status(id).detail, /требует сверки/u);
+  f.store.delivered(one!, { peerId, conversationMessageId: 52 });
+  assert.equal(f.status(id).ok, true);
   await d.stop();
 });
 
