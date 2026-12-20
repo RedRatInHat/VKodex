@@ -1,11 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { permissionTag, type PermissionSelection } from "./application-access.js";
 import type { BridgeInput, View } from "./contracts.js";
-import { sessionControls } from "./session-controls.js";
+import { sessionControls, unavailableCommand } from "./session-controls.js";
 import { sessionModelPage } from "./session-models.js";
 
 const pages = ["home", "status", "session", "help"] as const;
 export type SessionPage = typeof pages[number];
+
+export type SessionRequest =
+  | { kind: "page"; page: SessionPage }
+  | { kind: "model"; argument: string; button: string | undefined }
+  | { kind: "compact"; button: string | undefined }
+  | { kind: "prompt" }
+  | { kind: "decline"; text: string };
 
 interface SessionMenu {
   readonly application: string;
@@ -52,10 +59,41 @@ export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection,
     }, { application: menu.application, page, modelListAlias: !!menu.modelListAlias });
   }
 
+  const resolve = (input: Pick<BridgeInput, "action" | "text">) => controls("home", "admission").resolve(input, decode);
+
+  // Resolve the UI action before acquiring a live client. Even a recognized
+  // token still needs its original binding, history and one-shot proof.
+  function request(input: Pick<BridgeInput, "action" | "text">, create?: () => string | undefined): SessionRequest {
+    const result = resolve(input);
+    const decline = (text: string): SessionRequest => ({ kind: "decline", text });
+    if (result?.status === "stale" || (result?.status === "unavailable" && "token" in result))
+      return decline("Кнопка недоступна. Открой /menu в этой беседе.");
+    if (result?.status === "ready") {
+      const token = "token" in result ? result.token : undefined;
+      if (result.key === "select" || result.key === "models")
+        return { kind: "model", argument: result.argument, button: result.key === "select" ? token : undefined };
+      if (result.key === "compact") return { kind: "compact", button: token };
+      return { kind: "page", page: result.key };
+    }
+    if (result?.status === "invalid") {
+      if (result.key === "models") return decline("Пришли /models без параметров. Для выбора используй /model <модель>.");
+      if (result.key === "select") return decline("Для выбора используй /model <модель>.");
+      if (result.key === "compact") return decline("Пришли /compact отдельно, без параметров.");
+      return decline("Пришли команду отдельно, без параметров. Открой /help.");
+    }
+    const verb = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
+    if (verb === "/new") {
+      const command = create?.();
+      if (command) return decline("Чтобы создать сессию в этом проекте, отправь " + command + " в личном менеджере.");
+    }
+    if (result || input.action !== undefined || verb.startsWith("/")) return decline(unavailableCommand(menu.application, verb));
+    return { kind: "prompt" };
+  }
+
   return {
     application: menu.application,
     modelsEnabled: menu.models,
-    resolve: (input: Pick<BridgeInput, "action" | "text">) => controls("home", "admission").resolve(input, decode),
+    resolve, request,
     page(page: SessionPage, live: Availability) {
       const actions = controls(page, live);
       return {

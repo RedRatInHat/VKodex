@@ -95,19 +95,6 @@ const outcomeText = {
 const unavailable = "OpenCode сейчас недоступен. Запрос не отправлен.";
 const notAdmitted = "При обработке сообщения подключение OpenCode было недоступно. Запрос не отправлен.";
 
-// An unsupported command is never a prompt. Do not echo its parameters.
-const unsupported = new Map([
-  ["/stop", "Остановить конкретный ход безопасно можно только в приложении."],
-  ["/queue", "Отложенный запуск после текущего хода не подтверждён. Запрос не поставлен в очередь."],
-  ["/open", "Перейди к сессии в приложении. Мост не может подтвердить открытие нужной вкладки."],
-  ["/models", "Список доступен после подключения выбора модели. Открой его в приложении."],
-  ["/model", "Меняй модель в приложении. Для продолжения нужна проверка выбора модели."],
-  ["/compact", "Сжатие через мост недоступно. После изменения истории нужна повторная сверка."],
-  ["/new", "Пилот поддерживает только выбранную сессию. Новый чат не создан."],
-  ["/goal", "Управление целью недоступно."],
-  ["/limits", "Нет проверенных данных о лимитах этой сессии."],
-  ["/suggest", "Подсказки для этой сессии недоступны."],
-]);
 const maxParts = 32;
 function publicParts(text: string): string[] {
   // Refuse the whole message before splitting so a credential spanning a
@@ -1012,12 +999,11 @@ class SessionRoute {
       return refuse(b.files ? "Запрос не отправлен. Пришли текст с прямыми вложениями без команды, ответа или пересылки. Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." :
         "Пилот OpenCode принимает отдельные текстовые сообщения. Запрос не отправлен.");
     const tag = this.journal.window(b)?.tag;
-    const control = taskKeyboard(b, tag).resolve(input);
-    if (control?.status === "stale" || (control?.status === "unavailable" && "token" in control))
-      return refuse("Кнопка недоступна. Открой /menu в этой беседе.");
-    if (control?.status === "invalid" && control.key === "models") return refuse("Пришли /models без параметров. Для выбора используй /model <модель>.");
-    if (control?.status === "ready" && control.key !== "models" && control.key !== "select" && control.key !== "compact") {
-      const view = await this.taskMenu(b, tag, control.key, !!r.blocked);
+    const request = taskKeyboard(b, tag).request(input, () =>
+      this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined);
+    if (request.kind === "decline") return refuse(request.text);
+    if (request.kind === "page") {
+      const view = await this.taskMenu(b, tag, request.page, !!r.blocked);
       return refuse(view.text, view.buttons);
     }
     if (this.pilot.control) {
@@ -1026,18 +1012,9 @@ class SessionRoute {
         (current.connectedAt === undefined || input.vkSentAtMs < current.connectedAt)))
         return refuse("При получении сообщения связь с OpenCode отсутствовала или сменилась. Запрос не отправлен.");
     }
-    const command = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
-    if (control?.status === "ready") {
-      const token = "token" in control ? control.token : undefined;
-      if (control.key === "models" || control.key === "select")
-        return this.chooseModel(input, key, r, b, control.argument, control.key === "select" ? token : undefined);
-      if (control.key === "compact") return this.compact(input, key, r, b, token);
-    }
-    if (b.compact && !input.action && command === "/compact") return refuse("Пришли /compact отдельно, без параметров.");
-    if (!input.action && command === "/new" && this.creationEnabled(b))
-      return refuse("Чтобы создать сессию в этом проекте, отправь /opencode new " + this.code + " в личном менеджере.");
-    if (!input.action && unsupported.has(command)) return refuse("OpenCode · " + command + "\n" + unsupported.get(command));
-    if (input.action || command.startsWith("/") || !input.text.trim() || input.text.length > 8192 ||
+    if (request.kind === "model") return this.chooseModel(input, key, r, b, request.argument, request.button);
+    if (request.kind === "compact") return this.compact(input, key, r, b, request.button);
+    if (!input.text.trim() || input.text.length > 8192 ||
       this.pilot.permitsInput?.(input.text) === false) return refuse("Эта команда или тип ввода недоступны в пилоте OpenCode.");
     if (this.journal.compaction(b.id)) return refuse("Жду подтверждения сжатия. Новый запрос не отправлен и не поставлен в очередь.");
     if (r.blocked || this.blocking(b)) return refuse("Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь.");

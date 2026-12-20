@@ -182,7 +182,8 @@ test("duplicate keys, commands or callback prefixes start neither factory and ca
 });
 
 test("a declared catalog cannot intercept native manager commands, aliases or suggestion buttons", async () => {
-  const native = ["/apps", "/menu", "/button", "/buttons", "/limits", "/new", "/model", "/sources", "/resume", "/goal"];
+  const native = ["/apps", "/menu", "/button", "/buttons", "/limits", "/new", "/model", "/sources", "/resume", "/goal",
+    "/stop", "/queue", "/suggest", "/questions", "/detach"];
   const broken = native.map(command => fixture(command.slice(1)));
   const occupied = fixture("suggest-send");
   const other = fixture("other");

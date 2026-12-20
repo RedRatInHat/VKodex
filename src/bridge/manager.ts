@@ -9,6 +9,7 @@ import { TaskSuggestions } from "./suggestions.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
 import { currentCodexStream, readCodexReceipt, trackCodexTurn } from "./codex-receipt.js";
+import { queuedPrompt, sessionControls, sessionVerb } from "./session-controls.js";
 import { TaskPanels } from "./panels.js";
 import { VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
 import { TaskFiles } from "./files.js";
@@ -149,7 +150,7 @@ export class TaskManager {
     const previewAction = input.action ?? (input.senderId === this.access.ownerId ? typedButton(input.text) : undefined);
     const preview = input.conversationTitle === undefined && input.editOfMessageId === undefined
       && !input.hasAttachments && !input.attachments?.length
-      && (!input.action && input.text.trim() === "/suggest" || suggestionCallback(previewAction)?.kind === "show");
+      && (!input.action && input.text.trim() === sessionVerb("suggest") || suggestionCallback(previewAction)?.kind === "show");
     const lane = `${input.peerId}:${preview ? "preview" : "input"}`;
     const previous = this.tails.get(lane) ?? Promise.resolve();
     const queuedAt = performance.now();
@@ -230,7 +231,7 @@ export class TaskManager {
   private async dispatch(input: BridgeInput): Promise<void> {
     const managerPeer = input.peerId === this.access.ownerId;
     const text = input.text.trim();
-    const queuePrefix = !input.action && !managerPeer ? /^\/queue(?:\s+|$)/u.exec(text)?.[0] : undefined;
+    const queuedText = !input.action && !managerPeer ? queuedPrompt(text) : undefined;
     // The private manager remains owner-only. A linked task conversation is a
     // shared prompt surface: every inbound message not sent by the community
     // itself is accepted, regardless of its VK user ID.
@@ -259,7 +260,7 @@ export class TaskManager {
     };
     const handleTask = (): Promise<void> => {
       assertInputReady();
-      return this.handleTask(input, queuePrefix, assertInputReady, taskInputScope?.nativeQueue === true);
+      return this.handleTask(input, queuedText, assertInputReady, taskInputScope?.nativeQueue === true);
     };
     try {
       // A saved callback may expire while queued or during a restart. Settle
@@ -286,7 +287,7 @@ export class TaskManager {
         const buttonCode = input.senderId === this.access.ownerId ? typedButton(text) : undefined;
         const suggestion = suggestionCallback(input.action ?? buttonCode);
         const suggestionInput = input.conversationTitle === undefined && input.editOfMessageId === undefined
-          && (suggestion || !input.action && text === "/suggest");
+          && (suggestion || !input.action && text === sessionVerb("suggest"));
         if (suggestionInput) {
           if (input.senderId !== this.access.ownerId && this.store.bindingRepeaterRoute(binding.id))
             throw new ActionRejectedError("Пересылка доступна только владельцу.");
@@ -304,15 +305,15 @@ export class TaskManager {
         // Local/help/recovery commands must remain usable when the owner is
         // unavailable. Only prompt-bearing input requires an observed writer.
         const confirmSuggestion = !!suggestionInput && suggestion?.kind === "send";
-        const needsTaskInput = confirmSuggestion || !isTaskMenuRequest(input) && text !== "/questions" && !input.action && input.conversationTitle === undefined
+        const needsTaskInput = confirmSuggestion || !isTaskMenuRequest(input) && text !== sessionVerb("questions") && !input.action && input.conversationTitle === undefined
           && (input.editOfMessageId !== undefined || !!input.attachments?.length
-            || input.senderId !== this.access.ownerId || !text.startsWith("/") || queuePrefix !== undefined);
+            || input.senderId !== this.access.ownerId || !text.startsWith("/") || queuedText !== undefined);
         if (needsTaskInput && this.beforeTaskInput) {
           preparedTask = { binding, generation: this.store.streamGeneration(binding.id) };
           diagnosticEvent("input.prepare", { stage: "prepare", outcome: "start" });
           const started = performance.now();
           try {
-            const explicitQueue = !confirmSuggestion && queuePrefix !== undefined && input.editOfMessageId === undefined;
+            const explicitQueue = !confirmSuggestion && queuedText !== undefined && input.editOfMessageId === undefined;
             taskInputScope = await this.beforeTaskInput(binding, edit ? "edit" : explicitQueue ? "queue" : "prompt");
             diagnosticEvent("input.prepare", { stage: "prepare", outcome: "success", elapsedMs: performance.now() - started });
           } catch (error) {
@@ -382,11 +383,11 @@ export class TaskManager {
         await this.panels.sharedMenu(input);
         finish(); return;
       }
-      if (!managerPeer && !input.action && queuePrefix === undefined && await this.questions.text(input)) { finish(); return; }
+      if (!managerPeer && !input.action && queuedText === undefined && await this.questions.text(input)) { finish(); return; }
       this.assertInputRoute(input);
       if (input.attachments?.length) {
         if (managerPeer) throw new ActionRejectedError("Менеджер VKodex не принимает вложения. Если у задачи нет VK-беседы, сначала подключи её через список задач.");
-        if (input.action || (text.startsWith("/") && queuePrefix === undefined)) throw new ActionRejectedError("Команду или кнопку нельзя отправить вместе с вложением. Для запроса с файлом используй /queue или пришли файл без команды.");
+        if (input.action || (text.startsWith("/") && queuedText === undefined)) throw new ActionRejectedError("Команду или кнопку нельзя отправить вместе с вложением. Для запроса с файлом используй /queue или пришли файл без команды.");
         if (!this.files) throw new ActionRejectedError("Передача вложений сейчас не настроена в VKodex. Сообщение не отправлено.");
       }
       if (input.action) {
@@ -473,20 +474,25 @@ export class TaskManager {
     return full.length <= VK_INTERACTIVE_TEXT_BUDGET ? full : base;
   }
 
+  private messageControls(binding: Binding) {
+    return sessionControls({
+      help: () => "command",
+      stop: () => this.desktop.capabilities.interruptTurn && "command",
+      queue: () => !this.store.bindingRepeaterRoute(binding.id) && "command",
+      suggest: () => "command",
+      questions: () => "command",
+      detach: () => "command",
+    }, { application: "Codex", queueFiles: !!this.files });
+  }
+
   private taskHelp(binding: Binding): string {
     const repeater = this.store.bindingRepeaterRoute(binding.id);
-    const lines = ["VKodex · команды задачи", "", ...this.panels.taskCommands(binding),
-      "/help — эта справка", "/suggest — получить подсказку для следующего сообщения"];
+    const lines = ["VKodex · команды задачи", "", ...this.panels.taskCommands(binding)];
     if (this.files) lines.push("/files — проверить готовые исходящие файлы",
       "/files unknown [страница] — показать неподтверждённые загрузки документов",
       "/files verify <операция> <ключ файла> <doc...> — сверить документ VK без повторной загрузки");
     else lines.push("/files — выдача файлов не настроена");
-    lines.push(sourcesHelp);
-    if (this.desktop.capabilities.interruptTurn) lines.push("/stop — остановить текущий ход");
-    if (!repeater) lines.push(this.files ? "/queue <промпт> — добавить текст или вложения в очередь Codex"
-      : "/queue <промпт> — добавить текст в очередь Codex");
-    lines.push("/questions — показать открытые вопросы Codex и обновить кнопки",
-      "/detach — отключить трансляцию, не останавливая задачу", buttonHelp, "");
+    lines.push(sourcesHelp, ...this.messageControls(binding).help(), buttonHelp, "");
     if (repeater) lines.push("Ретранслятор принимает только обычный текст.");
     else {
       lines.push(this.files ? "Обычный текст, фотографии и документы продолжают эту задачу." : "Обычный текст продолжает эту задачу.");
@@ -979,31 +985,32 @@ export class TaskManager {
       throw new ActionRejectedError("В этом ретрансляторе нельзя редактировать доставленный запрос. Отправь новое сообщение.");
     if (input.attachments?.length || input.hasAttachments || input.attachmentError)
       throw new ActionRejectedError("Этот маршрут ретранслятора сейчас поддерживает только текст. Вложения не отправлены.");
-    if (/^\/queue\s+\S[\s\S]*$/u.test(input.text.trim()))
+    if (queuedPrompt(input.text))
       throw new ActionRejectedError("В этом ретрансляторе /queue с текстом недоступен. Отправь текст обычным сообщением.");
   }
 
-  private async handleTask(input: BridgeInput, queuePrefix: string | undefined, assertReady: () => void, nativeQueue: boolean): Promise<void> {
+  private async handleTask(input: BridgeInput, queuedText: string | undefined, assertReady: () => void, nativeQueue: boolean): Promise<void> {
     const binding: Binding | null = this.store.byPeer(input.peerId);
     if (!binding || input.action) return;
     this.assertRepeaterTextInput(binding, input);
-    const queued = queuePrefix !== undefined;
-    const text = input.text.trim().slice(queuePrefix?.length ?? 0);
+    const queued = queuedText !== undefined;
+    const text = queuedText ?? input.text.trim();
     const ownerCommand = input.senderId === this.access.ownerId;
-    if (this.store.transferBlocksInput(binding.id) && !["/help", "/detach", "/stop", "/files"].includes(text)) {
+    const command = !queued && ownerCommand && text.startsWith("/") ? this.messageControls(binding).command(text) : undefined;
+    if (this.store.transferBlocksInput(binding.id) && ![sessionVerb("help"), sessionVerb("detach"), sessionVerb("stop"), "/files"].includes(text)) {
       throw new ActionRejectedError("Сообщение не отправлено: задача переносится между каталогами. /menu покажет текущий этап. Повтори запрос после завершения переноса.");
     }
-    if (!queued && ownerCommand && text === "/help") {
+    if (command?.key === "help" && command.status === "ready") {
       this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, { text: this.taskHelp(binding), buttons: [MENU_BUTTON] }, binding.id);
       return;
     }
-    if (!queued && ownerCommand && text === "/detach") {
+    if (command?.key === "detach" && command.status === "ready") {
       this.store.stopStreaming(binding.id);
       this.reply(input, { text: "Трансляция отключена; задача Codex продолжает работать." });
       return;
     }
-    if (!queued && ownerCommand && text === "/stop") {
-      if (!this.desktop.capabilities.interruptTurn) throw new ActionRejectedError("Остановка через текущий адаптер ещё не подтверждена. Останови ход в десктопе.");
+    if (command?.key === "stop" && !command.argument) {
+      if (command.status !== "ready") throw new ActionRejectedError("Остановка через текущий адаптер ещё не подтверждена. Останови ход в десктопе.");
       await this.desktop.interrupt(binding);
       this.reply(input, { text: "Запрос остановки передан в Codex." });
       return;

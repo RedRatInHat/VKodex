@@ -1605,6 +1605,24 @@ test("status refresh stays local and a stale control or edited message never bec
   assert.equal(s.inputs.length, 0);
 });
 
+test("unsupported session commands are explained before checking the link and never expose arguments", async t => {
+  const s = await scenario(t, false, true, false, false, true);
+  let reads = 0;
+  s.state.sdk.messages = async () => { reads++; return { data: s.messages }; };
+  s.flags.offline = true;
+  let id = 8;
+  for (const verb of ["/stop", "/queue", "/goal", "/model", "/new", "/compact"]) {
+    await s.send(++id, verb + " private-argument");
+    await s.state.worker.flush();
+    const last = s.vk.at(-1)!;
+    assert.equal(last.peerId, peer);
+    assert.ok(last.view.text.includes(verb), verb);
+    assert.doesNotMatch(last.view.text, /private-argument|отсутствовала или сменилась/u);
+  }
+  assert.equal(reads, 0);
+  assert.equal(s.inputs.length, 0);
+});
+
 test("provider-specific refusals are actionable, private, and never call the session", async t => {
   const s = await scenario(t);
   const commands = ["/stop", "/queue later", "/model gpt-6", "/models", "/open", "/compact", "/goal", "/limits", "/suggest", "/new"];

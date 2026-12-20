@@ -17,6 +17,44 @@ function setup() {
   return { render, commands, keyboard };
 }
 
+test("a session routes visible actions and typed shortcuts to the same intent, preserving one-shot proofs", () => {
+  const { keyboard, render, commands } = setup();
+  const home = render("home");
+  const status = home.buttons!.find(b => b.label === "Статус")!.action;
+  const model = keyboard.models("P", "V", ["V"]).actions[0]!;
+  const compact = commands[0]!;
+  for (const [action, expected] of [
+    [status, { kind: "page", page: "status" }],
+    [model, { kind: "model", argument: "", button: model }],
+    [compact, { kind: "compact", button: compact }],
+  ] as const) {
+    assert.deepEqual(keyboard.request({ text: "ignored", action }), expected);
+    assert.deepEqual(keyboard.request({ text: "/button " + action }), expected);
+  }
+  assert.deepEqual(keyboard.request({ text: "/model P/V" }), { kind: "model", argument: "P/V", button: undefined });
+  assert.deepEqual(keyboard.request({ text: "/status" }), { kind: "page", page: "status" });
+  assert.deepEqual(keyboard.request({ text: "/compact" }), { kind: "compact", button: undefined });
+  assert.deepEqual(keyboard.request({ text: "hello /stop" }), { kind: "prompt" });
+});
+
+test("unsupported, malformed and expired controls cannot become input or echo private arguments", () => {
+  const { keyboard } = setup();
+  let checks = 0;
+  const create = () => { checks++; return "/lab new project"; };
+  for (const input of [
+    { text: "private", action: "lab:home:test:1" }, { text: "/button private" }, { text: "/private value" },
+    { text: "/compact private" }, { text: "/models 2" }, { text: "/model" }, { text: "/stop private" },
+    { text: "/menu private" }, { text: "/queue private" },
+  ]) {
+    const result = keyboard.request(input, create);
+    assert.equal(result.kind, "decline");
+    assert.doesNotMatch(JSON.stringify(result), /private/u);
+  }
+  assert.equal(checks, 0);
+  assert.match(JSON.stringify(keyboard.request({ text: "/new" }, create)), /\/lab new project/u);
+  assert.equal(checks, 1);
+});
+
 test("a registered task shows the same active options on its card and help, without issuing hidden actions", () => {
   const { render, commands, keyboard } = setup();
   const help = render("help");

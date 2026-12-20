@@ -2,10 +2,31 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { sessionActions } from "../src/bridge/session-actions.js";
 import { inlineMenu } from "../src/bridge/interactive-view.js";
-import { sessionControls } from "../src/bridge/session-controls.js";
+import { queuedPrompt, sessionControls } from "../src/bridge/session-controls.js";
 import { sessionModelPage } from "../src/bridge/session-models.js";
 
 const button = (label: string, action: string) => ({ label, action });
+
+test("queued text is opaque, and an attachment-only queue request is distinct from ordinary input", () => {
+  assert.equal(queuedPrompt(" /queue \n"), "");
+  assert.equal(queuedPrompt(" /queue\n /stop\nDo This Later  "), "/stop\nDo This Later");
+  for (const text of ["", "/queueX", "/QUEUE next", "text /queue", "/button queue"])
+    assert.equal(queuedPrompt(text), undefined);
+});
+
+test("message-only controls share live availability with help without minting buttons", () => {
+  let canStop = true;
+  const controls = sessionControls({ stop: () => canStop && "command", queue: () => "command" },
+    { application: "Lab", queueFiles: true });
+  assert.deepEqual(controls.render("session", button).buttons, []);
+  assert.match(controls.help().join("\n"), /\/stop.*\n\/queue .*вложения.*Lab/u);
+  assert.equal(controls.command("/stop")?.status, "ready");
+  assert.equal(controls.command("/stop now")?.status, "invalid");
+  assert.equal(controls.resolve({ text: "", action: "fake" }, () => "stop")?.status, "unavailable");
+  canStop = false;
+  assert.equal(controls.command("/stop")?.status, "unavailable");
+  assert.doesNotMatch(controls.help().join("\n"), /stop/u);
+});
 
 test("model pages issue only visible choices, keep stable IDs and reserve navigation", () => {
   const models = Array.from({ length: 13 }, (_, i) => ({

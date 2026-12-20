@@ -9,6 +9,7 @@ interface Presentation {
   readonly page?: "home" | "status" | "session" | "help" | "share";
   readonly modelEffort?: boolean;
   readonly modelPages?: boolean;
+  readonly queueFiles?: boolean;
   /** Keep clients where /model without a value has always shown the list. */
   readonly modelListAlias?: boolean;
 }
@@ -35,16 +36,56 @@ function controls(view: Presentation) {
     openDesktop: { command: "/open", label: "Открыть в " + view.application, description: "открыть в приложении" },
     link: { command: "/link", label: "Диплинк", description: "получить ссылку" },
     export: { command: "/export", label: "Markdown-файл", description: "выгрузить историю" },
+    stop: { command: "/stop", label: "Остановить", description: "остановить текущий ход" },
+    queue: { command: "/queue", label: "В очередь", usage: "<промпт>", arguments: "optional",
+      description: view.queueFiles ? "добавить текст или вложения в очередь " + view.application
+        : "добавить текст в очередь " + view.application },
+    suggest: { command: "/suggest", label: "Подсказка", description: "получить подсказку для следующего сообщения" },
+    questions: { command: "/questions", label: "Вопросы", description: "показать открытые вопросы " + view.application + " и обновить кнопки" },
+    detach: { command: "/detach", label: "Отключить", description: "отключить трансляцию, не останавливая задачу" },
   } satisfies Record<string, ControlDefinition>;
 }
-
-export const sessionCommands: ReadonlySet<string> = new Set([
-  ...Object.values(controls({ application: "" })).map(control => control.command), "/model",
-]);
 
 type Control = keyof ReturnType<typeof controls>;
 export type SessionControl = Control | "select";
 type Access = SessionAction<string>["available"];
+
+const sessionVerbs = controls({ application: "" });
+export const sessionVerb = (key: Control) => sessionVerbs[key].command;
+
+// Route queued input before interpreting any command inside the payload.
+// An empty argument still carries an attachment. Undefined means no /queue.
+const queue = sessionActions([{ ...sessionVerbs.queue, key: "queue", available: () => "command" }]);
+export function queuedPrompt(text: string) {
+  return queue.command(text)?.argument;
+}
+
+const selectCommand = "/model";
+export const sessionCommands: ReadonlySet<string> = new Set([
+  ...Object.values(sessionVerbs).map(control => control.command), selectCommand,
+]);
+
+// A declined command is never a prompt. Include only known verbs, never
+// an unknown token or the user's original arguments.
+const unavailable = new Map([
+  [sessionVerbs.stop.command, "Остановить конкретный ход безопасно можно только в приложении."],
+  [sessionVerbs.queue.command, "Отложенный запуск после текущего хода не подтверждён. Запрос не поставлен в очередь."],
+  [sessionVerbs.openDesktop.command, "Перейди к сессии в приложении. Мост не может подтвердить открытие нужной вкладки."],
+  [sessionVerbs.models.command, "Список доступен после подключения выбора модели. Открой его в приложении."],
+  [selectCommand, "Меняй модель в приложении. Для продолжения нужна проверка выбора модели."],
+  [sessionVerbs.compact.command, "Сжатие через мост недоступно. После изменения истории нужна повторная сверка."],
+  [sessionVerbs.goal.command, "Управление целью недоступно."],
+  [sessionVerbs.limits.command, "Нет проверенных данных о лимитах этой сессии."],
+  [sessionVerbs.suggest.command, "Подсказки для этой сессии недоступны."],
+  ["/new", "Создание в этой беседе недоступно. Новый чат не создан."],
+]);
+
+export function unavailableCommand(application: string, verb: string) {
+  const reason = unavailable.get(verb);
+  if (reason) return application + " · " + verb + "\n" + reason;
+  return (sessionCommands.has(verb) ? application + " · " + verb + "\n" : "") +
+    "Эта команда недоступна. Открой /help для списка доступных действий.";
+}
 
 export function sessionControls<const K extends Control>(grants: Record<K, Access>, view: Presentation) {
   const catalog: Record<Control, ControlDefinition> = controls(view);
@@ -61,7 +102,7 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
   // put a bare mutation on the home keyboard, even when it is authorized.
   const modelKey = keys.find(key => key === "models");
   const select = modelKey ? sessionActions([{
-    key: "select", command: "/model", arguments: "required", label: "Выбрать модель",
+    key: "select", command: selectCommand, arguments: "required", label: "Выбрать модель",
     usage: view.modelEffort ? "<модель> [уровень]" : "<модель>",
     description: view.modelEffort ? "выбрать модель и уровень рассуждения" : "выбрать модель для следующего сообщения",
     available: grants[modelKey],
@@ -85,6 +126,7 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
         : { choices: [() => issue(label, key)], fallback: verb + " — " + label }, layout.filter(supports));
       return inlineMenu(text, [...items, ...extra]);
     },
+    command,
     help: () => [...menu.help(), ...(select?.help() ?? [])],
     // A callback is an opaque token, never a verb. A /button shortcut has
     // exactly the same authority as its VK counterpart.
