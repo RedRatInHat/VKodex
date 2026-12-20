@@ -31,6 +31,7 @@ import { collectVkFiles, DesktopVkGateway, hasVkAttachments, vkKeyboard, vkSendP
 import { projectSnapshot } from "../src/desktop/projector.js";
 import { taskInput as desktopTaskInput } from "../src/core/task-input.js";
 import { pendingCodexQuestions, type CodexQuestions } from "../src/desktop/questions.js";
+import { pendingAsyncQuestions } from "../src/core/codex-questions.js";
 import { diagnosticId, readDiagnosticRecord, withDiagnosticSink, type DiagnosticRecord } from "../src/bridge/diagnostics.js";
 
 const repeaterTarget = { hostId: "durable" as const, threadId: "11111111-2222-4333-8444-555555555555" };
@@ -7711,6 +7712,162 @@ test("document quota cleanup keeps sibling uploads while removing only old deliv
 
 const questionState = (count = 1) => ({ requests: [{ id: "question-request", method: "item/tool/requestUserInput", params: { turnId: "question-turn", itemId: "question-call",
   questions: Array.from({ length: count }, (_, i) => ({ id: `q${i}`, question: `Question ${i + 1}?`, options: [{ label: "Alpha", description: "First" }, { label: "Beta", description: "Second" }] })) } }] });
+
+const asyncCard = (turn = "owner-turn", title = "Which design?") => pendingAsyncQuestions(turn,
+  [{ type: "agentMessage", id: "call_design", delivery: "async", questions: [{ title, options: ["First", "Second", "Third"] }] }]);
+
+test("VK async question sends once without silent and retains readable choices on goal rollover", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.questions = asyncCard();
+  s.manager.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+  await s.worker.flush();
+  const first = s.chat.sent[0]!;
+  assert.equal(first.view.buttons?.length, 4);
+  assert.equal("silent" in vkSendParams(peerId, first.view, first.randomId), false);
+  s.desktop.questions = [];
+  s.manager.questions.observeQuestions(binding, [], "next-goal-turn");
+  await s.worker.flush();
+  const closed = s.chat.edits.at(-1)!;
+  assert.deepEqual(closed.handle, first.handle);
+  assert.deepEqual(closed.view.buttons, []);
+  assert.match(closed.view.text, /Which design\?[\s\S]*1\. First[\s\S]*3\. Third[\s\S]*закрыт/u);
+  assert.doesNotMatch(closed.view.text, /могут выбрать|ждёт уточнение/u);
+  assert.equal(s.chat.sent.length, 1);
+  s.manager.questions.observeQuestions(binding, asyncCard(), "next-goal-turn");
+  await s.worker.flush();
+  assert.equal(s.chat.edits.length, 1);
+  await s.handle("", peerId, first.view.buttons![0]!.action);
+  await s.handle("/questions", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Открытых вопросов Codex нет/u);
+  assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length, 0);
+});
+
+test("VK async question recovers on the same active turn with fresh actions and no second notification", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.questions = asyncCard();
+  s.manager.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+  await s.worker.flush();
+  const original = s.chat.sent[0]!;
+  s.manager.questions.observeQuestions(binding, [], "owner-turn");
+  await s.worker.flush();
+  assert.deepEqual(s.chat.edits.at(-1)!.view.buttons, []);
+  const restarted = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
+  restarted.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+  await s.worker.flush();
+  const fresh = s.chat.edits.at(-1)!;
+  assert.deepEqual(fresh.handle, original.handle);
+  assert.equal(fresh.view.buttons?.length, 4);
+  assert.notEqual(fresh.view.buttons![0]!.action, original.view.buttons![0]!.action);
+  assert.equal(s.chat.sent.length, 1);
+  await s.handle("", peerId, original.view.buttons![0]!.action);
+  assert.equal(s.desktop.questionAnswers.length, 0);
+  await s.handle("", peerId, fresh.view.buttons![1]!.action);
+  assert.equal(s.desktop.questionAnswers.length, 1);
+  assert.deepEqual(Object.values(s.desktop.questionAnswers[0]!.answers), ["Second"]);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("VK async question refresh visibly reports the existing card after a missing snapshot", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.questions = asyncCard();
+  s.manager.questions.observeQuestions(binding, s.desktop.questions);
+  await s.worker.flush();
+  const first = s.chat.sent[0]!;
+  await s.handle("", peerId, first.view.buttons!.at(-1)!.action);
+  s.manager.questions.observeQuestions(binding, []);
+  await s.worker.flush();
+  const count = s.chat.sent.length;
+  await s.handle("/questions", peerId);
+  assert.equal(s.chat.sent.length, count + 1);
+  assert.match(s.chat.sent.at(-1)!.view.text, /карточк/iu);
+  const updated = s.chat.edits.at(-1)!;
+  assert.deepEqual(updated.handle, first.handle);
+  assert.equal(updated.view.buttons?.length, 4);
+  await s.handle("", peerId, first.view.buttons![0]!.action);
+  assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length, 0);
+});
+
+test("VK async question does not reuse the selected free text mode across a gap", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.questions = asyncCard();
+  s.manager.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+  await s.worker.flush();
+  await s.handle("", peerId, s.chat.sent[0]!.view.buttons!.at(-1)!.action);
+  s.manager.questions.observeQuestions(binding, [], "owner-turn");
+  s.manager.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+  await s.handle("old text selection", peerId);
+  assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length, 0);
+  assert.match(s.chat.sent.at(-1)!.view.text, /изменился/u);
+});
+
+test("VK async question with an uncertain answer is not restored after a gap or refresh", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.questions = asyncCard();
+  s.desktop.questionError = new UncertainActionError();
+  s.manager.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+  await s.worker.flush();
+  const chosen = s.chat.sent[0]!.view.buttons![0]!.action;
+  await s.handle("", peerId, chosen);
+  assert.equal(s.desktop.questionAnswers.length, 1);
+  s.manager.questions.observeQuestions(binding, [], "owner-turn");
+  s.manager.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+  await s.handle("/questions", peerId);
+  assert.deepEqual(s.chat.edits.at(-1)!.view.buttons, []);
+  assert.match(s.chat.sent.at(-1)!.view.text, /недоступен/u);
+  await s.handle("", peerId, chosen);
+  assert.equal(s.desktop.questionAnswers.length, 1);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("VK async question checked during a conversation move cannot reach the new peer", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.questions = asyncCard();
+  t.mock.method(s.desktop, "pendingQuestions", async () => {
+    s.store.setChat(binding.id, peerId + 1, 18);
+    return s.desktop.questions;
+  });
+  await s.handle("/questions", peerId);
+  assert.ok(!s.chat.sent.some(m => m.view.text.includes("Which design?")));
+  assert.ok(!s.store.pendingDeliveries().some(d => d.view.text.includes("Which design?")));
+  assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length, 0);
+});
+
+test("VK async question never restores a replaced version, even if an earlier snapshot returns", async t => {
+  const s = setup(t), binding = s.attach();
+  const first = asyncCard(), edited = asyncCard("owner-turn", "Updated?");
+  s.manager.questions.observeQuestions(binding, first, "owner-turn");
+  await s.worker.flush();
+  const original = s.chat.sent[0]!;
+  s.manager.questions.observeQuestions(binding, [], "owner-turn");
+  s.manager.questions.observeQuestions(binding, edited, "owner-turn");
+  await s.worker.flush();
+  assert.equal(s.chat.sent.length, 2);
+  assert.match(s.chat.sent[1]!.view.text, /Updated/u);
+  s.manager.questions.observeQuestions(binding, first, "owner-turn");
+  await s.worker.flush();
+  assert.ok(!s.chat.edits.some(e => e.handle.conversationMessageId === original.handle.conversationMessageId && e.view.buttons?.length));
+  s.desktop.questions = first;
+  await s.handle("", peerId, original.view.buttons![0]!.action);
+  assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length, 0);
+});
+
+test("VK async question keeps a partial answer private without replay when the snapshot disappears", async t => {
+  const s = setup(t), binding = s.attach();
+  const pending = pendingAsyncQuestions("owner-turn", [{ type: "agentMessage", id: "multi", delivery: "async",
+    questions: [{ title: "A?" }, { title: "B?" }] }]);
+  s.desktop.questions = pending;
+  s.manager.questions.observeQuestions(binding, pending, "owner-turn");
+  await s.worker.flush();
+  await s.manager.handle({ ...s.input("private draft", peerId), replyToMessageId: s.chat.sent[0]!.handle.conversationMessageId });
+  await s.worker.flush();
+  const second = s.chat.sent[1]!;
+  s.manager.questions.observeQuestions(binding, [], "owner-turn");
+  s.manager.questions.observeQuestions(binding, pending, "owner-turn");
+  await s.handle("/questions", peerId);
+  await s.handle("", peerId, second.view.buttons![0]!.action);
+  assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length, 0);
+  assert.ok([...s.chat.sent, ...s.chat.edits].every(m => !m.view.text.includes("private draft")));
+});
 
 test("VK question buttons and quoted free text produce one complete native response", async t => {
   const s = setup(t); const binding = s.attach();

@@ -13,6 +13,10 @@ interface QuestionCard {
   readonly status: "open" | "sending" | "uncertain" | "answered" | "closed";
   readonly operationId?: string;
   readonly buttons?: readonly Button[];
+  /** Only an unanswered public question lost from a live snapshot is recoverable. */
+  readonly awaitingRecheck?: boolean;
+  readonly peerId?: number;
+  readonly revision?: number;
 }
 
 /** Durable UI state only. Codex owns question lifetime and execution. */
@@ -50,6 +54,7 @@ export class TaskQuestions {
     const q = card.question.questions[step]!;
     const secret = card.question.questions.some(q => q.secret);
     const open = card.status === "open" && step === index && !secret;
+    const retainOptions = card.status === "closed" && card.question.kind === "async" && step === index && !secret;
     let tail = card.status === "answered" ? "Ответ передан в Codex." : card.status === "closed" ? "Вопрос закрыт или изменился в Codex."
       : card.status === "sending" ? "Передаю ответ в Codex…" : card.status === "uncertain" ? "Ответ мог быть отправлен. Автоматический повтор отключён; проверь вопрос в Codex."
       : secret ? "Вопрос содержит секретное поле. Ответь в Codex; секреты через VK не отправляй."
@@ -58,7 +63,7 @@ export class TaskQuestions {
     if (open && card.question.kind === "async") tail += "\nАгент может продолжать работу, пока ждёт уточнение.";
     const options = q.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? ` — ${o.description}` : ""}`).join("\n");
     const text = [`Codex · вопрос ${step + 1}/${card.question.questions.length}`, q.title.slice(0, 1400),
-      open ? options.slice(0, 1600) : "", tail].filter(Boolean).join("\n\n");
+      open || retainOptions ? options.slice(0, 1600) : "", tail].filter(Boolean).join("\n\n");
     this.store.enqueue(this.deliveryKey(binding, card, step), binding.peerId!, { text,
       buttons: open ? card.buttons ?? [] : [], silent: !open }, binding.id, "panel", card.question.turnId);
   }
@@ -72,25 +77,60 @@ export class TaskQuestions {
     return { ...card, buttons: [...q.options.slice(0, 8).map((o, i) => button(`${i + 1}. ${o.label}`.slice(0, 40), i)), button("Свой ответ", -1)] };
   }
 
-  observeQuestions(binding: Binding, questions: readonly CodexQuestions[]): void { this.reconcile(binding, questions); }
+  observeQuestions(binding: Binding, questions: readonly CodexQuestions[], activeTurnId?: string | null): void {
+    const current = questions.filter(q => q.kind !== "async" || activeTurnId === undefined || q.turnId === activeTurnId);
+    this.reconcile(binding, current, false, activeTurnId);
+  }
 
-  private reconcile(binding: Binding, pending: readonly CodexQuestions[], refresh = false): void {
+  private current(binding: Binding, card: QuestionCard, scope: string): boolean {
+    if (card.scope !== scope) return false;
+    const peer = card.peerId ?? this.store.deliveryHandle(this.deliveryKey(binding, card, 0))?.peerId;
+    return peer === undefined || peer === binding.peerId;
+  }
+
+  private reconcile(binding: Binding, pending: readonly CodexQuestions[], refresh = false, activeTurnId?: string | null): void {
     if (!this.desktop.answerQuestions || !binding.attached || binding.peerId === null) return;
     const scope = this.scope(binding);
+    // An ambiguous snapshot is not evidence that either version is live.
+    const byKey = new Map<string, CodexQuestions | null>();
+    for (const q of pending) byKey.set(q.key, byKey.has(q.key) ? null : q);
     for (const card of this.cards(binding)) {
-      const live = card.scope === scope && pending.some(q => q.key === card.question.key && q.fingerprint === card.question.fingerprint);
-      if (!live && !["answered", "closed"].includes(card.status)) this.save(binding, { ...card, status: "closed", buttons: [] });
-      else if (live && card.status === "sending" && (!card.operationId || !this.inFlight.has(card.operationId))) this.save(binding, { ...card, status: "uncertain", buttons: [] });
-      else if (live && card.status === "open") {
+      if (card.status === "answered" || (card.status === "closed" && !card.awaitingRecheck) || !this.current(binding, card, scope)) continue;
+      const live = byKey.get(card.question.key);
+      if (live?.fingerprint !== card.question.fingerprint) {
+        const moved = activeTurnId != null && activeTurnId !== card.question.turnId;
+        const awaitingRecheck = !moved && live === undefined && card.question.kind === "async" &&
+          (card.status === "open" || card.awaitingRecheck === true) && !card.operationId &&
+          !Object.keys(card.answers).length && !card.question.questions.some(q => q.secret);
+        if (card.status !== "closed" || card.awaitingRecheck !== awaitingRecheck)
+          this.save(binding, { ...card, status: "closed", awaitingRecheck, buttons: [] });
+      } else if (card.status === "closed" && card.awaitingRecheck && (refresh || activeTurnId === card.question.turnId)) {
+        // Reuse the VK handle, never the previous buttons or text selection.
+        this.save(binding, this.withButtons(binding, { ...card, status: "open", awaitingRecheck: false,
+          revision: (card.revision ?? 0) + 1 }));
+      } else if (card.status === "sending" && (!card.operationId || !this.inFlight.has(card.operationId))) {
+        this.save(binding, { ...card, status: "uncertain", buttons: [] });
+      } else if (card.status === "open") {
         if (refresh) this.save(binding, this.withButtons(binding, card));
         else this.render(binding, card);
       }
     }
-    for (const question of pending) {
-      if (!this.cards(binding).some(card => card.scope === scope && card.question.fingerprint === question.fingerprint)) {
-        this.save(binding, this.withButtons(binding, { id: randomUUID(), scope, question, answers: {}, status: "open" }));
+    for (const question of byKey.values()) {
+      if (!question) continue;
+      if (!this.cards(binding).some(card => card.question.fingerprint === question.fingerprint && this.current(binding, card, scope))) {
+        this.save(binding, this.withButtons(binding, { id: randomUUID(), scope, peerId: binding.peerId, question, answers: {}, status: "open" }));
       }
     }
+  }
+
+  private async readPending(binding: Binding) {
+    if (!this.desktop.pendingQuestions) throw new ActionRejectedError("Вопросы не поддерживаются текущим адаптером.");
+    const scope = this.scope(binding);
+    const pending = await this.desktop.pendingQuestions(binding);
+    const current = this.store.getBinding(binding.id);
+    if (!current?.attached || current.peerId !== binding.peerId || this.scope(current) !== scope || this.store.transferBlocksInput(binding.id))
+      throw new ActionRejectedError("Подключение изменилось. Обнови /questions.");
+    return pending;
   }
 
   async text(input: BridgeInput): Promise<boolean> {
@@ -99,10 +139,22 @@ export class TaskQuestions {
     const answerKey = this.answerKey(binding, input.senderId);
     if (input.text.trim() === "/questions") {
       this.store.setValue(answerKey, null);
-      if (!this.desktop.pendingQuestions) throw new ActionRejectedError("Вопросы не поддерживаются текущим адаптером.");
-      const pending = await this.desktop.pendingQuestions(binding);
+      const pending = await this.readPending(binding);
       this.reconcile(binding, pending, true);
       if (!pending.length) this.store.enqueue(`questions-empty:${input.peerId}:${input.eventId}`, input.peerId, { text: "Открытых вопросов Codex нет." }, binding.id);
+      else {
+        // Editing an old message alone gives no visible response at the
+        // bottom of the conversation. Don't duplicate question cards.
+        const scope = this.scope(binding);
+        const cards = this.cards(binding).filter(c => pending.some(q => q.fingerprint === c.question.fingerprint) &&
+          this.current(binding, c, scope));
+        if (!cards.length || cards.some(c => this.store.deliveryHandle(this.deliveryKey(binding, c, 0)))) {
+          const active = cards.filter(c => c.status === "open" && c.buttons?.length);
+          const text = active.length ? "Вопросов с кнопками — " + active.length + ". Выбери ответ в карточке «Codex · вопрос» выше."
+            : "Вопросы есть в Codex. Ответ через VK сейчас недоступен. Проверь состояние в приложении.";
+          this.store.enqueue("questions-refresh:" + input.peerId + ":" + input.eventId, input.peerId, { text }, binding.id);
+        }
+      }
       return true;
     }
     let card: QuestionCard | undefined;
@@ -117,10 +169,10 @@ export class TaskQuestions {
         card = candidate; break;
       }
     } else if (!input.text.trimStart().startsWith("/") && input.editOfMessageId === undefined) {
-      const selected = this.store.getValue<{ id: string; index: number; senderId: number }>(answerKey);
+      const selected = this.store.getValue<{ id: string; index: number; senderId: number; revision?: number }>(answerKey);
       if (selected?.senderId === input.senderId) {
         card = this.cards(binding).find(c => c.id === selected.id);
-        if (!card || this.index(card) !== selected.index) {
+        if (!card || this.index(card) !== selected.index || selected.revision !== card.revision) {
           this.store.setValue(answerKey, null);
           throw new ActionRejectedError("Выбранный вопрос изменился. Ответ не отправлен; открой /questions.");
         }
@@ -139,11 +191,13 @@ export class TaskQuestions {
     const binding = this.store.byPeer(input.peerId);
     if (!binding || binding.id !== action.bindingId) throw new ActionRejectedError("Вопрос относится к другой беседе.");
     const card = this.cards(binding).find(c => c.id === action.key);
-    if (!card || card.question.fingerprint !== action.fingerprint || this.index(card) !== action.index) throw new ActionRejectedError("Кнопка вопроса устарела. Обнови /questions.");
+    if (!card || card.question.fingerprint !== action.fingerprint || this.index(card) !== action.index ||
+        (card.status === "open" && !card.buttons?.some(b => b.action === input.action)))
+      throw new ActionRejectedError("Кнопка вопроса устарела. Обнови /questions.");
     const answerKey = this.answerKey(binding, input.senderId);
     if (action.option === -1) {
       await this.check(binding, card);
-      this.store.setValue(answerKey, { id: card.id, index: action.index, senderId: input.senderId });
+      this.store.setValue(answerKey, { id: card.id, index: action.index, senderId: input.senderId, revision: card.revision });
       this.store.enqueue(`question-text:${input.peerId}:${input.eventId}`, input.peerId, { text: "Напиши свой ответ следующим сообщением или ответь прямо на карточку вопроса. /questions — вернуться к вопросам." }, binding.id);
       return;
     }
@@ -155,13 +209,16 @@ export class TaskQuestions {
 
   private async check(binding: Binding, card: QuestionCard): Promise<void> {
     const latest = this.store.getBinding(binding.id);
-    if (!latest?.attached || latest.peerId !== binding.peerId || this.scope(latest) !== card.scope || this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Беседа отключена или задача переносится. Ответ не отправлен.");
+    if (!latest?.attached || latest.peerId !== binding.peerId || !this.current(latest, card, this.scope(latest)) || this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Беседа отключена или задача переносится. Ответ не отправлен.");
     if (card.status !== "open") throw new ActionRejectedError(card.status === "sending" || card.status === "uncertain" ? "Ответ мог быть отправлен. Повтор заблокирован; проверь состояние в Codex." : "Вопрос уже закрыт. Обнови /questions.");
     if (card.question.questions.some(q => q.secret)) throw new ActionRejectedError("На секретный вопрос ответь в Codex, не в VK.");
     if (!this.desktop.pendingQuestions || !this.desktop.answerQuestions) throw new ActionRejectedError("Ответы на вопросы не поддерживаются адаптером.");
-    const pending = await this.desktop.pendingQuestions(binding);
+    const pending = await this.readPending(binding);
     this.reconcile(binding, pending);
-    if (!pending.some(q => q.fingerprint === card.question.fingerprint)) throw new ActionRejectedError("Вопрос уже закрыт или изменился. Ответ не отправлен; обнови /questions.");
+    const current = this.cards(binding).find(c => c.id === card.id);
+    if (!current || current.status !== "open" || current.revision !== card.revision || this.index(current) !== this.index(card) ||
+        !pending.some(q => q.fingerprint === card.question.fingerprint))
+      throw new ActionRejectedError("Вопрос уже закрыт или изменился. Ответ не отправлен. Обнови /questions.");
   }
 
   private async answer(binding: Binding, card: QuestionCard, answer: string): Promise<void> {
@@ -171,7 +228,7 @@ export class TaskQuestions {
     // Two participants can both start the slow live check before either has
     // saved an answer. Claim the step synchronously from the latest card.
     const live = this.cards(binding).find(c => c.id === card.id);
-    if (live?.status !== "open" || this.index(live) !== index)
+    if (live?.status !== "open" || this.index(live) !== index || live.revision !== card.revision)
       throw new ActionRejectedError("На этот вопрос уже ответили или он закрылся. Обнови /questions.");
     const q = card.question.questions[index];
     if (!q) throw new ActionRejectedError("Все ответы уже переданы.");

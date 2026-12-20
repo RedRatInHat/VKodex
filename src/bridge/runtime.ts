@@ -1698,7 +1698,7 @@ export class BridgeRuntime {
             }
             this.store.setValue(checkpointKey, observation.checkpoint);
             const details = observation.details;
-            this.manager.questions.observeQuestions(current, observation.questions);
+            this.manager.questions.observeQuestions(current, observation.questions, observation.activeTurnId);
             this.manager.panels.observe(binding.id, details);
             const failure = taskFailureText(details.failure);
             if (failure) {
