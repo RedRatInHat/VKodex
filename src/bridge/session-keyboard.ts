@@ -20,7 +20,6 @@ export interface SessionMenu {
   readonly prefix: string;
   readonly models: boolean;
   readonly compact: boolean;
-  readonly modelListAlias?: boolean;
 }
 
 export interface Availability {
@@ -78,7 +77,7 @@ export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection,
       session: () => true,
       help: () => true,
       compact: () => menu.compact && (live === "admission" || !!live.compact),
-    }, { application: menu.application, page, modelListAlias: !!menu.modelListAlias });
+    }, { application: menu.application, page });
   }
 
   const resolve = (input: Pick<BridgeInput, "action" | "text">) => controls("home", "admission").resolve(input, decode);

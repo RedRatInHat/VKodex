@@ -2139,6 +2139,22 @@ test("task controls recheck the owner after loading the model catalog", async t 
   assert.equal(s.desktop.submissions.length, 0);
 });
 
+test("bare /model and /models open the same Codex picker without changing the next turn", async t => {
+  const s = setup(t); s.attach();
+  await s.handle("/models", peerId);
+  const list = panelView(s);
+  assert.ok(list.buttons!.some(b => b.label === "Model B"));
+  for (const text of ["/model", "/MODEL"]) {
+    await s.handle(text, peerId);
+    const picker = panelView(s);
+    assert.equal(picker.text, list.text);
+    assert.deepEqual(picker.buttons!.map(b => b.label), list.buttons!.map(b => b.label));
+    assert.notEqual(picker.buttons![0]!.action, list.buttons![0]!.action);
+  }
+  assert.equal(s.desktop.selections.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
 test("revoking model access rejects a displayed button and /models before reading the catalog", async t => {
   const s = setup(t); s.attach();
   await s.handle("/menu", peerId);
@@ -2149,6 +2165,8 @@ test("revoking model access rejects a displayed button and /models before readin
   await s.handle("", peerId, token);
   assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
   await s.handle("/models", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
+  await s.handle("/model", peerId);
   assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);
   await s.handle("/model model-b high", peerId);
   assert.match(s.chat.sent.at(-1)!.view.text, /Выбор модели недоступен/u);

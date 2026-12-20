@@ -124,7 +124,7 @@ test("help lists admitted commands but issues only the back button, never mutati
 test("session controls share model access across a direct choice, a list, help and options", () => {
   let approved = true;
   const controls = sessionControls({ status: () => true, home: () => true, models: () => approved },
-    { application: "Example", modelListAlias: true });
+    { application: "Example" });
   assert.deepEqual(controls.render("home", button).buttons.map(b => b.action), ["models", "home", "status"]);
   const command = (text: string) => controls.resolve({ text });
   const click = (action: string) => controls.resolve({ text: "/help", action }, token => token === "choice" ? "select" : "models");
@@ -164,7 +164,7 @@ test("common controls do not invent capabilities and preserve the paged and shar
   assert.equal(only.resolve({ text: "/button x" }, () => "select")?.status, "stale");
   const controls = sessionControls({ home: () => true, models: () => true, openDesktop: () => "command" },
     { application: "Example", modelEffort: true, modelPages: true });
-  assert.equal(controls.resolve({ text: "/model" })?.status, "invalid");
+  assert.deepEqual(controls.resolve({ text: "/model" }), controls.resolve({ text: "/models" }));
   assert.equal(controls.resolve({ text: "/models 2" })?.status, "ready");
   assert.equal(controls.resolve({ text: "/open" })?.status, "ready");
   assert.equal(controls.resolve({ text: "/button a" }, () => "openDesktop")?.status, "unavailable");

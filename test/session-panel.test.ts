@@ -20,6 +20,12 @@ function setup() {
 test("a session routes visible actions and typed shortcuts to the same intent, preserving one-shot proofs", () => {
   const { keyboard, render, commands } = setup();
   const home = render("home");
+  const list = home.buttons!.find(b => b.label === "Модель")!.action;
+  for (const text of ["/model", "/models", "/MODEL"]) {
+    const request = keyboard.request({ text });
+    assert.deepEqual(request, { kind: "model", argument: "", button: undefined });
+    assert.deepEqual(request, keyboard.request({ text: "", action: list }));
+  }
   const status = home.buttons!.find(b => b.label === "Статус")!.action;
   const model = keyboard.models("P", "V", ["V"]).actions[0]!;
   const compact = commands[0]!;
@@ -43,7 +49,7 @@ test("unsupported, malformed and expired controls cannot become input or echo pr
   const create = () => { checks++; return "/lab new project"; };
   for (const input of [
     { text: "private", action: "lab:home:test:1" }, { text: "/button private" }, { text: "/private value" },
-    { text: "/compact private" }, { text: "/models 2" }, { text: "/model" }, { text: "/stop private" },
+    { text: "/compact private" }, { text: "/models 2" }, { text: "/model-private" }, { text: "/stop private" },
     { text: "/menu private" }, { text: "/queue private" },
   ]) {
     const result = keyboard.request(input, create);

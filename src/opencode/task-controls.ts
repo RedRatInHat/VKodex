@@ -4,7 +4,7 @@ import { picker } from "./catalog.js";
 
 export function taskMenu(binding: OpenCodeBinding): SessionMenu {
   return {
-    prefix: picker.controls.prefix, application: picker.controls.name, modelListAlias: true,
+    prefix: picker.controls.prefix, application: picker.controls.name,
     models: !!binding.models, compact: !!binding.compact,
   };
 }

@@ -10,8 +10,6 @@ interface Presentation {
   readonly modelEffort?: boolean;
   readonly modelPages?: boolean;
   readonly queueFiles?: boolean;
-  /** Keep clients where /model without a value has always shown the list. */
-  readonly modelListAlias?: boolean;
 }
 
 // This order is also the default home layout. A connection supplies only
@@ -111,13 +109,11 @@ export function sessionControls<const K extends Control>(grants: Record<K, Acces
   function command(text: string) {
     const value = text.trim();
     if (value === MENU_BUTTON.label) return menu.command("/menu");
-    if (view.modelListAlias) {
-      // Only the verb is case insensitive. Model IDs keep their original case.
-      const normalized = value.replace(/^\/models?(?=\s|$)/iu, verb => verb.toLowerCase());
-      if (normalized === "/model") return menu.command("/models");
-      return menu.command(normalized) ?? select?.command(normalized);
-    }
-    return menu.command(value) ?? select?.command(value);
+    // A bare /model is read-only for every provider. Keep the original
+    // case of IDs, and pass both spellings through the same permission.
+    const normalized = value.replace(/^\/models?(?=\s|$)/iu, verb => verb.toLowerCase());
+    if (normalized === selectCommand) return menu.command(sessionVerbs.models.command);
+    return menu.command(normalized) ?? select?.command(normalized);
   }
 
   return {
