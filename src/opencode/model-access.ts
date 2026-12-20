@@ -5,6 +5,7 @@ import { accessScope, admissionRecord, readOpenCodeAccess } from "./access.js";
 import { inspectBinding, requireIdle } from "./inspection.js";
 import type { OpenCodeBinding } from "./journal.js";
 import { modelGrant, type ModelGrant } from "./models.js";
+import { pilotPin, pinHash, renewalForPin, type PilotPin } from "./pilot.js";
 
 type Change = {
   expected: OpenCodeBinding;
@@ -13,6 +14,30 @@ type Change = {
   prefixIds?: readonly string[];
   models: ModelGrant | null;
 };
+
+// Inspect a permanent text pairing without creating a window or changing
+// permissions. The original process IDs are part of the historical receipt.
+// Current Desktop processes are verified separately at commissioning.
+export function planRenewedModelAccess(db: Database, original: PilotPin, requested: ModelGrant) {
+  const old = pilotPin.parse(original);
+  const owner = old.ownerText;
+  if (old.expires !== null || !old.renewal || !owner || owner.models || owner.files || owner.compact)
+    throw Error("Expected a renewed OpenCode text pairing");
+  const models = modelGrant.parse(requested);
+  const pin = pilotPin.parse({ ...old, ownerText: { ...owner, models } });
+  const renewal = renewalForPin(pin);
+  const tag = pinHash(old);
+  if (!renewal || renewal.textWindow !== tag) throw Error("Changed OpenCode renewal");
+  return db.transaction(() => {
+    const prefixIds = old.witness.prefixIds ?? [];
+    const { summary, binding, window } = inspectBinding(db, old.target, owner, prefixIds);
+    requireIdle(summary);
+    if (binding.id !== renewal.bindingId || window?.tag !== tag)
+      throw Error("Changed OpenCode history window");
+    const change: Change = { expected: binding, checkpoint: summary.checkpoint.digest, window: tag, prefixIds, models };
+    return { pin, change };
+  })();
+}
 
 // Explicit local maintenance, never a VK command or a startup side effect.
 // This changes the journal's allowed set alone. The plugin and the router

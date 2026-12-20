@@ -8,9 +8,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
+import Database from "better-sqlite3";
 import { availableModels, modelGrant } from "../src/opencode/models.js";
 import { pilotPin, pinHash, renewalForPin, type PilotPin } from "../src/opencode/pilot.js";
-import { replaceModelAccess } from "../src/opencode/model-access.js";
+import { planRenewedModelAccess, replaceModelAccess } from "../src/opencode/model-access.js";
 import { checkpointDigest, OpenCodeSession, type TextInput } from "../src/opencode/session.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { TaskManager } from "../src/bridge/manager.js";
@@ -135,6 +136,19 @@ test("model permissions on a renewed text session preserve its window, history a
   await f.send("prior text", { eventId: "message:40" });
   assert.equal(f.calls.length, 1);
   const oldHistory = journal().boundary(b.id);
+  const db = new Database(f.file, { readonly: true, fileMustExist: true });
+  t.after(() => db.close());
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  const plan = planRenewedModelAccess(db, initialPin, grant);
+  assert.deepEqual(plan.change.expected, journal().byPeer(peerId));
+  assert.equal(plan.change.checkpoint, checkpointDigest(oldHistory));
+  assert.equal(plan.change.window, window.tag);
+  assert.throws(() => planRenewedModelAccess(db, { ...initialPin, pid: 31 }, grant));
+  assert.throws(() => planRenewedModelAccess(db, { ...initialPin, ppid: 41 }, grant));
+  assert.throws(() => planRenewedModelAccess(db, { ...initialPin, renewal: undefined }, grant));
+  assert.throws(() => planRenewedModelAccess(db, { ...initialPin, expires: Date.now() + 10_000 }, grant));
+  assert.throws(() => planRenewedModelAccess(db, initialPin, { ...grant, ids: ["other"] }));
+  assert.equal(db.prepare("SELECT total_changes()").pluck().get(), before);
   const change = (select: boolean) => {
     const expected = journal().byPeer(peerId)!;
     replaceModelAccess(f.state.store["db"], { expected, checkpoint: checkpointDigest(journal().boundary(b.id)),
@@ -145,6 +159,8 @@ test("model permissions on a renewed text session preserve its window, history a
   };
   f.flags.approved = true;
   const withModels = f.pin(renewal);
+  assert.deepEqual(plan.pin, withModels);
+  assert.throws(() => planRenewedModelAccess(db, withModels, grant));
   assert.notEqual(pinHash(initialPin), pinHash(withModels));
   f.restart();
   assert.equal(journal().gatewayBindings().length, 0, "the plugin alone does not grant model access");

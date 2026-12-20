@@ -128,6 +128,24 @@ async function inspect(file, directory, peer) {
   return inspectOpenCodeJournal(file, target, ownerText, witness.prefixIds);
 }
 
+// A journal preflight only. Never open the private pairing, start a listener,
+// write a grant, or imply that Desktop currently offers the requested models.
+async function inspectModels(file, directory, peer, providerID, ids) {
+  check(path.isAbsolute(file));
+  const { pin, root, stage } = await priorApproval(directory, peer);
+  check(stage.protocol === pilotProtocol && !await exists(path.join(root, "stopped")));
+  check(stage.existing && directoryId(pin.target.directory) === stage.existing.directoryId);
+  const { planRenewedModelAccess } = await import("../dist/src/opencode/model-access.js");
+  const { default: Database } = await import("better-sqlite3");
+  const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
+  try {
+    const plan = planRenewedModelAccess(db, pin, { providerID, ids: ids.split(",") });
+    return { scope: "journal-only", checkpoint: plan.change.checkpoint, previous: plan.change.window,
+      candidate: pinHash(plan.pin), revision: plan.change.expected.permissionRevision ?? 0,
+      modelCount: plan.change.models.ids.length };
+  } finally { db.close(); }
+}
+
 async function expired(directory, peer) {
   const { pin, root, stage } = await priorApproval(directory, peer);
   const { target } = pin;
@@ -327,7 +345,7 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
 try {
   const [command, ...args] = process.argv.slice(2);
   check((command === "prepare-project" && args.length === 7) ||
-    (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
+    (["prepare-renewal", "pair-renewal", "inspect-models"].includes(command) && args.length === 5) ||
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
     (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (command === "pair-owner-model" && [9, 10].includes(args.length)) ||
@@ -335,6 +353,7 @@ try {
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)
+    : command === "inspect-models" ? await inspectModels(...args)
     : command === "prepare-renewal" ? await prepare(...args.slice(0, 3), { previous: await expired(args[3], args[4]), nextStart: args[5] === "--next-start" })
     : command === "arm-renewal" ? await armRenewal(...args)
     : command === "pair-renewal" ? await pairRenewal(...args)
