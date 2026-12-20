@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { dispatchOperation } from "../bridge/session-operation.js";
+import type { DesktopWait } from "./interaction.js";
 import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures, projectLabel } from "./catalog.js";
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
@@ -759,10 +761,12 @@ class SessionRoute {
     const ops = this.journal.pending(b.id);
     const snap = await client.read(ops.map(op => ({ input: op.input, abandoned: op.state === "abandoned_unresolved" })), models);
     this.requireLive(b, client);
+    const confirmedOperations = new Set<string>();
     this.store.atomic(() => {
       this.journal.advance(b.id, snap.checkpoint);
       for (const op of ops) if (snap.confirmed.includes(op.input.messageID)) {
         this.journal.move(op, "recorded");
+        confirmedOperations.add(op.id);
         this.store.finishInput(op.key);
         if (op.state === "abandoned_unresolved") this.manager(op.id + ":late", "OpenCode подтвердил запись ранее закрытого запроса №" + op.id.slice(0, 8) + ".");
       }
@@ -774,13 +778,14 @@ class SessionRoute {
         const pair = snap.compact.completed.find(p => p.marker === ids[count] && p.summary === ids[count + 1]);
         if (pair) {
           this.journal.finishCompact(compact, pair);
+          confirmedOperations.add(compact.id);
           this.queue(b, compact.id + ":done", { text: "В сессии OpenCode подтверждено завершение сжатия." });
         }
       }
       this.publish(b, snap);
       this.status(b, snap.status, snap.unresolved ? "ambiguous" : undefined, snap);
     });
-    return { client, snap };
+    return { client, snap, bindingId: b.id, confirmedOperations };
   }
 
   private publish(b: OpenCodeBinding, snap: SessionSnapshot) {
@@ -898,15 +903,20 @@ class SessionRoute {
         epoch: client.epoch, after, count: snap.count, at });
     });
     if (!op) return refuse();
-    try {
-      const attempted = await client.compact(after);
-      this.requireLive(b, client);
-      if (attempted === false) return this.store.atomic(() => {
-        this.journal.finishCompact(op, "refused");
-        refuse();
-      });
-      await this.observe(b);
-    } catch (error) { this.lost(b, error); }
+    const result = await dispatchOperation(op, {
+      submit: async () => {
+        const attempted = await client.compact!(after);
+        this.requireLive(b, client);
+        return attempted === false ? { kind: "refused", reason: "preflight" } : { kind: "check" };
+      },
+      reconcile: () => this.observe(b),
+    });
+    if (result.kind === "confirmed") return;
+    if (result.kind === "refused") return this.store.atomic(() => {
+      this.journal.finishCompact(op, "refused");
+      refuse();
+    });
+    if ("error" in result) this.lost(b, result.error);
     if (this.journal.compaction(b.id)) this.queue(b, op.id + ":waiting",
       { text: "Проверяю завершение сжатия в OpenCode. До подтверждения ввод приостановлен. Повторять команду не нужно." });
   }
@@ -1199,24 +1209,29 @@ class SessionRoute {
       return this.journal.move(prepared, "dispatching", { epoch: client.epoch, until: this.now() + 20_000 });
     });
     if (!op) return refuse(this.now() >= prepared.expires ? expired : changed);
-    try {
-      const attempted = await client.submit(payload, choice?.after);
-      this.requireLive(b, client);
-      if (attempted !== undefined) return this.store.atomic(() => {
-        this.journal.move(op, "cancelled");
-        if (choice) {
-          this.store.setValue("oc-model-proof:" + b.id + ":" + op.input.messageID, null);
-          this.store.setValue(choiceKey, { ...choice, until: 0 });
-        }
-        if (attempted === false)
-          refuse(attached ? "Запрос с файлами не отправлен. Проверь сессию, поддержку вложений у текущей модели и свободное место в истории OpenCode." :
-            choice ? "Сессия или выбор модели изменились либо достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." :
-              "Сессия изменилась или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode.");
-        else refuse(waitingNotice(attempted));
-        this.store.finishInput(key);
-      });
-      await this.observe(b);
-    } catch (error) { this.lost(b, error); }
+    const result = await dispatchOperation<false | DesktopWait>(op, {
+      submit: async () => {
+        const attempted = await client.submit(payload, choice?.after);
+        this.requireLive(b, client);
+        return attempted !== undefined ? { kind: "refused", reason: attempted } : { kind: "check" };
+      },
+      reconcile: () => this.observe(b),
+    });
+    if (result.kind === "confirmed") return;
+    if (result.kind === "refused") return this.store.atomic(() => {
+      this.journal.move(op, "cancelled");
+      if (choice) {
+        this.store.setValue("oc-model-proof:" + b.id + ":" + op.input.messageID, null);
+        this.store.setValue(choiceKey, { ...choice, until: 0 });
+      }
+      if (result.reason === false)
+        refuse(attached ? "Запрос с файлами не отправлен. Проверь сессию, поддержку вложений у текущей модели и свободное место в истории OpenCode." :
+          choice ? "Сессия или выбор модели изменились либо достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode." :
+            "Сессия изменилась или достигнут предел проверяемой истории. Запрос не отправлен. Проверь сессию в OpenCode.");
+      else refuse(waitingNotice(result.reason));
+      this.store.finishInput(key);
+    });
+    if ("error" in result) this.lost(b, result.error);
     this.store.atomic(() => {
       const current = this.journal.operation(op.id)!;
       if (current.state !== "dispatching") return;
