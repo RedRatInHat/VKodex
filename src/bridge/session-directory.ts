@@ -187,9 +187,11 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
   }
 
   accepts(d: Delivery): boolean {
-    if (this.stopped || d.kind !== "send" || d.revision !== 1) return false;
+    if (this.stopped) return false;
     const address = this.store.outbox.address(d.key);
     if (!address) return false;
+    if (d.kind === "activity") return address.kind === "session" && !!d.bindingId && !!this.route(d.peerId)?.exchanging();
+    if (d.kind !== "send" || d.revision !== 1) return false;
     if (address.kind === "marker") {
       const route = this.route(d.peerId);
       return d.bindingId === null && !!route?.markerFailed && route.ownsDelivery(d);
@@ -222,7 +224,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
   }
 
   private deliveryStatus(bindingId: string) {
-    const pending = this.store.outbox.pending().filter(d => d.bindingId === bindingId);
+    const pending = this.store.outbox.pending().filter(d => d.bindingId === bindingId && d.kind !== "activity");
     const first = pending[0];
     const since = first && this.store.outbox.queuedAt(first.key);
     const now = this.now();

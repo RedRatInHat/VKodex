@@ -222,6 +222,19 @@ class SessionRoute {
       previous?.awaiting && { id: previous.awaiting.id };
     this.store.setValue(key, { at, state, ...(awaiting ? { awaiting } : {}), ...(current ? { issue: current } : {}),
       ...(confirmed !== undefined ? { confirmed } : {}) } satisfies Status);
+    if (b.ownerText && this.exchanging() && this.active(b)) {
+      // A menu/preflight read may be immediately superseded by an action
+      // refusal. Start the animation only on a poll or a post-submit read.
+      if (state === "busy" || state === "compacting") return;
+      const status = state === "question" || state === "permission" ? "waiting"
+        : state === "offline" || state === "permissions" ? "unavailable"
+        : state === "idle" && !current && !awaiting ? "idle" : "checking";
+      this.store.outbox.activity(this.activityAddress(b), b.id, status);
+    }
+  }
+
+  private activityAddress(b: OpenCodeBinding) {
+    return deliveryKey(b, "activity:" + (b.permissionRevision ?? 0) + ":" + (this.journal.window(b)?.tag ?? "initial"));
   }
 
   private lost(b: OpenCodeBinding, error: unknown) {
@@ -657,7 +670,7 @@ class SessionRoute {
       throw Error("Stale pilot link");
   }
 
-  private async observe(b: OpenCodeBinding, models = false) {
+  private async observe(b: OpenCodeBinding, models = false, source: "inspect" | "stream" = "inspect") {
     await this.members();
     const client = this.pilot.connection();
     if (!client) throw Error("Offline");
@@ -698,6 +711,8 @@ class SessionRoute {
       }
       this.publish(b, snap);
       this.status(b, snap.status, snap.unresolved ? "ambiguous" : undefined, snap);
+      if (source === "stream" && b.ownerText && (snap.status === "busy" || snap.status === "compacting"))
+        this.store.outbox.activity(this.activityAddress(b), b.id, "running");
     });
     return { client, snap, bindingId: b.id, confirmedOperations };
   }
@@ -786,7 +801,7 @@ class SessionRoute {
         this.requireLive(b, client);
         return attempted === false ? { kind: "refused", reason: "preflight" } : { kind: "check" };
       },
-      reconcile: () => this.observe(b),
+      reconcile: () => this.observe(b, false, "stream"),
     });
     if (result.kind === "confirmed") return;
     if (result.kind === "refused") return this.store.atomic(() => {
@@ -983,7 +998,7 @@ class SessionRoute {
         this.requireLive(b, client);
         return attempted !== undefined ? { kind: "refused", reason: attempted } : { kind: "check" };
       },
-      reconcile: () => this.observe(b),
+      reconcile: () => this.observe(b, false, "stream"),
     });
     if (result.kind === "confirmed") return;
     if (result.kind === "refused") return this.store.atomic(() => {
@@ -1050,7 +1065,7 @@ class SessionRoute {
     if (this.pairing) return this.settleMarker();
     const b = this.binding();
     if (!b || !this.exchanging() || !this.active(b)) return;
-    try { await this.observe(b); }
+    try { await this.observe(b, false, "stream"); }
     catch (error) { this.lost(b, error); }
     // A crash can leave dispatching without the normal interactive receipt.
     const op = this.blocking(b);
@@ -1087,7 +1102,8 @@ class SessionRoute {
       (cmid === undefined || (Number.isSafeInteger(cmid) && cmid > 0));
     const b = this.binding();
     return !!b && this.exchanging() && this.active(b) && b.id === d.bindingId && b.peerId === d.peerId &&
-      d.key.startsWith(["oc", b.id, b.revision, ""].join(":")) &&
+      (d.kind === "activity" ? !!b.ownerText && d.key.startsWith(this.activityAddress(b) + ":indicator:")
+        : d.key.startsWith(["oc", b.id, b.revision, ""].join(":"))) &&
       (cmid === undefined || cmid > Math.max(this.journal.window(b)?.floor ?? 0, this.journal.deliveryFloor(b, d.key)));
   }
 }

@@ -60,6 +60,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   let creation: CreationRecord | undefined;
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
+  const edits: { cmid: number; view: View }[] = [];
   const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true,
     staleReceipt: 0, memberChecks: 0, denied: false, reads: 0 };
   let clock = Date.now();
@@ -82,6 +83,11 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   let onMembers: (() => void) | undefined;
   let loader: BridgeChat["pilotFiles"];
   const chat = {
+    edit: async (handle: { peerId: number; conversationMessageId: number }, view: View, authorize: () => Promise<void>) => {
+      await authorize();
+      assert.equal(handle.peerId, peer);
+      edits.push({ cmid: handle.conversationMessageId, view });
+    },
     pilotFiles: (input: BridgeInput) => loader!(input),
     pilotMembers: async () => {
       ++flags.memberChecks;
@@ -158,7 +164,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   await state.worker.flush();
   assert.equal(openCodeJournal(state.store)!.bindings().length, first && first !== "created" ? 0 : 1);
   assert.equal(state.store.bindings().length, 0);
-  return { get state() { return state; }, file, send, vk, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
+  return { get state() { return state; }, file, send, vk, edits, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     onMembers(check: () => void) { onMembers = check; },
     loadUsing(fn: NonNullable<BridgeChat["pilotFiles"]>) { loader = fn; },
     renew(floor: number | "hidden", previous: string | null = null) {
@@ -2253,6 +2259,70 @@ test("a newer VK reply cannot hide an earlier unmatched OpenCode input across re
   assert.equal(s.inputs.length, 2);
   assert.equal(s.vk.filter(m => m.view.text === "late first answer").length, 1);
   assert.equal(s.vk.filter(m => m.view.text === "Ответ 2").length, 1);
+});
+
+test("OpenCode thinking uses one silent VK message across observations and a restart", async t => {
+  const s = await scenario(t, false, true);
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  const before = s.vk.length;
+  await flush();
+  assert.equal(s.vk.length, before + 1);
+  const initial = s.vk.at(-1)!;
+  assert.equal(initial.peerId, peer);
+  assert.equal(initial.view.silent, true);
+  assert.match(initial.view.text, /^думаю\.\.\. · обновлено/u);
+  s.jump(19_999); await flush();
+  assert.equal(s.edits.length, 0);
+  s.reboot();
+  s.jump(1); await flush();
+  assert.equal(s.edits.length, 1);
+  assert.match(s.edits[0]!.view.text, /^думаю\.\. · обновлено/u);
+  s.state.sdk.status = async () => ({ data: {} });
+  await flush(); s.jump(); await flush();
+  assert.equal(s.vk.length, before + 1);
+  assert.equal(s.edits.length, 2);
+  assert.equal(s.edits[1]!.cmid, s.edits[0]!.cmid);
+  assert.equal(s.edits[1]!.view.text, "Готово.");
+  assert.equal(s.state.store.pendingDeliveries().length, 0);
+});
+
+test("OpenCode thinking checks the audience again and cancels unseen frames on idle", async t => {
+  const s = await scenario(t, false, true);
+  const before = s.vk.length;
+  const busy = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  s.state.sdk.status = busy; await s.state.router.sync();
+  assert.equal(s.state.store.pendingDeliveries().at(-1)?.kind, "activity");
+  s.state.sdk.status = async () => ({ data: {} });
+  await s.state.router.sync(); await s.state.worker.flush();
+  assert.equal(s.vk.length, before);
+  s.state.sdk.status = busy; await s.state.router.sync(); await s.state.worker.flush();
+  s.jump(20_000); await s.state.router.sync();
+  s.flags.allowed = false; await s.state.worker.flush();
+  assert.equal(s.edits.length, 0);
+  s.flags.allowed = true; s.jump(20_000); await s.state.router.sync(); await s.state.worker.flush();
+  assert.equal(s.edits.length, 1);
+  assert.equal(s.vk.length, before + 1);
+});
+
+test("OpenCode thinking reconciles a lost VK receipt without resending or mistaking idle for a result", async t => {
+  const s = await scenario(t, false, true);
+  s.flags.record = false;
+  await s.send(8, "record once");
+  await s.state.worker.flush(); // Acknowledge the independent operation notice.
+  s.messages.push(admitted(s.inputs[0]!));
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  await s.state.router.sync();
+  s.flags.loseVK = true;
+  await s.state.worker.flush();
+  s.flags.loseVK = false;
+  s.reboot();
+  s.state.sdk.status = async () => ({ data: {} });
+  await s.state.router.sync(); await s.state.worker.flush();
+  assert.equal(s.vk.filter(x => x.view.activityStatus === "running").length, 1);
+  assert.equal(s.flags.reads, 1);
+  assert.match(s.edits.at(-1)!.view.text, /подтверждения результата/u);
+  assert.equal(s.inputs.length, 1);
 });
 
 test("busy OpenCode is not a missing result; an explicit interruption also settles the observation", async t => {

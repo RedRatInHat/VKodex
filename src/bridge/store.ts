@@ -1138,11 +1138,11 @@ export class BridgeStore {
   // Resolve a session from its immutable address under the same writer lock
   // that creates its delivery. Only a neutral pairing marker may name a peer.
   enqueueApplication(provider: string, access: OwnerAccess, key: string, view: View,
-    target: { kind: "owner" } | { kind: "session"; bindingId: string } | { kind: "marker"; peerId: number }): string {
+    target: { kind: "owner" } | { kind: "session" | "activity"; bindingId: string } | { kind: "marker"; peerId: number }): string {
     if (!this.enabledApplications.has(provider) || this.deliveryProvider(key) !== provider)
       throw Error("Invalid application delivery");
     return this.atomic(() => {
-      const bindingId = target.kind === "session" ? target.bindingId : null;
+      const bindingId = "bindingId" in target ? target.bindingId : null;
       const peerId = target.kind === "owner" ? access.ownerId : target.kind === "marker" ? target.peerId :
         this.db.prepare("SELECT peer_id FROM bridge_bindings WHERE id=? AND provider=? AND host_id=? AND attached=0")
           .pluck().get(bindingId, provider, "@" + provider) as number | undefined;
@@ -1150,23 +1150,31 @@ export class BridgeStore {
         ? peerId <= 0 || peerId > 2_000_000_000 : peerId <= 2_000_000_000) ||
         (target.kind === "marker" && this.applicationPeerReservation(provider, peerId)))
         throw Error("Invalid application recipient");
-      if (this.db.prepare("SELECT 1 FROM bridge_delivery WHERE key=? AND (binding_id IS NOT ? OR peer_id<>? OR kind<>'send')").get(key, bindingId, peerId))
+      const indicator = target.kind === "activity";
+      if (this.db.prepare("SELECT 1 FROM bridge_delivery WHERE key=? AND (binding_id IS NOT ? OR peer_id<>? OR kind<>?)")
+        .get(key, bindingId, peerId, indicator ? "activity" : "send"))
         throw Error("Application delivery address changed");
-      this.enqueue(key, peerId, view, bindingId);
+      this.enqueue(key, peerId, view, bindingId, indicator ? "activity" : false);
       return key;
     });
   }
 
-  // Registered applications issue immutable sends. Codex edits and activity
-  // have their own revision rules and never enter this path.
+  // Only bridge-generated indicators are editable. Answers, markers and
+  // private commands keep the immutable first-send contract.
   currentApplicationDelivery(d: Delivery, provider: string): boolean {
-    if (d.kind !== "send" || d.revision !== 1 || d.handle || !provider || this.deliveryProvider(d.key) !== provider) return false;
+    if (!provider || this.deliveryProvider(d.key) !== provider) return false;
+    if (d.kind === "activity") {
+      if (!d.bindingId || !d.view.silent || !d.view.activityStatus || d.view.buttons || d.view.attachments) return false;
+    } else if (d.kind !== "send" || d.revision !== 1 || d.handle) return false;
     // An unbound marker may introduce a session or renew its own binding.
     // It cannot be used to write to a peer reserved by another application.
     if (d.bindingId === null && d.peerId > 2_000_000_000 &&
         (!this.inputs.durable || this.applicationPeerReservation(provider, d.peerId))) return false;
     if (d.bindingId !== null && !this.db.prepare("SELECT 1 FROM bridge_bindings WHERE id=? AND peer_id=? " +
       "AND provider=? AND host_id=? AND attached=0").get(d.bindingId, d.peerId, provider, "@" + provider)) return false;
+    if (d.kind === "activity") return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id=? AND peer_id=? " +
+      "AND kind='activity' AND revision=? AND delivered_revision<revision AND view=?")
+      .get(d.id, d.key, d.bindingId, d.peerId, d.revision, JSON.stringify(d.view));
     return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
       "AND kind='send' AND revision=? AND delivered_revision<revision AND handle IS NULL AND view=? AND (first_view IS NULL OR first_view=view)")
       .get(d.id, d.key, d.bindingId, d.peerId, d.revision, JSON.stringify(d.view));
@@ -1185,7 +1193,7 @@ export class BridgeStore {
       return ["vk-readback", access.groupId, access.ownerId, d.peerId, d.bindingId, d.id].join(":");
     if (!provider) throw Error("Unknown application delivery");
     const prefix = provider === "opencode" ? "oc-readback" : "application-readback:" + provider;
-    return [prefix, access.groupId, access.ownerId, d.peerId, d.bindingId, d.id, d.revision].join(":");
+    return [prefix, access.groupId, access.ownerId, d.peerId, d.bindingId, d.id, d.kind === "activity" ? 1 : d.revision].join(":");
   }
 
   readbackDenial(d: Delivery, access: OwnerAccess) {
@@ -2245,14 +2253,16 @@ export class BridgeStore {
 
   /** The first VK write belongs to the indicator, even if a newer frame or
    * cleanup won the race. Save only the handle, never settle the new revision. */
-  retainActivityHandle(d: Delivery, handle: MessageHandle): boolean {
-    if (d.kind !== "activity" || !d.bindingId || d.handle || !this.validReceipt(d, handle)) return false;
+  retainActivityHandle(d: Delivery, handle: MessageHandle, provider?: string): boolean {
+    if (d.kind !== "activity" || !d.bindingId || d.handle || !this.validReceipt(d, handle) ||
+        this.deliveryProvider(d.key) !== provider) return false;
+    const owner = provider === undefined ? "b.attached=1" : "b.provider=? AND b.host_id=? AND b.attached=0";
     return this.db.prepare(`UPDATE bridge_delivery SET handle=? WHERE id=? AND key=? AND binding_id=? AND peer_id=?
       AND kind IN ('activity','delete') AND revision>? AND delivered_revision<? AND handle IS NULL AND first_view=?
       AND EXISTS (SELECT 1 FROM bridge_bindings b WHERE b.id=bridge_delivery.binding_id
-        AND b.attached=1 AND b.peer_id=bridge_delivery.peer_id)`)
+        AND b.peer_id=bridge_delivery.peer_id AND ${owner})`)
       .run(JSON.stringify(handle), d.id, d.key, d.bindingId, d.peerId, d.revision, d.revision,
-        JSON.stringify(d.firstView ?? d.view)).changes === 1;
+        JSON.stringify(d.firstView ?? d.view), ...(provider === undefined ? [] : [provider, "@" + provider])).changes === 1;
   }
 
   currentMutation(d: Delivery, handle: MessageHandle): boolean {

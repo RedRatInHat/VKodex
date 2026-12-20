@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { TaskDetails } from "../core/codex-tasks.js";
 import { ROLLOUT_ACTIVITY_MAX_AGE_MS } from "../core/task-history.js";
-import { BridgeStore } from "./store.js";
-import type { View } from "./contracts.js";
+import type { BridgeStore } from "./store.js";
+import type { OwnerAccess, View } from "./contracts.js";
 
 const FRAMES = ["думаю...", "думаю..", "думаю."] as const;
 const DEFAULT_INTERVAL_MS = 20_000;
@@ -22,6 +22,39 @@ interface ActivityState {
   kind?: "commentary";
 }
 
+function thinking(frame: number, at: number): View {
+  const updated = new Intl.DateTimeFormat("ru-RU", {
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).format(new Date(at));
+  return { text: FRAMES[frame]! + " · обновлено " + updated, silent: true, activityStatus: "running" };
+}
+
+export type SessionActivity = "running" | "idle" | "waiting" | "checking" | "unavailable";
+interface SessionFrame { address: string; key: string; nextAt: number; frame: number }
+
+// Session adapters report facts only. The bridge creates the editable key
+// and owns the timer, text and handle, including after a bridge restart.
+export function observeSessionActivity(store: BridgeStore, access: OwnerAccess, provider: string,
+  address: string, bindingId: string, state: SessionActivity, now: number): void {
+  const slot = "session-activity:" + provider + ":" + bindingId;
+  const saved = store.getValue<SessionFrame>(slot);
+  const previous = saved?.address === address ? saved : null;
+  if (state !== "running") {
+    if (!previous) return;
+    const label = { idle: labels.idle, waiting: "Нужен ответ в приложении.",
+      checking: "Ожидаю подтверждения результата.", unavailable: "Связь с агентом потеряна." }[state];
+    store.settleActivity(previous.key, label, false, state === "idle" ? "idle" : state === "waiting" ? "approval" : "unavailable");
+    store.prioritizeDelivery(previous.key);
+    store.setValue(slot, null);
+    return;
+  }
+  if (previous && (now < previous.nextAt || store.activityInFlight(previous.key))) return;
+  const key = previous?.key ?? address + ":indicator:" + randomUUID();
+  const frame = previous ? (previous.frame + 1) % FRAMES.length : 0;
+  store.enqueueApplication(provider, access, key, thinking(frame, now), { kind: "activity", bindingId });
+  store.setValue(slot, { address, key, frame, nextAt: now + DEFAULT_INTERVAL_MS } satisfies SessionFrame);
+}
+
 export class TaskActivity {
   private readonly running = new Map<string, { state: ActivityState; frame: number; nextAt: number; rolloutAt: number | null }>();
   private readonly observed = new Set<string>();
@@ -32,18 +65,8 @@ export class TaskActivity {
     private readonly intervalMs = DEFAULT_INTERVAL_MS,
   ) {}
 
-  private frame(text: string): string {
-    const updated = new Intl.DateTimeFormat("ru-RU", {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    }).format(new Date(this.now()));
-    return `${text} · обновлено ${updated}`;
-  }
-
-  private render(state: ActivityState, peerId: number, bindingId: string, frame: string): void {
-    this.store.enqueue(state.key, peerId, { text: this.frame(frame), silent: true, activityStatus: state.status }, bindingId, "activity", state.turnId);
+  private render(state: ActivityState, peerId: number, bindingId: string, frame: number): void {
+    this.store.enqueue(state.key, peerId, thinking(frame, this.now()), bindingId, "activity", state.turnId);
   }
 
   private settle(state: ActivityState, peerId: number, bindingId: string, status: TaskDetails["status"], refresh = false): void {
@@ -164,7 +187,7 @@ export class TaskActivity {
       return;
     }
     this.running.set(bindingId, { state: current, frame: 0, nextAt: this.now() + this.intervalMs, rolloutAt });
-    this.render(current, binding.peerId, bindingId, FRAMES[0]);
+    this.render(current, binding.peerId, bindingId, 0);
     this.store.activateActivity(current.key);
   }
 
@@ -195,7 +218,7 @@ export class TaskActivity {
       if (this.now() < activity.nextAt || this.store.activityInFlight(activity.state.key)) continue;
       activity.frame = (activity.frame + 1) % FRAMES.length;
       activity.nextAt = this.now() + this.intervalMs;
-      this.render(activity.state, binding.peerId, bindingId, FRAMES[activity.frame]!);
+      this.render(activity.state, binding.peerId, bindingId, activity.frame);
     }
   }
 

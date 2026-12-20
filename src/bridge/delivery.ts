@@ -65,7 +65,7 @@ export class DeliveryWorker {
   /** One VK write protocol for both immutable answers and editable messages.
    * A durable first view without a handle permits only a history lookup. */
   private async obtainReceipt(d: Delivery, current: (cmid?: number) => boolean,
-    checkAudience: () => Promise<void>, provider?: string): Promise<MessageHandle> {
+    checkAudience: () => Promise<void>, provider?: string, owns?: (cmid: number) => boolean): Promise<MessageHandle> {
     const authorize = async () => {
       if (!current()) throw new SupersededDelivery();
       await checkAudience();
@@ -102,11 +102,34 @@ export class DeliveryWorker {
     }
     if (!this.store.validReceipt(d, receipt)) throw Error("Unconfirmed VK delivery");
     if (!current(receipt.conversationMessageId)) {
-      if (provider === undefined && d.kind === "activity" && this.applications.allowsDefaultDelivery(d) &&
-          !this.suppressed(d) && this.store.retainActivityHandle(d, receipt)) throw new SupersededDelivery();
+      if (d.kind === "activity" && (provider === undefined ? this.applications.allowsDefaultDelivery(d) &&
+          !this.suppressed(d) : owns?.(receipt.conversationMessageId)) &&
+          this.store.retainActivityHandle(d, receipt, provider)) throw new SupersededDelivery();
       throw Error("Unconfirmed VK delivery");
     }
     return receipt;
+  }
+
+  private async present(d: Delivery, current: (cmid?: number) => boolean, checkAudience: () => Promise<void>,
+    provider?: string, owns?: (cmid: number) => boolean): Promise<void> {
+    const handle = d.handle ?? await this.obtainReceipt(d, current, checkAudience, provider, owns);
+    if (d.handle && !this.store.validReceipt(d, handle)) throw Error("Invalid message handle");
+    if (!d.handle) this.store.saveHandle(d.id, handle);
+    if (!current(handle.conversationMessageId)) throw new SupersededDelivery();
+    const authorizeChange = async () => {
+      await checkAudience();
+      if (!current(handle.conversationMessageId) || !this.store.currentMutation(d, handle)) throw new SupersededDelivery();
+    };
+    if (d.kind === "delete") {
+      await this.chat.delete(handle, authorizeChange);
+    } else {
+      const view = JSON.stringify(d.view);
+      const knownView = this.store.getValue<string>(`delivered-view:${d.key}`);
+      if ((d.handle || JSON.stringify(d.firstView ?? d.view) !== view) && knownView !== view)
+        await this.chat.edit(handle, d.view, authorizeChange);
+      this.store.setValue(`delivered-view:${d.key}`, view);
+    }
+    this.store.delivered(d, handle);
   }
 
   private async deliverApplication(d: Delivery, provider: string, connection: ApplicationConnection): Promise<void> {
@@ -131,6 +154,15 @@ export class DeliveryWorker {
         (scope.kind === "marker" && !this.chat.verifyPilotMarker)) throw Error("Unavailable application delivery");
 
     try {
+      if (d.kind === "activity") {
+        if (scope.kind !== "session" || this.store.activityInFlight(d.key)) throw new SupersededDelivery();
+        const release = this.store.holdActivityFrame(d.key);
+        try {
+          await this.present(d, current, checkAudience, provider, cmid =>
+            this.applications.connection(provider) === connection && connection.accepts(d) && scope.current(cmid));
+        } finally { release(); }
+        return;
+      }
       const receipt = await this.obtainReceipt(d, current, checkAudience, provider);
       if (scope.kind === "marker") {
         await checkAudience();
@@ -194,7 +226,7 @@ export class DeliveryWorker {
           this.retries.delete(delivery.id);
         } catch (error) {
           held.add(lane);
-          if (this.store.readbackDenial(delivery, this.gate.access)) this.retries.delete(delivery.id);
+          if (error instanceof SupersededDelivery || this.store.readbackDenial(delivery, this.gate.access)) this.retries.delete(delivery.id);
           else this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
           if (error instanceof ChatRateLimitError) {
             this.store.setValue("vk-delivery-paused-until", this.now() + error.retryAfterMs);
@@ -223,30 +255,9 @@ export class DeliveryWorker {
           this.store.completed(delivery);
           continue;
         }
-        const handle = delivery.handle ?? await this.obtainReceipt(delivery, () => this.active(delivery), async () => {
+        await this.present(delivery, () => this.active(delivery), async () => {
           if (!await this.gate.check(delivery.peerId)) throw new SupersededDelivery();
         });
-        if (delivery.handle && !this.store.validReceipt(delivery, handle)) throw Error("Invalid message handle");
-        if (!delivery.handle) this.store.saveHandle(delivery.id, handle);
-        if (!this.active(delivery)) continue;
-        const authorizeChange = async () => {
-          if (!await this.gate.check(delivery.peerId) || !this.active(delivery) || !this.store.currentMutation(delivery, handle))
-            throw new SupersededDelivery();
-        };
-        if (delivery.kind === "delete") {
-          await this.chat.delete(handle, authorizeChange);
-          this.store.delivered(delivery, handle);
-          this.store.recordDeliverySuccess(this.now());
-          this.retries.delete(delivery.id);
-          continue;
-        }
-        const firstView = delivery.firstView ?? delivery.view;
-        const view = JSON.stringify(delivery.view);
-        const knownView = this.store.getValue<string>(`delivered-view:${delivery.key}`);
-        if ((delivery.handle || JSON.stringify(firstView) !== view) && knownView !== view)
-          await this.chat.edit(handle, delivery.view, authorizeChange);
-        this.store.setValue(`delivered-view:${delivery.key}`, view);
-        this.store.delivered(delivery, handle);
         this.store.recordDeliverySuccess(this.now());
         this.retries.delete(delivery.id);
         if (streamed) this.lastCommentaryEdit.set(delivery.key, this.now());
