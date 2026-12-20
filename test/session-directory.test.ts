@@ -1,0 +1,180 @@
+import { strict as assert } from "node:assert";
+import { test, type TestContext } from "node:test";
+import { applicationStore } from "../src/bridge/application-store.js";
+import { BridgeStore } from "../src/bridge/store.js";
+import { sessionCatalog } from "../src/bridge/session-catalog.js";
+import { SessionDirectory, SessionLane, type SessionEndpoint } from "../src/bridge/session-directory.js";
+
+const access = { ownerId: 42, groupId: 83 };
+const peerId = 2_000_000_010;
+const picker = sessionCatalog({ prefix: "ui", name: "Lab", command: "/lab" });
+const drain = () => new Promise(resolve => setImmediate(resolve));
+const key = (peer: number, id: string) => JSON.stringify([peer, id]);
+
+function fixture(t: TestContext) {
+  const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }, { key: "other" }] });
+  t.after(() => store.close());
+  const scoped = applicationStore(store, "lab", access, () => true, () => true);
+  const calls: string[] = [];
+  let now = 110_000, revision = 1;
+  store.registerInputSource("lab", () => ({ revision }));
+  const session = (peer: number, source: string): SessionEndpoint => ({
+    lane: new SessionLane(), code: source.repeat(16), destination: source, peerId: peer,
+    source, offersCreation: false, exchanging: () => true, allowed: () => true,
+    availableAction: () => true, card() { throw Error("not expected"); },
+    ownsDelivery: d => d.peerId === peer, checkDeliveryMembers: async () => {},
+    async sync() { calls.push("read " + source); },
+    async handle(input) { calls.push(source + " " + input.eventId); },
+    async stop() { calls.push("stop " + source); },
+    health: () => ({ name: "lab", state: "ok", detail: source }),
+  });
+  function directory(...routes: SessionEndpoint[]) {
+    return new SessionDirectory(access, scoped, {
+      picker, sessions: () => routes, inactive: ["unavailable"], destination: () => undefined,
+    }, () => now);
+  }
+  const a = session(peerId, "a"), b = session(peerId + 1, "b");
+  const binding = scoped.bind({ sourceId: "source", threadId: "task", peerId }, "fixture", 1);
+  function input(n: number, manager = false) {
+    const request = { eventId: "message:" + n, peerId: manager ? access.ownerId : peerId,
+      senderId: access.ownerId, text: manager ? "/lab" : "prompt" };
+    store.receiveInput(request);
+    return [request, key(request.peerId, request.eventId)] as const;
+  }
+  return { a, b, calls, store, scoped, directory, binding, input, rotate: () => ++revision,
+    advance: (delta: number) => { now += delta; } };
+}
+
+test("a busy session coalesces notifications without starving another peer or losing a wakeup", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a, f.b);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.a.sync = async () => { f.calls.push("read a"); await blocked; };
+  d.tick();
+  await drain();
+  for (let n = 0; n < 500; n++) d.invalidate("a");
+  d.tick(); d.tick();
+  await drain();
+  assert.deepEqual(f.calls, ["read a", "read b"]);
+  release();
+  await drain();
+  d.tick(); d.tick();
+  await drain();
+  assert.deepEqual(f.calls, ["read a", "read b", "read a"]);
+  f.advance(-100_000);
+  d.tick();
+  await drain();
+  assert.equal(f.calls.at(-1), "read b");
+  await d.stop();
+  const count = f.calls.length;
+  d.invalidate(); d.tick(); await d.sync();
+  assert.equal(f.calls.length, count);
+});
+
+test("manager and conversation share a session writer and claim an event only once", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  let release!: () => void;
+  f.a.sync = () => new Promise<void>(resolve => { release = resolve; });
+  d.tick();
+  const chat = f.input(4), privateCommand = f.input(5, true);
+  const done = Promise.all([d.handle(...chat), d.handle(...privateCommand), d.handle(...chat)]);
+  await drain();
+  assert.deepEqual(f.calls, []);
+  release();
+  await done;
+  assert.deepEqual(f.calls, ["a message:4", "a message:5"]);
+  assert.equal(f.store.inputState(chat[1]), "done");
+  assert.equal(f.store.inputState(privateCommand[1]), "done");
+  await d.stop();
+});
+
+test("a revoked manager entry cannot pass a queued command to a session", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  let allowed = true;
+  f.a.allowed = () => allowed;
+  const privateCommand = f.input(7, true);
+  const done = d.handle(...privateCommand);
+  allowed = false;
+  await done;
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.store.inputState(privateCommand[1]), "done");
+  await d.stop();
+});
+
+test("a rotated address or disconnected peer cannot execute a queued prompt", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  const chat = f.input(6);
+  const first = d.handle(...chat);
+  f.rotate();
+  await first;
+  assert.deepEqual(f.calls, []);
+  const second = f.input(7);
+  const queued = d.handle(...second);
+  f.a.exchanging = () => false;
+  await queued;
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.store.inputState(chat[1]), "done");
+  assert.equal(f.store.inputState(second[1]), "done");
+  await d.stop();
+});
+
+test("a queued observation cannot reopen a peer after stop or disconnect", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a, f.b);
+  d.tick();
+  f.a.exchanging = () => false;
+  await drain();
+  assert.deepEqual(f.calls, []);
+  d.tick();
+  await d.stop();
+  assert.deepEqual(f.calls.sort(), ["stop a", "stop b"]);
+});
+
+test("a lost result after a registered write cannot be replayed by the session directory", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  f.a.handle = async (_, receipt) => {
+    f.calls.push("write");
+    f.scoped.markInputSending([receipt]);
+    throw Error("lost");
+  };
+  const chat = f.input(8);
+  await assert.rejects(d.handle(...chat), /lost/u);
+  f.store.recover();
+  await d.handle(...chat);
+  assert.deepEqual(f.calls, ["write"]);
+  assert.equal(f.store.inputState(chat[1]), "uncertain");
+  await d.stop();
+});
+
+test("the catalog isolates identical local delivery keys and keeps alerts ordered per operation", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a, f.b);
+  const other = applicationStore(f.store, "other", access, () => true);
+  const prefix = "ui-private:" + f.a.code + ":";
+  const op = "12345678-aaaa-bbbb-cccc-123456789abc";
+  for (const app of [f.scoped, other]) {
+    app.outbox.owner(prefix + op + ":unknown", { text: "pending" });
+    app.outbox.owner(prefix + op + ":late", { text: "confirmed" });
+    app.outbox.owner(prefix + "menu", { text: "navigation" });
+  }
+  f.scoped.outbox.session(prefix + "menu", f.binding.id, { text: "public" });
+  const [unknown, late, menu, local] = f.scoped.outbox.pending();
+  assert.ok(unknown && late && menu && local);
+  assert.ok(f.scoped.outbox.pending().every(row => d.accepts(row)));
+  assert.ok(other.outbox.pending().every(row => !d.accepts(row)));
+  assert.equal(d.deliveryLane(unknown), d.deliveryLane(late));
+  assert.notEqual(d.deliveryLane(unknown), d.deliveryLane(menu));
+  assert.equal(d.deliveryScope(menu).kind, "owner");
+  assert.equal(d.deliveryScope(local).kind, "session");
+  assert.equal(d.accepts({ ...local, bindingId: null, peerId: access.ownerId }), false);
+  assert.equal(d.accepts({ ...menu, bindingId: f.binding.id, peerId }), false);
+  assert.throws(() => f.directory(f.a, { ...f.b, peerId }), /peer/u);
+  f.a.allowed = () => false;
+  assert.equal(d.accepts(menu), false);
+  await d.stop();
+});

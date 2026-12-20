@@ -415,7 +415,7 @@ test("only an original private verify command can reopen its own registered read
     return { ...registration, start(ctx) {
       views.set(key, ctx.store);
       manager = new ManagerCatalog(access, ctx.store, {
-        picker: sessionCatalog(registration.catalog!), sessions: [], destination: unreachable, accepts: () => true,
+        picker: sessionCatalog(registration.catalog!), sessions: [], destination: unreachable, dispatch: unreachable, accepts: () => true,
       });
       return registration.start(ctx);
     } } satisfies ApplicationRegistration;

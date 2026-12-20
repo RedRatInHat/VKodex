@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
-import { ManagerCatalog } from "../bridge/manager-catalog.js";
+import { SessionDirectory, SessionLane, type ManagerNotices } from "../bridge/session-directory.js";
 import { managerButtons, type ManagerReceipt } from "../bridge/manager-buttons.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
@@ -11,8 +11,8 @@ import { checkCatalog, entryCode, ownerFeatures, picker, projectLabel, sessionEn
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
-import type { ApplicationChat, DeliveryScope } from "../bridge/applications.js";
-import type { BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess, View } from "../bridge/contracts.js";
+import type { ApplicationChat } from "../bridge/applications.js";
+import type { BridgeInput, Button, Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
 import { isTaskMenuRequest, typedButton } from "../bridge/contracts.js";
 import { taskCardLines } from "../bridge/interactive-view.js";
 import type { ApplicationStore } from "../bridge/application-store.js";
@@ -104,12 +104,6 @@ const outcomeText = {
 };
 const unavailable = "OpenCode сейчас недоступен. Запрос не отправлен.";
 const notAdmitted = "При обработке сообщения подключение OpenCode было недоступно. Запрос не отправлен.";
-// This fixed owner receipt is independent of the revoked route. It contains
-// neither session data nor actions, and cannot unlock any prior delivery.
-function declineInactive(store: ApplicationStore, access: OwnerAccess, input: BridgeInput, receipt: Receipt, reason = notAdmitted) {
-  if (openCodeJournal(store)!.declineInactive(input, receipt, access))
-    store.outbox.owner("oc-private:inactive:" + access.groupId + ":" + receipt.operationId, { text: reason });
-}
 
 // An unsupported command is never a prompt. Do not echo its parameters.
 const unsupported = new Map([
@@ -147,19 +141,19 @@ class SessionRoute {
   private readonly journal: OpenCodeJournal;
   readonly destination: string;
   private readonly permissionRevision: number | undefined;
-  private tail = Promise.resolve();
+  readonly lane = new SessionLane();
+  get peerId() { return this.pilot.peerId; }
+  get source() { return this.pilot.source; }
+  get pairingPending() { return !!this.pairing; }
   private attached?: Link;
   private pairing?: { key: string; text: string; client: Link; boundary: SessionBoundary; until: number; failed?: true };
   private stopped = false;
-  private nextCheck = 0;
-  private changes = 0;
-  private checking = false;
   private membershipIssue: keyof typeof membershipIssues = "audience";
   private heldDelivery?: { id: number; reason: keyof typeof membershipIssues };
   private readonly observedEpochs = new Set<string>();
 
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, private readonly chat: ApplicationChat,
-    readonly pilot: OpenCodePilot, private readonly notice: () => string, private readonly buttons: Buttons,
+    readonly pilot: OpenCodePilot, private readonly notices: ManagerNotices, private readonly buttons: Buttons,
     private readonly now: () => number = Date.now) {
     const journal = openCodeJournal(store);
     if (!journal?.enabled || !chat.pilotMembers || !chat.pilotFloor || !chat.checkedDelivery ||
@@ -250,14 +244,8 @@ class SessionRoute {
     if (this.heldDelivery?.id === d.id) delete this.heldDelivery;
   }
 
-  private serial(job: () => Promise<void>): Promise<void> {
-    const work = this.tail.then(job);
-    this.tail = work.catch(() => {});
-    return work;
-  }
-
   private manager(key: string, text: string, buttons?: Button[]) {
-    this.store.outbox.owner("oc-private:" + this.code + ":" + key, { text, ...(buttons ? { buttons } : {}) });
+    this.notices.owner(this.code, key, { text, ...(buttons ? { buttons } : {}) });
   }
 
   private queue(b: OpenCodeBinding, key: string, view: View, parent?: string) {
@@ -504,16 +492,16 @@ class SessionRoute {
   markerFailed(key: string) {
     if (this.pairing?.key === key) {
       this.pairing.failed = true;
-      this.invalidate();
+      this.lane.invalidate();
     }
   }
 
   private async confirmIdle(client: Link, boundary: SessionBoundary) {
-    const changes = this.changes;
+    const changes = this.lane.revision;
     const snapshot = await client.read([]);
     // Old releases could persist idle after checking only the latest input.
     const prior = this.pilot.renewal && this.binding();
-    if (this.changes !== changes || snapshot.status !== "idle" || snapshot.unresolved ||
+    if (this.lane.revision !== changes || snapshot.status !== "idle" || snapshot.unresolved ||
         !isDeepStrictEqual(snapshot.checkpoint, boundary) || (prior && this.awaiting(prior, snapshot, this.now())))
       throw new HistoryGap("Changed checkpoint");
   }
@@ -642,7 +630,7 @@ class SessionRoute {
       if (!code && picker.selection(input.text)?.kind !== "home") return this.manager(key, "Для управления пилотом отправь /opencode.");
       const target = this.pilot.target;
       const project = projectLabel(this.pilot);
-      const card = this.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
+      const card = this.notices.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       if (this.pairing) return this.manager(key, card + checkingMarker);
       if (this.pilot.conflicting?.()) return this.manager(key, card + conflicting, b?.ownerText && this.active(b) && this.pilot.control
         ? [this.button("disconnect", { binding: b })] : undefined);
@@ -694,7 +682,7 @@ class SessionRoute {
       this.pilot.control!.set(action.controlRevision!, enable);
       this.attached?.close();
       delete this.attached;
-      this.invalidate();
+      this.lane.invalidate();
       this.store.setValue("oc-model-card:" + b.id, null);
       this.store.setValue("oc-model-choice:" + b.id, null);
       return this.manager(key, enable ? "Подключение включено. Жду связи с Desktop и сверю историю. Проверка — /opencode." : disconnected);
@@ -1214,88 +1202,59 @@ class SessionRoute {
     });
   }
 
-  handle(input: BridgeInput, key: string): Promise<void> {
-    return this.serial(async () => {
-      const r = this.store.inputReceipt(key);
-      if (!r || !this.store.atomic(() => {
-        if (!this.store.claimInput(key)) return false;
-        if (r.provider === "opencode") this.store.markInputPreparing([key]);
-        return true;
-      })) return;
-      try {
-        const allowed = this.allowed();
-        if (r.provider === "opencode" && (r.inactive || !this.exchanging())) {
-          const reason = allowed && isTaskMenuRequest(input) && this.pilot.control && !this.pilot.control.state().enabled
-            ? disconnected : allowed && this.pilot.conflicting?.() ? conflicting : notAdmitted;
-          return declineInactive(this.store, this.access, input, r, reason);
-        }
-        if (!allowed || !this.store.currentInput(input)) throw Error("Stale route");
-        if (input.senderId !== this.access.ownerId) return;
-        if (input.peerId === this.access.ownerId) {
-          await this.manage(input, key);
-        } else {
-          const b = this.binding();
-          if (!b || b.id !== r.bindingId || r.provider !== "opencode" || b.peerId !== input.peerId) throw Error("Wrong destination");
-          if (!this.active(b)) return declineInactive(this.store, this.access, input, r);
-          await this.send(input, key, r, b);
-        }
-      } catch (error) {
-        const op = this.journal.operation(r.operationId);
-        if (error instanceof HistoryGap || error instanceof MembershipUnavailable) {
-          const b = this.binding();
-          if (b && (input.peerId === this.access.ownerId || b.id === r.bindingId)) this.lost(b, error);
-        }
-        if (op?.state === "prepared") this.journal.move(op, "cancelled");
-        if (op?.state === "dispatching") {
-          this.journal.move(op, "still_unknown");
-          this.store.finishInput(key, true);
-        }
-        if (r.provider === "opencode" && !this.allowed())
-          return declineInactive(this.store, this.access, input, r);
-        if (op?.state !== "recorded") this.manager(key, error instanceof HistoryGap ?
-          "Историю нужно сверить. Открой /opencode в личном менеджере." : input.action ? "Действие недоступно. Проверь /opencode." :
-          this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." :
-          error instanceof MembershipUnavailable ? error.notice + " Запрос не отправлен." : unavailable);
-      } finally {
-        if (!this.store.inputSettled(key)) this.store.finishInput(key);
+  inactiveReason(input: BridgeInput) {
+    try {
+      if (isTaskMenuRequest(input) && this.pilot.control && !this.pilot.control.state().enabled) return disconnected;
+      if (this.pilot.conflicting?.()) return conflicting;
+    } catch { /* An inaccessible configuration yields the neutral notice. */ }
+    return notAdmitted;
+  }
+
+  async handle(input: BridgeInput, key: string, r: Receipt): Promise<void> {
+    try {
+      if (input.peerId === this.access.ownerId) {
+        await this.manage(input, key);
+      } else {
+        const b = this.binding();
+        if (!b || b.id !== r.bindingId || r.provider !== "opencode" || b.peerId !== input.peerId) throw Error("Wrong destination");
+        if (!this.active(b)) return this.notices.inactive(input, r);
+        await this.send(input, key, r, b);
       }
-    });
+    } catch (error) {
+      const op = this.journal.operation(r.operationId);
+      if (error instanceof HistoryGap || error instanceof MembershipUnavailable) {
+        const b = this.binding();
+        if (b && (input.peerId === this.access.ownerId || b.id === r.bindingId)) this.lost(b, error);
+      }
+      if (op?.state === "prepared") this.journal.move(op, "cancelled");
+      if (op?.state === "dispatching") {
+        this.journal.move(op, "still_unknown");
+        this.store.finishInput(key, true);
+      }
+      if (r.provider === "opencode" && !this.allowed())
+        return this.notices.inactive(input, r);
+      if (op?.state !== "recorded") this.manager(key, error instanceof HistoryGap ?
+        "Историю нужно сверить. Открой /opencode в личном менеджере." : input.action ? "Действие недоступно. Проверь /opencode." :
+        this.store.inputState(key) === "uncertain" ? "Запись OpenCode требует сверки." :
+        error instanceof MembershipUnavailable ? error.notice + " Запрос не отправлен." : unavailable);
+    }
   }
 
-  sync() {
-    return this.serial(async () => {
-      if (this.pairing) return this.settleMarker();
-      const b = this.binding();
-      if (!b || !this.exchanging() || !this.active(b)) return;
-      try { await this.observe(b); }
-      catch (error) { this.lost(b, error); }
-      // A crash can leave dispatching without the normal interactive receipt.
-      const op = this.blocking(b);
-      if (op) this.notifyUnknown(op);
-    });
-  }
-
-  invalidate() { this.nextCheck = 0; this.changes++; }
-
-  pollIfDue(): boolean {
-    const now = this.now();
-    // An observed revocation permanently invalidates this attempt. Allow
-    // local cleanup even if the grant has not returned on the next tick.
-    if (!this.exchanging() && !this.pairing) return false;
-    if (this.checking || (now < this.nextCheck && this.nextCheck - now <= 10_000)) return false;
-    this.checking = true;
-    // A change during this read marks another observation due. A missing
-    // change notification is still covered by the periodic history check.
-    this.nextCheck = now + 10_000;
-    void this.sync().catch(() => {}).finally(() => { this.checking = false; });
-    return true;
+  async sync() {
+    if (this.pairing) return this.settleMarker();
+    const b = this.binding();
+    if (!b || !this.exchanging() || !this.active(b)) return;
+    try { await this.observe(b); }
+    catch (error) { this.lost(b, error); }
+    // A crash can leave dispatching without the normal interactive receipt.
+    const op = this.blocking(b);
+    if (op) this.notifyUnknown(op);
   }
 
   async stop() {
     this.stopped = true;
     this.attached?.close();
     this.pairing?.client.close();
-    await this.tail;
   }
 
   health(): HealthCheckResult {
@@ -1327,122 +1286,21 @@ class SessionRoute {
   }
 }
 
-// Exactly one shared VK gateway. Each selected session has its own serialized
-// writer, checkpoint and observer. Navigation never queues a read of another
-// session, and the order of entries in configuration has no authority.
-export class OpenCodeRouter {
-  private readonly routes: SessionRoute[];
-  private readonly manager: ManagerCatalog;
-  private stopped = false;
-  private readonly peers = new Map<number, SessionRoute>();
-  private nextRoute = 0;
-
-  constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, chat: ApplicationChat,
+// Native admission uses the same immutable directory as VK dispatch.
+export class OpenCodeRouter extends SessionDirectory<SessionRoute> {
+  constructor(access: OwnerAccess, store: ApplicationStore, chat: ApplicationChat,
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
     const buttons = managerButtons<Decision, Proof>(picker.controls, managerLabels, store, access, now);
-    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, () => this.manager.notice(), buttons, now));
-    for (const route of this.routes) this.peers.set(route.pilot.peerId, route);
-    this.manager = new ManagerCatalog(access, store, {
-      picker, sessions: this.routes, destination: buttons.destination, accepts: d => this.accepts(d),
-    });
+    super(access, store, {
+      picker, destination: buttons.destination, inactive: [notAdmitted, disconnected, conflicting],
+      sessions: notices => pilots.map(pilot => new SessionRoute(access, store, chat, pilot, notices, buttons, now)),
+    }, now);
     openCodeJournal(store)!.scopeToCatalog(destination => {
-      const route = this.peers.get(destination.peerId);
+      const route = this.route(destination.peerId);
       return !!route && route.matches(destination) && route.exchanging() && route.active(destination);
-    }, peer => this.peers.get(peer)?.inputConnection());
-  }
-
-  historyRevision(address: HistoryAddress) {
-    return this.stopped ? undefined : openCodeJournal(this.store)?.historyRevision(address);
-  }
-
-  availableAction(input: BridgeInput, action: string) {
-    return !this.stopped && this.manager.availableAction(input, action);
-  }
-
-  handle(input: BridgeInput, key: string): Promise<void> {
-    if (input.peerId === this.access.ownerId) return this.manager.handle(input, key);
-    const route = this.peers.get(input.peerId);
-    if (route) return route.handle(input, key);
-    this.store.atomic(() => {
-      if (!this.store.claimInput(key)) return;
-      const receipt = this.store.inputReceipt(key);
-      if (receipt?.provider === "opencode") declineInactive(this.store, this.access, input, receipt);
-      this.store.finishInput(key);
-    });
-    return Promise.resolve();
-  }
-
-  deliveryLane(d: Delivery): string {
-    // Public fragments stay in peer order. An unacknowledged private alert
-    // may hold later alerts about that operation, never a new owner command.
-    if (d.bindingId) return d.bindingId;
-    const alert = /^(oc-private:[0-9a-f]{16}:[0-9a-f-]{36}):(?:unknown|late)$/u.exec(d.key);
-    return alert?.[1] ?? d.key;
-  }
-
-  accepts(d: Delivery): boolean {
-    if (this.stopped || d.kind !== "send" || d.revision !== 1 || !this.store.outbox.owns(d.key)) return false;
-    if (d.key.startsWith("oc:pair:")) return d.bindingId === null && !!this.peers.get(d.peerId)?.ownsDelivery(d);
-    if (!d.key.startsWith("oc-private:")) return this.peers.get(d.peerId)?.exchanging() ?? false;
-    if (d.peerId !== this.access.ownerId || d.bindingId !== null) return false;
-    if (d.key.startsWith("oc-private:inactive:" + this.access.groupId + ":"))
-      return [notAdmitted, disconnected, conflicting].includes(d.view.text) && !d.view.buttons;
-    // Owner navigation is independent of any one session, including the
-    // neutral response to an empty catalog. Never relay an outdated list.
-    if (d.key.startsWith("oc-private:list:")) return this.manager.currentList(d.key);
-    return this.manager.currentSession(d.key.split(":", 3)[1] ?? "");
-  }
-
-  deliveryScope(d: Delivery): DeliveryScope {
-    if (d.key.startsWith("oc-private:")) return { kind: "owner" };
-    const route = this.peers.get(d.peerId);
-    if (!route) throw Error("Missing OpenCode destination");
-    const audience = {
-      current: (cmid?: number) => route.ownsDelivery(d, cmid),
-      checkAudience: () => route.checkDeliveryMembers(d),
-    };
-    if (d.bindingId !== null) return { kind: "session", ...audience };
-    return { kind: "marker", ...audience, verified: () => route.invalidate(), failed: () => route.markerFailed(d.key) };
-  }
-
-  async sync() {
-    await Promise.all(this.routes.map(route => route.sync()));
-  }
-
-  // A single Desktop response can emit hundreds of part deltas. They
-  // invalidate a snapshot, but must not each start a VK membership check.
-  invalidate(source?: string) {
-    for (const route of this.routes) if (!source || route.pilot.source === source) route.invalidate();
-  }
-
-  tick() {
-    if (this.stopped) return;
-    // One background read per shared one-second runtime tick. Rotate past
-    // busy routes. Explicit inputs and delivery always recheck membership.
-    for (let n = 0; n < this.routes.length; n++) {
-      const route = this.routes[this.nextRoute]!;
-      this.nextRoute = (this.nextRoute + 1) % this.routes.length;
-      if (route.pollIfDue()) break;
-    }
-  }
-
-  async stop() {
-    this.stopped = true;
-    await Promise.all(this.routes.map(route => route.stop()));
-  }
-
-  health(): HealthCheckResult {
-    return this.manager.health(this.routeHealth());
-  }
-
-  private routeHealth(): HealthCheckResult {
-    if (this.routes.length === 1) return this.routes[0]!.health();
-    const checks = this.routes.map(route => ({ code: route.code, ...route.health() }));
-    return { name: "opencode", state: checks.some(item => item.state === "failed") ? "failed" :
-      checks.every(item => item.state === "ok") ? "ok" : "degraded",
-      detail: checks.map(item => item.code + " · " + item.detail).join("\n") };
+    }, peer => this.route(peer)?.inputConnection());
   }
 }
 

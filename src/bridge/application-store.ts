@@ -26,6 +26,18 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
   const pending = () => store.pendingDeliveries().filter(d => owns(d.key));
   const outbox = {
     owns, pending,
+    // Decode the persisted channel before any catalog or audience decision.
+    // The historical keys already include the complete local receipt.
+    address(id: string) {
+      if (!owns(id)) return;
+      if (legacy && id.startsWith("oc-private:")) return { kind: "owner" as const, key: id };
+      if (legacy && id.startsWith("oc:pair:")) return { kind: "marker" as const, key: id };
+      if (legacy && id.startsWith("oc:")) return { kind: "session" as const, key: id };
+      for (const kind of ["owner", "marker", "session"] as const) {
+        const head = prefix + kind + ":";
+        if (id.startsWith(head) && id.length > head.length) return { kind, key: id.slice(head.length) };
+      }
+    },
     ownerKey: (key: string) => deliveryKey("owner", key),
     owner: (key: string, view: View) =>
       store.enqueueApplication(provider, access, deliveryKey("owner", key), view, { kind: "owner" }),
@@ -76,7 +88,7 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
     return ids;
   };
   return {
-    outbox,
+    provider, outbox,
     applicationJournal: (key: string) => key === provider ? store.applicationJournal(provider) : undefined,
     bindings: () => store.applicationBindings(provider),
     bind(target: Omit<HistoryAddress, "id">, title: string, floor: number) {

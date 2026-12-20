@@ -3,34 +3,34 @@ import type { BridgeInput, Delivery, HealthCheckResult, OwnerAccess, View } from
 import { typedButton } from "./contracts.js";
 import type { CatalogEntry, sessionCatalog } from "./session-catalog.js";
 
-interface Session {
+export interface CatalogSession {
   readonly code: string;
   readonly destination: string;
   readonly offersCreation: boolean;
   allowed(): boolean;
   card(includeStatus: boolean): CatalogEntry;
   availableAction(input: BridgeInput, action: string): boolean;
-  handle(input: BridgeInput, receiptId: string): Promise<void>;
 }
 
 type Picker = ReturnType<typeof sessionCatalog>;
 
-interface Directory {
+interface Directory<Route extends CatalogSession> {
   readonly picker: Picker;
-  readonly sessions: readonly Session[];
+  readonly sessions: readonly Route[];
+  dispatch(route: Route, input: BridgeInput, key: string): Promise<void>;
   destination(token: string): string | undefined;
   accepts(delivery: Delivery): boolean;
 }
 
 /** One private catalog per registration. Neither ordering nor a newly unique
  * entry may redirect a command that named a specific destination. */
-export class ManagerCatalog {
-  private readonly codes = new Map<string, Session>();
-  private readonly destinations = new Map<string, Session>();
+export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
+  private readonly codes = new Map<string, Route>();
+  private readonly destinations = new Map<string, Route>();
   private readonly listPrefix: string;
 
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore,
-    private readonly directory: Directory) {
+    private readonly directory: Directory<Route>) {
     this.listPrefix = directory.picker.controls.prefix + "-private:list:";
     for (const route of directory.sessions) {
       if (!/^[0-9a-f]{16}$/u.test(route.code) || !route.destination ||
@@ -43,7 +43,7 @@ export class ManagerCatalog {
 
   private visible() { return this.directory.sessions.filter(s => s.allowed()); }
 
-  private listKey(entries: readonly Session[]) {
+  private listKey(entries: readonly CatalogSession[]) {
     return this.listPrefix + entries.map(s => s.code).sort().join(",") + ":";
   }
 
@@ -129,7 +129,7 @@ export class ManagerCatalog {
     if (create) {
       const entries = this.visible().filter(s => s.offersCreation);
       const selected = create.code ? entries.find(s => s.code === create.code) : entries.length === 1 ? entries[0] : undefined;
-      if (selected) return selected.handle(input, key);
+      if (selected) return this.directory.dispatch(selected, input, key);
       return this.finish(input, key, { text: !create.code && entries.length > 1
         ? "Выбери проект в " + command + " и нажми «Новая сессия»."
         : "Создание сессии " + name + " для этого проекта недоступно." });
@@ -139,12 +139,12 @@ export class ManagerCatalog {
     const target = picker.selection(input.text, action);
     if (target?.kind === "session") {
       const selected = this.codes.get(target.code);
-      if (selected?.allowed()) return selected.handle({ ...input, action: picker.home }, key);
+      if (selected?.allowed()) return this.directory.dispatch(selected, { ...input, action: picker.home }, key);
     } else if (action && !target) {
       const selected = this.control(action);
-      if (selected) return selected.handle(input, key);
+      if (selected) return this.directory.dispatch(selected, input, key);
     } else if (target?.kind === "home" && sessions.length === 1 && sessions[0]!.allowed()) {
-      return sessions[0]!.handle(input, key);
+      return this.directory.dispatch(sessions[0]!, input, key);
     } else if (target) {
       const entries = this.visible();
       const view = picker.navigate(entries.map(s => s.card(true)), target);
