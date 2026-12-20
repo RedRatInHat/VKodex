@@ -4,8 +4,8 @@ import { statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { OpenCodeJournal } from "../opencode/journal.js";
-import { bindingColumns, hasProvider } from "./application-schema.js";
-import { inputRoute, matchesInputRoute, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputReceipt } from "./input-route.js";
+import { bindingColumns, hasProvider, installProviderColumn } from "./application-schema.js";
+import { InputJournal, installInputRoutes, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputSource } from "./input-route.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
@@ -254,6 +254,7 @@ function managedBinding(row: ManagedOwnerBindingRow): ManagedOwnerBinding {
 export class BridgeStore {
   private readonly db: Database;
   readonly openCode?: OpenCodeJournal;
+  private readonly inputs: InputJournal;
   private readonly codexRows: string;
   /** Physical-name scope for explicit maintenance coordination, never authority
    * to open/replay a task or to move this database to another process. */
@@ -286,7 +287,8 @@ export class BridgeStore {
       const schema = this.db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name").all();
       const actual = createHash("sha256").update(JSON.stringify(schema)).digest("hex");
       if (actual !== pinnedSchema) { this.db.close(); throw new Error("Existing transfer database schema changed"); }
-      this.codexRows = hasProvider(this.db) ? "provider='codex'" : "1";
+      this.inputs = new InputJournal(this.db, this, hasProvider(this.db));
+      this.codexRows = this.inputs.durable ? "provider='codex'" : "1";
       return;
     }
     this.db.pragma("journal_mode = WAL");
@@ -358,11 +360,23 @@ export class BridgeStore {
     `);
     migrateBindingSources(this.db);
     migrateInboxJournal(this.db);
-    if (options.openCode || hasProvider(this.db)) {
-      try { this.openCode = new OpenCodeJournal(this.db, this, options.openCode === true); }
-      catch (error) { this.db.close(); throw error; }
+    const installed = hasProvider(this.db);
+    this.inputs = new InputJournal(this.db, this, installed || !!options.openCode);
+    if (this.inputs.durable) {
+      try {
+        this.openCode = this.atomic(() => {
+          const installing = !hasProvider(this.db);
+          if (installing) {
+            if (!options.openCode) throw Error("Provider schema missing");
+            installProviderColumn(this.db);
+            installInputRoutes(this.db);
+          }
+          return new OpenCodeJournal(this.db, this, options.openCode === true, installing);
+        });
+        this.inputs.register("opencode", (target, preparing) => this.openCode!.inputState(target, preparing));
+      } catch (error) { this.db.close(); throw error; }
     }
-    this.codexRows = this.openCode ? "provider='codex'" : "1";
+    this.codexRows = this.inputs.durable ? "provider='codex'" : "1";
     const operationInputColumns = new Set((this.db.prepare("PRAGMA table_info(bridge_operation_inputs)").all() as { name: string }[]).map(column => column.name));
     if (!operationInputColumns.has("inbox_keys")) this.db.exec("ALTER TABLE bridge_operation_inputs ADD COLUMN inbox_keys TEXT");
     const actionColumns = new Set((this.db.prepare("PRAGMA table_info(bridge_actions)").all() as { name: string }[]).map(column => column.name));
@@ -469,7 +483,7 @@ export class BridgeStore {
       // have reached Codex. All other in-flight handlers may have mutated state.
       this.db.prepare("UPDATE bridge_inbox SET state = 'retryable' WHERE state = 'preparing'").run();
       this.db.prepare("UPDATE bridge_inbox SET state = 'uncertain', payload = NULL WHERE state IN ('processing', 'sending')").run();
-      if (!this.openCode) this.db.prepare("DELETE FROM bridge_values WHERE key GLOB ? AND NOT EXISTS (" +
+      if (!this.inputs.durable) this.db.prepare("DELETE FROM bridge_values WHERE key GLOB ? AND NOT EXISTS (" +
         "SELECT 1 FROM bridge_inbox WHERE id=substr(bridge_values.key, ?) AND state IN ('received','retryable'))")
         .run(pendingRoutePrefix + "*", pendingRoutePrefix.length + 1);
       this.db.prepare("UPDATE bridge_inbox SET replay_after = 0 WHERE state IN ('received', 'retryable')").run();
@@ -979,14 +993,20 @@ export class BridgeStore {
     });
   }
 
+  registerInputSource(key: string, source: InputSource) {
+    return this.inputs.register(key, target => {
+      const state = source(target);
+      if (!state || state.inactive || state.blocked) return;
+      // New applications always use the binding's canonical address. Only
+      // the original journal has an older on-disk address format to preserve.
+      return { revision: state.revision, ...(state.window !== undefined && { window: state.window }),
+        ...(state.permissionRevision !== undefined && { permissionRevision: state.permissionRevision }),
+        ...(state.fileLimit !== undefined && { fileLimit: state.fileLimit }) };
+    });
+  }
+
   prepareIngress(input: InputIdentity, now = Date.now()): IngressReceipt {
-    const receipt = this.openCode?.prepareReceipt(input, now) ?? {
-      ...inputRoute(this.db, this, input.peerId), peerId: input.peerId, senderId: input.senderId,
-      at: now, operationId: randomUUID(), blocked: false,
-    };
-    const ordinary = receipt.provider === "codex" || receipt.provider === "unbound";
-    return { eventId: input.eventId, receipt,
-      ...(ordinary ? {} : { deferredFileLimit: this.openCode?.deferredFileLimit(receipt) ?? 0 }) };
+    return this.inputs.prepare(input, now);
   }
 
   receiveInput(input: BridgeInput, now = Date.now(), ingress?: IngressReceipt): boolean {
@@ -994,16 +1014,12 @@ export class BridgeStore {
         ingress.receipt.senderId !== input.senderId)) throw Error("Mismatched incoming VK event");
     return this.atomic(() => this.insertInput(input, now, ingress));
   }
-  currentInput(input: BridgeInput): boolean {
-    if (this.openCode) return this.openCode.current(input);
-    return matchesInputRoute(input, inputRoute(this.db, this, input.peerId),
-      key => this.getValue<InputReceipt>(pendingRoutePrefix + key));
-  }
-  inputProvider(key: string): string | undefined { return this.openCode?.receipt(key)?.provider; }
+  currentInput(input: BridgeInput): boolean { return this.inputs.current(input); }
+  inputReceipt(key: string) { return this.inputs.read(key); }
   reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {
-    const receipt = this.openCode?.receipt(key);
+    const receipt = this.inputReceipt(key);
     if (!receipt || receipt.provider === "codex" || receipt.provider === "unbound") return true;
-    return this.openCode!.declineInactive(input, receipt, access);
+    return receipt.provider === "opencode" && !!this.openCode?.declineInactive(input, receipt, access);
   }
   // Persisted namespaces stay reserved after the corresponding adapter is removed.
   deliveryProvider(key: string): string | undefined {
@@ -1066,8 +1082,7 @@ export class BridgeStore {
     if (this.db.prepare(`INSERT OR IGNORE INTO bridge_inbox(id, state, payload, received_at, replay_after)
       VALUES (?, 'received', ?, ?, ?)`).run(id, payload, now, now + 10_000).changes === 1) {
       const receipt = (ingress ?? this.prepareIngress(input, now)).receipt;
-      if (this.openCode) this.openCode.saveReceipt(id, receipt);
-      else this.setValue(pendingRoutePrefix + id, receipt);
+      this.inputs.save(id, receipt);
       return true;
     }
     const state = this.inputState(id);
@@ -1166,7 +1181,7 @@ export class BridgeStore {
   }
   finishInput(id: string, uncertain = false): void {
     this.db.prepare("UPDATE bridge_inbox SET state = ?, payload = NULL WHERE id = ?").run(uncertain ? "uncertain" : "done", id);
-    if (!this.openCode) this.db.prepare("DELETE FROM bridge_values WHERE key=?").run(pendingRoutePrefix + id);
+    if (!this.inputs.durable) this.db.prepare("DELETE FROM bridge_values WHERE key=?").run(pendingRoutePrefix + id);
   }
   finishInputs(ids: readonly string[], uncertain = false): void {
     this.atomic(() => { for (const id of ids) this.finishInput(id, uncertain); });

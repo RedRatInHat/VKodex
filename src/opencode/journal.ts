@@ -4,9 +4,8 @@ import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { z } from "zod";
 import type { BridgeInput, HistoryAddress, OwnerAccess } from "../bridge/contracts.js";
 import type { BridgeStore } from "../bridge/store.js";
-import { inputRoute, matchesInputRoute, pendingRoutePrefix, type InputIdentity, type InputReceipt, type InputRoute } from "../bridge/input-route.js";
+import type { ApplicationInputState, InputReceipt } from "../bridge/input-route.js";
 import { fileCount } from "./attachments.js";
-import { hasProvider, installProviderColumn } from "../bridge/application-schema.js";
 import { modelGrant, type ModelGrant } from "./models.js";
 import { inspectBinding, requireIdle } from "./inspection.js";
 import { admissionRecord, readAdmission, readOpenCodeAccess } from "./access.js";
@@ -35,31 +34,12 @@ const compactAttempt = z.object({
 export type CompactAttempt = z.infer<typeof compactAttempt>;
 export type Receipt = InputReceipt;
 
-// No schema changes on the default path. A disabled installation that has
-// previously opted in still needs to recognise its peers and reject replay.
-function install(db: Database) {
-  installProviderColumn(db);
-  db.exec(
-    "CREATE TABLE bridge_input_routes (inbox_id TEXT PRIMARY KEY REFERENCES bridge_inbox(id), receipt TEXT NOT NULL);" +
-    "CREATE TABLE opencode_sessions (binding_id TEXT PRIMARY KEY REFERENCES bridge_bindings(id), destination TEXT NOT NULL, boundary TEXT NOT NULL);"
-  );
-}
-
 export class OpenCodeJournal {
-  constructor(private readonly db: Database, private readonly store: BridgeStore, readonly enabled: boolean) {
-    store.atomic(() => {
-      if (!hasProvider(db)) {
-        if (!enabled) throw Error("Missing provider schema");
-        install(db);
-        this.installOperations();
-        // Never recalculate a saved destination from the peer at upgrade time.
-        db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) " +
-          "SELECT i.id,v.value FROM bridge_values v JOIN bridge_inbox i ON i.id=substr(v.key, ?) WHERE v.key GLOB ?")
-          .run(pendingRoutePrefix.length + 1, pendingRoutePrefix + "*");
-        db.prepare("DELETE FROM bridge_values WHERE key GLOB ?").run(pendingRoutePrefix + "*");
-      }
-      else if (enabled) this.installOperations();
-    });
+  constructor(private readonly db: Database, private readonly store: BridgeStore, readonly enabled: boolean, installing: boolean) {
+    if (installing) db.exec(
+      "CREATE TABLE opencode_sessions (binding_id TEXT PRIMARY KEY REFERENCES bridge_bindings(id), destination TEXT NOT NULL, boundary TEXT NOT NULL);"
+    );
+    if (enabled) this.installOperations();
   }
 
   private installOperations() {
@@ -195,49 +175,22 @@ export class OpenCodeJournal {
     return current;
   }
 
-  private route(peer: number): InputRoute {
-    return inputRoute(this.db, this.store, peer, (provider, id) => {
-      if (provider !== "opencode") return undefined;
-      const b = this.byPeer(peer);
-      if (!b || b.id !== id) throw Error("Pilot destination missing");
-      const window = this.window(b)?.tag;
-      // The audit address stays byte-for-byte identical after a rights change.
-      const address = this.db.prepare("SELECT destination FROM opencode_sessions WHERE binding_id=?").pluck().get(id) as string;
-      return { provider, bindingId: id, revision: b.revision, address,
-        ...(b.permissionRevision ? { permissionRevision: b.permissionRevision } : {}),
-        ...(window ? { window } : {}) };
-    });
-  }
-
-  prepareReceipt(input: InputIdentity, receivedAt: number): Receipt {
-    const route = this.route(input.peerId);
-    // Old inbox records and callbacks have only the local receipt time.
-    // A VK timestamp can shorten the existing deadline, never extend it.
-    const sent = route.provider === "opencode" ? input.vkSentAtMs : undefined;
-    const at = sent === undefined ? receivedAt :
-      Number.isSafeInteger(sent) && sent > 0 ? Math.min(sent, receivedAt) : 0;
-    const inactive = route.provider === "opencode" && !this.admitted(this.byPeer(input.peerId)!);
-    const blocked = route.provider === "opencode" && (inactive ||
-      !!this.compaction(route.bindingId!) || this.pending(route.bindingId!).some(op => op.state === "still_unknown"));
-    const connection = route.provider === "opencode" ? this.connection?.(input.peerId) : undefined;
-    return { ...route, ...(inactive ? { inactive: true } : {}),
-      ...(connection === undefined ? {} : { connection }), blocked,
-      peerId: input.peerId, senderId: input.senderId, at, operationId: randomUUID() };
-  }
-
-  deferredFileLimit(receipt: Receipt): number {
-    if (receipt.provider !== "opencode" || receipt.inactive || receipt.blocked) return 0;
-    const b = this.byPeer(receipt.peerId);
-    return b?.files && b.id === receipt.bindingId ? fileCount : 0;
-  }
-
-  saveReceipt(id: string, receipt: Receipt) {
-    this.db.prepare("INSERT INTO bridge_input_routes(inbox_id,receipt) VALUES (?,?)").run(id, JSON.stringify(receipt));
-  }
-
-  receipt(id: string): Receipt | null {
-    const row = this.db.prepare("SELECT receipt FROM bridge_input_routes WHERE inbox_id=?").get(id) as { receipt: string } | undefined;
-    return row ? JSON.parse(row.receipt) as Receipt : null;
+  inputState(target: HistoryAddress, preparing: boolean): ApplicationInputState & { address: string } {
+    const b = this.byPeer(target.peerId);
+    if (!b || b.id !== target.id || b.source !== target.sourceId || b.target.sessionID !== target.threadId)
+      throw Error("Pilot destination missing");
+    const window = this.window(b)?.tag;
+    // Preserve the exact original audit address, even after access changes.
+    const address = this.db.prepare("SELECT destination FROM opencode_sessions WHERE binding_id=?").pluck().get(b.id) as string;
+    const state = { revision: b.revision, address,
+      ...(b.permissionRevision ? { permissionRevision: b.permissionRevision } : {}),
+      ...(window ? { window } : {}) };
+    if (!preparing) return state;
+    const inactive = !this.admitted(b);
+    const blocked = inactive || !!this.compaction(b.id) || this.pending(b.id).some(op => op.state === "still_unknown");
+    const connection = this.connection?.(target.peerId);
+    return { ...state, ...(inactive ? { inactive: true } : {}), blocked, fileLimit: b.files ? fileCount : 0,
+      ...(connection === undefined ? {} : { connection }) };
   }
 
   // An owner may still write to a reserved VK conversation while the
@@ -245,7 +198,7 @@ export class OpenCodeJournal {
   // decline a fresh message privately. Never decline a possible dispatch.
   declineInactive(input: BridgeInput, receipt: Receipt, access: OwnerAccess): boolean {
     if (receipt.provider !== "opencode" || input.senderId !== access.ownerId || input.action ||
-        input.conversationTitle !== undefined || input.editOfMessageId !== undefined || !this.current(input)) return false;
+        input.conversationTitle !== undefined || input.editOfMessageId !== undefined || !this.store.currentInput(input)) return false;
     const b = this.byPeer(input.peerId);
     const cmid = Number(/^message:(\d+)$/u.exec(input.eventId)?.[1]);
     if (!b || b.owner !== access.ownerId || b.group !== access.groupId || b.id !== receipt.bindingId ||
@@ -314,7 +267,7 @@ export class OpenCodeJournal {
       if (!operation || !z.string().uuid().safeParse(operation).success) return b.floor;
       const source = this.store.getValue<string>("oc-command:" + operation);
       if (!source) return b.floor;
-      const receipt = this.receipt(source);
+      const receipt = this.store.inputReceipt(source);
       if (receipt?.operationId !== operation || receipt.bindingId !== b.id || receipt.revision !== b.revision)
         throw Error("Invalid VK command origin");
       return this.messageFloor(b, source);
@@ -338,7 +291,7 @@ export class OpenCodeJournal {
     const raw = this.store.getValue<unknown>("oc-compact:" + id);
     if (raw === null) return null;
     const op = compactAttempt.parse(raw);
-    const receipt = this.receipt(op.key);
+    const receipt = this.store.inputReceipt(op.key);
     if (op.bindingId !== id || receipt?.operationId !== op.id || receipt.bindingId !== id ||
       receipt.revision !== op.generation || this.store.inputState(op.key) !== "uncertain")
       throw Error("Inconsistent OpenCode compaction");
@@ -433,9 +386,6 @@ export class OpenCodeJournal {
     }
   }
 
-  current(input: BridgeInput): boolean {
-    return matchesInputRoute(input, this.route(input.peerId), key => this.receipt(key));
-  }
 }
 
 // Local acceptance probe. Use a single read-only snapshot, never open the

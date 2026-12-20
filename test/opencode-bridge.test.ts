@@ -227,7 +227,7 @@ test("OpenCode creation stays private, requires the current plugin and cannot co
   assert.equal(ids.length, 0);
   const result = await dm(15, "", { action, eventId: "callback:ok" });
   assert.match(result.text, /Создана сессия.*\nses_Test/u);
-  assert.deepEqual(ids, [s.state.store.openCode!.receipt(JSON.stringify([42, "callback:ok"]))!.operationId]);
+  assert.deepEqual(ids, [s.state.store.inputReceipt(JSON.stringify([42, "callback:ok"]))!.operationId]);
   await dm(16, "", { action, eventId: "callback:duplicate" });
   assert.equal(ids.length, 1);
   assert.equal(s.inputs.length, 0);
@@ -935,7 +935,7 @@ test("crash before dispatch reuses prepared IDs, crash after dispatch only recon
     store.receiveInput(event);
     store.claimInput(key);
     store.markInputPreparing([key]);
-    const op = journal.prepare(key, journal.receipt(key)!, prepareText(event.text, selection));
+    const op = journal.prepare(key, store.inputReceipt(key)!, prepareText(event.text, selection));
     if (dispatching) {
       store.markInputSending([key]);
       journal.move(op, "dispatching", { epoch: randomUUID(), until: Date.now() + 20_000 });
@@ -1012,7 +1012,7 @@ test("late VK prompts cannot start a fresh OpenCode turn via Long Poll or histor
   for (const id of [8, 10, 11]) {
     const key = JSON.stringify([peer, "message:" + id]);
     assert.equal(store.inputState(key), "done");
-    assert.equal(store.openCode!.operation(store.openCode!.receipt(key)!.operationId), null);
+    assert.equal(store.openCode!.operation(store.inputReceipt(key)!.operationId), null);
   }
   s.reboot();
   s.state.manager.recoverInputs();
@@ -1027,13 +1027,13 @@ test("the VK deadline can expire during the final membership check without creat
   const key = JSON.stringify([peer, "message:8"]);
   const journal = s.state.store.openCode!;
   s.onMembers(() => {
-    const receipt = journal.receipt(key);
+    const receipt = s.state.store.inputReceipt(key);
     if (receipt && journal.operation(receipt.operationId)?.state === "prepared") s.jump(60_000);
   });
   await s.send(8, "late on last check", { vkSentAtMs: Date.now() - 80_000 });
   await s.state.worker.flush();
   assert.equal(s.inputs.length, 0);
-  assert.equal(journal.operation(journal.receipt(key)!.operationId)?.state, "cancelled");
+  assert.equal(journal.operation(s.state.store.inputReceipt(key)!.operationId)?.state, "cancelled");
   assert.equal(s.state.store.inputState(key), "done");
   assert.equal(s.vk.at(-1)?.peerId, peer);
   assert.match(s.vk.at(-1)!.view.text, /Срок отправки истёк/);
@@ -1093,7 +1093,7 @@ test("VK file batch is consumed once, survives a late OpenCode receipt and leave
     "read", ["vk-1.png", "data:image/png;base64," + vkPng],
     ["vk-2.pdf", "data:application/pdf;base64," + Buffer.from(vkPdf).toString("base64")],
   ]);
-  const id = s.state.store.openCode!.receipt(JSON.stringify([peer, "message:15"]))!.operationId;
+  const id = s.state.store.inputReceipt(JSON.stringify([peer, "message:15"]))!.operationId;
   assert.equal(s.state.store.openCode!.operation(id)?.state, "still_unknown");
   const db = new Database(s.file, { readonly: true });
   try {

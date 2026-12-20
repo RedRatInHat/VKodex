@@ -1,5 +1,6 @@
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess } from "./contracts.js";
 import type { BridgeStore } from "./store.js";
+import type { InputSource } from "./input-route.js";
 import { typedButton } from "./contracts.js";
 
 // Give factories the reads needed for admission and input preparation.
@@ -39,6 +40,7 @@ export type DeliveryScope = { kind: "owner" } | ({
 
 export interface ApplicationConnection {
   handle(input: BridgeInput, receiptId: string): Promise<void>;
+  readonly inputState?: InputSource;
   /** Omit for live-only connections. Rotate on revoke/regrant. No I/O or new subscription. */
   historyRevision?(address: HistoryAddress): string | undefined;
   availableAction(input: BridgeInput, action: string): boolean;
@@ -71,6 +73,7 @@ export class ApplicationRegistry {
   private readonly active = new Map<string, Started>();
   private readonly registrations: readonly ApplicationRegistration[];
   private readonly failures = new Set<string>();
+  private readonly releaseInputs = new Map<string, () => void>();
   private readonly shutdowns = new Map<string, Promise<void>>();
   private closing?: Promise<void>;
 
@@ -97,9 +100,17 @@ export class ApplicationRegistry {
       if (this.failures.has(app.key)) continue;
       try {
         const { access, store, chat, now } = options;
-        this.active.set(app.key, app.start({ access, store, now, chat: applicationChat(chat) }));
+        const started = app.start({ access, store, now, chat: applicationChat(chat) });
+        this.active.set(app.key, started);
+        if (started.connection?.inputState) {
+          const release = store.registerInputSource(app.key, address => {
+            try { return this.connection(app.key)?.inputState?.(address); }
+            catch { void this.disconnect(app.key); return undefined; }
+          });
+          this.releaseInputs.set(app.key, release);
+        }
       }
-      catch { this.failures.add(app.key); }
+      catch { this.failures.add(app.key); void this.disconnect(app.key); }
     }
   }
 
@@ -190,6 +201,8 @@ export class ApplicationRegistry {
     const previous = this.shutdowns.get(key);
     if (previous) return previous;
     if (!this.closing) this.failures.add(key);
+    this.releaseInputs.get(key)?.();
+    this.releaseInputs.delete(key);
     const stopped = Promise.resolve().then(async () => {
       try { await app.connection?.stop(); } catch { this.failures.add(key); }
     });

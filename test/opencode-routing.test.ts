@@ -56,7 +56,7 @@ test("first receipt fixes route, operation identity, body and sender before batc
   const journal = store.openCode!;
   const route = journal.bind(initial);
   assert.equal(store.receiveInput(input, 1000), true);
-  const saved = journal.receipt(id)!;
+  const saved = store.inputReceipt(id)!;
   assert.equal(saved.provider, "opencode");
   assert.equal(saved.bindingId, route.id);
   assert.equal(saved.revision, route.revision);
@@ -64,10 +64,10 @@ test("first receipt fixes route, operation identity, body and sender before batc
   assert.ok(saved.operationId);
   assert.equal(store.receiveInput({ ...input, text: "replacement", senderId: 777 }, 1200), true);
   store.recover();
-  assert.deepEqual(journal.receipt(id), saved);
+  assert.deepEqual(store.inputReceipt(id), saved);
   assert.deepEqual(store.reserveReplayableInputs(1300), [input]);
   assert.equal(store.receiveInput({ ...input, eventId: "message:19" }), true);
-  assert.notEqual(journal.receipt(JSON.stringify([peerId, "message:19"]))?.operationId, saved.operationId);
+  assert.notEqual(store.inputReceipt(JSON.stringify([peerId, "message:19"]))?.operationId, saved.operationId);
 });
 
 test("an older unbound event and a Codex event from an earlier generation cannot move", t => {

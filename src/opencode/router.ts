@@ -614,7 +614,7 @@ class SessionRoute {
     if (!client.createSession || !this.store.currentInput(input)) throw Error("Stale session");
     // Reserve in a committed immediate transaction before the first IPC
     // write. A timeout, process loss or inbox replay can only lead to a read.
-    const op = check ? last! : journal.reserve(action.creation.previous, this.journal.receipt(key)!.operationId, this.now());
+    const op = check ? last! : journal.reserve(action.creation.previous, this.store.inputReceipt(key)!.operationId, this.now());
     let updated = op;
     try {
       const result = await client.createSession(op.ticket, check ? "check" : "create");
@@ -1218,7 +1218,7 @@ class SessionRoute {
 
   handle(input: BridgeInput, key: string): Promise<void> {
     return this.serial(async () => {
-      const r = this.journal.receipt(key);
+      const r = this.store.inputReceipt(key);
       if (!r || !this.store.atomic(() => {
         if (!this.store.claimInput(key)) return false;
         if (r.provider === "opencode") this.store.markInputPreparing([key]);
@@ -1398,7 +1398,7 @@ export class OpenCodeRouter {
   private finish(input: BridgeInput, key: string, view?: View, options: { verify?: string; renderedFor?: string } = {}) {
     this.store.atomic(() => {
       if (!this.store.claimInput(key)) return;
-      const receipt = this.store.openCode!.receipt(key);
+      const receipt = this.store.inputReceipt(key);
       if (receipt?.provider === "opencode") declineInactive(this.store, this.access, input, receipt);
       if (view && input.peerId === this.access.ownerId && input.senderId === this.access.ownerId &&
           this.store.currentInput(input)) {

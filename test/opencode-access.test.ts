@@ -62,7 +62,7 @@ test("the address and previous receipts survive permission changes, renewal and 
   assert.equal(journal.historyRevision(addr) === history, false);
   assert.equal(store.receiveInput(input, Date.now(), granted), true);
   assert.equal(store.currentInput(input), false);
-  assert.deepEqual(journal.receipt(JSON.stringify([peerId, input.eventId])), granted.receipt);
+  assert.deepEqual(store.inputReceipt(JSON.stringify([peerId, input.eventId])), granted.receipt);
   store.finishInput(JSON.stringify([peerId, input.eventId]));
   journal.renew(back, next, 6);
   migrateBindingProviders(db, "legacy");

@@ -130,14 +130,14 @@ for (const openCode of [false, true]) {
     } finally { before.close(); }
     const { store, manager, attempts } = fixture(t, openCode, file);
     store.recover();
-    if (openCode) assert.deepEqual(store.openCode!.receipt(key), saved);
+    if (openCode) assert.deepEqual(store.inputReceipt(key), saved);
     else assert.deepEqual(store.getValue(pendingRoutePrefix + key), saved);
     manager.recoverInputs();
     await manager.idle();
     assert.deepEqual(attempts, ["one original"]);
     assert.equal(store.inputState(key), "done");
     assert.equal(store.getValue(pendingRoutePrefix + key), null);
-    if (openCode) assert.deepEqual(store.openCode!.receipt(key), saved);
+    if (openCode) assert.deepEqual(store.inputReceipt(key), saved);
     store.recover();
     manager.recoverInputs();
     await manager.handle(input);
@@ -259,7 +259,7 @@ for (const event of ["message", "button"]) {
       await manager.idle();
       const id = event === "message" ? key : JSON.stringify([peerId, "callback:vk-18"]);
       assert.equal(changed, true);
-      assert.equal(store.openCode!.receipt(id)?.bindingId, initial.id);
+      assert.equal(store.inputReceipt(id)?.bindingId, initial.id);
       assert.deepEqual(attempts, []);
       assert.equal(store.inputState(id), "done");
       assert.deepEqual(store.pendingDeliveries().map(d => d.peerId), [access.ownerId]);

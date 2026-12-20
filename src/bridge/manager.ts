@@ -111,7 +111,7 @@ export class TaskManager {
     diagnosticEvent("input.received", { peerId: input.peerId, eventId: input.eventId });
     this.activeInputs.add(key);
     try {
-      const direct = this.applications.route(input, managerPeer, this.store.inputProvider(key)).kind !== "native";
+      const direct = this.applications.route(input, managerPeer, this.store.inputReceipt(key)?.provider).kind !== "native";
       const work = direct ? this.enqueueInput(input) : this.inputBatcher.handle(input);
       return work.finally(() => this.activeInputs.delete(key));
     }
@@ -158,7 +158,7 @@ export class TaskManager {
     const work = previous.then(() => {
       diagnosticEvent("input.started", { queueWaitMs: performance.now() - queuedAt });
       const key = JSON.stringify([input.peerId, input.eventId]);
-      const route = this.applications.route(input, input.peerId === this.access.ownerId, this.store.inputProvider(key));
+      const route = this.applications.route(input, input.peerId === this.access.ownerId, this.store.inputReceipt(key)?.provider);
       const current = this.store.currentInput(input);
       if (!current || route.kind === "declined") {
         const ids = [key, ...(input.mergedEventIds ?? []).map(event => JSON.stringify([input.peerId, event]))];

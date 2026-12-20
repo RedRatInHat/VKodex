@@ -308,6 +308,85 @@ test("disabled, unrecognized and stale deliveries stay in their own lane while o
   assert.equal(registry.health().find(check => check.name === "faulty")?.state, "failed");
 });
 
+test("the core preserves the first input grant across preparation, recovery, revocation and disconnect", async t => {
+  const store = new BridgeStore(":memory:", { openCode: true });
+  t.after(() => store.close());
+  const db = store["db"];
+  migrateBindingProviders(db, "applications");
+  const peer = 2_000_000_333;
+  db.prepare("INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached) " +
+    "VALUES ('one-id','one','@one','folder','session','Fixture',?,0)").run(peer);
+  const event = { ...input, peerId: peer, text: "first", vkSentAtMs: 1000 };
+  const id = JSON.stringify([peer, event.eventId]);
+  const denied = store.prepareIngress({ ...event, eventId: "message:20" }, 1200);
+  assert.equal(denied.receipt.blocked, true);
+  assert.equal(denied.deferredFileLimit, 0);
+  let grant = 7;
+  const one = fixture("one", { inputState(address) {
+    assert.deepEqual(address, { id: "one-id", peerId: peer, sourceId: "folder", threadId: "session" });
+    return { revision: 1, permissionRevision: grant, fileLimit: 4 };
+  } });
+  const registry = new ApplicationRegistry({ ...context, store, applications: [one.registration] });
+  const early = { ...event, eventId: denied.eventId };
+  store.receiveInput(early, 1200, denied);
+  assert.equal(store.currentInput(early), false);
+  const first = store.prepareIngress(event, 1200);
+  assert.equal(first.receipt.permissionRevision, 7);
+  assert.equal(first.receipt.at, 1000);
+  assert.equal(first.deferredFileLimit, 4);
+  grant++;
+  assert.ok(store.receiveInput(event, 1500, first));
+  assert.equal(store.currentInput(event), false);
+  store.recover();
+  store.receiveInput({ ...event, text: "replacement" }, 1700);
+  assert.deepEqual(store.inputReceipt(id), first.receipt);
+  assert.deepEqual(store.originalInput(event), event);
+  assert.equal(store.currentInput(event), false);
+  const next = { ...event, eventId: "message:23" };
+  store.receiveInput(next, 1900);
+  assert.equal(store.currentInput(next), true);
+  assert.equal(store.currentInput({ ...next, mergedEventIds: [event.eventId, next.eventId] }), false);
+  await registry.disconnect("one");
+  assert.equal(store.currentInput(next), false);
+  assert.deepEqual(store.inputReceipt(id), first.receipt);
+  await registry.stop();
+});
+
+test("missing, corrupt or refused input state is isolated before files and cannot redirect a later grant", async t => {
+  const store = new BridgeStore(":memory:", { openCode: true });
+  t.after(() => store.close());
+  const db = store["db"];
+  migrateBindingProviders(db, "applications");
+  const peerId = 2_000_000_345;
+  db.prepare("INSERT INTO bridge_bindings(id, provider, host_id, source_id, thread_id, title, peer_id, attached) " +
+    "VALUES ('a','one','@one','folder','session','Fixture',?,0)").run(peerId);
+  let state = "missing";
+  const one = fixture("one", { inputState() {
+    if (state === "broken") throw Error("offline");
+    if (state === "missing") return;
+    return { revision: 0, permissionRevision: state === "corrupt" ? 0 : 1,
+      address: "replacement", fileLimit: 3, blocked: state === "blocked" };
+  } });
+  const registry = new ApplicationRegistry({ ...context, store, applications: [one.registration, fixture("two").registration] });
+  const pending: BridgeInput[] = [];
+  for (state of ["missing", "blocked", "corrupt", "ready", "broken"]) {
+    const event = { ...input, peerId, eventId: "message:" + (pending.length + 51) };
+    const ingress = store.prepareIngress(event);
+    store.receiveInput(event, Date.now(), ingress);
+    assert.equal(ingress.receipt.provider, "one");
+    assert.equal(ingress.deferredFileLimit, state === "ready" ? 3 : 0);
+    assert.equal(ingress.receipt.blocked, state !== "ready");
+    if (state === "ready") assert.equal(ingress.receipt.address, JSON.stringify(["@one", "folder", "session"]));
+    assert.equal(store.currentInput(event), state === "ready");
+    assert.ok(pending.every(e => !store.currentInput(e)));
+    pending.push(event);
+  }
+  assert.equal(registry.connection("one"), undefined);
+  assert.ok(registry.connection("two"));
+  assert.equal(registry.health().find(c => c.name === "one")?.state, "failed");
+  await registry.stop();
+});
+
 test("history recovery requires the registered source and its original admission, even for matching native IDs", async t => {
   const store = new BridgeStore(":memory:", { openCode: true });
   t.after(() => store.close());
