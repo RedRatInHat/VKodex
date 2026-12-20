@@ -9,6 +9,10 @@ test("the delivery queue reads pending rows through an index, not the full histo
   const db = (store as unknown as { db: Database }).db;
   const plans = [
     `SELECT * FROM bridge_delivery WHERE revision > delivered_revision
+      AND id > 10000 AND kind IN ('send','panel')
+      AND kind IN ('send', 'commentary', 'panel', 'activity', 'delete')
+      ORDER BY CASE kind WHEN 'send' THEN 0 WHEN 'panel' THEN 1 WHEN 'commentary' THEN 2 WHEN 'activity' THEN 3 ELSE 4 END, id`,
+    `SELECT * FROM bridge_delivery WHERE revision > delivered_revision
       AND kind IN ('send', 'commentary', 'panel', 'activity', 'delete')
       ORDER BY CASE kind WHEN 'send' THEN 0 WHEN 'panel' THEN 1 WHEN 'commentary' THEN 2 WHEN 'activity' THEN 3 ELSE 4 END, id`,
     `SELECT COUNT(*) AS count FROM bridge_delivery WHERE revision > delivered_revision

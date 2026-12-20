@@ -145,11 +145,32 @@ export class DeliveryWorker {
     }
   }
 
+  // A VK write can take several seconds. Before spending another slot on
+  // background updates, admit new replies behind the original foreground
+  // batch. Keep the same attempt budget and blocked lanes across both.
+  private *batch(attempts: () => number) {
+    const pending = this.store.pendingDeliveries();
+    let cursor = pending.reduce((id, entry) => Math.max(id, entry.id), 0);
+    let checked = 0;
+    for (const delivery of pending) {
+      if (attempts() >= this.maxDeliveriesPerFlush) return;
+      if (delivery.kind !== "send" && delivery.kind !== "panel" && attempts() !== checked) {
+        for (const fresh of this.store.pendingDeliveries({ interactiveAfter: cursor })) {
+          if (attempts() >= this.maxDeliveriesPerFlush) return;
+          cursor = Math.max(cursor, fresh.id);
+          yield fresh;
+        }
+        checked = attempts();
+      }
+      yield delivery;
+    }
+  }
+
   private async deliver(): Promise<void> {
     if (this.now() < (this.store.getValue<number>("vk-delivery-paused-until") ?? 0)) return;
     let attempted = 0;
     const held = new Set<string>();
-    for (const delivery of this.store.pendingDeliveries()) {
+    for (const delivery of this.batch(() => attempted)) {
       const provider = this.store.deliveryProvider(delivery.key);
       if (provider !== undefined) {
         const connection = this.applications.connection(provider);

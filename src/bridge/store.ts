@@ -2158,11 +2158,13 @@ export class BridgeStore {
     this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE key = ? AND kind = 'activity'").run(key);
   }
 
-  pendingDeliveries(only?: "unconfirmed"): Delivery[] {
-    const filter = only === "unconfirmed" ? "AND first_view IS NOT NULL AND handle IS NULL" : "";
+  pendingDeliveries(only?: "unconfirmed" | { interactiveAfter: number }): Delivery[] {
+    const filter = only === "unconfirmed" ? "AND first_view IS NOT NULL AND handle IS NULL"
+      : only ? "AND id > ? AND kind IN ('send','panel')" : "";
     const rows = this.db.prepare(`SELECT * FROM bridge_delivery WHERE revision > delivered_revision ${filter}
       AND kind IN ('send', 'commentary', 'panel', 'activity', 'delete')
-      ORDER BY CASE kind WHEN 'send' THEN 0 WHEN 'panel' THEN 1 WHEN 'commentary' THEN 2 WHEN 'activity' THEN 3 ELSE 4 END, id`).all() as {
+      ORDER BY CASE kind WHEN 'send' THEN 0 WHEN 'panel' THEN 1 WHEN 'commentary' THEN 2 WHEN 'activity' THEN 3 ELSE 4 END, id`)
+      .all(...(typeof only === "object" ? [only.interactiveAfter] : [])) as {
       id: number; key: string; binding_id: string | null; peer_id: number; kind: Delivery["kind"]; view: string; first_view: string | null; handle: string | null; revision: number; delivered_revision: number;
     }[];
     return rows.map(row => ({ id: row.id, key: row.key, bindingId: row.binding_id, peerId: row.peer_id, kind: row.kind, view: JSON.parse(row.view) as View, firstView: row.first_view ? JSON.parse(row.first_view) as View : null, handle: row.handle ? JSON.parse(row.handle) as MessageHandle : null, revision: row.revision, deliveredRevision: row.delivered_revision }));

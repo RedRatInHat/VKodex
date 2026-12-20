@@ -1248,6 +1248,42 @@ test("disabled, unrecognized and stale deliveries stay in their own lane while o
   assert.equal(registry.health().find(check => check.name === "faulty")?.state, "failed");
 });
 
+for (const delayed of [false, true]) {
+  test("new replies reach the next VK slot during background delivery, blocked lane " + delayed, async t => {
+    const app = fixture("lab");
+    const applications = [app.registration];
+    const store = new BridgeStore(":memory:", { applications });
+    t.after(() => store.close());
+    const sent: string[] = [];
+    let receipt = 0;
+    const chat = deliveryChat({
+      async sendChecked(peerId, view, _id, authorize) {
+        await authorize();
+        sent.push(view.text);
+        if (view.text === "first") {
+          for (const key of ["model", "answer"])
+            store.enqueue("application:lab:" + key, peerId, { text: key });
+          store.enqueue("reply:codex", peerId, { text: "codex" });
+          store.enqueue("menu", peerId, { text: "menu" }, null, "panel");
+        }
+        if (delayed && view.text === "model") throw Error("uncertain write");
+        return { peerId, conversationMessageId: ++receipt };
+      },
+      findSent: unreachable,
+    });
+    const registry = new ApplicationRegistry({ ...context, store, chat, applications });
+    const worker = new DeliveryWorker(chat, store, new AccessGate(access, store), 0, () => 100, 5, registry);
+    for (const key of ["first", "second", "third", "fourth", "fifth"])
+      store.enqueue(key, access.ownerId, { text: key }, null, "activity");
+    await worker.flush();
+    assert.deepEqual(sent, delayed ? ["first", "model", "codex", "menu", "second"] :
+      ["first", "model", "answer", "codex", "menu"]);
+    await worker.flush();
+    assert.deepEqual(sent.slice(5), delayed ? ["third", "fourth", "fifth"] : ["second", "third", "fourth", "fifth"]);
+    assert.deepEqual(store.pendingDeliveries().map(d => d.view.text), delayed ? ["model", "answer"] : []);
+  });
+}
+
 test("the core preserves the first input grant across preparation, recovery, revocation and disconnect", async t => {
   const store = new BridgeStore(":memory:", { applications: [{ key: "one" }] });
   t.after(() => store.close());
