@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { reconcilePublicEvents } from "../bridge/session-events.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
 import type { DesktopWait } from "./interaction.js";
-import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures, projectLabel } from "./catalog.js";
+import { catalogView, checkCatalog, entryCode, hasCatalogProject, ownerFeatures, picker, projectLabel } from "./catalog.js";
 import { creationTitle } from "./creation.js";
 import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
@@ -790,51 +791,23 @@ class SessionRoute {
 
   private publish(b: OpenCodeBinding, snap: SessionSnapshot) {
     const window = this.journal.window(b);
-    const keys = new Set(snap.checkpoint.observed.slice(window?.observed ?? 0).map(x => x.id));
-    const sent = new Map(snap.finals.map(m => [m.id, m]));
-    const steps = new Map((b.ownerText ? snap.progress : []).map(m => [m.id, m]));
     const factKey = (id: string) => "oc-fact:" + b.id + ":" + b.revision + ":" + id;
-    const body = (m: { parentID?: string | undefined; text: string }) => JSON.stringify([m.parentID, m.text.trim()]);
-    const finalBodies = new Set(snap.finals.map(body));
-    const finished = new Set(snap.finals.filter(m => m.parentID && this.store.getValue(factKey(m.id)) === "final")
-      .map(m => m.parentID));
-    const posted = new Set<string>();
-    const other = new Map(snap.outcomes.map(m => [m.id, m]));
-    const earlier = new Set<string>();
-    for (const id of keys) {
-      const step = steps.get(id);
-      const item = sent.get(id);
-      const outcome = other.get(id);
-      const state = outcome?.state;
-      // A parent from before the admission boundary, or an unresolved
-      // partial message, is insufficient to attribute an outbound fragment.
-      const parentID = step?.parentID ?? item?.parentID ?? outcome?.parentID;
-      if (window && (!parentID || !earlier.has(parentID))) {
-        if (!step && !item && !outcome) earlier.add(id);
-        continue;
-      }
-      const parent = parentID && earlier.has(parentID) && state !== "unresolved" ? parentID : undefined;
-      earlier.add(id);
-      if (!item && !step && !state) continue;
-      const key = factKey(id);
-      const previous = this.store.getValue<string>(key);
-      if (step) {
-        const signature = body(step);
-        if (previous === "progress") { posted.add(signature); continue; }
-        if (previous || posted.has(signature) || finished.has(step.parentID) || finalBodies.has(signature) ||
-          this.pilot.permitsOutput?.(step.text) === false) continue;
+    reconcilePublicEvents({
+      ids: snap.checkpoint.observed.slice(window?.observed ?? 0).map(x => x.id),
+      requireParent: !!window,
+      finals: snap.finals, progress: b.ownerText ? snap.progress : [], outcomes: snap.outcomes,
+    }, {
+      previous: id => this.store.getValue<string>(factKey(id)),
+      record: (id, fact) => this.store.setValue(factKey(id), fact),
+      conflict() { throw new HistoryGap("Changed public history"); },
+      progress: (step, parent) => {
+        if (this.pilot.permitsOutput?.(step.text) === false) return false;
         const parts = publicParts("OpenCode · ход работы\n\n" + step.text);
-        if (!parts.length) continue;
-        parts.forEach((text, i) => this.queue(b, id + ":progress:" + i, { text }, parent));
-        this.store.setValue(key, "progress");
-        posted.add(signature);
-        continue;
-      }
-      const fact = item ? "final" : state!;
-      if (previous === fact) continue;
-      if (previous && previous !== "unresolved") throw new HistoryGap("Changed final");
-      if (item) {
-        if (item.parentID) finished.add(item.parentID);
+        parts.forEach((text, i) => this.queue(b, step.id + ":progress:" + i, { text }, parent));
+        return parts.length > 0;
+      },
+      final: (item, repeated, parent) => {
+        const id = item.id;
         const proofKey = "oc-model-proof:" + b.id + ":" + parent;
         const chosen = b.models && parent && this.store.getValue<string>(proofKey);
         if (chosen && b.models && b.models.ids.includes(chosen)) {
@@ -844,7 +817,7 @@ class SessionRoute {
             : "Выбранная модель не подтверждена. Проверь ответ в OpenCode." }, parent);
           this.store.setValue(proofKey, null);
         }
-        const text = item.parentID && posted.has(body(item)) ?
+        const text = repeated ?
           "OpenCode завершил работу. Итог совпадает с ранее присланным сообщением о ходе работы." : item.text;
         const parts = this.pilot.permitsOutput?.(item.text) === false ? [] : publicParts(text);
         if (!parts.length) this.queue(b, id + ":withheld", { text: "Ответ оставлен в OpenCode. Проверка текста для VK не пройдена." }, parent);
@@ -852,9 +825,9 @@ class SessionRoute {
           text, ...(b.ownerText && i === parts.length - 1
             ? { buttons: [{ label: "Меню", action: taskAction(b, window?.tag, "home") }] } : {}),
         }, parent));
-      } else if (state) this.queue(b, id + ":" + state, { text: outcomeText[state] }, parent);
-      this.store.setValue(key, fact);
-    }
+      },
+      outcome: (id, state, parent) => this.queue(b, id + ":" + state, { text: outcomeText[state] }, parent),
+    });
   }
 
   private async reviewCompact(input: BridgeInput, key: string, b: OpenCodeBinding, op: CompactAttempt, kind: Decision) {
@@ -1399,9 +1372,10 @@ export class OpenCodeRouter {
 
   availableAction(input: BridgeInput, action: string) {
     if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId) return false;
-    if (action === "oc:menu") return true;
-    if (action.startsWith("oc:pick:")) return !!this.codes.get(action.slice(8))?.allowed();
-    if (action.startsWith("oc:project:")) return hasCatalogProject(this.entries(), action.slice(11));
+    const target = picker.selection("", action);
+    if (target?.kind === "home") return true;
+    if (target?.kind === "session") return !!this.codes.get(target.code)?.allowed();
+    if (target?.kind === "project") return hasCatalogProject(this.entries(), target.code);
     return this.control(action)?.availableAction(input, action) ?? false;
   }
 
@@ -1484,19 +1458,17 @@ export class OpenCodeRouter {
         !input.hasAttachments && !input.attachments?.length && !input.attachmentError && input.editOfMessageId === undefined &&
         !input.mergedEventIds && input.replyToMessageId === undefined)
       return this.finish(input, key, { text: "Сверка недоступна. Открой /opencode." }, { verify });
-    const code = action?.startsWith("oc:pick:") ? action.slice(8) :
-      !action ? /^\/opencode\s+([0-9a-f]{16})$/iu.exec(input.text.trim())?.[1]?.toLowerCase() : undefined;
-    const project = action ? /^oc:project:([0-9a-f]{16})$/u.exec(action)?.[1] :
-      /^\/opencode\s+project\s+([0-9a-f]{16})$/iu.exec(input.text.trim())?.[1]?.toLowerCase();
-    if (code) {
-      const selected = this.codes.get(code);
-      if (selected?.allowed()) return selected.handle({ ...input, action: "oc:menu" }, key);
-    } else if (action && action !== "oc:menu" && !project) {
+    const target = picker.selection(input.text, action);
+    const project = target?.kind === "project" ? target.code : undefined;
+    if (target?.kind === "session") {
+      const selected = this.codes.get(target.code);
+      if (selected?.allowed()) return selected.handle({ ...input, action: picker.home }, key);
+    } else if (action && !target) {
       const selected = this.control(action);
       if (selected) return selected.handle(input, key);
     } else if (!project && this.routes.length === 1 && this.routes[0]!.allowed()) {
       return this.routes[0]!.handle(input, key);
-    } else if (project || action === "oc:menu" || input.text.trim() === "/opencode") {
+    } else if (target) {
       if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
         return this.finish(input, key, { text: "Отправь /opencode отдельным сообщением." });
       const entries = this.entries();

@@ -1,8 +1,9 @@
 import type { ApplicationRegistration, ManagerEntry } from "../bridge/applications.js";
+import { picker } from "./catalog.js";
 import { openCodeHealth, OpenCodeRouter, pilotCommand, type OpenCodePilot } from "./router.js";
 
 const manager: ManagerEntry = {
-  button: { label: "OpenCode", action: "oc:menu" },
+  button: { label: "OpenCode", action: picker.home },
   hint: "Сессии и статус OpenCode — кнопка «OpenCode» или /opencode.",
   help: "/opencode — подключение и статус пилота OpenCode",
 };
