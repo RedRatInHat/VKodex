@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
+import { ManagerCatalog } from "../bridge/manager-catalog.js";
 import { managerButtons, type ManagerReceipt } from "../bridge/manager-buttons.js";
 import { reconcilePublicEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
@@ -144,7 +145,7 @@ function publicParts(text: string): string[] {
 class SessionRoute {
   readonly code: string;
   private readonly journal: OpenCodeJournal;
-  private readonly destination: string;
+  readonly destination: string;
   private readonly permissionRevision: number | undefined;
   private tail = Promise.resolve();
   private attached?: Link;
@@ -207,7 +208,11 @@ class SessionRoute {
     return this.exchanging() ? this.pilot.connection()?.epoch ?? null : null;
   }
 
-  owns(destination: string) { return destination === this.destination; }
+  get offersCreation() { return !!this.pilot.ownerText?.createSession; }
+
+  card(includeStatus: boolean) {
+    return sessionEntry({ pilot: this.pilot, code: this.code, ...(includeStatus && { status: this.catalogStatus() }) });
+  }
 
   private binding() {
     const b = this.journal.byPeer(this.pilot.peerId);
@@ -356,7 +361,7 @@ class SessionRoute {
 
   // The chooser must be cheap even if a plugin isn't answering. Use only
   // local state and apply the full permission and freshness checks on use.
-  catalogStatus() {
+  private catalogStatus() {
     try {
       const reserved = this.store.peerReserved(this.pilot.peerId);
       if (reserved) return reserved === "codex" ? "беседа занята Codex" : "беседа занята другим приложением";
@@ -1227,8 +1232,6 @@ class SessionRoute {
         if (!allowed || !this.store.currentInput(input)) throw Error("Stale route");
         if (input.senderId !== this.access.ownerId) return;
         if (input.peerId === this.access.ownerId) {
-          if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
-            return this.manager(key, "Отправь /opencode отдельным сообщением.");
           await this.manage(input, key);
         } else {
           const b = this.binding();
@@ -1329,138 +1332,46 @@ class SessionRoute {
 // session, and the order of entries in configuration has no authority.
 export class OpenCodeRouter {
   private readonly routes: SessionRoute[];
-  private readonly buttons: Buttons;
+  private readonly manager: ManagerCatalog;
   private stopped = false;
   private readonly peers = new Map<number, SessionRoute>();
-  private readonly codes = new Map<string, SessionRoute>();
   private nextRoute = 0;
 
   constructor(private readonly access: OwnerAccess, private readonly store: ApplicationStore, chat: ApplicationChat,
     config: OpenCodePilot | readonly OpenCodePilot[], now: () => number = Date.now) {
     const pilots: readonly OpenCodePilot[] = "peerId" in config ? [config] : config;
     checkCatalog(pilots);
-    this.buttons = managerButtons<Decision, Proof>(picker.controls, managerLabels, store, access, now);
-    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, () => this.readbackNotice(), this.buttons, now));
-    for (const route of this.routes) {
-      if (this.codes.has(route.code)) throw Error("Ambiguous OpenCode selection");
-      this.peers.set(route.pilot.peerId, route);
-      this.codes.set(route.code, route);
-    }
+    const buttons = managerButtons<Decision, Proof>(picker.controls, managerLabels, store, access, now);
+    this.routes = pilots.map(pilot => new SessionRoute(access, store, chat, pilot, () => this.manager.notice(), buttons, now));
+    for (const route of this.routes) this.peers.set(route.pilot.peerId, route);
+    this.manager = new ManagerCatalog(access, store, {
+      picker, sessions: this.routes, destination: buttons.destination, accepts: d => this.accepts(d),
+    });
     openCodeJournal(store)!.scopeToCatalog(destination => {
       const route = this.peers.get(destination.peerId);
       return !!route && route.matches(destination) && route.exchanging() && route.active(destination);
     }, peer => this.peers.get(peer)?.inputConnection());
   }
 
-  private entries() { return this.routes.filter(route => route.allowed()); }
-
   historyRevision(address: HistoryAddress) {
     return this.stopped ? undefined : openCodeJournal(this.store)?.historyRevision(address);
   }
 
-  private control(action: string) {
-    const destination = this.buttons.destination(action);
-    return destination ? this.routes.find(route => route.owns(destination) && route.allowed()) : undefined;
-  }
-
   availableAction(input: BridgeInput, action: string) {
-    if (input.peerId !== this.access.ownerId || input.senderId !== this.access.ownerId) return false;
-    const target = picker.selection("", action);
-    if (target?.kind === "home") return true;
-    if (target?.kind === "session") return !!this.codes.get(target.code)?.allowed();
-    if (target) return !!picker.navigate(this.entries().map(({ pilot, code }) => sessionEntry({ pilot, code })), target).buttons?.length;
-    return this.control(action)?.availableAction(input, action) ?? false;
+    return !this.stopped && this.manager.availableAction(input, action);
   }
 
-  private listKey(routes: readonly SessionRoute[]) {
-    return "oc-private:list:" + routes.map(r => r.code).sort().join(",") + ":";
-  }
-
-  private denials() {
-    return this.store.outbox.pending().flatMap(d => {
-      if (!d.firstView || !this.accepts(d)) return [];
-      const denial = this.store.outbox.denial(d);
-      return denial ? [{ ...denial, delivery: d }] : [];
-    });
-  }
-
-  private readbackNotice() {
-    const entry = this.denials()[0];
-    if (!entry) return "";
-    const where = entry.delivery.bindingId ? "в беседе " + entry.delivery.peerId : "в личном менеджере";
-    return "VK запретил сверку доставки " + where + " (код 15). Повторной отправки не будет. " +
-      "После восстановления доступа проверь квитанцию командой\n/opencode verify " + entry.nonce + "\n\n";
-  }
-
-  private finish(input: BridgeInput, key: string, view?: View, options: { verify?: string; renderedFor?: string } = {}) {
+  handle(input: BridgeInput, key: string): Promise<void> {
+    if (input.peerId === this.access.ownerId) return this.manager.handle(input, key);
+    const route = this.peers.get(input.peerId);
+    if (route) return route.handle(input, key);
     this.store.atomic(() => {
       if (!this.store.claimInput(key)) return;
       const receipt = this.store.inputReceipt(key);
       if (receipt?.provider === "opencode") declineInactive(this.store, this.access, input, receipt);
-      if (view && input.peerId === this.access.ownerId && input.senderId === this.access.ownerId &&
-          this.store.currentInput(input)) {
-        const { verify, renderedFor } = options;
-        if (verify && receipt && receipt.provider !== "opencode") {
-          const entry = this.denials().find(item => item.nonce === verify);
-          if (entry) {
-            // Keep firstView. Only the original readback is eligible, with
-            // the same audience check and positive proof as before.
-            this.store.setValue(entry.key, null);
-            view = { text: "Сверка квитанции разрешена. Сообщение не отправляется заново. Состояние — /opencode." };
-          }
-        }
-        const current = this.listKey(this.entries());
-        // A grant can expire while the card is being rendered. Never tag
-        // the earlier view with a different set of authorized sessions.
-        if (renderedFor && current !== renderedFor) view = { text: "Список подключений изменился. Открой /opencode." };
-        this.store.outbox.owner(current + key, view);
-      }
       this.store.finishInput(key);
     });
     return Promise.resolve();
-  }
-
-  handle(input: BridgeInput, key: string): Promise<void> {
-    if (input.peerId !== this.access.ownerId) {
-      const route = this.peers.get(input.peerId);
-      return route ? route.handle(input, key) : this.finish(input, key);
-    }
-    if (input.senderId !== this.access.ownerId) return this.finish(input, key);
-    const action = input.action ?? typedButton(input.text);
-    const create = picker.creation(input.text, action);
-    if (create) {
-      const entries = this.entries().filter(r => r.pilot.ownerText?.createSession);
-      const selected = create.code ? entries.find(r => r.code === create.code) :
-        entries.length === 1 ? entries[0] : undefined;
-      if (selected) return selected.handle(input, key);
-      if (!create.code && entries.length > 1)
-        return this.finish(input, key, { text: "Выбери проект в /opencode и нажми «Новая сессия»." });
-      return this.finish(input, key, { text: "Создание сессии OpenCode для этого проекта недоступно." });
-    }
-    const verify = !action && /^\/opencode verify ([0-9a-f]{16})$/u.exec(input.text.trim())?.[1];
-    if (verify && Number.isSafeInteger(messagePosition(input)) && messagePosition(input) > 0 &&
-        !input.hasAttachments && !input.attachments?.length && !input.attachmentError && input.editOfMessageId === undefined &&
-        !input.mergedEventIds && input.replyToMessageId === undefined)
-      return this.finish(input, key, { text: "Сверка недоступна. Открой /opencode." }, { verify });
-    const target = picker.selection(input.text, action);
-    if (target?.kind === "session") {
-      const selected = this.codes.get(target.code);
-      if (selected?.allowed()) return selected.handle({ ...input, action: picker.home }, key);
-    } else if (action && !target) {
-      const selected = this.control(action);
-      if (selected) return selected.handle(input, key);
-    } else if (target?.kind === "home" && this.routes.length === 1 && this.routes[0]!.allowed()) {
-      return this.routes[0]!.handle(input, key);
-    } else if (target) {
-      if (input.hasAttachments || input.attachments?.length || input.attachmentError || input.editOfMessageId !== undefined)
-        return this.finish(input, key, { text: "Отправь /opencode отдельным сообщением." });
-      const entries = this.entries();
-      const view = picker.navigate(entries.map(route => sessionEntry({
-        pilot: route.pilot, code: route.code, status: route.catalogStatus(),
-      })), target);
-      return this.finish(input, key, { ...view, text: this.readbackNotice() + view.text }, { renderedFor: this.listKey(entries) });
-    }
-    return this.finish(input, key, { text: "Выбор недоступен. Открой /opencode." });
   }
 
   deliveryLane(d: Delivery): string {
@@ -1480,8 +1391,8 @@ export class OpenCodeRouter {
       return [notAdmitted, disconnected, conflicting].includes(d.view.text) && !d.view.buttons;
     // Owner navigation is independent of any one session, including the
     // neutral response to an empty catalog. Never relay an outdated list.
-    if (d.key.startsWith("oc-private:list:")) return d.key.startsWith(this.listKey(this.entries()));
-    return this.codes.get(d.key.split(":", 3)[1] ?? "")?.allowed() ?? false;
+    if (d.key.startsWith("oc-private:list:")) return this.manager.currentList(d.key);
+    return this.manager.currentSession(d.key.split(":", 3)[1] ?? "");
   }
 
   deliveryScope(d: Delivery): DeliveryScope {
@@ -1523,12 +1434,7 @@ export class OpenCodeRouter {
   }
 
   health(): HealthCheckResult {
-    const current = this.routeHealth();
-    const denied = this.denials().length;
-    if (!denied) return current;
-    return { ...current, state: current.state === "failed" ? "failed" : "degraded",
-      detail: "VK запретил сверку доставки (код 15). Остановлено проверок — " + denied +
-        ". После восстановления доступа открой /opencode в личном менеджере. " + current.detail };
+    return this.manager.health(this.routeHealth());
   }
 
   private routeHealth(): HealthCheckResult {

@@ -138,7 +138,7 @@ export class ApplicationRegistry {
         const access = Object.freeze({ ownerId: options.access.ownerId, groupId: options.access.groupId });
         const scoped = applicationStore(store, app.key, access,
           () => !this.closing && !this.failures.has(app.key) && app.storage?.enabled !== false,
-          id => this.managerInputs.get(id) === app.key);
+          id => this.managerInputs.get(id) === app.key, app.catalog?.command);
         const { currentInput } = scoped;
         const started = app.start({ access, store: scoped, now, chat: applicationChat(chat) });
         this.active.set(app.key, { app: started, currentInput });

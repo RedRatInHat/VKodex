@@ -7,13 +7,13 @@ import type { BridgeStore } from "./store.js";
 export type ApplicationStore = ReturnType<typeof applicationStore>;
 
 export function applicationStore(store: BridgeStore, provider: string, access: OwnerAccess,
-  active: () => boolean, managerInput: (id: string) => boolean = () => false) {
+  active: () => boolean, managerInput: (id: string) => boolean = () => false, managerCommand?: string) {
   assertApplicationKey(provider);
   const prefix = "application:" + provider + ":";
   // Existing buttons, delivery proofs and unresolved sends use these exact
   // durable keys. Never move them to a new identity on upgrade.
   const legacy = provider === "opencode";
-  const valueKey = (key: string) => legacy && /^oc[:-]/u.test(key) ? key : prefix + key;
+  const valueKey = (key: string) => legacy && /^oc[:-]/u.test(key) && !key.startsWith("oc-readback:") ? key : prefix + key;
   const owns = (key: string) => store.deliveryProvider(key) === provider;
   const requireActive = () => { if (!active()) throw Error("Inactive application"); };
   const deliveryKey = (kind: "owner" | "session" | "marker", key: string) => {
@@ -26,6 +26,7 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
   const pending = () => store.pendingDeliveries().filter(d => owns(d.key));
   const outbox = {
     owns, pending,
+    ownerKey: (key: string) => deliveryKey("owner", key),
     owner: (key: string, view: View) =>
       store.enqueueApplication(provider, access, deliveryKey("owner", key), view, { kind: "owner" }),
     session: (key: string, bindingId: string, view: View) =>
@@ -33,7 +34,28 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
     marker: (key: string, peerId: number, text: string) =>
       store.enqueueApplication(provider, access, deliveryKey("marker", key), { text, silent: true }, { kind: "marker", peerId }),
     handle: (id: string) => owns(id) ? store.deliveryHandle(id) : null,
-    denial: (d: Delivery) => owns(d.key) ? store.readbackDenial(d, access) : undefined,
+    denial: (d: Delivery) => owns(d.key) ? store.readbackDenial(d, access)?.nonce : undefined,
+    // A retry permits a read of the claimed message only. Never change its
+    // first view, random_id or audience. Consult the original VK envelope.
+    resumeReadback(input: BridgeInput, d: Delivery, nonce: string) {
+      return store.atomic(() => {
+        const id = JSON.stringify([input.peerId, input.eventId]);
+        if (!managerCommand || !active() || !managerInput(id) || store.inputState(id) !== "processing" ||
+            inputReceipt(id)?.provider !== "unbound" || !/^[0-9a-f]{16}$/u.test(nonce) ||
+            !d.firstView || !store.currentApplicationDelivery(d, provider)) return false;
+        const request = store.originalInput(input);
+        const position = Number(/^message:(\d+)$/u.exec(request.eventId)?.[1]);
+        if (request.peerId !== access.ownerId || request.senderId !== access.ownerId || !store.currentInput(request) ||
+            !Number.isSafeInteger(position) || position < 1 || request.action !== undefined ||
+            request.hasAttachments || request.attachments?.length || request.attachmentError || request.mergedEventIds ||
+            request.editOfMessageId !== undefined || request.replyToMessageId !== undefined ||
+            request.text.trim() !== managerCommand + " verify " + nonce) return false;
+        const denial = store.readbackDenial(d, access);
+        if (denial?.nonce !== nonce) return false;
+        store.setValue(denial.key, null);
+        return true;
+      });
+    },
     retireMarker(id: string) {
       if (!id.startsWith(prefix + "marker:") && !(legacy && id.startsWith("oc:pair:"))) return;
       store.atomic(() => {

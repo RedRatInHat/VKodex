@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { ManagerCatalog } from "../src/bridge/manager-catalog.js";
+import { sessionCatalog } from "../src/bridge/session-catalog.js";
 import { ApplicationRegistry, type ApplicationConnection, type ApplicationRegistration } from "../src/bridge/applications.js";
 import type { BridgeChat, BridgeInput } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
@@ -403,6 +405,66 @@ test("an unbound owner event belongs only to its selected adapter for the durati
   assert.equal(store.inputState(id), "done");
   assert.equal(views.get("one")!.inputReceipt(id), null);
   await registry.stop();
+});
+
+test("only an original private verify command can reopen its own registered readback after a lost VK reply", async t => {
+  const views = new Map<string, ApplicationStore>();
+  const applications = ["red", "blue"].map(key => {
+    let manager: ManagerCatalog;
+    const { registration } = fixture(key, { handle: (request, id) => manager.handle(request, id) });
+    return { ...registration, start(ctx) {
+      views.set(key, ctx.store);
+      manager = new ManagerCatalog(access, ctx.store, {
+        picker: sessionCatalog(registration.catalog!), sessions: [], destination: unreachable, accepts: () => true,
+      });
+      return registration.start(ctx);
+    } } satisfies ApplicationRegistration;
+  });
+  const store = new BridgeStore(":memory:", { applications });
+  t.after(() => store.close());
+  const registry = new ApplicationRegistry({ ...context, store, applications });
+  t.after(() => registry.stop());
+  const denied = (key: string) => {
+    const scoped = views.get(key)!;
+    scoped.outbox.owner("reply", { text: key });
+    assert.ok(store.claimApplicationDelivery(scoped.outbox.pending()[0]!, key));
+    const d = scoped.outbox.pending()[0]!;
+    store.denyReadback(d, access);
+    return { d, nonce: store.readbackDenial(d, access)!.nonce };
+  };
+  const red = denied("red"), blue = denied("blue");
+  let n = 1;
+  const verify = async (nonce: string, extra: Partial<BridgeInput> = {}, changed = false) => {
+    const request = { ...input, text: "/red verify " + nonce, eventId: "message:" + n++, ...extra };
+    const id = JSON.stringify([request.peerId, request.eventId]);
+    store.receiveInput(changed ? { ...request, text: "/red" } : request);
+    const route = registry.route(request, true, "unbound");
+    assert.ok(route.kind === "connected");
+    await registry.dispatch(route, request, id);
+    return store.readbackDenial(red.d, access)?.nonce;
+  };
+  assert.equal(await verify(blue.nonce), red.nonce);
+  assert.equal(await verify(red.nonce, {}, true), red.nonce);
+  assert.equal(await verify(red.nonce, { replyToMessageId: 20 }), red.nonce);
+  assert.equal(await verify(red.nonce, { eventId: "callback:1" }), red.nonce);
+  assert.equal(await verify(red.nonce, { hasAttachments: true }), red.nonce);
+  assert.equal(await verify(red.nonce), undefined);
+  assert.match(views.get("red")!.outbox.pending().at(-1)!.view.text, /Сверка квитанции разрешена.*\/red/u);
+  assert.ok(views.get("red")!.outbox.pending()[0]!.firstView);
+  assert.equal(store.readbackDenial(blue.d, access)?.nonce, blue.nonce);
+  store.denyReadback(red.d, access);
+  const renewed = store.readbackDenial(red.d, access)!.nonce;
+  assert.notEqual(renewed, red.nonce);
+  assert.equal(await verify(red.nonce), renewed);
+  // A damaged journal with two equal codes must not authorize either one.
+  const scoped = views.get("red")!;
+  const secondId = scoped.outbox.owner("another", { text: "ambiguous" });
+  assert.ok(store.claimApplicationDelivery(scoped.outbox.pending().find(d => d.key === secondId)!, "red"));
+  const second = scoped.outbox.pending().find(d => d.key === secondId)!;
+  store.denyReadback(second, access);
+  store.setValue(store.readbackDenial(second, access)!.key, renewed);
+  assert.equal(await verify(renewed), renewed);
+  assert.equal(store.readbackDenial(second, access)!.nonce, renewed);
 });
 
 test("the gateway obtains one send claim and only looks up the original receipt after a lost reply", async t => {

@@ -90,6 +90,7 @@ export function sessionCatalog(controls: CatalogControls) {
   if (!validCatalog(controls)) throw Error("Invalid catalog controls");
   const { name, command, prefix } = controls;
   const home = catalogButton(controls).action;
+  const verification = new RegExp("^" + command + " verify ([a-f0-9]{16})$", "u");
   const choice = new RegExp("^" + prefix + ":(pick|project):([a-f0-9]{16})$", "u");
   const direct = new RegExp("^" + command + "\\s+(?:(project)\\s+)?([a-f0-9]{16})$", "iu");
   const pageAction = new RegExp("^" + prefix + ":page:(root|[a-f0-9]{16}):([a-f0-9]{16}):([1-9][0-9]{0,7})$", "u");
@@ -198,5 +199,6 @@ export function sessionCatalog(controls: CatalogControls) {
     return controls.newSession && request?.command === command ? request.create : undefined;
   }
 
-  return { render, navigate, hasProject, selection, creation, home, controls };
+  const verify = (text: string) => verification.exec(text.trim())?.[1];
+  return { render, navigate, hasProject, selection, creation, verify, home, controls };
 }
