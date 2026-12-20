@@ -23,7 +23,7 @@ import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type
 import { comparablePath } from "../core/paths.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { MutableQueuedInputTurnError, QueueHistoryReadError } from "../desktop/input-reconciliation.js";
-import { openCodeHealth, OpenCodeRouter, type OpenCodePilot } from "../opencode/router.js";
+import { ApplicationRegistry, type ApplicationRegistration } from "./applications.js";
 
 /** Windows may add the extended-path prefix on native resume. Not a new file. */
 function sameRolloutPath(a: string, b: string): boolean {
@@ -31,9 +31,7 @@ function sameRolloutPath(a: string, b: string): boolean {
 }
 
 export interface BridgeRuntimeAdapters {
-  readonly openCode?: OpenCodePilot | readonly OpenCodePilot[];
-  readonly unavailableOpenCode?: number;
-  readonly conflictingOpenCode?: number;
+  readonly applications?: readonly ApplicationRegistration[];
   readonly suggestionSampling?: SuggestionSampling;
   /** Trusted startup gate, installed before any command callback. No unlock API. */
   readonly startupAdmission?: Readonly<{ readonly kind: "predecessor-maintenance"; readonly fenceId: string;
@@ -63,9 +61,7 @@ const intervalElapsed = (now: number, previous: number, intervalMs: number): boo
 
 export class BridgeRuntime {
   private readonly gate: AccessGate;
-  private readonly openCode?: OpenCodeRouter;
-  private readonly unavailableOpenCode: number;
-  private readonly conflictingOpenCode: number;
+  private readonly applications: ApplicationRegistry;
   private readonly delivery: DeliveryWorker;
   private readonly manager: TaskManager;
   private readonly mirror: TaskMirror;
@@ -357,15 +353,14 @@ export class BridgeRuntime {
     for (const binding of store.bindings()) this.observedTasks.set(binding.id, binding);
     this.gate = new AccessGate(access, store);
     this.files = fileRoot ? new TaskFiles(fileRoot, store, chat, this.gate, inboundFileLimits, stagedFilePilot) : undefined;
-    this.unavailableOpenCode = this.startupAdmission ? 0 : adapters.unavailableOpenCode ?? 0;
-    this.conflictingOpenCode = this.startupAdmission ? 0 : adapters.conflictingOpenCode ?? 0;
-    if (adapters.openCode && !this.startupAdmission) this.openCode = new OpenCodeRouter(access, store, chat, adapters.openCode, now);
-    this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now, undefined, this.openCode);
+    this.applications = new ApplicationRegistry({ access, store, chat, now,
+      applications: this.startupAdmission ? [] : adapters.applications ?? [] });
+    this.delivery = new DeliveryWorker(chat, store, this.gate, undefined, now, undefined, this.applications);
     this.health = new BridgeHealthMonitor(access, desktop, chat, store, () => this.runtimeHealth(), healthFile, now);
     const suggestions = new TaskSuggestions(store, adapters.suggestionSampling);
     this.manager = new TaskManager(access, desktop, chat, store, this.gate, this.files, () => this.checkHealth(true), () => systemLoadText(fileRoot), projectlessRoot,
       binding => this.releaseForExternalClient(binding), undefined, (binding, mode) => this.prepareTaskInput(binding, mode), suggestions,
-      this.openCode, this.unavailableOpenCode);
+      this.applications);
     this.mirror = new TaskMirror(store, 3_500, now, suggestions);
     this.activity = new TaskActivity(store, now);
     if (!this.startupAdmission) this.unsubscribeCreation = desktop.onCreationUpdate?.(update => this.acceptCreation(update)) ?? null;
@@ -425,7 +420,7 @@ export class BridgeRuntime {
       void this.delivery.flush().catch(() => {});
       void this.files?.tick().catch(() => {});
       try { this.manager.replaySavedInputs(); } catch { /* Health reports a broken journal. */ }
-      this.openCode?.tick();
+      this.applications.tick();
       this.reconcileUncertainOperation();
       this.reconcileHistoricalQueuedInput();
       void this.tick(false).catch(() => {});
@@ -470,10 +465,8 @@ export class BridgeRuntime {
     });
     const actionableFailure = (binding: (typeof bindings)[number]): boolean => binding.failure !== null
       && (binding.connected || binding.streamMode !== "detached" || ["running", "approval"].includes(binding.status));
-    const openCode = !this.startupAdmission && (this.store.openCode || this.unavailableOpenCode) &&
-      openCodeHealth(this.store.openCode, this.openCode, this.unavailableOpenCode, this.now(), this.conflictingOpenCode);
     return { startedAt: this.startedAt, lastTickAt: this.lastTickAt, updateStartedAt: this.updateStartedAt, stopped: this.stopped, stagedFilePilot: this.stagedFilePilot,
-      ...(openCode ? { openCode } : {}),
+      applicationChecks: this.applications.health(),
       ...(this.startupAdmission ? { startupAdmission: this.startupAdmission,
         predecessorExitObservation: predecessorExitObservationSummary(this.store, this.startupAdmission),
         predecessorMaintenanceRestoration: predecessorMaintenanceRestorationSummary(this.store, this.startupAdmission) } : {}),
@@ -712,7 +705,7 @@ export class BridgeRuntime {
     this.managedReceiptReconciliation = work;
   }
 
-  openCodeChanged(source?: string): void { this.openCode?.invalidate(source); }
+  applicationChanged(key: string, source?: string): void { this.applications.invalidate(key, source); }
 
   async handle(input: BridgeInput): Promise<void> {
     if (this.stopped) return;
@@ -1783,7 +1776,7 @@ export class BridgeRuntime {
 
   async stop(): Promise<void> {
     this.stopped = true;
-    await this.openCode?.stop();
+    await this.applications.stop();
     this.files?.haltStagedMaintenance();
     const transfersStopped = this.manager.panels.transfers.stop();
     this.activity.stop();

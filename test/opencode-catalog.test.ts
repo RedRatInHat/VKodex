@@ -1,3 +1,5 @@
+import { ApplicationRegistry } from "../src/bridge/applications.js";
+import { openCodeApplication } from "../src/opencode/application.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -80,12 +82,15 @@ function fixture(t: TestContext) {
     t.after(() => store.close());
     store.recover();
     const pilots = entries.map(e => e.connect());
-    const router = new OpenCodeRouter(access, store, chat, pilots);
+    const applications = new ApplicationRegistry({ access, store, chat: chat, now: Date.now,
+      applications: [openCodeApplication({ pilots: pilots })] });
+    const router = applications.connection("opencode");
+    assert.ok(router instanceof OpenCodeRouter);
     const gate = new AccessGate(access, store);
     const desktop = new Proxy({} as CodexTasks, { get(_, method) { throw Error("Unexpected Codex call " + String(method)); } });
     const manager = new TaskManager(access, desktop, chat, store, gate, undefined, undefined, undefined,
-      undefined, undefined, undefined, undefined, undefined, router);
-    const worker = new DeliveryWorker(chat, store, gate, 0, Date.now, 100, router);
+      undefined, undefined, undefined, undefined, undefined, applications);
+    const worker = new DeliveryWorker(chat, store, gate, 0, Date.now, 100, applications);
     return { store, router, manager, worker };
   }
   let state = boot([a, b]);
@@ -435,10 +440,14 @@ async function startupHealth(f: ReturnType<typeof fixture>, pilots: OpenCodePilo
     const fail = (): never => { throw Error("unexpected Codex call"); };
     const runtime = new BridgeRuntime(access, { capabilities: {} } as CodexTasks, f.chat, store, {
       states: { subscribe: fail, close() {} }, history: { enable: fail, disable: fail, poll: fail }, observe: fail,
-      ...(pilots.length ? { openCode: pilots } : {}), unavailableOpenCode: options.unavailable ?? 0,
+      applications: [openCodeApplication({ pilots, unavailable: options.unavailable ?? 0 })],
     });
-    if (options.sync) await runtime["openCode"]!.sync();
-    return runtime["runtimeHealth"]().openCode;
+    if (options.sync) {
+      const router = runtime["applications"].connection("opencode");
+      assert.ok(router instanceof OpenCodeRouter);
+      await router.sync();
+    }
+    return runtime["runtimeHealth"]().applicationChecks?.find(check => check.name === "opencode");
   } finally { store.close(); }
 }
 

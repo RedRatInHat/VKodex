@@ -1,3 +1,5 @@
+import { ApplicationRegistry } from "../src/bridge/applications.js";
+import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -291,11 +293,14 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     }
     const store = new BridgeStore(file, { openCode: true });
     t.after(() => store.close());
-    const router = new OpenCodeRouter(access, store, chat, pipe.pilot);
+    const applications = new ApplicationRegistry({ access, store, chat: chat, now: Date.now,
+      applications: [openCodeApplication({ pilots: [pipe.pilot] })] });
+    const router = applications.connection("opencode");
+    assert.ok(router instanceof OpenCodeRouter);
     const gate = new AccessGate(access, store);
-    const worker = new DeliveryWorker(chat, store, gate, 0, Date.now, 100, router);
+    const worker = new DeliveryWorker(chat, store, gate, 0, Date.now, 100, applications);
     const manager = new TaskManager(access, {} as CodexTasks, chat, store, gate, undefined, undefined,
-      undefined, undefined, undefined, undefined, undefined, undefined, router);
+      undefined, undefined, undefined, undefined, undefined, undefined, applications);
     const send = async (text: string, changes: Partial<BridgeInput> = {}) => {
       await manager.handle({ peerId, senderId: 42, eventId: "message:" + ++id, text, ...changes });
       await worker.flush();

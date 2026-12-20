@@ -6,7 +6,7 @@ import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { hasProvider, OpenCodeJournal } from "../opencode/journal.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
-import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, TaskTransferRecord, View } from "./contracts.js";
+import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { comparablePath } from "../core/paths.js";
 import type { LocalInputFile } from "../domain/models.js";
@@ -946,6 +946,18 @@ export class BridgeStore {
     return this.atomic(() => this.insertInput(input, now));
   }
   currentInput(input: BridgeInput): boolean { return this.openCode?.current(input) ?? true; }
+  inputProvider(key: string): string | undefined { return this.openCode?.receipt(key)?.provider; }
+  reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {
+    const receipt = this.openCode?.receipt(key);
+    if (!receipt || receipt.provider === "codex" || receipt.provider === "unbound") return true;
+    return this.openCode!.declineInactive(input, receipt, access);
+  }
+  // Persisted namespaces stay reserved after the corresponding adapter is removed.
+  deliveryProvider(key: string): string | undefined {
+    if (key.startsWith("oc:") || key.startsWith("oc-private:")) return "opencode";
+    if (key.startsWith("application:")) return key.split(":", 2)[1] ?? "";
+    return undefined;
+  }
   originalInput(input: BridgeInput): BridgeInput {
     if (!this.openCode) return input;
     const id = JSON.stringify([input.peerId, input.eventId]);

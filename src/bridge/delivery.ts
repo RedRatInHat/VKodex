@@ -1,7 +1,7 @@
 import type { BridgeChat, Delivery, OwnerAccess } from "./contracts.js";
 import { ChatRateLimitError } from "./contracts.js";
 import { BridgeStore } from "./store.js";
-import type { OpenCodeRouter } from "../opencode/router.js";
+import { ApplicationRegistry } from "./applications.js";
 
 export class AccessGate {
   constructor(private readonly access: OwnerAccess, private readonly store: BridgeStore) {}
@@ -33,7 +33,7 @@ export class DeliveryWorker {
     private readonly editIntervalMs = 20_000,
     private readonly now: () => number = Date.now,
     private readonly maxDeliveriesPerFlush = 5,
-    private readonly openCode?: OpenCodeRouter,
+    private readonly applications = new ApplicationRegistry(),
   ) {
     if (!Number.isSafeInteger(maxDeliveriesPerFlush) || maxDeliveriesPerFlush < 1 || maxDeliveriesPerFlush > 100) {
       throw new RangeError("Delivery batch size must be between 1 and 100");
@@ -64,19 +64,25 @@ export class DeliveryWorker {
     let attempted = 0;
     const held = new Set<string>();
     for (const delivery of this.store.pendingDeliveries()) {
-      if (delivery.key.startsWith("oc:") || delivery.key.startsWith("oc-private:")) {
-        if (!this.openCode || !this.openCode.accepts(delivery)) continue;
-        const lane = this.openCode.deliveryLane(delivery);
-        if (held.has(lane)) continue;
-        // A denied readback keeps its lane ordered without consuming a
-        // delivery attempt or polling VK again after a process restart.
-        if (this.openCode.readbackBlocked(delivery)) { held.add(lane); continue; }
+      const provider = this.store.deliveryProvider(delivery.key);
+      if (provider !== undefined) {
+        const connection = this.applications.connection(provider);
+        if (!connection) continue;
+        let lane: string;
+        try {
+          if (!connection.accepts(delivery)) continue;
+          lane = JSON.stringify([provider, connection.deliveryLane(delivery)]);
+          if (held.has(lane)) continue;
+          // A denied readback keeps its lane ordered without consuming a
+          // delivery attempt or polling VK again after a process restart.
+          if (connection.readbackBlocked(delivery)) { held.add(lane); continue; }
+        } catch { void this.applications.disconnect(provider); continue; }
         if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(lane); continue; }
         if (attempted >= this.maxDeliveriesPerFlush) return;
         attempted++;
         try {
           if (delivery.id > 2_147_483_647) throw Error("VK random_id range exhausted");
-          const handle = await this.openCode.deliver(delivery);
+          const handle = await connection.deliver(delivery);
           if (handle.peerId !== delivery.peerId || !Number.isSafeInteger(handle.conversationMessageId) || handle.conversationMessageId <= 0)
             throw Error("Invalid VK receipt");
           this.store.delivered(delivery, handle);
@@ -84,8 +90,10 @@ export class DeliveryWorker {
           this.retries.delete(delivery.id);
         } catch (error) {
           held.add(lane);
-          if (this.openCode.readbackBlocked(delivery)) { this.retries.delete(delivery.id); continue; }
-          this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
+          try {
+            if (connection.readbackBlocked(delivery)) this.retries.delete(delivery.id);
+            else this.retries.set(delivery.id, { attempts: 1, after: this.now() + 10_000 });
+          } catch { void this.applications.disconnect(provider); }
           if (error instanceof ChatRateLimitError) {
             this.store.setValue("vk-delivery-paused-until", this.now() + error.retryAfterMs);
             return;

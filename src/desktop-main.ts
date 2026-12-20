@@ -1,3 +1,4 @@
+import { openCodeApplication } from "./opencode/application.js";
 import { mkdir, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -175,9 +176,7 @@ const observe = (state: import("./core/task-state.js").TaskState,
     ? observeAppServerTaskState(state, previous, now, options) : observeTaskState(state, previous, now, options);
 const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
   { states, ...(passiveStates ? { passiveStates } : {}), observe, history: new RolloutTaskHistoryRecovery(), suggestionSampling,
-    ...(pilot?.pilots.length && !startupAdmission ? { openCode: pilot.pilots } : {}),
-    ...(pilot?.unavailable && !startupAdmission ? { unavailableOpenCode: pilot.unavailable } : {}),
-    ...(pilot && "conflicts" in pilot && !startupAdmission ? { conflictingOpenCode: pilot.conflicts } : {}),
+    applications: [openCodeApplication(pilot)],
     ...(startupAdmission ? { startupAdmission } : {}),
     inspectExternalOwner: task => inspectThroughOwner(catalog.sourceHome(task), task.threadId),
     inspectManagedRestartTurn: (task, snapshot) => managedResolver.owns(task)
@@ -185,7 +184,7 @@ const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
       : Promise.resolve("unclaimed" as const) }, undefined,
   path.join(config.dataDir, "files"), path.join(config.dataDir, "health.json"), config.healthIntervalMs, undefined, config.projectlessRoot, config.inboundFileLimits,
   config.stagedFilePilot);
-pilot?.onChange(source => runtime.openCodeChanged(source));
+pilot?.onChange(source => runtime.applicationChanged("opencode", source));
 const startedAt = Date.now();
 let exitReason = "process_exit";
 let stopping = false;

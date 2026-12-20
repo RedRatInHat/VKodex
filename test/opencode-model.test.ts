@@ -1,3 +1,5 @@
+import { ApplicationRegistry } from "../src/bridge/applications.js";
+import { openCodeApplication } from "../src/opencode/application.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -75,11 +77,14 @@ async function scenario(t: TestContext) {
       }, close() {} };
     const pilot: OpenCodePilot = { peerId, source, target, connection: () => link,
       ownerText: { ...access, source, peerId, ...(permission ? { models: grant } : {}) } };
-    const router = new OpenCodeRouter(access, store, chat, pilot, () => clock);
+    const applications = new ApplicationRegistry({ access, store, chat: chat, now: () => clock,
+      applications: [openCodeApplication({ pilots: [pilot] })] });
+    const router = applications.connection("opencode");
+    assert.ok(router instanceof OpenCodeRouter);
     const gate = new AccessGate(access, store);
     const manager = new TaskManager(access, {} as CodexTasks, chat, store, gate, undefined, undefined,
-      undefined, undefined, undefined, undefined, undefined, undefined, router);
-    const worker = new DeliveryWorker(chat, store, gate, 0, () => clock, 100, router);
+      undefined, undefined, undefined, undefined, undefined, undefined, applications);
+    const worker = new DeliveryWorker(chat, store, gate, 0, () => clock, 100, applications);
     return { manager, store, router, worker };
   }
   let state = boot();

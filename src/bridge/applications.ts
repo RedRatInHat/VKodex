@@ -1,0 +1,159 @@
+import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, MessageHandle, OwnerAccess } from "./contracts.js";
+import type { BridgeStore } from "./store.js";
+
+export interface ApplicationContext {
+  readonly access: OwnerAccess;
+  readonly store: BridgeStore;
+  readonly chat: BridgeChat;
+  readonly now: () => number;
+}
+
+export interface ManagerEntry {
+  readonly button: Button;
+  readonly hint: string;
+  readonly help: string;
+}
+
+// The bridge owns the inbox, peer ordering, delivery retries and rate limit.
+// A connection must prove the destination again before writing or reading back.
+export interface ApplicationConnection {
+  handle(input: BridgeInput, receiptId: string): Promise<void>;
+  availableAction(input: BridgeInput, action: string): boolean;
+  accepts(delivery: Delivery): boolean;
+  deliveryLane(delivery: Delivery): string;
+  readbackBlocked(delivery: Delivery): boolean;
+  deliver(delivery: Delivery): Promise<MessageHandle>;
+  tick(): void;
+  invalidate(source?: string): void;
+  stop(): Promise<void>;
+}
+
+export interface ApplicationRegistration {
+  readonly key: string;
+  readonly manager?: ManagerEntry;
+  readonly unavailable: string;
+  matchesManager(input: BridgeInput): boolean;
+  start(context: ApplicationContext): {
+    readonly connection?: ApplicationConnection;
+    health(): HealthCheckResult | undefined;
+  };
+}
+
+type Started = ReturnType<ApplicationRegistration["start"]>;
+type Route = { kind: "native" } | { kind: "declined"; reason?: string } |
+  { kind: "connected"; connection: ApplicationConnection };
+
+export class ApplicationRegistry {
+  private readonly active = new Map<string, Started>();
+  private readonly registrations: readonly ApplicationRegistration[];
+  private readonly failures = new Set<string>();
+  private readonly shutdowns = new Map<string, Promise<void>>();
+  private closing?: Promise<void>;
+
+  constructor(options?: ApplicationContext & { readonly applications: readonly ApplicationRegistration[] }) {
+    this.registrations = options ? [...options.applications] : [];
+    if (!options) return;
+    // Validate the entire manifest before a factory can register a subscription.
+    const keys = new Set<string>();
+    const buttons = new Map<string, string>();
+    for (const app of this.registrations) {
+      if (!/^[a-z][a-z0-9_-]{0,47}$/u.test(app.key) || app.key === "unbound" || app.key === "codex")
+        throw Error("Invalid application key");
+      if (keys.has(app.key)) this.failures.add(app.key);
+      keys.add(app.key);
+      const action = app.manager?.button.action;
+      if (action) {
+        const previous = buttons.get(action);
+        if (previous) { this.failures.add(previous); this.failures.add(app.key); }
+        buttons.set(action, app.key);
+      }
+    }
+    for (const app of this.registrations) {
+      if (this.failures.has(app.key)) continue;
+      try { this.active.set(app.key, app.start(options)); }
+      catch { this.failures.add(app.key); }
+    }
+  }
+
+  connection(key: string): ApplicationConnection | undefined {
+    return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.connection;
+  }
+
+  get entries(): readonly ManagerEntry[] {
+    return this.registrations.flatMap(app => app.manager && !this.closing && !this.failures.has(app.key) ? [app.manager] : []);
+  }
+
+  route(input: BridgeInput, manager: boolean, provider: string | undefined): Route {
+    // Undefined is the pre-journal Codex schema. Only the private manager may
+    // select another application, and never over a stored task address.
+    if (provider !== undefined && provider !== "unbound") {
+      if (provider === "codex") return { kind: "native" };
+      const connection = this.connection(provider);
+      return connection && !manager ? { kind: "connected", connection } : { kind: "declined" };
+    }
+    if (!manager) return { kind: "native" };
+    let matches: ApplicationRegistration[];
+    try { matches = this.registrations.filter(app => app.matchesManager(input)); }
+    catch { return { kind: "declined" }; }
+    if (!matches.length) return { kind: "native" };
+    const app = matches[0]!;
+    if (matches.length > 1 || this.failures.has(app.key)) return { kind: "declined" };
+    const connection = this.connection(app.key);
+    return connection ? { kind: "connected", connection } : { kind: "declined", reason: app.unavailable };
+  }
+
+  availableAction(input: BridgeInput, action: string): boolean {
+    return !this.closing && this.registrations.some(app => {
+      if (this.failures.has(app.key)) return false;
+      try { return app.manager?.button.action === action || this.connection(app.key)?.availableAction(input, action); }
+      catch { void this.disconnect(app.key); return false; }
+    });
+  }
+
+  health(): HealthCheckResult[] {
+    const checks: HealthCheckResult[] = [];
+    for (const [key, app] of this.active) {
+      if (this.failures.has(key)) continue;
+      try {
+        const check = app.health();
+        if (check) checks.push(check);
+      } catch {
+        checks.push({ name: key, state: "failed", detail: "Не удалось проверить подключение." });
+      }
+    }
+    for (const name of this.failures)
+      checks.push({ name, state: "failed", detail: "Ошибка регистрации или работы подключения. Отправка остановлена." });
+    return checks;
+  }
+
+  tick(): void {
+    for (const key of this.active.keys()) {
+      try { this.connection(key)?.tick(); } catch { void this.disconnect(key); }
+    }
+  }
+
+  invalidate(key: string, source?: string): void {
+    try { this.connection(key)?.invalidate(source); } catch { void this.disconnect(key); }
+  }
+
+  // Retire a failed adapter synchronously. Its cleanup may finish later and
+  // must not prevent the rest of the bridge from draining during shutdown.
+  disconnect(key: string): Promise<void> {
+    const app = this.active.get(key);
+    if (!app) return Promise.resolve();
+    const previous = this.shutdowns.get(key);
+    if (previous) return previous;
+    if (!this.closing) this.failures.add(key);
+    const stopped = Promise.resolve().then(async () => {
+      try { await app.connection?.stop(); } catch { this.failures.add(key); }
+    });
+    this.shutdowns.set(key, stopped);
+    return stopped;
+  }
+
+  stop(): Promise<void> {
+    return this.closing ??= Promise.resolve().then(async () => {
+      await Promise.all([...this.active.keys()].map(key => this.disconnect(key)));
+    });
+  }
+}

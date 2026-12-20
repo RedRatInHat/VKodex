@@ -1,3 +1,5 @@
+import { ApplicationRegistry } from "../src/bridge/applications.js";
+import { openCodeApplication } from "../src/opencode/application.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -110,17 +112,20 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       compact: (after: string) => session.compact(after, () => true),
       submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
-    const router = new OpenCodeRouter(access, store, gateway, { source, target, peerId: peer, ...(renewal ? { renewal } : {}),
+    const applications = new ApplicationRegistry({ access, store, chat: gateway, now: () => clock,
+      applications: [openCodeApplication({ pilots: [{ source, target, peerId: peer, ...(renewal ? { renewal } : {}),
       ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}),
         ...(files ? { files: true as const } : {}), ...(createSession ? { createSession: true as const } : {}) } } : {}),
       ...(persistent ? { control } : {}),
-      connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }, () => clock);
+      connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }] })] });
+    const router = applications.connection("opencode");
+    assert.ok(router instanceof OpenCodeRouter);
     const gate = new AccessGate(access, store);
     const desktop = dashboard ? { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks :
       new Proxy({} as CodexTasks, { get(_, method) { throw Error("Unexpected Codex call " + String(method)); } });
     const manager = new TaskManager(access, desktop, gateway, store, gate, undefined, undefined, undefined,
-      undefined, undefined, undefined, undefined, undefined, router);
-    const worker = new DeliveryWorker(gateway, store, gate, 0, () => clock, 100, router);
+      undefined, undefined, undefined, undefined, undefined, applications);
+    const worker = new DeliveryWorker(gateway, store, gate, 0, () => clock, 100, applications);
     return { store, router, worker, manager, desktop, sdk, session };
   };
   let state = boot();
@@ -1348,7 +1353,7 @@ test("a configured but unavailable OpenCode catalog still has a private status, 
     const desktop = { capabilities: {}, listTasks: async () => [] } as unknown as CodexTasks;
     const runtime = new BridgeRuntime(access, desktop, chat, store, {
       states: { subscribe: fail, close() {} }, history: { enable: fail, disable: fail, poll: fail }, observe: fail,
-      unavailableOpenCode,
+      applications: [openCodeApplication({ unavailable: unavailableOpenCode })],
     });
     const ask = async (n: number, text: string, fields: Partial<BridgeInput> = {}) => {
       await runtime.handle({ peerId: 42, senderId: 42, eventId: "message:" + n, text, ...fields });
@@ -1906,8 +1911,8 @@ test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK
     const fail = (): never => { throw Error("OpenCode traffic reached a Codex operation"); };
     const runtime = new BridgeRuntime(access, { capabilities: {} } as CodexTasks, gateway, store, {
       states: { subscribe: fail, close() {} }, history: { enable: fail, disable: fail, poll: fail }, observe: fail,
-      openCode: { source, target, peerId: peer, ownerText: { ...access, peerId: peer, source },
-        connection: () => link, authorized: () => true },
+      applications: [openCodeApplication({ pilots: [{ source, target, peerId: peer, ownerText: { ...access, peerId: peer, source },
+        connection: () => link, authorized: () => true }] })],
     }, Date.now, undefined, undefined, 60_000, async () => ({
       state: "ok", checkedAt: Date.now(), pid: 42, uptimeSeconds: 60, checks: [],
     }));
