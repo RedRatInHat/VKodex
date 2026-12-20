@@ -10,7 +10,7 @@ import { inputProof, inputProofSchema, textInputSchema, withFiles } from "../src
 import { encodeFile, fileBytes } from "../src/opencode/attachments.js";
 import { connectPilot, pilotProtocol, type PilotFrame } from "../src/opencode/pilot.js";
 import { PilotClient } from "../src/opencode/pilot-client.js";
-import { createOrCheck, creationPolicy, creationTitle, type CreationClient } from "../src/opencode/creation.js";
+import { createOrCheck, createdSession, creationPolicy, creationTitle, type CreationClient } from "../src/opencode/creation.js";
 import { bindPilotChild } from "../src/opencode/pilot-ipc.js";
 
 const directory = resolve("opencode-qa");
@@ -587,6 +587,77 @@ test("only a granted private OpenCode plugin advertises root creation and rechec
   assert.deepEqual(await client.createSession(ticket, "create"), { state: "created", sessionID: row.id });
   assert.deepEqual(await client.createSession(ticket, "check"), { state: "found", sessionID: row.id });
   assert.equal(posts, 1);
+  assert.equal(f.sent(), 0);
+});
+
+function blankProject() {
+  const f = fixture();
+  f.messages.length = 0;
+  const ticket = { id: crypto.randomUUID(), at: Date.now() - 100 };
+  const receipt = { ticket, result: { state: "created", sessionID: target.sessionID } } as const;
+  const row = { ...f.origin, title: creationTitle(ticket), time: { created: ticket.at + 1 } };
+  const parent = { ...target, sessionID: "ses_original" };
+  const entries: unknown[] = [row];
+  const client: SessionClient & CreationClient = {
+    ...f.client, get: async () => ({ data: row }), list: async () => ({ data: entries }),
+  };
+  const open = () => createdSession(client, parent, receipt, { agent, model }, () => true);
+  return { ...f, open, parent, client, receipt, row, entries };
+}
+
+test("a confirmed empty OpenCode session accepts the first VK input without sending a marker", async () => {
+  const f = blankProject();
+  await assert.rejects(f.session.attach());
+  const fresh = await f.open();
+  const saved = await fresh.attach();
+  assert.equal(snapshotSchema.parse(await fresh.read()).count, 0);
+  assert.equal(f.sent(), 0);
+  await assert.rejects(new OpenCodeSession(f.client, target).attach(saved));
+  await fresh.submit(input, () => true);
+  assert.equal(f.sent(), 1);
+  const restored = await f.open();
+  await restored.attach(saved, inputProof(input, target.sessionID));
+  assert.equal((await restored.read()).admission, "unknown");
+  f.messages.push(user(), assistant("msg_answer"));
+  const ready = snapshotSchema.parse(await restored.read());
+  assert.equal(ready.admission, "confirmed");
+  assert.equal(ready.finals[0]?.text, "ok");
+  assert.equal(f.sent(), 1);
+  const again = await f.open();
+  await again.attach(ready.checkpoint);
+  const replay = await again.read();
+  assert.deepEqual(replay.finals, ready.finals);
+  assert.deepEqual(replay.checkpoint, ready.checkpoint);
+  f.messages.length = 0;
+  await assert.rejects(again.read(), HistoryGap);
+});
+
+test("an empty session needs its exact private root and rejects a competing first input", async () => {
+  const f = blankProject();
+  const connect = () => f.open().then(s => s.attach());
+  await assert.rejects(createdSession(f.client, f.parent, { ...f.receipt, result: { state: "unknown" } },
+    { agent, model }, () => true));
+  await assert.rejects(createdSession(f.client, f.parent, f.receipt, { agent, model }, () => false));
+  f.entries.push(f.row);
+  await assert.rejects(connect());
+  f.entries.pop();
+  for (const patch of [{ parentID: "ses_child" }, { share: {} }, { workspaceID: "other" }, { directory: "other" },
+    { title: "other" }, { id: "ses_other" }, { time: { created: f.receipt.ticket.at, archived: 100 } }]) {
+    f.entries[0] = { ...f.row, ...patch };
+    await assert.rejects(connect());
+  }
+  f.entries[0] = f.row;
+  const s = await f.open();
+  const saved = await s.attach();
+  f.row.time.created++;
+  await assert.rejects((await f.open()).attach(saved), HistoryGap);
+  f.row.time.created--;
+  f.messages.push(user("msg_manual", "desktop", "prt_manual"));
+  await assert.rejects(connect());
+  assert.equal(await s.submit(input, () => true), false);
+  const manual = user("msg_manual", "desktop", "prt_manual");
+  f.messages[0] = { ...manual, info: { ...manual.info, variant: "other" } };
+  await assert.rejects(s.read(), HistoryGap);
   assert.equal(f.sent(), 0);
 });
 

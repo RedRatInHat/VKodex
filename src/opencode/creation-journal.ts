@@ -1,13 +1,11 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { z } from "zod";
 import type { BridgeStore } from "../bridge/store.js";
 import type { OwnerAccess } from "../bridge/contracts.js";
 import type { SessionTarget } from "./session.js";
-import { creationResult, creationTicket, type CreationResult } from "./creation.js";
+import { creationRecord as record, creationTicket, type CreationRecord, type CreationResult } from "./creation.js";
 
-const record = z.object({ ticket: creationTicket, result: creationResult }).strict();
-export type CreationRecord = z.infer<typeof record>;
+export type { CreationRecord } from "./creation.js";
 
 // Two session cards in the same project must not independently authorize
 // two writes. The head also invalidates older confirmation keyboards.

@@ -44,10 +44,14 @@ export type DesktopWitness = {
   /** All locally approved IDs preceding the Desktop control pair, in exact order. */
   prefixIds?: readonly string[] | undefined;
 };
+interface CreationWitness { title: string; created: number; selection: Selection }
 const scope = z.object({ id: z.string(), projectID: z.string(), directory: z.string(), version: z.string(),
   parentID: z.never().optional(), revert: z.never().optional(),
   time: z.object({ created: z.number().optional(), updated: z.number().optional(),
     archived: z.never().optional(), compacting: z.number().optional() }).optional() });
+export const privateRoot = scope.extend({ id: z.string().regex(/^ses_[a-zA-Z0-9]{1,124}$/u),
+  title: z.string(), share: z.never().optional(), workspaceID: z.never().optional(),
+  time: scope.shape.time.unwrap().extend({ created: z.number().int().safe().positive() }) });
 const message = z.object({
   info: z.object({ id: z.string().startsWith("msg_"), sessionID: z.string(), role: z.enum(["user", "assistant"]),
     agent: z.string().optional(), model: model.optional(), parentID: z.string().optional(),
@@ -255,10 +259,11 @@ function silentToolHash({ info, parts }: Message, source: unknown[]) {
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const boundarySchema = z.object({
-  ids: z.array(z.string().startsWith("msg_")).min(1).max(limit),
+  ids: z.array(z.string().startsWith("msg_")).max(limit),
+  created: z.literal(true).optional(),
   fingerprint: hash,
   observed: z.array(z.object({ id: z.string().startsWith("msg_"), settled: hash.optional() }).strict()).max(limit),
-}).strict();
+}).strict().refine(b => b.created ? b.ids.length === 0 : b.ids.length > 0);
 export type SessionBoundary = z.infer<typeof boundarySchema>;
 // Scope of a fresh, local, operator-issued grant. The checkpoint remains
 // immutable. Old manual inputs are checked separately, never backfilled.
@@ -306,7 +311,7 @@ export const snapshotSchema = z.object({
   progress: z.array(z.object({ id: messageID, parentID: messageID, text: z.string().min(1) }).strict()).max(limit),
   outcomes: z.array(z.object({ id: messageID, parentID: messageID.optional(), state: z.enum(["aborted", "failed", "no_text", "unresolved"]) }).strict()).max(limit),
   unresolved: z.number().int().nonnegative(),
-  count: z.number().int().positive().max(limit),
+  count: z.number().int().nonnegative().max(limit),
 }).strict().refine(s => {
   const seen = new Map(s.checkpoint.observed.map(item => [item.id, item.settled]));
   const ids = [...s.checkpoint.ids, ...s.checkpoint.observed.map(item => item.id)];
@@ -343,7 +348,8 @@ export function firstUnanswered(recorded: ReadonlySet<string>, snap: SessionSnap
 
 // The 1.18.21 V1 SDK passes "before" through to its messages endpoint.
 // The server returns each page oldest first, starting with the newest page.
-async function readPages(client: SessionClient, query: Query, schema: typeof message, legacyText?: ReadonlySet<string>) {
+async function readPages(client: SessionClient, query: Query, schema: typeof message, legacyText?: ReadonlySet<string>,
+  allowEmpty = false) {
   const messages: Message[] = [];
   const silent = new Map<string, string>();
   const running: LiveTool[] = [];
@@ -356,7 +362,7 @@ async function readPages(client: SessionClient, query: Query, schema: typeof mes
     const result = await client.messages({ ...query, query: params });
     const raw = data(result);
     const next = result.response?.headers?.get("x-next-cursor") ?? null;
-    if (!Array.isArray(raw) || !raw.length || raw.length > pageSize ||
+    if (!Array.isArray(raw) || (!raw.length && (!allowEmpty || before || next !== null)) || raw.length > pageSize ||
       (next !== null && raw.length !== pageSize) || messages.length + raw.length > limit)
       throw new HistoryGap("history gap");
     bytes += Buffer.byteLength(JSON.stringify(raw));
@@ -449,7 +455,7 @@ export class OpenCodeSession {
   private ready?: { after: string; fingerprint: string };
   private legacyText?: ReadonlySet<string>;
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
-    private readonly witness?: DesktopWitness, private readonly shareProgress = false,
+    private readonly witness?: DesktopWitness | CreationWitness, private readonly shareProgress = false,
     private readonly allowCompact = false, private readonly models?: ModelAccess,
     private readonly renewal?: RenewalEvidence, private readonly fileProvider?: ModelProvider) {}
 
@@ -457,10 +463,18 @@ export class OpenCodeSession {
     return this.shareProgress && this.requests.event(raw, this.target.sessionID);
   }
 
+  private get creation() { return this.witness && "created" in this.witness ? this.witness : undefined; }
+
   private async sessionTime(query: Query) {
     const { sessionID, projectID, version, directory } = this.target;
-    const actual = scope.safeParse(data(await this.client.get(query)));
+    const row = data(await this.client.get(query));
+    const actual = scope.safeParse(row);
     query.signal.throwIfAborted();
+    if (this.creation) {
+      const found = privateRoot.safeParse(row);
+      if (!found.success || found.data.time.created !== this.creation.created || found.data.title !== this.creation.title)
+        throw new SessionScopeChanged("created session replaced");
+    }
     if (!actual.success || actual.data.id !== sessionID || actual.data.projectID !== projectID ||
       actual.data.version !== version || !sameDirectory(actual.data.directory, directory))
       throw new SessionScopeChanged("scope mismatch");
@@ -472,8 +486,8 @@ export class OpenCodeSession {
     const signal = AbortSignal.timeout(5000);
     const query = { path: { id: sessionID }, signal };
     const before = await this.sessionTime(query);
-    const schema = this.models || this.legacyText ? modelMessage : this.allowCompact ? compactMessage : message;
-    const { messages, bytes, silent, running } = await readPages(this.client, query, schema, this.legacyText);
+    const schema = this.models || this.legacyText || this.creation ? modelMessage : this.allowCompact ? compactMessage : message;
+    const { messages, bytes, silent, running } = await readPages(this.client, query, schema, this.legacyText, !!this.creation);
     const ids = new Set<string>();
     for (const m of messages) {
       if (m.info.sessionID !== sessionID || ids.has(m.info.id)) throw new HistoryGap("history conflict");
@@ -507,15 +521,18 @@ export class OpenCodeSession {
         (open.get(t.parentID) ?? Infinity) < (order.get(t.messageID) ?? -1))) ?? state;
     }
     const latest = messages.findLast(m => m.info.role === "user");
-    if (!latest) throw new HistoryGap("history gap");
-    const selection = context.parse(latest.info);
-    if (this.witness) {
+    if (!latest && (!this.creation || messages.length)) throw new HistoryGap("history gap");
+    const selection = context.parse(latest?.info ?? this.creation?.selection);
+    if (this.creation && (latest?.info.variant !== undefined ||
+        digest(selection) !== digest(context.parse(this.creation.selection))))
+      throw new HistoryGap("created session selection changed");
+    if (this.witness && "prompt" in this.witness) {
       const prefix = this.witness.prefixIds ?? [];
       if (prefix.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("witness prefix mismatch");
       const [start, end] = messages.slice(prefix.length, prefix.length + 2);
       const part = start?.parts[0];
       const answer = end && finalText(end);
-      if (!start || start.info.role !== "user" || start.parts.length !== 1 || !part || part.type !== "text" ||
+      if (!latest || !start || start.info.role !== "user" || start.parts.length !== 1 || !part || part.type !== "text" ||
         part.synthetic || part.ignored || part.text !== this.witness.prompt ||
         !answer || answer.text !== this.witness.answer || answer.parentID !== start.info.id ||
         digest(context.parse(start.info)) !== digest(context.parse(this.witness.selection)) ||
@@ -534,7 +551,7 @@ export class OpenCodeSession {
     if (this.boundary) throw Error("already attached");
     if ((this.renewal || legacyTextCount !== undefined) && !saved) throw new HistoryGap("history gap");
     delete this.legacyText;
-    const expected = this.witness ? (this.witness.prefixIds?.length ?? 0) + 2 : undefined;
+    const expected = !this.witness ? undefined : "created" in this.witness ? 0 : (this.witness.prefixIds?.length ?? 0) + 2;
     if (saved) {
       const base = boundarySchema.parse(saved);
       if (legacyTextCount !== undefined) {
@@ -561,19 +578,23 @@ export class OpenCodeSession {
       if ((expected !== undefined && b.messages.length !== expected) || a.changed || b.changed || a.status !== "idle" || b.status !== "idle" ||
         digest(a.messages) !== digest(b.messages) ||
         b.messages.some(m => m.info.role === "assistant" && !m.info.time?.completed)) throw Error("unstable baseline");
-      this.boundary = { ids: b.messages.map(m => m.info.id), fingerprint: this.fingerprint(b.messages), observed: [] };
+      this.boundary = { ids: b.messages.map(m => m.info.id), fingerprint: this.fingerprint(b.messages), observed: [],
+        ...(this.creation && { created: true as const }) };
     }
     return structuredClone(this.boundary);
   }
 
   private fingerprint(messages: Message[]) {
     const { sessionID, directory, projectID, version } = this.target;
-    return digest([sessionID, path.normalize(directory), projectID, version, messages]);
+    const identity = [sessionID, path.normalize(directory), projectID, version];
+    return this.creation
+      ? digest([...identity, this.creation.title, this.creation.created, context.parse(this.creation.selection), messages])
+      : digest([...identity, messages]);
   }
 
   private validate({ messages, silent }: { messages: Message[]; silent: ReadonlyMap<string, string> }, base = this.boundary) {
     const evidence = this.legacyText?.size ? messages.map(m => historyEvidence(m, this.legacyText)) : messages;
-    if (!base || !base.ids.length || this.fingerprint(evidence.slice(0, base.ids.length)) !== base.fingerprint ||
+    if (!base || !!base.created !== !!this.creation || this.fingerprint(evidence.slice(0, base.ids.length)) !== base.fingerprint ||
       base.ids.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("history gap");
     const fresh = evidence.slice(base.ids.length);
     for (const [i, entry] of base.observed.entries()) {
@@ -769,6 +790,7 @@ export class OpenCodeSession {
       }
       const current = await this.history();
       this.validate(current);
+      if (this.creation && !this.boundary.observed.length && (current.messages.length || current.status !== "idle")) return false;
       if (current.status === "question" || current.status === "permission") return current.status;
       if (after !== undefined && (current.status !== "idle" || current.selection.agent !== input.agent ||
           this.fingerprint(current.messages) !== ready?.fingerprint)) return false;

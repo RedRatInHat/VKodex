@@ -44,20 +44,22 @@ function admitted(body: TextInput) {
 }
 
 async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false, persistent = false,
-  createSession?: NonNullable<ReturnType<OpenCodePilot["connection"]>>["createSession"]) {
+  createSession?: NonNullable<ReturnType<OpenCodePilot["connection"]>>["createSession"], empty = false) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
   let vkFloor = 1000;
   const baseline = answer("msg_before", "do not deliver");
-  const messages: unknown[] = [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
+  const witness = empty ? { title: "VKodex · " + randomUUID(), created: Date.now(), selection } : undefined;
+  const messages: unknown[] = empty ? [] : [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
   const inputs: TextInput[] = [];
   const vk: { peerId: number; randomId: number; view: View }[] = [];
   const flags = { record: true, loseVK: false, offline: false, allowed: true, dropReceipt: false, authorized: true,
     staleReceipt: 0, memberChecks: 0, denied: false, reads: 0 };
   let clock = Date.now();
   const sdk: SessionClient = {
-    get: async () => ({ data: { ...target, id: sessionID } }), status: async () => ({ data: {} }),
+    get: async () => ({ data: { ...target, id: sessionID,
+      ...(witness && { title: witness.title, time: { created: witness.created } }) } }), status: async () => ({ data: {} }),
     messages: async () => ({ data: messages }),
     promptAsync: async ({ body }) => {
       inputs.push(body);
@@ -110,7 +112,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     const provider = { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa", models: {
       small: { id: "small", attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
     } }] } }) };
-    const session = new OpenCodeSession(sdk, target, undefined, ownerText, compact, undefined, grant, files ? provider : undefined);
+    const session = new OpenCodeSession(sdk, target, witness, ownerText, compact, undefined, grant, files ? provider : undefined);
     const link = { epoch: randomUUID(), connectedAt: clock, attach: session.attach.bind(session), read: session.read.bind(session),
       ...(createSession ? { createSession } : {}),
       compact: (after: string) => session.compact(after, () => true),
@@ -1981,6 +1983,21 @@ test("shared publication on OpenCode", async t => {
     async recover() { s.reboot(); await sync(); },
   });
   assert.doesNotMatch(JSON.stringify(s.vk), /hidden|internal/u);
+});
+
+test("empty OpenCode session publishes the first answer once across restarts and repeated VK input", async t => {
+  const s = await scenario(t, false, true, false, false, false, undefined, true);
+  assert.equal(s.inputs.length, 0);
+  await s.send(9, "Первый запрос");
+  assert.equal(s.inputs.length, 1);
+  for (let i = 0; i < 2; i++) {
+    s.reboot();
+    await s.state.router.sync();
+    await s.send(9, "Первый запрос");
+    await s.state.worker.flush();
+  }
+  assert.equal(s.inputs.length, 1);
+  assert.deepEqual(s.vk.filter(m => m.peerId === peer && m.view.text.startsWith("Ответ")).map(m => m.view.text), ["Ответ 1"]);
 });
 
 test("owner route publishes a verified preamble before the final and neither hidden parts nor duplicates on recovery", async t => {
