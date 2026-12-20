@@ -7,7 +7,7 @@ import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallbac
 import { TaskSuggestions } from "./suggestions.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
-import { currentCodexStream, submitCodexPrompt, trackCodexTurn } from "./codex-receipt.js";
+import { currentCodexStream, settleCodexPrompt, submitCodexPrompt, trackCodexTurn } from "./codex-receipt.js";
 import { queuedPrompt, sessionControls, sessionVerb } from "./session-controls.js";
 import { TaskPanels } from "./panels.js";
 import { VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
@@ -1034,19 +1034,24 @@ class CodexInput implements NativeInputHandler {
     try { prepared = await this.files?.prepare(binding, operationId, input.attachments ?? []); }
     catch (error) { diagnosticEvent("input.result", { outcome: "not-dispatched", dispatched: false,
       ...diagnosticError(error) }); throw error; }
+    let author: ReturnType<CodexInput["sharedAuthor"]>;
     try {
-      this.store.atomic(() => {
+      author = this.store.atomic(() => {
         this.assertInputRoute(input);
         if (suggestionId) this.suggestions.claim(binding, suggestionId, operationId);
         this.store.beginPromptDispatch(operationId, binding, inboxKeys, binding.id, Date.now(), nativeQueue);
+        // A single edited VK fragment must never replace the complete merged turn.
+        if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);
+        if (queued && this.desktop.queue) this.files?.markQueued(binding.id, operationId);
+        return this.sharedAuthor(binding, input);
       });
     } catch (error) {
       if (prepared) this.files?.finish(binding.id, operationId, "rejected");
       diagnosticEvent("input.result", { outcome: "not-dispatched", dispatched: false, ...diagnosticError(error) });
-      throw error;
+      if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError) throw error;
+      throw new ActionRejectedError("Не удалось подготовить запрос. Запрос не отправлен.");
     }
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
-    const author = this.sharedAuthor(binding, input);
     const request = { task: binding, operationId, text: dispatchText,
       ...(repeaterRoute ? { repeaterTransport: true as const } : {}), ...(author ? { author } : {}), ...prepared,
       ...(nativeQueue ? { queueWithoutLiveConnection: true as const } : {}), beforeSend: async () => {
@@ -1060,28 +1065,14 @@ class CodexInput implements NativeInputHandler {
         this.assertInputRoute(input);
       }
     } };
-    // A single edited VK fragment must never replace the complete merged turn.
-    if (input.mergedEventIds) this.store.clearEditableRequest(binding.id);
-    if (queued && this.desktop.queue) this.files?.markQueued(binding.id, operationId);
     const result = await submitCodexPrompt(this.desktop, request, queued, current);
     if (result.kind === "confirmed") {
       const direct = "receipt" in result;
-      const proof = direct ? result.receipt : result;
-      const submissionId = proof && "submissionId" in proof ? proof.submissionId : undefined;
-      const turnId = proof && "turnId" in proof ? proof.turnId ?? undefined : undefined;
       const live = current();
-      const pending = this.store.atomic(() => {
-        this.store.settlePromptDispatch(operationId, "accepted");
-        if (!live) return false;
-        if (previousSuggestion) this.suggestions.retireAccepted(binding, previousSuggestion, operationId);
-        if (!queued || !direct) this.store.setValue(`route-failure:${binding.id}`, null);
-        if (submissionId !== undefined) {
-          this.store.rememberQueuedInput(binding.id, operationId, submissionId);
-          if (!queued) this.files?.markQueued(binding.id, operationId);
-        }
-        const waiting = !turnId || trackCodexTurn(this.store, binding, turnId, operationId);
-        this.files?.finish(binding.id, operationId, "accepted", turnId);
-        return waiting;
+      const { turnId, submissionId, notify } = this.store.atomic(() => {
+        if (live && previousSuggestion) this.suggestions.retireAccepted(binding, previousSuggestion, operationId);
+        if (live && (!queued || !direct)) this.store.setValue(`route-failure:${binding.id}`, null);
+        return settleCodexPrompt(this.store, this.files, live ? binding : null, operationId, result);
       });
       diagnosticEvent("input.result", { outcome: turnId || submissionId ? "accepted" : "adapter-returned",
         stage: !direct ? "history-reconciled" : submissionId ? "queue" : "receipt",
@@ -1092,15 +1083,16 @@ class CodexInput implements NativeInputHandler {
       // committed acknowledgement as an ambiguous submission.
       try {
         if (!direct) {
-          if (pending) this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId, {
+          if (notify) this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId, {
             text: turnId ? "Codex принял запрос. Подтверждение задержалось. Ожидаю результат без повторной отправки."
               : "Codex принял запрос в очередь. Подтверждение задержалось. Ожидаю результат без повторной отправки.", silent: true,
           }, binding.id);
-        } else if (proof && "mode" in proof && proof.mode === "queue") {
+        } else if (result.receipt?.mode === "queue") {
           this.reply(input, { text: "Запрос добавлен в штатную очередь Codex. Текущий ход не изменён.", silent: true });
         } else {
           const messageId = /^message:(\d+)$/u.exec(input.eventId)?.[1];
-          if (messageId && proof && "mode" in proof && !input.mergedEventIds && !suggestionId && !repeaterRoute)
+          const proof = result.receipt;
+          if (messageId && proof && !input.mergedEventIds && !suggestionId && !repeaterRoute)
             this.store.saveEditableRequest(binding.id, {
               messageId: Number(messageId), senderId: input.senderId, operationId,
               turnId: proof.turnId, mode: proof.mode, text,
@@ -1134,11 +1126,10 @@ class CodexInput implements NativeInputHandler {
     const live = current();
     const state = result.kind === "refused" ? "rejected" : "uncertain";
     this.store.atomic(() => {
-      this.store.settlePromptDispatch(operationId, state);
+      settleCodexPrompt(this.store, this.files, live ? binding : null, operationId, result);
       if (!live) return;
       if (reported instanceof TaskNotOpenError) this.store.noteRouteFailure(binding.id, Date.now(), "command");
       if (suggestionId && state === "rejected") this.suggestions.releaseRejected(binding, suggestionId, operationId);
-      this.files?.finish(binding.id, operationId, state);
     });
     diagnosticEvent("input.result", { outcome: state === "rejected" ? "rejected" : "unknown", ...diagnosticError(reported) });
     if (live) throw reported;

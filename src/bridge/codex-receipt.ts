@@ -2,6 +2,7 @@ import { ActionRejectedError, TaskNotOpenError, sameTask, type CodexTasks, type 
 import { comparablePath } from "../core/paths.js";
 import type { Binding } from "./contracts.js";
 import { diagnosticError, diagnosticEvent } from "./diagnostics.js";
+import type { TaskFiles } from "./files.js";
 import { observedTerminal } from "./mirror.js";
 import type { OperationResult } from "./session-operation.js";
 import type { BridgeStore } from "./store.js";
@@ -57,6 +58,25 @@ export async function readCodexReceipt(client: Lookup, binding: Binding, operati
   const submissionId = outcome?.state === "accepted" ? outcome.submissionId :
     await client.findQueuedSubmission?.(binding, operationId).catch(() => null);
   return submissionId && current() ? { kind: "confirmed", submissionId } : unknown;
+}
+
+// Inside the caller's transaction, record the same evidence whether it came
+// from the RPC or a later read. A retired stream owns only its original inbox.
+export function settleCodexPrompt(store: BridgeStore, files: TaskFiles | undefined, binding: Binding | null,
+  operationId: string, result: PromptResult) {
+  const proof = result.kind === "confirmed" ? ("receipt" in result ? result.receipt : result) : null;
+  const submissionId = proof && "submissionId" in proof ? proof.submissionId : undefined;
+  const turnId = proof && "turnId" in proof ? proof.turnId ?? undefined : undefined;
+  const state = result.kind === "confirmed" ? "accepted" : result.kind === "refused" ? "rejected" : "uncertain";
+  store.settlePromptDispatch(operationId, state);
+  if (!binding) return { turnId, submissionId, notify: false };
+  if (submissionId !== undefined) {
+    store.rememberQueuedInput(binding.id, operationId, submissionId);
+    files?.markQueued(binding.id, operationId);
+  }
+  const notify = !turnId || trackCodexTurn(store, binding, turnId, operationId);
+  files?.finish(binding.id, operationId, state, turnId);
+  return { turnId, submissionId, notify };
 }
 
 // Finals and terminal statuses can reach the observer before the RPC returns.

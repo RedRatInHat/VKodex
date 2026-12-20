@@ -2371,6 +2371,32 @@ test("durable uncertain input becomes due when its last check is in the future",
   assert.deepEqual(s.store.uncertainPromptOperations(100_000, 1).map(item => item.id), [operationId]);
 });
 
+test("Codex late settlement commits proof even when a local notice fails", async t => {
+  const s = runtimeSetup(t);
+  const id = "late-proof";
+  const key = JSON.stringify([s.peerId, "message:31"]);
+  s.store.claimInput(key);
+  s.store.recordOperation(id, s.binding, key, s.binding.id);
+  s.store.settlePromptDispatch(id, "uncertain");
+  let reads = 0;
+  s.desktop.findAcceptedInput = async () => { reads++; return "late-turn"; };
+  const enqueue = s.store.enqueue.bind(s.store);
+  s.store.enqueue = (...args) => {
+    if (args[0] === "reconciled-operation:" + id) throw Error("PRIVATE_NOTICE_FAILURE");
+    enqueue(...args);
+  };
+  const runtime = s.runtime as unknown as { reconcileUncertainOperation(): void; operationReconciliation: Promise<void> };
+  runtime.reconcileUncertainOperation();
+  await runtime.operationReconciliation;
+  assert.equal(s.store.operationState(id), "accepted");
+  assert.equal(s.store.inputState(key), "done");
+  assert.deepEqual(s.store.acceptedTurns(s.binding.id), [{ operationId: id, turnId: "late-turn" }]);
+  s.advance(310_000);
+  runtime.reconcileUncertainOperation();
+  await runtime.operationReconciliation;
+  assert.equal(reads, 1);
+});
+
 test("late uncertain input reconciliation does not reopen a turn with an already recorded final", async t => {
   const s = runtimeSetup(t);
   const operationId = "late-recovered-vk-operation";
@@ -2391,6 +2417,7 @@ test("late uncertain input reconciliation does not reopen a turn with an already
   assert.equal(s.store.inputState(inboxKey), "done");
   assert.deepEqual(s.store.acceptedTurns(s.binding.id), []);
   assert.deepEqual(s.store.finalDeliveries(s.binding.id, "native-turn"), finalDeliveriesBefore);
+  assert.ok(!s.store.pendingDeliveries().some(d => d.key === "reconciled-operation:" + operationId));
 });
 
 test("runtime repairs a previously stranded accepted turn after its final was journaled", async t => {

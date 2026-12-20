@@ -24,7 +24,7 @@ import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type
 import { comparablePath } from "../core/paths.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { MutableQueuedInputTurnError, QueueHistoryReadError } from "../desktop/input-reconciliation.js";
-import { currentCodexStream, readCodexReceipt, trackCodexTurn } from "./codex-receipt.js";
+import { currentCodexStream, readCodexReceipt, settleCodexPrompt } from "./codex-receipt.js";
 import { ApplicationRegistry, type ApplicationRegistration } from "./applications.js";
 
 /** Windows may add the extended-path prefix on native resume. Not a new file. */
@@ -503,16 +503,12 @@ export class BridgeRuntime {
         if (this.stopped || !outcome || outcome.state === 'unknown') return;
         this.store.atomic(() => {
           if (this.store.operationState(operation.id) !== 'uncertain') return;
-          if (outcome.state === 'accepted') this.store.rememberManagedQueueReceipt(captured.claim, operation.id, outcome.submissionId);
-          this.store.settlePromptDispatch(operation.id, outcome.state === 'accepted' ? 'accepted' : 'rejected');
           const current = this.store.getBinding(captured.bindingId);
-          if (!current?.attached || taskKey(current) !== captured.taskKey ||
-            this.store.streamGeneration(current.id) !== captured.streamGeneration) return;
-          if (outcome.state === 'accepted') {
-            this.store.rememberQueuedInput(current.id, operation.id, outcome.submissionId);
-            this.files?.markQueued(current.id, operation.id);
-            this.files?.finish(current.id, operation.id, 'accepted');
-          } else this.files?.finish(current.id, operation.id, 'rejected');
+          const live = current?.attached && taskKey(current) === captured.taskKey &&
+            this.store.streamGeneration(current.id) === captured.streamGeneration;
+          if (outcome.state === 'accepted') this.store.rememberManagedQueueReceipt(captured.claim, operation.id, outcome.submissionId);
+          settleCodexPrompt(this.store, this.files, live ? current : null, operation.id, outcome.state === 'accepted'
+            ? { kind: "confirmed", submissionId: outcome.submissionId } : { kind: "refused", reason: "queue" });
         });
       }).catch(() => {}).finally(() => { if (this.operationReconciliation === work) this.operationReconciliation = null; });
       this.operationReconciliation = work;
@@ -527,25 +523,18 @@ export class BridgeRuntime {
     const work = (async () => {
       const result = await readCodexReceipt(this.desktop, binding, operation.id, current);
       if (result.kind === "unknown") return;
-      this.store.atomic(() => {
-        if (!current()) return;
-        this.store.settlePromptDispatch(operation.id, result.kind === "refused" ? "rejected" : "accepted");
-        if (result.kind === "refused") {
-          this.files?.finish(binding.id, operation.id, "rejected");
-        } else if ("turnId" in result) {
-          trackCodexTurn(this.store, binding, result.turnId, operation.id);
-          this.files?.finish(binding.id, operation.id, "accepted", result.turnId);
-        } else {
-          this.store.rememberQueuedInput(binding.id, operation.id, result.submissionId);
-          this.files?.markQueued(binding.id, operation.id);
-          this.files?.finish(binding.id, operation.id, "accepted");
-        }
+      const notify = this.store.atomic(() => current() &&
+        settleCodexPrompt(this.store, this.files, binding, operation.id, result).notify);
+      if (!notify) return;
+      try {
         this.store.enqueue(`reconciled-operation:${operation.id}`, binding.peerId!, {
           text: result.kind === "refused"
             ? "Codex подтвердил отказ ранее неопределённого запроса. Повторной отправки не было."
             : "Codex подтвердил ранее неопределённый запрос. Повторно отправлять его не нужно.", silent: true,
         }, binding.id);
-      });
+      } catch (error) {
+        diagnosticEvent("input.journal", { stage: "reconciliation-notice", outcome: "failure", ...diagnosticError(error) });
+      }
     })().catch(() => {}).finally(() => { if (this.operationReconciliation === work) this.operationReconciliation = null; });
     this.operationReconciliation = work;
   }

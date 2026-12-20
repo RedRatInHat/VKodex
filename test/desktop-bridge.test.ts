@@ -7479,6 +7479,21 @@ test("a lost Codex acknowledgment is confirmed from native history without resub
   assert.match(s.chat.sent.at(-1)!.view.text, /Codex принял запрос/u);
 });
 
+test("Codex receipt boundary never leaves a sending operation when local preparation fails", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  const input = { ...s.input("before native call", peerId), eventId: "message:34" };
+  s.store.observeTaskSender = () => { throw Error("PRIVATE_LOCAL_AUTHOR_FAILURE"); };
+  await s.manager.handle(input);
+  assert.deepEqual(s.desktop.submissions, []);
+  assert.deepEqual(s.store.unresolvedPromptOperations(binding.id), []);
+  assert.equal(s.store.inputState(JSON.stringify([peerId, input.eventId])), "done");
+  assert.ok(s.store.pendingDeliveries().some(d => d.peerId === peerId && /не отправлен/u.test(d.view.text)));
+  assert.ok(s.store.pendingDeliveries().every(d => !d.view.text.includes("PRIVATE_LOCAL_AUTHOR_FAILURE")));
+  s.store.recover();
+  assert.equal(s.store.uncertainPromptStats().count, 0);
+});
+
 test("Codex receipt boundary keeps an acknowledged operation through local follow-up failures", async t => {
   for (const mode of ["start", "queue"] as const) await t.test(mode, async t => {
     const s = setup(t);
