@@ -22,7 +22,8 @@ interface QuestionCard {
 /** Durable UI state only. Codex owns question lifetime and execution. */
 export class TaskQuestions {
   private readonly inFlight = new Set<string>();
-  constructor(private readonly desktop: CodexTasks, private readonly store: BridgeStore, private readonly gate: AccessGate, private readonly ownerId: number) {}
+  constructor(private readonly desktop: CodexTasks, private readonly store: BridgeStore, private readonly gate: AccessGate,
+    private readonly ownerId: number, private readonly requireConnection: () => void) {}
 
   private scope(binding: Binding): string { return JSON.stringify([taskKey(binding), this.store.streamGeneration(binding.id)]); }
   private cards(binding: Binding): QuestionCard[] { return this.store.getValue<QuestionCard[]>(`questions:${binding.id}`) ?? []; }
@@ -225,6 +226,7 @@ export class TaskQuestions {
   private async answer(binding: Binding, card: QuestionCard, answer: string): Promise<void> {
     if (!answer || answer.length > 16_000) throw new ActionRejectedError("Напиши ответ длиной от 1 до 16000 символов.");
     await this.check(binding, card);
+    this.requireConnection();
     const index = this.index(card);
     // Two participants can both start the slow live check before either has
     // saved an answer. Claim the step synchronously from the latest card.
@@ -247,6 +249,7 @@ export class TaskQuestions {
         if (!current?.attached || current.peerId !== binding.peerId || this.scope(current) !== card.scope || this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Беседа отключена или задача переносится. Ответ не отправлен.");
         if (!this.cards(binding).some(c => c.id === card.id && c.operationId === operationId && c.status === "sending"))
           throw new ActionRejectedError("Вопрос уже закрыт или изменился. Обнови /questions.");
+        this.requireConnection();
         attempted = true;
       });
       this.store.finishOperation(operationId, "accepted");

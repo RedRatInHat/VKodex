@@ -521,8 +521,9 @@ function setup(t: { after(fn: () => void): void }, enableHealth = false, samplin
   } : undefined;
   const loadReport = async () => { loadChecks++; return "Нагрузка ПК\nCPU: 12.5%\nRAM: 8.0 ГБ из 32.0 ГБ"; };
   const suggestions = new TaskSuggestions(store, sampling);
+  const registry = new ApplicationRegistry();
   const manager = new TaskManager(access, desktop, chat, store, gate, undefined, healthCheck, loadReport,
-    undefined, undefined, undefined, undefined, suggestions);
+    undefined, undefined, undefined, undefined, suggestions, registry);
   // Most unit tests assert a completely drained fixture queue. Production uses
   // the default bounded batch, covered by a dedicated backlog test below.
   const worker = new DeliveryWorker(chat, store, gate, 3_000, () => time, 100);
@@ -531,7 +532,7 @@ function setup(t: { after(fn: () => void): void }, enableHealth = false, samplin
   const input = (text: string, peer = access.ownerId, action?: string): BridgeInput => ({ eventId: `e${sequence++}`, senderId: access.ownerId, peerId: peer, text, ...(action ? { action } : {}) });
   const handle = async (text: string, peer = access.ownerId, action?: string) => { await manager.handle(input(text, peer, action)); await worker.flush(); };
   const attach = () => { const binding = store.ensureBinding(task); store.setChat(binding.id, peerId, 17); return store.getBinding(binding.id)!; };
-  return { store, chat, desktop, gate, manager, worker, mirror, input, handle, attach, now: () => time,
+  return { store, chat, desktop, gate, manager, worker, mirror, registry, input, handle, attach, now: () => time,
     healthChecks: () => healthChecks, loadChecks: () => loadChecks, advance: (ms = 6_000) => { time += ms; } };
 }
 
@@ -592,6 +593,97 @@ async function clickPanel(s: ReturnType<typeof setup>, label: string, peer = pee
 }
 
 const settleTitleSync = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+for (const operation of ["prompt", "queue", "model", "question"]) {
+  test("explicit Codex disconnect revokes a pending " + operation + " before its native write", async t => {
+    const s = setup(t);
+    const binding = s.attach();
+    let retired = 0;
+    const retire = async () => {
+      retired++;
+      await s.registry.disconnect("codex");
+    };
+    let input: BridgeInput;
+    if (operation === "model") {
+      const list = s.desktop.listModels.bind(s.desktop);
+      s.desktop.listModels = async task => { const result = await list(task); await retire(); return result; };
+      input = s.input("/model model-b high", peerId);
+    } else if (operation === "question") {
+      s.desktop.questions = asyncCard();
+      s.manager.questions.observeQuestions(binding, s.desktop.questions, "owner-turn");
+      await s.worker.flush();
+      const answer = s.desktop.answerQuestions.bind(s.desktop);
+      s.desktop.answerQuestions = async (...args) => { await retire(); await answer(...args); };
+      input = s.input("", peerId, s.chat.sent.at(-1)!.view.buttons![1]!.action);
+    } else {
+      const check = s.gate.check.bind(s.gate);
+      s.gate.check = async (peer, fresh = false) => {
+        const allowed = await check(peer, fresh);
+        if (fresh) await retire();
+        return allowed;
+      };
+      const submit = s.desktop.submitWithReceipt.bind(s.desktop);
+      s.desktop.submitWithReceipt = async request => { await request.beforeSend?.(); return submit(request); };
+      input = s.input(operation === "queue" ? "/queue next" : "current", peerId);
+    }
+    await s.manager.handle(input);
+    assert.equal(retired, 1);
+    assert.equal(s.desktop.submissions.length + s.desktop.queued.length + s.desktop.selections.length +
+      s.desktop.questionAnswers.length, 0);
+    assert.equal(s.store.inputState(JSON.stringify([peerId, input.eventId])), "done");
+    assert.equal(s.store.byPeer(peerId)?.id, binding.id);
+  });
+}
+
+test("explicit Codex disconnect during edit leaves the original accepted turn in place", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Original" };
+  await s.manager.handle(original);
+  const edit = s.desktop.editLastUserTurn.bind(s.desktop);
+  let prepared = false;
+  s.desktop.editLastUserTurn = async request => {
+    prepared = true;
+    await s.registry.disconnect("codex");
+    await request.beforeSend?.();
+    return edit(request);
+  };
+  await s.manager.handle({ ...original, eventId: "message-edit:41:retry", text: "New", editOfMessageId: 41 });
+  assert.ok(prepared);
+  assert.equal(s.desktop.messageEdits.length, 0);
+  assert.equal(s.store.editableRequest(binding.id)?.turnId, "submitted-turn");
+  assert.deepEqual(s.desktop.stops, []);
+});
+
+test("explicit Codex disconnect while loading a goal prevents activation", async t => {
+  const s = setup(t);
+  s.attach();
+  s.desktop.capabilities.goals = true;
+  s.desktop.goal = { threadId: task.threadId, objective: "Work", status: "paused",
+    tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 };
+  s.desktop.activateGoalWithReceipt = undefined as never;
+  let prepared = false;
+  s.desktop.prepareGoalRuntime = async () => { prepared = true; await s.registry.disconnect("codex"); };
+  await s.manager.handle(s.input("/goal resume", peerId));
+  assert.ok(prepared);
+  assert.deepEqual(s.desktop.goalUpdates, []);
+  assert.equal(s.desktop.goal.status, "paused");
+  assert.deepEqual(s.desktop.submissions, []);
+});
+
+test("explicit Codex disconnect preserves the native receipt of an already sent turn", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  s.desktop.submitHook = () => s.registry.disconnect("codex");
+  const input = s.input("accepted", peerId);
+  await s.manager.handle(input);
+  assert.equal(s.store.inputState(JSON.stringify([peerId, input.eventId])), "done");
+  assert.deepEqual(s.store.acceptedTurns(binding.id).map(v => v.turnId), ["submitted-turn"]);
+  const restarted = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
+  await restarted.handle(input);
+  assert.equal(s.desktop.submissions.length, 1);
+  assert.deepEqual(s.desktop.stops, []);
+});
 
 test("common outbox rechecks disconnect at VK authorization and keeps private diagnostics available", async t => {
   const s = setup(t); const binding = s.attach();

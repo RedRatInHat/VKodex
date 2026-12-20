@@ -105,7 +105,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
     readonly applications = new ApplicationRegistry(),
   ) {
     this.panels = new TaskPanels(access, desktop, chat, store, gate, healthCheck, beforeReveal, suggestions, this.applications);
-    this.questions = new TaskQuestions(desktop, store, gate, access.ownerId);
+    this.questions = new TaskQuestions(desktop, store, gate, access.ownerId, () => this.applications.requireCodex());
   }
 
   canBatch(input: BridgeInput): boolean {
@@ -153,6 +153,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
   }
 
   private assertInputRoute(input: BridgeInput): void {
+    this.applications.requireCodex();
     if (input.peerId !== this.access.ownerId && !this.store.currentInput(input))
       throw new ChangedInputRoute("Привязка задачи изменилась. Действие отменено. Проверь /menu.");
   }
@@ -872,6 +873,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
     }
     let task: DesktopTask;
     try {
+      this.applications.requireCodex();
       task = await this.desktop.createTask({ operationId: draft.id, projectId: draft.projectId, title: draft.title, prompt: draft.prompt, model: draft.model, effort: draft.effort, environment: draft.environment,
         ...(draft.sourceId ? { sourceId: draft.sourceId } : {}), ...(draft.workspace ? { workspace: draft.workspace } : {}),
         ...(draft.automaticWorkspace ? { automaticWorkspace: true } : {}) });
@@ -885,6 +887,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
   }
 
   private async open(input: BridgeInput, task: DesktopTask): Promise<void> {
+    this.applications.requireCodex();
     let binding = this.store.ensureBinding(task);
     if (binding.chatState === "planned" && this.store.claimChat(binding.id)) {
       try {
@@ -902,7 +905,7 @@ class CodexInput implements ApplicationInput, InputScheduling {
     this.store.setAttached(binding.id, true);
     const url = await this.chat.inviteLink(binding.peerId);
     let handoffNote = "";
-    if (this.desktop.ensureOpen && this.store.claimInitialHandoff(binding.id, task)) {
+    if (!this.applications.codexDisconnected && this.desktop.ensureOpen && this.store.claimInitialHandoff(binding.id, task)) {
       try {
         await this.desktop.ensureOpen(task);
         this.store.markDesktopHandoff(binding.id, task, "launched");

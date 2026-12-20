@@ -1,3 +1,4 @@
+import { ActionRejectedError } from "../core/codex-tasks.js";
 import type { Database } from "better-sqlite3";
 import { applicationStore, type ApplicationStore } from "./application-store.js";
 import type { BridgeChat, BridgeInput, Button, Delivery, HealthCheckResult, HistoryAddress, OwnerAccess } from "./contracts.js";
@@ -199,11 +200,19 @@ export class ApplicationRegistry {
     return this.closing || this.failures.has(key) ? undefined : this.active.get(key)?.app?.connection;
   }
 
+  // A regular bridge shutdown drains accepted inbox work. Only explicit
+  // retirement revokes permission for a write that is still being prepared.
+  get codexDisconnected(): boolean { return this.failures.has("codex"); }
+
+  requireCodex(): void {
+    if (this.codexDisconnected) throw new ActionRejectedError("Подключение Codex отключено. Действие не отправлено.");
+  }
+
   /** Unprefixed rows belong to the built-in adapter or the bridge's
    * private manager. Explicit disconnects leave manager diagnostics usable.
    * Normal shutdown still drains already accepted native work. */
   allowsDefaultDelivery(delivery: Delivery): boolean {
-    return !this.failures.has("codex") || delivery.bindingId === null && delivery.peerId === this.ownerId;
+    return !this.codexDisconnected || delivery.bindingId === null && delivery.peerId === this.ownerId;
   }
 
   historyRevision(provider: string, address: HistoryAddress): string | undefined {
@@ -223,7 +232,7 @@ export class ApplicationRegistry {
 
   route(input: BridgeInput, manager: boolean, provider: string | undefined): Route {
     // Drain the built-in inbox on normal shutdown, but revoke explicit disconnects immediately.
-    const fallback = (): Route => this.active.get("codex")?.input && !this.failures.has("codex")
+    const fallback = (): Route => this.active.get("codex")?.input && !this.codexDisconnected
       ? { kind: "connected", key: "codex" } : { kind: "declined" };
     // Undefined is the pre-journal Codex schema. Only the private manager may
     // select another application, and never over a stored task address.

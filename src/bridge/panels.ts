@@ -566,6 +566,7 @@ export class TaskPanels {
   }
 
   private assertShortcutBinding(peerId: number, binding: Binding, generation: number): void {
+    this.applications.requireCodex();
     const current = this.bound(peerId, binding.id);
     if (!sameTask(current, binding) || this.store.streamGeneration(current.id) !== generation) {
       throw new ActionRejectedError("Привязка задачи изменилась. Обнови /menu и повтори команду.");
@@ -1254,6 +1255,7 @@ export class TaskPanels {
     const latest = await this.goal(binding);
     if (goalIntentKey(current) !== expectedGoalKey || goalIntentKey(latest) !== expectedGoalKey)
       throw new ActionRejectedError("Цель изменилась до сохранения. Обнови /goal и проверь её состояние.");
+    this.applications.requireCodex();
     beforeWrite?.();
     const activating = !current || current.status === "complete";
     // A new objective must exist before an empty-input continuation, but an
@@ -1364,7 +1366,9 @@ export class TaskPanels {
       const current = attempt.proof ? await this.goalForPanel(binding) : await this.goal(binding);
       if (!sameResumeRevision(goal, current))
         throw new ActionRejectedError("Цель изменилась до нативного запуска. Обнови /goal.");
+      this.applications.requireCodex();
       const guard = attempt.proof ? { proof: attempt.proof, assertCurrent: () => this.store.atomic(() => {
+        this.applications.requireCodex();
         const active = this.bound(binding.peerId!, binding.id);
         const marker = this.goalContinuationMarker(active);
         if (!sameTask(binding, active) || active.paused || this.store.transferBlocksInput(active.id)
@@ -1409,13 +1413,16 @@ export class TaskPanels {
     try {
       // Prefer the native UI's loaded runtime. Errors/unknown mutations never
       // authorize fallback to a competing writer or a short-lived metadata RPC.
+      this.applications.requireCodex();
       let updated = await this.desktop.resumeGoalOnNativeOwner?.(binding, goal);
       if (updated == null) {
         if (!this.desktop.prepareGoalRuntime)
           throw new ActionRejectedError("Для задачи не подтверждён постоянный исполнитель цели.");
+        this.applications.requireCodex();
         await this.desktop.prepareGoalRuntime(binding);
         if (!sameResumeRevision(goal, await this.goal(binding)))
           throw new ActionRejectedError("Цель изменилась во время подключения. Обнови /goal и проверь её состояние.");
+        this.applications.requireCodex();
         updated = await this.desktop.setGoal!(binding, { status: "active" });
       }
       if (updated.threadId !== binding.threadId || updated.status !== "active"
@@ -1512,6 +1519,7 @@ export class TaskPanels {
     return binding;
   }
   private consume(input: BridgeInput): void {
+    this.applications.requireCodex();
     if (!input.action || !this.store.consumeAction(input.action, input.peerId)) throw new ActionRejectedError("Операция уже отправлена или кнопка устарела. Автоматического повтора не будет.");
   }
   private reply(input: BridgeInput, view: View): void {
