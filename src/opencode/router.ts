@@ -904,6 +904,8 @@ class SessionRoute {
     if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(expired);
     const models = b.models && this.models(b);
     const position = context.position;
+    if (models?.awaitingConfirmation())
+      return refuse("Доставка подтверждения выбора модели ещё не проверена. Запрос не отправлен. Дождись ответа или выбери модель через /model.");
     if (models?.precedesChoice(position))
       return refuse("Сообщение пришло из истории до выбора модели. Запрос не отправлен.");
     const choice = models?.choice() ?? null;

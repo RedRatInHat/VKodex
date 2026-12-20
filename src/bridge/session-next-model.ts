@@ -8,7 +8,7 @@ import { inputKeyboard, type SessionMenu, type SessionRequest } from "./session-
 type Stamp = Pick<PermissionSelection, "revision" | "permissionRevision"> & { after: string; epoch: string; until: number };
 export type ModelChoice = Stamp & { id: string };
 type ModelCard = Stamp & { delivery: string; ids: readonly string[]; actions: readonly string[] };
-type ModelOrder = { chosen: number; submitted: number };
+type ModelOrder = { chosen: number; submitted: number; confirmation?: string };
 type ModelRequest = Extract<SessionRequest, { kind: "model" }>;
 
 interface NextModelMenu {
@@ -35,7 +35,18 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
   const cardKey = prefix + "model-card:" + binding.id;
   const choiceKey = prefix + "model-choice:" + binding.id;
   const orderKey = prefix + "model-order:" + binding.id;
-  const order = () => store.getValue<ModelOrder>(orderKey) ?? { chosen: binding.floor, submitted: binding.floor };
+  // A callback has no position of its own. When VK hides the end of the
+  // conversation, only a receipt for our reply proves a point after the tap.
+  // The menu's receipt alone cannot fence delayed messages sent while it was open.
+  const order = (): ModelOrder => {
+    const saved = store.getValue<ModelOrder>(orderKey);
+    if (!saved) return { chosen: binding.floor, submitted: binding.floor };
+    if (!saved.confirmation) return saved;
+    const ack = store.outbox.handle(saved.confirmation);
+    if (ack?.peerId !== binding.peerId || !Number.isSafeInteger(ack.conversationMessageId) ||
+        ack.conversationMessageId <= saved.chosen) return saved;
+    return { chosen: ack.conversationMessageId, submitted: saved.submitted };
+  };
   const currentGrant = (stamp: Stamp) => stamp.revision === binding.revision &&
     stamp.permissionRevision === binding.permissionRevision;
   const choice = () => {
@@ -72,26 +83,28 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
 
     // VK callbacks have no message position. Read it before entering the
     // transaction, then recheck the card, its delivery and the ordering fence.
-    const position = id && context.origin === "button" ? await menu.position() : context.position;
-    if (position === "hidden") return reply("VK не показывает позицию нажатия. Для выбора отправь /model " +
-      grant.providerID + "/" + id);
+    const cursor = id && context.origin === "button" ? await menu.position() : context.position;
     store.atomic(() => {
       if (now() >= deadline) return expired();
       if (!context.current() || !live.valid()) return stale();
       const current = order();
-      if (id && (!Number.isSafeInteger(position) || position <= Math.max(current.chosen, current.submitted))) return stale();
+      let position = cursor;
       if (card) {
         if (!card.delivery || card.epoch !== live.epoch || card.after !== live.after ||
             card.until <= now() || !isDeepStrictEqual(card, readCard())) return stale();
         const handle = store.outbox.handle(card.delivery);
         if (handle?.peerId !== binding.peerId || !Number.isSafeInteger(handle.conversationMessageId) ||
-            handle.conversationMessageId <= menu.floor || handle.conversationMessageId > position ||
+            handle.conversationMessageId <= menu.floor || (position !== "hidden" && handle.conversationMessageId > position) ||
             (context.origin !== "button" && handle.conversationMessageId === position)) return stale();
+        if (position === "hidden") position = handle.conversationMessageId;
       }
       const stamp = { after: live.after, epoch: live.epoch, until: now() + 120_000, revision: binding.revision,
         ...(binding.permissionRevision !== undefined && { permissionRevision: binding.permissionRevision }) };
       if (id) {
-        store.setValue(orderKey, { ...current, chosen: position } satisfies ModelOrder);
+        if (position === "hidden" || !Number.isSafeInteger(position) || position <= Math.max(current.chosen, current.submitted))
+          return stale();
+        store.setValue(orderKey, { submitted: current.submitted, chosen: position,
+          ...(cursor === "hidden" && { confirmation: store.outbox.sessionKey(menu.delivery) }) } satisfies ModelOrder);
         store.setValue(cardKey, null);
         store.setValue(choiceKey, { ...stamp, id } satisfies ModelChoice);
         return reply("Для следующего сообщения из VK выбрана " + grant.providerID + "/" + id +
@@ -106,6 +119,7 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
 
   return {
     choose, choice,
+    awaitingConfirmation: () => !!order().confirmation,
     precedesChoice: (position: number) => position <= order().chosen,
     reset() {
       // Preserve the ordering fence even if the temporary override was revoked.
@@ -122,7 +136,7 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
     /** Invoke inside the same transaction that reserves the native send. */
     submit(position: number, expected: ModelChoice | null) {
       const current = order();
-      if (!Number.isSafeInteger(position) || position <= current.chosen || (expected && expected.until <= now()) ||
+      if (current.confirmation || !Number.isSafeInteger(position) || position <= current.chosen || (expected && expected.until <= now()) ||
           !isDeepStrictEqual(expected, choice())) return false;
       if (expected) store.setValue(choiceKey, null);
       store.setValue(orderKey, { ...current, submitted: Math.max(current.submitted, position) } satisfies ModelOrder);

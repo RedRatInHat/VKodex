@@ -418,17 +418,21 @@ test("OpenCode model choice is scoped, is not itself a prompt and is confirmed b
   assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2", "v1"]);
 });
 
-test("a hidden VK end position cannot order a model callback but an explicit command has its own position", async t => {
+test("a hidden VK end position orders a model callback by its confirmation before the next input", async t => {
   const f = await scenario(t);
-  const menu = await f.send("/model");
+  const menu = await f.send("/model", { eventId: "message:40" });
   f.flags.floor = "hidden";
   const answer = await f.send("", { eventId: "callback:choice", action: menu.buttons![1]!.action });
-  assert.match(answer.text, /отправь \/model qa\/org\/v2/u);
+  assert.match(answer.text, /выбрана qa\/org\/v2/u);
+  const replay = await f.send("", { eventId: "callback:duplicate", action: menu.buttons![0]!.action });
+  assert.match(replay.text, /устарел/iu);
+  const early = await f.send("delayed", { eventId: "message:39" });
+  assert.match(early.text, /не отправлен/iu);
   assert.equal(f.calls.length, 0);
-  await f.send("unchanged");
-  await f.send("/model qa/org/v2");
+  await f.send("selected");
+  await f.send("/model qa/v1");
   await f.send("next");
-  assert.deepEqual(f.calls.map(c => c.model.modelID), ["v1", "org/v2"]);
+  assert.deepEqual(f.calls.map(c => c.model.modelID), ["org/v2", "v1"]);
 });
 
 test("OpenCode model rejects unsupported choices and never claims a substituted assistant was requested", async t => {

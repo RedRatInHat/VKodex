@@ -35,7 +35,7 @@ function fixture(t: TestContext, route: Partial<SessionReceipt> = {}) {
   return { create, models, views, select, reads: () => reads };
 }
 
-function deliveredMenu(t: TestContext, provider: string) {
+function deliveredMenu(t: TestContext, provider: string, hidden = false) {
   const db = new BridgeStore(":memory:", { applications: [{ key: provider }] });
   t.after(() => db.close());
   const store = applicationStore(db, provider, { ownerId: 3, groupId: 4 }, () => true);
@@ -54,7 +54,7 @@ function deliveredMenu(t: TestContext, provider: string) {
       return models.choose(context, { kind: "model", argument, button }, {
         controls: { prefix: "example", application: "Example", models: true, compact: false },
         delivery: key, floor: 0, deadline: 200, grant: { providerID: "p", ids: ["a", "b"] },
-        position: async () => position,
+        position: async () => hidden ? "hidden" as const : position,
         reply(view) { store.outbox.session(key, target.id, view); },
         async observe() {
           reads++;
@@ -71,10 +71,48 @@ function deliveredMenu(t: TestContext, provider: string) {
     db.delivered(d, { peerId: target.peerId, conversationMessageId: 6 });
     return d.view.buttons!.find(b => b.label === "2. b")!.action;
   }
-  return { session, display, reads: () => reads };
+  function confirm(position: number, peerId = target.peerId) {
+    const [d] = store.outbox.pending();
+    assert.ok(d);
+    db.delivered(d, { peerId, conversationMessageId: position });
+  }
+  return { session, display, confirm, reads: () => reads };
 }
 
 for (const provider of ["demo", "opencode"]) {
+  test("an old confirmation cannot unlock a hidden model button in " + provider, async t => {
+    const { session, display, confirm } = deliveredMenu(t, provider, true);
+    const button = await display();
+    await session().request(8, "", button);
+    confirm(6);
+    const { models, request } = session();
+    assert.equal(models.awaitingConfirmation(), true);
+    assert.equal(models.submit(10, models.choice()), false);
+    await request(15, "p/a");
+    assert.equal(models.awaitingConfirmation(), false);
+    assert.equal(models.choice()?.id, "a");
+    assert.equal(models.submit(16, models.choice()), true);
+  });
+
+  test("a hidden VK counter needs a delivered model confirmation in " + provider, async t => {
+    const { session, display, confirm } = deliveredMenu(t, provider, true);
+    const button = await display();
+    await session().request(8, "", button);
+    const { models } = session();
+    assert.equal(models.submit(99, models.choice()), false);
+    assert.equal(models.submit(99, null), false);
+    confirm(12);
+    const choice = session().models.choice();
+    assert.equal(choice?.id, "b");
+    for (const early of [6, 7, 10, 12]) {
+      assert.equal(models.precedesChoice(early), true);
+      assert.equal(models.submit(early, choice), false);
+    }
+    assert.equal(models.submit(13, choice), true);
+    assert.equal(session().models.choice(), null);
+    assert.equal(models.submit(12, null), false);
+  });
+
   test("model buttons verify the delivered card in the " + provider + " namespace", async t => {
     const { session, display } = deliveredMenu(t, provider);
     const button = await display();
