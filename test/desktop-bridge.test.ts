@@ -7275,6 +7275,29 @@ test("a lost Codex acknowledgment is confirmed from native history without resub
   assert.match(s.chat.sent.at(-1)!.view.text, /Codex принял запрос/u);
 });
 
+test("a final before direct or recovered acknowledgement never reopens an accepted Codex turn", async t => {
+  for (const lost of [false, true]) await t.test(lost ? "history" : "direct", async t => {
+    const s = setup(t);
+    const binding = s.attach();
+    const turnId = "finished-before-ack";
+    s.desktop.submitReceipt = { mode: "start", turnId };
+    if (lost) {
+      s.desktop.submitError = new UncertainActionError();
+      s.desktop.reconciledTurnId = turnId;
+    }
+    s.desktop.submitHook = async () => {
+      s.mirror.acceptObservation(binding.id, [{ type: "final", id: "answer", turnId, text: "Done" }], [turnId]);
+      assert.ok(s.mirror.hasObservedTerminal(binding.id, turnId));
+    };
+    await s.handle("One prompt", peerId);
+    assert.equal(s.desktop.submissions.length, 1);
+    assert.equal(s.store.operationState(s.desktop.submissions[0]!.operationId), "accepted");
+    assert.deepEqual(s.store.acceptedTurns(binding.id), []);
+    assert.equal(s.store.finalDeliveries(binding.id, turnId).length, 1);
+    assert.ok(s.chat.sent.every(m => !m.view.text.includes("Ожидаю результат")));
+  });
+});
+
 test("accepted turn reconciliation retains more than sixteen unresolved operations", t => {
   const s = setup(t); const binding = s.attach();
   for (let index = 0; index < 20; index++) {

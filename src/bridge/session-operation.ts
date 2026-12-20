@@ -10,9 +10,9 @@ export interface SessionEvidence {
   readonly confirmedOperations: ReadonlySet<string>;
 }
 
-export type OperationResult<Reason> =
+export type OperationResult<Reason, Receipt extends object = object> =
   | { readonly kind: "refused"; readonly reason: Reason }
-  | { readonly kind: "confirmed" }
+  | ({ readonly kind: "confirmed" } & Receipt)
   | { readonly kind: "unknown"; readonly error?: unknown };
 
 type Submission<Reason> =

@@ -8,7 +8,7 @@ import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallbac
 import { TaskSuggestions } from "./suggestions.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
-import { observedTerminal } from "./mirror.js";
+import { currentCodexStream, readCodexReceipt, trackCodexTurn } from "./codex-receipt.js";
 import { TaskPanels } from "./panels.js";
 import { VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
 import { TaskFiles } from "./files.js";
@@ -1092,6 +1092,7 @@ export class TaskManager {
     diagnosticOperation(operationId);
     const generation = this.store.streamGeneration(binding.id);
     const inboxKeys = [JSON.stringify([input.peerId, input.eventId]), ...(input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]))];
+    const current = () => currentCodexStream(this.store, binding, generation) && this.store.currentInput(input);
     const previousSuggestion = this.suggestions.availableId(binding);
     const accepted = () => this.store.atomic(() => {
       this.store.settlePromptDispatch(operationId, "accepted");
@@ -1159,7 +1160,7 @@ export class TaskManager {
         diagnosticEvent("input.result", { outcome: "accepted", stage: "queue", submissionId: receipt.submissionId });
         return;
       }
-      if (receipt?.turnId) this.store.rememberAcceptedTurn(binding.id, receipt.turnId, operationId);
+      if (receipt?.turnId && current()) trackCodexTurn(this.store, binding, receipt.turnId, operationId);
       accepted();
       this.store.setValue(`route-failure:${binding.id}`, null);
       this.files?.finish(binding.id, operationId, "accepted", receipt?.turnId ?? undefined);
@@ -1191,25 +1192,9 @@ export class TaskManager {
           + "/open архив не восстановит. Отправь /detach, если старая беседа больше не нужна, либо выбери актуальную копию задачи в менеджере.",
         );
       }
-      // A lost RPC acknowledgment is not necessarily a lost prompt. The native
-      // userMessage clientId is the immutable operation ID sent to Codex.
-      if (!(reported instanceof ActionRejectedError) && this.desktop.findAcceptedInput) {
-        const acceptedTurn = await this.desktop.findAcceptedInput(binding, operationId).catch(() => null);
-        if (acceptedTurn) {
-          this.store.rememberAcceptedTurn(binding.id, acceptedTurn, operationId);
-          accepted();
-          this.store.setValue(`route-failure:${binding.id}`, null);
-          this.files?.finish(binding.id, operationId, "accepted", acceptedTurn);
-          diagnosticEvent("input.result", { outcome: "accepted", stage: "history-reconciled", turnId: acceptedTurn });
-          this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId,
-            { text: "Codex принял запрос; подтверждение ответа задержалось. Ожидаю результат без повторной отправки.", silent: true }, binding.id);
-          return;
-        }
-      }
-      if (!(reported instanceof ActionRejectedError) &&
-          (this.desktop.findQueuedSubmissionOutcome || this.desktop.findQueuedSubmission)) {
-        const outcome = await this.desktop.findQueuedSubmissionOutcome?.(binding, operationId).catch(() => null) ?? null;
-        if (outcome?.state === "rejected") {
+      if (!(reported instanceof ActionRejectedError)) {
+        const result = await readCodexReceipt(this.desktop, binding, operationId, current);
+        if (result.kind === "refused" && current()) {
           this.store.atomic(() => {
             this.store.settlePromptDispatch(operationId, "rejected");
             if (suggestionId) this.suggestions.releaseRejected(binding, suggestionId, operationId);
@@ -1218,20 +1203,26 @@ export class TaskManager {
           diagnosticEvent("input.result", { outcome: "rejected", stage: "history-reconciled" });
           throw new ActionRejectedError("Codex подтвердил отказ ранее неопределённого запроса. Повторной отправки не было.");
         }
-        const submissionId = outcome?.state === "accepted" ? outcome.submissionId
-          : outcome?.state === "unknown" ? null
-          : await this.desktop.findQueuedSubmission?.(binding, operationId).catch(() => null) ?? null;
-        if (submissionId) {
+        if (result.kind === "confirmed" && current()) {
           this.store.atomic(() => {
-            this.store.rememberQueuedInput(binding.id, operationId, submissionId);
             accepted();
             this.store.setValue(`route-failure:${binding.id}`, null);
-            this.files?.markQueued(binding.id, operationId);
-            this.files?.finish(binding.id, operationId, "accepted");
+            let text: string;
+            if ("turnId" in result) {
+              const pending = trackCodexTurn(this.store, binding, result.turnId, operationId);
+              this.files?.finish(binding.id, operationId, "accepted", result.turnId);
+              if (!pending) return;
+              text = "Codex принял запрос. Подтверждение задержалось. Ожидаю результат без повторной отправки.";
+            } else {
+              this.store.rememberQueuedInput(binding.id, operationId, result.submissionId);
+              this.files?.markQueued(binding.id, operationId);
+              this.files?.finish(binding.id, operationId, "accepted");
+              text = "Codex принял запрос в очередь. Подтверждение задержалось. Ожидаю результат без повторной отправки.";
+            }
+            this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId, { text, silent: true }, binding.id);
           });
-          this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId,
-            { text: "Codex принял запрос в очередь; подтверждение задержалось. Ожидаю результат без повторной отправки.", silent: true }, binding.id);
-          diagnosticEvent("input.result", { outcome: "accepted", stage: "history-reconciled", submissionId });
+          diagnosticEvent("input.result", { outcome: "accepted", stage: "history-reconciled",
+            ...("turnId" in result ? { turnId: result.turnId } : { submissionId: result.submissionId }) });
           return;
         }
       }
@@ -1344,7 +1335,7 @@ export class TaskManager {
       this.store.recordOperation(operationId, binding, JSON.stringify([input.peerId, input.eventId]), binding.id);
       this.store.settlePromptDispatch(operationId, "accepted");
       this.store.settleAcceptedTurn(binding.id, previous.turnId);
-      if (!observedTerminal(this.store, binding, turnId)) this.store.rememberAcceptedTurn(binding.id, turnId, operationId);
+      trackCodexTurn(this.store, binding, turnId, operationId);
       this.store.confirmEditedUser(binding.id, turnId);
       this.store.deleteTurnDeliveries(binding, previous.turnId);
       this.store.saveEditableRequest(binding.id, { ...previous, text, operationId, turnId, mode: "start" });

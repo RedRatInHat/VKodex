@@ -24,6 +24,7 @@ import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type
 import { comparablePath } from "../core/paths.js";
 import { STAGED_FILE_PILOT_DISABLED, type StagedFilePilot } from "./config.js";
 import { MutableQueuedInputTurnError, QueueHistoryReadError } from "../desktop/input-reconciliation.js";
+import { currentCodexStream, readCodexReceipt, trackCodexTurn } from "./codex-receipt.js";
 import { ApplicationRegistry, type ApplicationRegistration } from "./applications.js";
 
 /** Windows may add the extended-path prefix on native resume. Not a new file. */
@@ -519,35 +520,27 @@ export class BridgeRuntime {
     }
     const binding = this.store.getBinding(operation.bindingId);
     if (!binding || !binding.attached || binding.peerId === null || taskKey(binding) !== operation.taskKey) return;
+    const generation = this.store.streamGeneration(binding.id);
+    const current = () => !this.stopped && currentCodexStream(this.store, binding, generation)
+      && this.store.operationState(operation.id) === "uncertain";
     const work = (async () => {
-      const turnId = this.desktop.findAcceptedInput
-        ? await this.desktop.findAcceptedInput(binding, operation.id).catch(() => null) : null;
-      const outcome = !turnId && this.desktop.findQueuedSubmissionOutcome
-        ? await this.desktop.findQueuedSubmissionOutcome(binding, operation.id).catch(() => null) : null;
-      const submissionId = outcome?.state === "accepted" ? outcome.submissionId
-        : !turnId && !outcome && this.desktop.findQueuedSubmission
-          ? await this.desktop.findQueuedSubmission(binding, operation.id).catch(() => null) : null;
-      if ((!turnId && !submissionId && outcome?.state !== "rejected") || this.stopped) return;
-      const current = this.store.getBinding(binding.id);
-      if (!current?.attached || current.peerId !== binding.peerId || taskKey(current) !== operation.taskKey
-        || this.store.operationState(operation.id) !== "uncertain") return;
+      const result = await readCodexReceipt(this.desktop, binding, operation.id, current);
+      if (result.kind === "unknown") return;
       this.store.atomic(() => {
-        this.store.settlePromptDispatch(operation.id, outcome?.state === "rejected" ? "rejected" : "accepted");
-        if (turnId) {
-          this.store.rememberAcceptedTurn(binding.id, turnId, operation.id);
-          this.files?.finish(binding.id, operation.id, "accepted", turnId);
-          // The observer can publish the final before a lost turn/start
-          // acknowledgement is reconciled. Never reopen a completed turn.
-          if (this.mirror.hasObservedTerminal(binding.id, turnId)) this.store.settleAcceptedTurn(binding.id, turnId);
-        } else if (submissionId) {
-          this.store.rememberQueuedInput(binding.id, operation.id, submissionId);
+        if (!current()) return;
+        this.store.settlePromptDispatch(operation.id, result.kind === "refused" ? "rejected" : "accepted");
+        if (result.kind === "refused") {
+          this.files?.finish(binding.id, operation.id, "rejected");
+        } else if ("turnId" in result) {
+          trackCodexTurn(this.store, binding, result.turnId, operation.id);
+          this.files?.finish(binding.id, operation.id, "accepted", result.turnId);
+        } else {
+          this.store.rememberQueuedInput(binding.id, operation.id, result.submissionId);
           this.files?.markQueued(binding.id, operation.id);
           this.files?.finish(binding.id, operation.id, "accepted");
-        } else if (outcome?.state === "rejected") {
-          this.files?.finish(binding.id, operation.id, "rejected");
         }
-        this.store.enqueue(`reconciled-operation:${operation.id}`, current.peerId!, {
-          text: outcome?.state === "rejected"
+        this.store.enqueue(`reconciled-operation:${operation.id}`, binding.peerId!, {
+          text: result.kind === "refused"
             ? "Codex подтвердил отказ ранее неопределённого запроса. Повторной отправки не было."
             : "Codex подтвердил ранее неопределённый запрос. Повторно отправлять его не нужно.", silent: true,
         }, binding.id);

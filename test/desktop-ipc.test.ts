@@ -2290,6 +2290,46 @@ test("runtime rechecks an uncertain prompt when the clock moves behind its last 
   assert.equal(s.store.operationState(operationId), "accepted");
 });
 
+test("uncertain input checks fairly cover a backlog longer than the five minute cooldown", t => {
+  const s = runtimeSetup(t);
+  for (let i = 0; i < 12; i++) {
+    s.store.recordOperation("op-" + i, s.binding, "inbox-" + i, s.binding.id, 1_000 + i);
+    s.store.finishOperation("op-" + i, "uncertain");
+  }
+  const checked: string[] = [];
+  for (let i = 0; i < 24; i++) {
+    const now = 100_000 + i * 30_000;
+    const op = s.store.uncertainPromptOperations(now, 1)[0]!;
+    checked.push(op.id);
+    s.store.markOperationChecked(op.id, now);
+  }
+  assert.equal(new Set(checked.slice(0, 12)).size, 12);
+  assert.equal(new Set(checked.slice(12)).size, 12);
+  assert.equal(s.store.uncertainPromptStats().count, 12);
+});
+
+test("a changed Codex stream during late acknowledgement cannot acquire the previous receipt", async t => {
+  const s = runtimeSetup(t);
+  const operationId = "late-stream-change";
+  const key = JSON.stringify([s.peerId, "message:30"]);
+  s.store.claimInput(key);
+  s.store.recordOperation(operationId, s.binding, key, s.binding.id);
+  s.store.settlePromptDispatch(operationId, "uncertain");
+  let reads = 0;
+  s.desktop.findAcceptedInput = async () => {
+    reads++;
+    s.store.setValue(`stream-generation:${s.binding.id}`, s.store.streamGeneration(s.binding.id) + 1);
+    return "old-stream-turn";
+  };
+  const runtime = s.runtime as unknown as { reconcileUncertainOperation(): void; operationReconciliation: Promise<void> };
+  runtime.reconcileUncertainOperation();
+  await runtime.operationReconciliation;
+  assert.equal(reads, 1);
+  assert.deepEqual(s.store.acceptedTurns(s.binding.id), []);
+  assert.equal(s.store.operationState(operationId), "uncertain");
+  assert.ok(!s.store.pendingDeliveries().some(d => d.key === "reconciled-operation:" + operationId));
+});
+
 test("durable uncertain input becomes due when its last check is in the future", t => {
   const s = runtimeSetup(t);
   const operationId = "rollback-durable-check";

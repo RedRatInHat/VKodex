@@ -1771,7 +1771,9 @@ export class BridgeStore {
       FROM bridge_operations AS op JOIN bridge_operation_inputs AS input ON input.operation_id = op.id
       WHERE op.state = 'uncertain' AND (input.last_checked_at IS NULL OR
         input.last_checked_at > ? OR input.last_checked_at <= ?)
-      ORDER BY op.rowid DESC LIMIT ?`).all(now, now - 5 * 60_000, limit) as { id: string; taskKey: string; bindingId: string; inboxKey: string }[];
+      ORDER BY CASE WHEN COALESCE(input.last_checked_at, input.created_at) > ? THEN 0
+        ELSE COALESCE(input.last_checked_at, input.created_at) END, op.rowid ASC LIMIT ?`)
+      .all(now, now - 5 * 60_000, now, limit) as { id: string; taskKey: string; bindingId: string; inboxKey: string }[];
   }
   uncertainPromptStats(): { count: number; oldestAt: number | null } {
     const row = this.db.prepare(`SELECT COUNT(*) AS count, MIN(input.created_at) AS oldestAt
