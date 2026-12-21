@@ -47,7 +47,13 @@ export function reconcilePublicEvents<Final extends Message>(history: PublicHist
     journal.conflict();
 
   const finalBodies = new Set(history.finals.map(signature));
-  const finished = new Set(history.finals.filter(m => m.parentID && journal.previous(m.id) === "final").map(m => m.parentID));
+  // On replay an earlier tool step can become stable only after its terminal
+  // notice was delivered. Never reopen that request for public progress.
+  const finished = new Set<string>();
+  for (const m of history.finals)
+    if (m.parentID && journal.previous(m.id) === "final") finished.add(m.parentID);
+  for (const m of history.outcomes)
+    if (m.parentID && m.state !== "unresolved" && journal.previous(m.id) === m.state) finished.add(m.parentID);
   const posted = new Set<string>();
   const earlier = new Set<string>();
   for (const id of ids) {
@@ -73,8 +79,8 @@ export function reconcilePublicEvents<Final extends Message>(history: PublicHist
     const fact = message ? "final" : outcome!.state;
     if (previous === fact) continue;
     if (previous && previous !== "unresolved") journal.conflict();
+    if (parentID && fact !== "unresolved") finished.add(parentID);
     if (message) {
-      if (message.parentID) finished.add(message.parentID);
       journal.final(message, !!message.parentID && posted.has(signature(message)), parent);
     } else journal.outcome(id, outcome!.state, parent);
     journal.record(id, fact);

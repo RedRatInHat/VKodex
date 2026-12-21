@@ -2462,6 +2462,13 @@ test("busy OpenCode is not a missing result; an explicit interruption also settl
   assert.equal(s.inputs.length, 1);
   assert.match(s.vk.at(-1)!.view.text, /прерван/);
   assert.deepEqual(traceOpenCode(s.file, peer, 8)?.fragments.map(m => m.kind), ["aborted"]);
+  s.reboot();
+  s.messages.push(publicStep("msg_late", body.messageID, "late public step"));
+  await flush();
+  assert.equal(s.state.router.health().state, "ok");
+  assert.equal(s.inputs.length, 1);
+  assert.ok(!s.vk.some(m => m.view.text.includes("late public step")));
+  assert.deepEqual(traceOpenCode(s.file, peer, 8)?.fragments.map(m => m.kind), ["aborted"]);
 });
 
 test("Desktop VK gateway + bridge runtime: callback, segmented delivery, lost VK ACK and cold restart", { timeout: 12_000 }, async t => {

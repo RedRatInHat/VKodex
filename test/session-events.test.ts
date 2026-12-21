@@ -44,6 +44,30 @@ test("no pre-boundary replies or denied progress leak into the new window", () =
   assert.deepEqual(events, ["f1"]);
 });
 
+test("terminal outcomes close progress for their own request even when earlier steps stabilize after restart", () => {
+  for (const state of ["aborted", "failed", "no_text"] as const) {
+    const { journal, events } = fixture();
+    const outcomes = [{ id: "f1", parentID: "p1", state }];
+    reconcilePublicEvents({ ...empty, outcomes }, journal);
+    const history = { ...empty, ids: [...empty.ids, "s2", "p2", "s3"], outcomes,
+      progress: [step, { ...step, id: "s2", text: "later" }, { ...step, id: "s3", parentID: "p2" }] };
+    reconcilePublicEvents(history, journal);
+    reconcilePublicEvents(history, journal);
+    assert.deepEqual(events, ["f1-" + state + "-p1", "s3"]);
+    const fresh = fixture();
+    reconcilePublicEvents(history, fresh.journal);
+    assert.deepEqual(fresh.events, ["s1", "f1-" + state + "-p1", "s3"]);
+  }
+});
+
+test("an unresolved outcome does not seal public progress", () => {
+  const { journal, events } = fixture();
+  const outcomes = [{ id: "f1", parentID: "p1", state: "unresolved" as const }];
+  reconcilePublicEvents({ ...empty, outcomes }, journal);
+  reconcilePublicEvents({ ...empty, outcomes, progress: [step] }, journal);
+  assert.deepEqual(events, ["f1-unresolved-", "s1"]);
+});
+
 test("unresolved can become final once, conflicting terminal events fail before delivery", () => {
   const { journal, events } = fixture();
   const pending = { ...empty, outcomes: [{ id: message.id, parentID: message.parentID, state: "unresolved" as const }] };
