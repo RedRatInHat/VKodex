@@ -28,6 +28,7 @@ function endpoint(name: string, peerId: number) {
   const messages: unknown[] = [{ info: { id: "msg_control", sessionID, role: "user", ...selection }, parts: [] }];
   const inputs: string[] = [];
   const flags = { paused: false, offline: false, revokeOnStatus: false, authorized: true, record: true, parent: true, reads: 0, ownerText: false, compact: false };
+  const markers = { configured: true };
   let release!: () => void, observed!: () => void;
   const pause = new Promise<void>(resolve => { release = resolve; });
   const entered = new Promise<void>(resolve => { observed = resolve; });
@@ -59,10 +60,11 @@ function endpoint(name: string, peerId: number) {
       if (flags.revokeOnStatus) flags.authorized = false;
       return flags.offline ? undefined : link;
     },
-      ...(flags.ownerText ? { ownerText: { source, peerId, ...access, ...(flags.compact ? { compact: true as const } : {}) } } : {}) };
+      ...(flags.ownerText ? { ownerText: { source, peerId, ...access, ...(flags.compact ? { compact: true as const } : {}) } }
+        : markers.configured ? { permitsInput: () => true } : {}) };
   }
   const manual = () => messages.push({ info: { id: "msg_manual", sessionID, role: "user", ...selection }, parts: [] });
-  return { source, target, peerId, connect, flags, inputs, release, entered, manual };
+  return { source, target, peerId, connect, flags, markers, inputs, release, entered, manual };
 }
 
 function fixture(t: TestContext) {
@@ -132,6 +134,22 @@ function fixture(t: TestContext) {
   return { a, b, sent, file, chat, link, menu, send, loseReceipt() { loseOwnerReceipt = true; }, get state() { return state; },
     reboot(entries = [b, a], edit?: () => void) { state.store.close(); edit?.(); state = boot(entries); } };
 }
+
+test("a missing control grant fences only that catalog entry before and after a restart", async t => {
+  const f = fixture(t);
+  await f.link();
+  f.a.markers.configured = false;
+  f.reboot();
+  await f.send(f.a.peerId, "no grant");
+  assert.match(f.sent.at(-1)!.view.text, /контрольные сообщения/u);
+  await f.send(f.b.peerId, "valid marker");
+  assert.deepEqual(f.a.inputs, []);
+  assert.deepEqual(f.b.inputs, ["valid marker"]);
+  f.a.markers.configured = true;
+  f.reboot();
+  await f.send(f.a.peerId, "fresh marker");
+  assert.deepEqual(f.a.inputs, ["fresh marker"]);
+});
 
 test("catalog cards distinguish matching folders and offline sessions without reading history or offering a dead binding", async t => {
   const f = fixture(t);
