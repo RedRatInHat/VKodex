@@ -309,6 +309,136 @@ test("App Server executor rechecks access before dispatch and does not mutate af
   } finally { executor.close(); }
 });
 
+test("a native start, completion or disconnect during VK authorization cannot dispatch a stale start or steer", async () => {
+  for (const change of ["start", "complete", "disconnect", "replace"] as const) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    if (change !== "start") rpc.activeTurnId = "initial";
+    try {
+      await assert.rejects(executor.submitWithReceipt(request(async () => {
+        if (change === "disconnect") return rpc.disconnect();
+        const complete = change === "complete";
+        rpc.activeTurnId = complete ? null : "manual";
+        rpc.emit({ method: complete ? "turn/completed" : "turn/started",
+          params: { threadId: task.threadId, turn: { id: complete ? "initial" : "manual" } } });
+      })), ActionRejectedError, change);
+      assert.equal(rpc.requests.filter(item => item.options.mutating).length, 0, change);
+      assert.equal(executor.executionSnapshot(task).activeTurnId, change === "disconnect" ? null : rpc.activeTurnId);
+    } finally { executor.close(); }
+  }
+});
+
+test("a manual turn that arrives before the wire write cancels the stale VK command", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  const send = rpc.request.bind(rpc);
+  rpc.request = async (method, params, options) => {
+    if (method === "turn/start") {
+      rpc.activeTurnId = "manual";
+      rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "manual" } } });
+      options?.assertBeforeWrite?.();
+    }
+    return send(method, params, options);
+  };
+  try {
+    await assert.rejects(executor.submitWithReceipt(request()), ActionRejectedError);
+    assert.equal(rpc.requests.filter(item => item.options.mutating).length, 0);
+    assert.deepEqual(await executor.submitWithReceipt({ ...request(), operationId: "fresh" }),
+      { mode: "steer", turnId: "manual" });
+  } finally { executor.close(); }
+});
+
+test("a cached idle profile reads the current native turn before choosing start or steer", async () => {
+  for (const shape of ["active", "unknown", "event", "uncertain-release"] as const) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    try {
+      await executor.ensureOpen(task);
+      if (shape === "uncertain-release") executor.release(task, Promise.reject(new Error("lost unsubscribe")));
+      rpc.activeTurnId = "manual";
+      rpc.runtimeStatus = shape === "event" ? "idle" : "active";
+      const send = rpc.request.bind(rpc);
+      rpc.request = async (method, params, options) => {
+        if (method === "thread/read" && shape === "event")
+          rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "manual" } } });
+        if (method === "thread/turns/list") return { data: shape === "unknown" ?
+          [{ id: "last", status: "completed" }, { id: "old", status: "inProgress" }] :
+          [{ id: "manual", status: "inProgress" }] };
+        return send(method, params, options);
+      };
+      if (shape === "unknown") await assert.rejects(executor.submitWithReceipt(request()), ActionRejectedError);
+      else assert.deepEqual(await executor.submitWithReceipt(request()), { mode: "steer", turnId: "manual" });
+      assert.deepEqual(rpc.requests.filter(item => item.options.mutating).map(item => [item.method, item.params.expectedTurnId]),
+        shape === "unknown" ? [] : [["turn/steer", "manual"]]);
+      assert.equal(rpc.requests.filter(item => item.method === "thread/resume").length, 1);
+    } finally { executor.close(); }
+  }
+});
+
+test("a repeated observer snapshot does not revoke unchanged prompt authority", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  try {
+    const result = await executor.submitWithReceipt(request(async () => {
+      executor.acceptResumedTask(task, { thread: { id: task.threadId, status: { type: "idle" } },
+        initialTurnsPage: { data: [] }, model: "model-a", reasoningEffort: "high" });
+    }));
+    assert.deepEqual(result, { mode: "start", turnId: "started-turn" });
+  } finally { executor.close(); }
+});
+
+test("a settings event cannot turn an in-flight active read into permission to start", async () => {
+  for (const boundary of ["thread/read", "thread/turns/list"]) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    try {
+      await executor.ensureOpen(task);
+      rpc.runtimeStatus = "active";
+      const send = rpc.request.bind(rpc);
+      rpc.request = async (method, params, options) => {
+        if (method === boundary) rpc.emit({ method: "thread/settings/updated",
+          params: { threadId: task.threadId, threadSettings: { model: "model-b" } } });
+        return send(method, params, options);
+      };
+      await assert.rejects(executor.submitWithReceipt(request()), ActionRejectedError);
+      assert.equal(rpc.requests.filter(item => item.options.mutating).length, 0);
+    } finally { executor.close(); }
+  }
+});
+
+test("an acknowledged start cannot restore a stale turn after a disconnect or a newer manual start", async () => {
+  for (const disconnect of [true, false]) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    const send = rpc.request.bind(rpc);
+    rpc.request = async (method, params, options) => {
+      const result = await send(method, params, options);
+      if (method === "turn/start") {
+        if (disconnect) rpc.disconnect();
+        else rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "manual" } } });
+      }
+      return result;
+    };
+    try {
+      assert.deepEqual(await executor.submitWithReceipt(request()), { mode: "start", turnId: "started-turn" });
+      assert.equal(executor.executionSnapshot(task).activeTurnId, disconnect ? null : "manual");
+    } finally { executor.close(); }
+  }
+});
+
+test("a paired submission stays on its generation and tolerates duplicate live notifications", async () => {
+  let generation = 3;
+  const rpc = Object.assign(new FakeRpc(), { currentInitializedSession: () => ({ generation, initializeResult: {} }) });
+  rpc.activeTurnId = "manual";
+  const executor = new AppServerTaskExecutor(rpc);
+  try {
+    await assert.rejects(executor.submitWithReceipt(request(async () => { generation++; })), ActionRejectedError);
+    assert.equal(rpc.requests.filter(item => item.options.mutating).length, 0);
+    rpc.disconnect();
+    const result = await executor.submitWithReceipt(request(async () => {
+      rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "manual" } } });
+      rpc.emit({ method: "thread/settings/updated", params: { threadId: task.threadId,
+        threadSettings: { model: "model-a", effort: "high" } } });
+    }));
+    assert.deepEqual(result, { mode: "steer", turnId: "manual" });
+    assert.deepEqual(rpc.requests.filter(item => item.options.mutating).map(item => item.options.expectedGeneration), [4]);
+  } finally { executor.close(); }
+});
+
 test("an unavailable owner before dispatch is a retryable route failure, not an uncertain mutation", async () => {
   const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
   try {

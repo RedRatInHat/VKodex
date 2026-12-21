@@ -92,18 +92,18 @@ export class AppServerTaskExecutor {
     this.releasing.set(key, work);
   }
 
-  private async waitForRelease(task: TaskRef): Promise<boolean> {
+  private async waitForRelease(task: TaskRef): Promise<JsonObject | null> {
     const key = taskKey(task);
     await this.releasing.get(key);
-    if (!this.uncertainReleases.has(key) || !this.loaded.has(key)) return false;
+    if (!this.uncertainReleases.has(key) || !this.loaded.has(key)) return null;
     const result = await this.rpc.request("thread/read", { threadId: task.threadId, includeTurns: false });
     const thread = isObject(result.thread) ? result.thread : null;
-    if (!thread || thread.id !== task.threadId) throw new AppServerUnavailableError();
-    if (isObject(thread.status) && thread.status.type === "notLoaded") {
+    if (!thread || thread.id !== task.threadId || !isObject(thread.status)) throw new AppServerUnavailableError();
+    if (thread.status.type === "notLoaded") {
       this.forget(task); this.retireQuestion(task.threadId, new Error("Task unloaded"));
     }
     else this.uncertainReleases.delete(key);
-    return true;
+    return thread;
   }
 
   /** A state stream and the command executor share one profile App Server.
@@ -126,7 +126,16 @@ export class AppServerTaskExecutor {
       activeTurnId, awaitingTurnId: runtimeActive && !activeTurnId,
       model: idOf(result.model), effort: idOf(result.reasoningEffort),
     };
-    this.loaded.set(taskKey(task), loaded);
+    return this.remember(taskKey(task), loaded);
+  }
+
+  /** A command retains this object until its last pre-write check. Repeated
+   * notifications of the same state must not cancel a valid submission. */
+  private remember(key: string, loaded: LoadedTask): LoadedTask {
+    const previous = this.loaded.get(key);
+    if (previous && previous.activeTurnId === loaded.activeTurnId && previous.awaitingTurnId === loaded.awaitingTurnId &&
+        previous.model === loaded.model && previous.effort === loaded.effort) return previous;
+    this.loaded.set(key, loaded);
     return loaded;
   }
 
@@ -179,24 +188,37 @@ export class AppServerTaskExecutor {
     if (loaded.awaitingTurnId)
       throw new ActionRejectedError("Codex ещё не подтвердил номер текущего хода. Сообщение не отправлено.");
     if (this.questions.has(request.task.threadId)) throw new ActionRejectedError("В задаче открыт вопрос Codex. Сначала ответь на него; сообщение не отправлено.");
+    const key = taskKey(request.task);
+    const generation = this.rpc.currentInitializedSession?.()?.generation;
+    // Both VK authorization and RPC startup can yield to a manual turn.
+    // Never reinterpret an admitted start as a steer (or the reverse).
+    const assertBeforeWrite = () => {
+      this.assertWritable(request.task.threadId);
+      if (this.loaded.get(key) !== loaded || this.releasing.has(key) || this.uncertainReleases.has(key) ||
+        this.questions.has(request.task.threadId) ||
+        (generation !== undefined && this.rpc.currentInitializedSession?.()?.generation !== generation))
+        throw new ActionRejectedError("Состояние задачи изменилось. Сообщение не отправлено. Проверь /menu.");
+    };
+    const options = { mutating: true, assertBeforeWrite, ...(generation !== undefined && { expectedGeneration: generation }) };
     await request.beforeSend?.();
-    this.assertWritable(request.task.threadId);
+    assertBeforeWrite();
     try {
       if (loaded.activeTurnId) {
         const result = await this.rpc.request("turn/steer", {
           threadId: request.task.threadId, clientUserMessageId: request.operationId,
           input: [...prepared.input], expectedTurnId: loaded.activeTurnId,
-        }, { mutating: true });
+        }, options);
         const turnId = idOf(result.turnId);
         if (!turnId || turnId !== loaded.activeTurnId) throw new UncertainActionError();
         return { mode: "steer", turnId };
       }
       const result = await this.rpc.request("turn/start", {
         threadId: request.task.threadId, clientUserMessageId: request.operationId, input: [...prepared.input],
-      }, { mutating: true });
+      }, options);
       const turnId = isObject(result.turn) ? idOf(result.turn.id) : null;
       if (!turnId) throw new UncertainActionError();
-      this.loaded.set(taskKey(request.task), { ...loaded, activeTurnId: turnId });
+      // A newer turn, a terminal event or a disconnect can precede the ACK.
+      if (this.loaded.get(key) === loaded) this.remember(key, { ...loaded, activeTurnId: turnId });
       return { mode: "start", turnId };
     } catch (error) { throw promptOperationError(error, request, loaded.activeTurnId ? "turn/steer" : "turn/start",
       loaded.activeTurnId ? "добавление сообщения в текущий ход" : "запуск нового хода"); }
@@ -281,7 +303,7 @@ export class AppServerTaskExecutor {
         await update();
       }
       const loaded = this.loaded.get(taskKey(task));
-      if (loaded) this.loaded.set(taskKey(task), { ...loaded, model, effort });
+      if (loaded) this.remember(taskKey(task), { ...loaded, model, effort });
     } catch (error) { throw operationError(error); }
   }
 
@@ -508,6 +530,17 @@ export class AppServerTaskExecutor {
     this.archiveGroups.delete(threadId);
   }
 
+  /** A native turn notification can supersede a pending read. An idle
+   * replacement (including a settings change) cannot authorize a start
+   * from the superseded snapshot. */
+  private newerTurn(key: string, cached: LoadedTask): LoadedTask | null {
+    const current = this.loaded.get(key);
+    if (!current) throw new AppServerUnavailableError();
+    if (current === cached) return null;
+    if (current.activeTurnId) return current;
+    throw new ActionRejectedError("Состояние задачи изменилось. Обнови /menu и повтори команду.");
+  }
+
   private async resume(task: TaskRef): Promise<LoadedTask> {
     try {
       const verified = await this.waitForRelease(task);
@@ -516,29 +549,40 @@ export class AppServerTaskExecutor {
       if (cached) {
         if (cached.awaitingTurnId) {
           const snapshot = await this.resumeForStream(task);
-          const current = this.loaded.get(key);
-          if (current !== cached) {
-            if (current) return current;
-            throw new AppServerUnavailableError();
-          }
+          const current = this.newerTurn(key, cached);
+          if (current) return current;
           const thread = isObject(snapshot.thread) ? snapshot.thread : null;
           if (!thread || !isObject(thread.status) || !["active", "idle"].includes(String(thread.status.type)))
             throw new AppServerUnavailableError();
           return this.acceptResumedTask(task, snapshot);
         }
-        if (cached.activeTurnId || verified) return cached;
+        if (cached.activeTurnId) return cached;
         // The native owner may unload an idle task without closing this App
         // Server connection. A stale local cache then makes turn/start fail
         // with -32600 even though thread/read and a fresh resume both work.
-        const read = await this.rpc.request("thread/read", { threadId: task.threadId, includeTurns: false });
-        const thread = isObject(read.thread) && read.thread.id === task.threadId ? read.thread : null;
-        if (!thread || !isObject(thread.status)) throw new AppServerUnavailableError();
-        if (thread.status.type !== "notLoaded") return cached;
+        const thread = verified ?? (await this.rpc.request("thread/read", { threadId: task.threadId, includeTurns: false })).thread;
+        if (!isObject(thread) || thread.id !== task.threadId || !isObject(thread.status)) throw new AppServerUnavailableError();
+        const current = this.newerTurn(key, cached);
+        if (current) return current;
+        if (thread.status.type === "active") {
+          // A manual start may have no notification on this connection yet.
+          // Use only the newest native turn, without reacquiring ownership.
+          const page = await this.rpc.request("thread/turns/list", {
+            threadId: task.threadId, limit: 1, sortDirection: "desc", itemsView: "full",
+          }, { timeoutMs: 45_000 });
+          const latest = this.newerTurn(key, cached);
+          if (latest) return latest;
+          return this.acceptResumedTask(task, { thread, initialTurnsPage: page, model: cached.model, reasoningEffort: cached.effort });
+        }
+        if (thread.status.type === "idle") return cached;
+        if (thread.status.type !== "notLoaded") throw new AppServerUnavailableError();
         this.forget(task);
         this.retireQuestion(task.threadId, new Error("Task unloaded"));
       }
-      const result = await this.resumeNative(task);
-      return this.loaded.get(taskKey(task)) ?? this.acceptResumedTask(task, result);
+      await this.resumeNative(task);
+      const current = this.loaded.get(key);
+      if (!current) throw new AppServerUnavailableError();
+      return current;
     } catch (error) { throw operationError(error, "подключение к задаче"); }
   }
 
@@ -602,16 +646,16 @@ export class AppServerTaskExecutor {
     for (const [key, loaded] of entries) {
       if (notification.method === "thread/settings/updated" && isObject(notification.params.threadSettings)) {
         const settings = notification.params.threadSettings;
-        this.loaded.set(key, { ...loaded, model: idOf(settings.model) ?? loaded.model,
+        this.remember(key, { ...loaded, model: idOf(settings.model) ?? loaded.model,
           effort: Object.hasOwn(settings, "effort") ? idOf(settings.effort) : loaded.effort });
       } else if (notification.method === "turn/started" && isObject(notification.params.turn)) {
         const turnId = idOf(notification.params.turn.id);
-        if (turnId) this.loaded.set(key, { ...loaded, activeTurnId: turnId, awaitingTurnId: false });
+        if (turnId) this.remember(key, { ...loaded, activeTurnId: turnId, awaitingTurnId: false });
       } else if (loaded.awaitingTurnId && notification.method === "thread/status/changed" && isObject(notification.params.status)
         && notification.params.status.type === "idle") {
-        this.loaded.set(key, { ...loaded, awaitingTurnId: false });
+        this.remember(key, { ...loaded, awaitingTurnId: false });
       } else if (notification.method === "turn/completed" && isObject(notification.params.turn)
-        && notification.params.turn.id === loaded.activeTurnId) this.loaded.set(key, { ...loaded, activeTurnId: null });
+        && notification.params.turn.id === loaded.activeTurnId) this.remember(key, { ...loaded, activeTurnId: null });
     }
   }
 
