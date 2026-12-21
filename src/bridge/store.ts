@@ -1316,9 +1316,11 @@ export class BridgeStore {
       WHERE state IN ('received', 'retryable') AND payload IS NOT NULL AND COALESCE(replay_after, 0) <= ? LIMIT 1`).get(now);
     if (!due) return [];
     return this.atomic(() => {
+      // A wall-clock correction can timestamp a burst's tail before its
+      // first fragment. Recover in insertion order, including across pages.
       const rows = this.db.prepare(`SELECT id, payload FROM bridge_inbox
         WHERE state IN ('received', 'retryable') AND payload IS NOT NULL AND COALESCE(replay_after, 0) <= ?
-        ORDER BY received_at, rowid LIMIT ?`).all(now, limit) as { id: string; payload: string }[];
+        ORDER BY rowid LIMIT ?`).all(now, limit) as { id: string; payload: string }[];
       const inputs = rows.map(row => {
         const input: unknown = JSON.parse(row.payload);
         if (!input || typeof input !== "object" || Array.isArray(input)

@@ -2088,6 +2088,23 @@ test("an online task keeps its explicit open action in Share without adding it t
   assert.equal(s.desktop.opened.length, 1);
 });
 
+test("replay after a clock correction never submits a tail on its own or lets a later request overtake the burst", async t => {
+  const s = setup(t); s.attach();
+  const parts = [s.input("a".repeat(3000), peerId), s.input("tail", peerId)];
+  const later = s.input("next", peerId);
+  const time = Date.now() - 30_000;
+  const events = [...parts, later];
+  for (const [i, input] of events.entries()) s.store.receiveInput(input, time - i);
+  s.store.saveInputBatch({ id: "sealed", peerId, parts, startedAt: time, updatedAt: time - 1, state: "dispatching" });
+  s.store.recover();
+  s.manager.recoverInputs();
+  await s.manager.idle();
+  for (const input of events) await s.manager.handle(input);
+  assert.deepEqual(s.desktop.submissions.map(entry => entry.text), [parts.map(p => p.text).join("\n"), later.text]);
+  assert.equal(s.store.replayableInputStats().count, 0);
+  assert.deepEqual(s.store.inputBatches(), []);
+});
+
 test("a crash behind a busy peer restores each sealed burst, intervening text and the collecting tail in order", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-burst-order-"));
   const file = path.join(root, "queue.sqlite");
