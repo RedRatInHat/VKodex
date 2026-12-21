@@ -57,7 +57,10 @@ test("provider data requires the new lease before and after rollback and still h
   const contender = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code],
     { windowsHide: true, stdio: "ignore" });
   assert.deepEqual(await once(contender, "exit"), [0, null]);
-  const check = () => promisify(execFile)(process.execPath, ["--import", "tsx", "src/desktop/check-rollback.ts", db],
+  // Windows runners expose TEMP through an 8.3 alias. Exercise the lease and
+  // the journal checks with the canonical path required by maintenance tools.
+  const journal = realpathSync.native(db);
+  const check = () => promisify(execFile)(process.execPath, ["--import", "tsx", "src/desktop/check-rollback.ts", journal],
     { windowsHide: true, encoding: "utf8" });
   await assert.rejects(check(), /Stop VKodex/u);
   rollback.close();
