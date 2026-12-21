@@ -572,9 +572,14 @@ export class DesktopVkGateway implements BridgeChat {
       const hits = messages.filter(m => m.peer_id === peer && m.from_id === -group && m.random_id === randomId);
       if (!hits.length) return undefined;
       const m = hits[0];
-      if (hits.length !== 1 || !m || m.deleted || m.text !== boundedInteractiveView(view).text ||
-          !sameAttachments(view.attachments, m.attachments) || !Number.isSafeInteger(m.conversation_message_id) ||
-          m.conversation_message_id < 1) return null;
+      if (hits.length !== 1 || !m) { search?.conflict("duplicate"); return null; }
+      if (m.deleted) { search?.conflict("deleted"); return null; }
+      if (!Number.isSafeInteger(m.conversation_message_id) || m.conversation_message_id < 1) {
+        search?.conflict("invalid-id"); return null;
+      }
+      if (m.text !== boundedInteractiveView(view).text || !sameAttachments(view.attachments, m.attachments)) {
+        search?.conflict("content"); return null;
+      }
       return { peerId: peer, conversationMessageId: m.conversation_message_id };
     };
     try {
@@ -582,7 +587,7 @@ export class DesktopVkGateway implements BridgeChat {
       // may become visible while the worker is still scanning older IDs.
       const { items } = await this.vk.api.messages.getHistory({ peer_id: peer, count: 100, group_id: group });
       const recent = match(items);
-      if (recent !== undefined || items.length < 100) return recent ?? null;
+      if (recent !== undefined || (items.length < 100 && search?.before == null)) return recent ?? null;
       if (items.some(m => m.peer_id !== peer || !Number.isSafeInteger(m.conversation_message_id))) return null;
       // Conversation-local IDs do not shift under concurrent traffic.
       // Limit each retry to one older window, even for a very busy lane.

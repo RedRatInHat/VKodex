@@ -64,6 +64,32 @@ test("authenticated WebSocket App Server client reconnects without closing the s
   } finally { await first.close(); await native.close(); }
 });
 
+test("WebSocket final guard rejects stale turn writes while keeping the same initialized session", async () => {
+  const native = await fixture();
+  const client = createAppServerWebSocketConnection(native.url, native.token, 3000);
+  try {
+    const { generation } = await client.initializedSession();
+    let checks = 0;
+    for (const method of ["turn/start", "turn/steer"]) {
+      let current = true;
+      const pending = client.request(method, { threadId: "isolated" }, {
+        mutating: true, expectedGeneration: generation,
+        assertBeforeWrite() { checks++; if (!current) throw Error("manual turn changed"); },
+      });
+      current = false;
+      await assert.rejects(pending, /manual turn changed/u);
+    }
+    await client.request("thread/read", { threadId: "isolated" });
+    assert.deepEqual(native.methods, ["initialize", "initialized", "thread/read"]);
+    await client.request("turn/steer", { threadId: "isolated", expectedTurnId: "latest" }, {
+      mutating: true, expectedGeneration: generation, assertBeforeWrite() { checks++; },
+    });
+    assert.equal(checks, 3);
+    assert.equal(native.connections, 1);
+    assert.deepEqual(native.methods.slice(3), ["turn/steer"]);
+  } finally { await client.close(); await native.close(); }
+});
+
 test("WebSocket loss keeps an in-flight mutation uncertain and reconnects for reads", async () => {
   const native = await fixture();
   const client = createAppServerWebSocketConnection(native.url, native.token, 1000);

@@ -275,10 +275,12 @@ export class BridgeHealthMonitor {
     // FAILED, although a VK rate-limit remains visible as DEGRADED.
     const deliveryState: HealthState = criticalAge > 5 * 60_000
       ? "failed"
-      : delivery.pauseRemainingMs > 0 || criticalAge > 30_000 || unresolvedFailure !== null
+      : delivery.receiptConflicts > 0 || delivery.pauseRemainingMs > 0 || criticalAge > 30_000 || unresolvedFailure !== null
         ? "degraded"
         : "ok";
-    const failureDetail = unresolvedFailure ? ` Последний сбой: ${unresolvedFailure.type}, ${unresolvedFailure.kind}/${unresolvedFailure.operation}.` : "";
+    const failureDetail = (delivery.receiptConflicts
+      ? ` Противоречивых квитанций VK — ${delivery.receiptConflicts}. Нужна ручная сверка. Повторной отправки не будет.` : "") +
+      (unresolvedFailure ? ` Последний сбой: ${unresolvedFailure.type}, ${unresolvedFailure.kind}/${unresolvedFailure.operation}.` : "");
     checks.push(readbackHealth("/health", nativeDenials(this.store, this.access).length, {
       name: "vk_delivery",
       state: deliveryState,

@@ -80,6 +80,7 @@ export class DeliveryWorker {
       try {
         receipt = await this.chat.findSent(d.peerId, d.firstView, d.id, {
           before, authorize,
+          conflict: reason => this.store.recordReadbackConflict(d, reason),
           advance: next => { if (next !== before && current()) this.store.setValue(cursor, next); },
         });
         if (before !== null && receipt) this.store.setValue(cursor, null);
@@ -226,7 +227,8 @@ export class DeliveryWorker {
           if (held.has(lane)) continue;
           // A denied readback keeps its lane ordered without consuming a
           // delivery attempt or polling VK again after a process restart.
-          if (this.store.readbackDenial(delivery, this.gate.access)) { held.add(lane); continue; }
+          if (this.store.readbackDenial(delivery, this.gate.access) ||
+              (delivery.firstView && !delivery.handle && this.store.readbackConflict(delivery))) { held.add(lane); continue; }
         } catch { void this.applications.disconnect(provider); continue; }
         if (this.now() < (this.retries.get(delivery.id)?.after ?? 0)) { held.add(lane); continue; }
         if (attempted >= this.maxDeliveriesPerFlush) return;
@@ -247,6 +249,7 @@ export class DeliveryWorker {
         }
         continue;
       }
+      if (delivery.firstView && !delivery.handle && this.store.readbackConflict(delivery)) continue;
       if (this.suppressed(delivery)) { this.store.skipPresentation(delivery); continue; }
       if (this.store.readbackDenial(delivery, this.gate.access)) {
         this.store.skipDeniedIndicatorCleanup(delivery, this.gate.access);

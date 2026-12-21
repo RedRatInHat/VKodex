@@ -70,6 +70,21 @@ function currentFormat(db: Database) {
   throw Error("Unexpected binding schema");
 }
 
+/** Check even when a binary downgrade needs no binding schema change. Older
+ * releases cannot see sealed work or remember contradictory VK receipts.
+ * Catalog-only migration fixtures and old stores can lack the newer tables. */
+export function assertRollbackQueuesEmpty(db: Database): void {
+  const exists = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?");
+  if (exists.get("bridge_sealed_input_batches") && db.prepare("SELECT 1 FROM main.bridge_sealed_input_batches LIMIT 1").get())
+    throw Error("Cannot roll back with sealed inputs");
+  if (exists.get("bridge_input_batches") && db.prepare("SELECT 1 FROM main.bridge_input_batches LIMIT 1").get())
+    throw Error("Cannot roll back with pending input batches");
+  if (exists.get("bridge_values") && db.prepare("SELECT 1 FROM main.bridge_values WHERE key GLOB 'vk-receipt-conflict:*' LIMIT 1").get() &&
+      db.prepare(`SELECT 1 FROM main.bridge_delivery d JOIN main.bridge_values v ON v.key='vk-receipt-conflict:' || d.peer_id || ':' || d.id
+        WHERE d.first_view IS NOT NULL AND d.handle IS NULL AND d.revision > d.delivered_revision LIMIT 1`).get())
+    throw Error("Cannot roll back with conflicting VK receipts");
+}
+
 /** Explicit maintenance on an offline database. Never called on ordinary open.
  * Keep the existing table name for inbound foreign keys. Rebuild only this
  * table, preserving even its rowids, peer uniqueness and source-scoped keys. */
@@ -81,6 +96,7 @@ export function migrateBindingProviders(db: Database, target: Format): void {
     if (db.pragma("foreign_keys", { simple: true })) throw Error("Cannot isolate binding migration");
     db.transaction(() => {
       const { format, quoted } = currentFormat(db);
+      if (target === "legacy") assertRollbackQueuesEmpty(db);
       if (format === target) return;
       if (target === "legacy" && db.prepare("SELECT 1 FROM bridge_bindings WHERE provider NOT IN ('codex','opencode') LIMIT 1").get())
         throw Error("Cannot roll back with additional application bindings");

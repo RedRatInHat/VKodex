@@ -53,6 +53,7 @@ function promptOperationError(error: unknown, request: SubmitTaskRequest,
 export class AppServerTaskExecutor {
   private readonly loaded = new Map<string, LoadedTask>();
   private readonly resuming = new Map<string, PendingResume>();
+  private readonly starting = new Set<{ threadId: string; completed: Set<string> }>();
   // The stream publishes its initial snapshot after returning through the
   // start gate. Null means the shared resume already updated this executor.
   private readonly streamBasis = new WeakMap<JsonObject, LoadedTask | null>();
@@ -227,14 +228,20 @@ export class AppServerTaskExecutor {
         if (!turnId || turnId !== loaded.activeTurnId) throw new UncertainActionError();
         return { mode: "steer", turnId };
       }
-      const result = await this.rpc.request("turn/start", {
-        threadId: request.task.threadId, clientUserMessageId: request.operationId, input: [...prepared.input],
-      }, options);
-      const turnId = isObject(result.turn) ? idOf(result.turn.id) : null;
-      if (!turnId) throw new UncertainActionError();
-      // A newer turn, a terminal event or a disconnect can precede the ACK.
-      if (this.loaded.get(key) === loaded) this.remember(key, { ...loaded, activeTurnId: turnId });
-      return { mode: "start", turnId };
+      // A fast turn can finish before its ACK without a started notification.
+      // Correlate only terminal IDs seen during this request on this client.
+      const pending = { threadId: request.task.threadId, completed: new Set<string>() };
+      this.starting.add(pending);
+      try {
+        const result = await this.rpc.request("turn/start", {
+          threadId: request.task.threadId, clientUserMessageId: request.operationId, input: [...prepared.input],
+        }, options);
+        const turnId = isObject(result.turn) ? idOf(result.turn.id) : null;
+        if (!turnId) throw new UncertainActionError();
+        if (this.loaded.get(key) === loaded && !pending.completed.has(turnId))
+          this.remember(key, { ...loaded, activeTurnId: turnId });
+        return { mode: "start", turnId };
+      } finally { this.starting.delete(pending); }
     } catch (error) { throw promptOperationError(error, request, loaded.activeTurnId ? "turn/steer" : "turn/start",
       loaded.activeTurnId ? "добавление сообщения в текущий ход" : "запуск нового хода"); }
   }
@@ -672,6 +679,9 @@ export class AppServerTaskExecutor {
     }
     if ((notification.method === "turn/started" || notification.method === "turn/completed") && isObject(notification.params.turn)) {
       const id = idOf(notification.params.turn.id);
+      if (id && notification.method === "turn/completed") {
+        for (const pending of this.starting) if (pending.threadId === threadId) pending.completed.add(id);
+      }
       if (id) for (const pending of this.resuming.values()) {
         if (pending.threadId !== threadId) continue;
         if (notification.method === "turn/started") pending.observedTurn = id;

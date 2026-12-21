@@ -731,6 +731,61 @@ test("lost VK receipt is found below the latest 100 messages after a worker rest
   assert.equal(s.store.pendingDeliveries().length, 0);
 });
 
+for (const scenario of ["conflict", "absent", "short"] as const) {
+  test("a VK receipt after reopening the store respects prior evidence: " + scenario, async t => {
+    const file = path.join(await mkdtemp(path.join(os.tmpdir(), "vk-receipt-")), "store.sqlite");
+    const vk = new VK({ token: "fixture-token" });
+    const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" });
+    const peer = access.ownerId;
+    let writes = 0, reads = 0, stage = 0, now = Date.now(), id = 0;
+    const proof = (cmid: number, text: string) =>
+      ({ peer_id: peer, from_id: -202, conversation_message_id: cmid, text, random_id: id });
+    t.mock.method(vk.api, "callWithRequest", async ({ method, params }: {
+      method: string; params: { random_id: number; conversation_message_ids: number[] } }) => {
+      if (method === "messages.send") { writes++; id = params.random_id; return []; }
+      reads++;
+      if (method === "messages.getHistory") {
+        if (stage && scenario !== "short") return { count: 1, items: [proof(301, "answer")] };
+        return { count: 300, items: Array.from({ length: stage ? 2 : 100 }, (_, i) =>
+          ({ peer_id: peer, from_id: 101, conversation_message_id: 300 - i })) };
+      }
+      assert.equal(method, "messages.getByConversationMessageId");
+      assert.equal(params.conversation_message_ids[0], stage ? 150 : 200);
+      const items = stage ? [proof(135, "answer")] : scenario === "conflict" ? [proof(183, "different")] : [];
+      return { count: items.length, items };
+    });
+    const worker = (store: BridgeStore) =>
+      new DeliveryWorker(new DesktopVkGateway(config, vk, 0), store, new AccessGate(access, store), 0, () => now);
+    const store = new BridgeStore(file);
+    try {
+      store.enqueue("delayed", peer, { text: "answer" });
+      const first = worker(store);
+      await first.flush();
+      now += 15_000;
+      await first.flush();
+      assert.equal(store.deliveryHandle("delayed"), null);
+      assert.equal(reads, 2);
+    } finally { store.close(); }
+    stage++;
+    now += 60_000;
+    const reopened = new BridgeStore(file);
+    t.after(() => reopened.close());
+    reopened.recover();
+    await worker(reopened).flush();
+    assert.equal(writes, 1);
+    if (scenario === "conflict") {
+      assert.equal(reopened.deliveryHandle("delayed"), null);
+      assert.equal(reads, 2);
+      assert.equal(reopened.pendingDeliveries().length, 1);
+      assert.equal(reopened.deliveryHealth().receiptConflicts, 1);
+    } else {
+      assert.deepEqual(reopened.deliveryHandle("delayed"),
+        { peerId: peer, conversationMessageId: scenario === "short" ? 135 : 301 });
+      assert.equal(reopened.pendingDeliveries().length, 0);
+    }
+  });
+}
+
 test("a VK receipt search rechecks the head and authorization without advancing past conflicts or denied pages", async t => {
   const vk = new VK({ token: "fixture-token" });
   const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" });
@@ -738,7 +793,9 @@ test("a VK receipt search rechecks the head and authorization without advancing 
   const receipt = { peer_id: peerId, from_id: -202, random_id: 42, conversation_message_id: 201, text: "ok" };
   const head = Array.from({ length: 100 }, (_, i) => ({ ...receipt, from_id: 101, conversation_message_id: 300 - i }));
   let pages = 0, allowed = false, denied = false;
+  const conflicts: string[] = [];
   const search = { before: 100, authorize: async () => { if (!allowed) throw Error("revoked"); },
+    conflict: (reason: string) => { conflicts.push(reason); },
     advance: () => assert.fail("a failed observation must not advance the cursor") };
   t.mock.method(vk.api, "callWithRequest", async ({ method }: { method: string }) => {
     if (method === "messages.getHistory") return { count: 300, items: head };
@@ -752,12 +809,11 @@ test("a VK receipt search rechecks the head and authorization without advancing 
   assert.equal(pages, 0);
   allowed = true;
   assert.equal(await read(), null);
+  assert.deepEqual(conflicts, ["content"]);
   denied = true;
   await assert.rejects(read(), ChatHistoryDeniedError);
   assert.equal(pages, 2);
-  head[99] = receipt;
-  assert.deepEqual(await read(), { peerId, conversationMessageId: 201 });
-  assert.equal(pages, 2);
+  assert.deepEqual(conflicts, ["content"]);
 });
 
 test("common outbox rechecks disconnect at VK authorization and keeps private diagnostics available", async t => {

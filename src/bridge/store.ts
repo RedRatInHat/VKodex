@@ -9,7 +9,7 @@ import { InputJournal, installInputRoutes, messagePosition, pendingRoutePrefix, 
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { keyboardFingerprint } from "./interactive-view.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
-import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, HistoryAddress, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
+import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, HistoryAddress, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, ReceiptConflict, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { diagnosticEvent } from "./diagnostics.js";
 import { comparablePath } from "../core/paths.js";
@@ -123,6 +123,7 @@ export interface ForegroundRejectionDiagnostic extends PromptRejectionContext {
   readonly taskFingerprint?: string;
 }
 export interface DeliveryHealthStats {
+  readonly receiptConflicts: number;
   readonly activePending: number;
   readonly criticalPending: number;
   readonly criticalOldestId: number | null;
@@ -1245,6 +1246,20 @@ export class BridgeStore {
     return [prefix, access.groupId, access.ownerId, d.peerId, d.bindingId, d.id, d.kind === "activity" ? 1 : d.revision].join(":");
   }
 
+  // The random_id is the immutable AUTOINCREMENT delivery ID. Edits keep
+  // that ID and first_view, so a later revision must not clear a conflict.
+  readbackConflict(d: Pick<Delivery, "peerId" | "id">) {
+    return this.getValue<{ reason: ReceiptConflict }>(`vk-receipt-conflict:${d.peerId}:${d.id}`);
+  }
+
+  recordReadbackConflict(d: Delivery, reason: ReceiptConflict) {
+    if (!d.firstView || d.handle) return;
+    this.db.prepare(`INSERT OR IGNORE INTO bridge_values(key,value)
+      SELECT 'vk-receipt-conflict:' || peer_id || ':' || id, ? FROM bridge_delivery
+      WHERE id=? AND key=? AND peer_id=? AND binding_id IS ? AND first_view=? AND handle IS NULL`)
+      .run(JSON.stringify({ reason }), d.id, d.key, d.peerId, d.bindingId, JSON.stringify(d.firstView));
+  }
+
   readbackDenial(d: Delivery, access: OwnerAccess) {
     if (!d.firstView || d.handle) return undefined;
     const key = this.readbackKey(d, access);
@@ -1448,6 +1463,8 @@ export class BridgeStore {
   quickCheck(): boolean { return this.db.pragma("quick_check", { simple: true }) === "ok"; }
   deliveryHealth(now = Date.now()): DeliveryHealthStats {
     const row = this.db.prepare(`SELECT
+      COUNT(CASE WHEN d.first_view IS NOT NULL AND d.handle IS NULL AND EXISTS
+        (SELECT 1 FROM bridge_values WHERE key='vk-receipt-conflict:' || d.peer_id || ':' || d.id) THEN 1 END) AS conflicts,
       SUM(CASE WHEN d.binding_id IS NULL OR (b.attached = 1 AND b.peer_id = d.peer_id) THEN 1 ELSE 0 END) AS active,
       SUM(CASE WHEN (d.binding_id IS NULL OR (b.attached = 1 AND b.peer_id = d.peer_id)) AND d.kind IN ('send', 'panel') THEN 1 ELSE 0 END) AS critical,
       MIN(CASE WHEN (d.binding_id IS NULL OR (b.attached = 1 AND b.peer_id = d.peer_id)) AND d.kind IN ('send', 'panel') THEN d.id END) AS critical_oldest_id,
@@ -1455,9 +1472,10 @@ export class BridgeStore {
       SUM(CASE WHEN d.binding_id IS NOT NULL AND (b.id IS NULL OR b.attached <> 1 OR b.peer_id <> d.peer_id) THEN 1 ELSE 0 END) AS inactive
       FROM bridge_delivery d LEFT JOIN bridge_bindings b ON b.id = d.binding_id
       WHERE d.revision > d.delivered_revision AND d.kind IN ('send', 'commentary', 'panel', 'activity', 'delete')`).get() as {
-        active: number | null; critical: number | null; critical_oldest_id: number | null; stream: number | null; inactive: number | null;
+        conflicts: number; active: number | null; critical: number | null; critical_oldest_id: number | null; stream: number | null; inactive: number | null;
       };
     return {
+      receiptConflicts: row.conflicts,
       activePending: row.active ?? 0,
       criticalPending: row.critical ?? 0,
       criticalOldestId: row.critical_oldest_id,
@@ -2353,7 +2371,7 @@ export class BridgeStore {
    * never turn a later edit into a write to someone else's answer. */
   validReceipt(d: Pick<Delivery, "id" | "peerId">, handle: MessageHandle | null): handle is MessageHandle {
     return handle?.peerId === d.peerId && Number.isSafeInteger(handle.conversationMessageId) &&
-      handle.conversationMessageId > 0 && !this.db.prepare(`SELECT 1 FROM bridge_delivery
+      handle.conversationMessageId > 0 && !this.readbackConflict(d) && !this.db.prepare(`SELECT 1 FROM bridge_delivery
         WHERE peer_id=? AND handle IS NOT NULL
         AND CASE WHEN json_valid(handle) THEN json_extract(handle, '$.conversationMessageId') END = ?
         AND id<>? LIMIT 1`).get(d.peerId, handle.conversationMessageId, d.id);

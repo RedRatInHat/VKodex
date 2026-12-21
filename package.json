@@ -39,6 +39,7 @@
     "start": "node --env-file=.env dist/src/index.js",
     "runtime:prepare": "node --import tsx src/desktop/launch.ts prepare",
     "release:prepare": "node dist/src/desktop/release-preparation.js",
+    "rollback:check": "node dist/src/desktop/check-rollback.js",
     "opencode:pilot": "node scripts/opencode-pilot.mjs",
     "desktop:probe": "node --import tsx src/desktop/launch.ts probe",
     "companion:install": "node scripts/companion.mjs install",

@@ -82,11 +82,14 @@ export interface BridgeHealthSnapshot {
 
 export const taskChatTitle = (title: string): string => `[VKodex] ${title}`.slice(0, 200);
 
+export type ReceiptConflict = "duplicate" | "deleted" | "content" | "invalid-id";
+
 /** Exclusive upper bound for the next page of a lost VK acknowledgement. */
 export interface ReceiptSearch {
   readonly before: number | null;
   authorize(): Promise<void>;
   advance(before: number | null): void;
+  conflict(reason: ReceiptConflict): void;
 }
 
 export interface BridgeChat {

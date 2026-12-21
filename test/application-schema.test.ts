@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import Database from "better-sqlite3";
-import { bindingColumns, installProviderColumn, migrateBindingProviders } from "../src/bridge/application-schema.js";
+import { assertRollbackQueuesEmpty, bindingColumns, installProviderColumn, migrateBindingProviders } from "../src/bridge/application-schema.js";
 import { BridgeStore } from "../src/bridge/store.js";
 
 function setup(quoted = false) {
@@ -24,6 +24,44 @@ function snapshot(db: Database.Database) {
     history: db.prepare("SELECT * FROM history ORDER BY rowid").all(),
   };
 }
+
+test("legacy rollback protects both generations of an input even without a format change", t => {
+  for (const legacy of [true, false]) {
+    const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }] });
+    t.after(() => store.close());
+    const db = store["db"];
+    if (legacy) migrateBindingProviders(db, "legacy");
+    const before = db.prepare("SELECT sql FROM sqlite_schema WHERE name='bridge_bindings'").get();
+    const peerId = 2000000001;
+    const batch = { peerId, parts: [], startedAt: 8, updatedAt: 9 };
+    store.saveInputBatch({ ...batch, id: "first", state: "dispatching" });
+    store.saveInputBatch({ ...batch, id: "next", state: "collecting" });
+    assert.throws(() => migrateBindingProviders(db, "legacy"), /sealed inputs/u);
+    assert.deepEqual(db.prepare("SELECT sql FROM sqlite_schema WHERE name='bridge_bindings'").get(), before);
+    assert.equal(db.pragma("foreign_keys", { simple: true }), 1);
+    assert.deepEqual(db.prepare("SELECT batch_id FROM bridge_sealed_input_batches").all(), [{ batch_id: "first" }]);
+    store.removeInputBatch(peerId, "first");
+    assert.throws(() => migrateBindingProviders(db, "legacy"), /pending input batches/u);
+    assert.deepEqual(db.prepare("SELECT batch_id FROM bridge_input_batches").all(), [{ batch_id: "next" }]);
+    store.removeInputBatch(peerId, "next");
+    migrateBindingProviders(db, "legacy");
+  }
+});
+
+test("rollback detects pending VK conflicts but ignores unrelated historical markers", t => {
+  const store = new BridgeStore(":memory:", { applications: [{ key: "lab" }] });
+  t.after(() => store.close());
+  const db = store["db"];
+  store.enqueue("test", 2000000001, { text: "answer" });
+  assert.equal(store.sending(store.pendingDeliveries()[0]!), true);
+  const pending = store.pendingDeliveries()[0]!;
+  store.setValue("vk-receipt-conflict:2000000002:" + pending.id, { reason: "content" });
+  assertRollbackQueuesEmpty(db);
+  store.recordReadbackConflict(pending, "duplicate");
+  assert.throws(() => migrateBindingProviders(db, "legacy"), /conflicting VK receipts/u);
+  assert.deepEqual(store.pendingDeliveries(), [pending]);
+  assert.deepEqual(store.readbackConflict(pending), { reason: "duplicate" });
+});
 
 test("ordinary Codex updates retain an existing host beginning with @ on both legacy schemas", t => {
   const task = { hostId: "@legacy", threadId: "same", sourceId: "x", title: "Before", workspace: process.cwd(), updatedAt: 1 };

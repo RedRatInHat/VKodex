@@ -57,6 +57,19 @@ test("provider data requires the new lease before and after rollback and still h
   const contender = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code],
     { windowsHide: true, stdio: "ignore" });
   assert.deepEqual(await once(contender, "exit"), [0, null]);
+  const check = () => promisify(execFile)(process.execPath, ["--import", "tsx", "src/desktop/check-rollback.ts", db],
+    { windowsHide: true, encoding: "utf8" });
+  await assert.rejects(check(), /Stop VKodex/u);
+  rollback.close();
+  assert.match((await check()).stdout, /checked/u);
+  const before = new BridgeStore(db, { applications: [openCodeStorage(false)] });
+  try {
+    before.saveInputBatch({ peerId: 2000000001, id: "urgent", parts: [], startedAt: 1, updatedAt: 2, state: "dispatching" });
+  } finally { before.close(); }
+  const content = await readFile(db);
+  await assert.rejects(check(), /sealed inputs/u);
+  assert.deepEqual(await readFile(db), content);
+  leases.acquireRuntimeLease(dir).close();
 });
 
 test("partial or unknown runtime formats never become a fresh legacy lease", async () => {

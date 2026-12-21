@@ -498,6 +498,30 @@ test("a settings event cannot turn an in-flight active read into permission to s
   }
 });
 
+test("completion before a start ACK cannot turn the next request into a steer to a finished turn", async () => {
+  for (const event of ["current", "other-turn", "other-thread"]) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    const send = rpc.request.bind(rpc);
+    rpc.request = async (method, params, options) => {
+      const result = await send(method, params, options);
+      if (method === "turn/start" && params?.clientUserMessageId === "operation-1") {
+        if (event === "current") rpc.activeTurnId = null;
+        rpc.emit({ method: "turn/completed", params: { threadId: event === "other-thread" ? "elsewhere" : task.threadId,
+          turn: { id: event === "other-turn" ? "older" : "started-turn", status: "completed" } } });
+      }
+      return result;
+    };
+    try {
+      assert.deepEqual(await executor.submitWithReceipt(request()), { mode: "start", turnId: "started-turn" });
+      assert.equal(executor.executionSnapshot(task).activeTurnId, event === "current" ? null : "started-turn");
+      const next = await executor.submitWithReceipt({ ...request(), operationId: "other" });
+      assert.equal(next.mode, event === "current" ? "start" : "steer");
+      assert.deepEqual(rpc.requests.filter(r => r.options.mutating).map(r => r.params.clientUserMessageId),
+        ["operation-1", "other"]);
+    } finally { executor.close(); }
+  }
+});
+
 test("an acknowledged start cannot restore a stale turn after a disconnect or a newer manual start", async () => {
   for (const disconnect of [true, false]) {
     const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
