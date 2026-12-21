@@ -75,7 +75,10 @@ function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revisio
     store.receiveInput(request);
     return [request, key(request.peerId, request.eventId)] as const;
   }
-  return { a, b, calls, received, replies, declined, store, scoped, directory, binding, input, rotate: () => ++revision,
+  // Navigation is published by the directory, independently of the
+  // adapter's immutable replies. Inspect the actual persisted VK views.
+  const panels = () => scoped.outbox.pending().filter(d => d.kind === "panel").map(d => d.view);
+  return { a, b, calls, received, replies, panels, declined, store, scoped, directory, binding, input, rotate: () => ++revision,
     status: (id: string) => notices.deliveryStatus(id),
     advance: (delta: number) => { now += delta; } };
 }
@@ -271,7 +274,7 @@ test("the session executor receives normalized commands and original prompt text
   };
   await send("pre-boundary");
   await send("/menu");
-  const models = f.replies[0]!.buttons!.find(b => b.label === "Модель")!;
+  const models = f.panels()[0]!.buttons!.find(b => b.label === "Модель")!;
   await send("/models");
   await send("ignored", models.action);
   await send("/button " + models.action);
@@ -282,7 +285,8 @@ test("the session executor receives normalized commands and original prompt text
     { kind: "model", argument: "Provider/Case", button: undefined },
     { kind: "prompt", text: "  prompt\n/compact " },
   ]);
-  assert.equal(f.replies.length, 1);
+  assert.equal(f.panels().length, 1);
+  assert.equal(f.replies.length, 0);
   assert.equal(f.calls.filter(c => c === "issued").length, 1);
   await d.stop();
 });
@@ -300,7 +304,9 @@ test("the core scopes session buttons to the admitted window and rights even if 
   };
   const open = async () => {
     await send();
-    return f.replies.at(-1)!.buttons!.find(b => b.label === "Модель")!.action;
+    const panels = f.panels();
+    assert.equal(panels.length, 1);
+    return panels[0]!.buttons!.find(b => b.label === "Модель")!.action;
   };
   const first = await open();
   admission.permissionRevision++;
@@ -330,6 +336,7 @@ test("a delayed panel must not issue controls or publish facts for a rotated ses
   await d.handle(request, key(peerId, request.eventId));
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.replies, []);
+  assert.deepEqual(f.panels(), []);
   await d.stop();
 });
 
@@ -359,10 +366,12 @@ for (const [reason, admission] of [
       assert.equal(f.store.inputState(id), "done");
     }
     assert.deepEqual(f.calls, []);
-    assert.equal(f.replies.length, 4);
-    assert.ok(f.replies[0]!.buttons?.some(b => b.label === "Статус"));
-    assert.doesNotMatch(JSON.stringify(f.replies[0]), /:models:|:compact:/u);
-    assert.ok(f.replies.slice(1).every(reply => /не отправлен|недоступ/u.test(reply.text)));
+    const panels = f.panels();
+    assert.equal(panels.length, 1);
+    assert.ok(panels[0]!.buttons?.some(b => b.label === "Статус"));
+    assert.doesNotMatch(JSON.stringify(panels[0]), /:models:|:compact:/u);
+    assert.equal(f.replies.length, 3);
+    assert.ok(f.replies.every(reply => /не отправлен|недоступ/u.test(reply.text)));
     await d.stop();
   });
 }
@@ -387,9 +396,28 @@ test("a matching connection admits fresh work and fences a reconnect during a pa
     await d.handle(input, key(peerId, input.eventId));
   }
   assert.deepEqual(f.calls, ["a message:20"]);
-  assert.equal(f.replies.length, 1);
-  assert.doesNotMatch(JSON.stringify(f.replies[0]), /:models:|:compact:/u);
+  assert.equal(f.replies.length, 0);
+  assert.equal(f.panels().length, 1);
+  assert.doesNotMatch(JSON.stringify(f.panels()[0]), /:models:|:compact:/u);
   await d.stop();
+});
+
+test("a queued session panel cannot be published after a permission change", async t => {
+  const admission = { permissionRevision: 1, window: "a".repeat(64) };
+  const f = fixture(t, admission);
+  const d = f.directory(f.a);
+  t.after(() => d.stop());
+  const input = { eventId: "message:11", peerId, senderId: access.ownerId, text: "/menu" };
+  f.store.receiveInput(input);
+  await d.handle(input, key(peerId, input.eventId));
+  const [panel] = f.scoped.outbox.pending();
+  assert.equal(panel?.kind, "panel");
+  const scope = d.deliveryScope(panel!);
+  assert.ok(scope.kind === "session");
+  assert.equal(scope.current(), true);
+  admission.permissionRevision++;
+  assert.equal(scope.current(), false);
+  assert.deepEqual(f.received, []);
 });
 
 test("a revoked private button cannot reach a still visible session after waiting in the queue", async t => {
