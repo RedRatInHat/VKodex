@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { realpathSync } from "node:fs";
-import { execFile, fork, type ForkOptions } from "node:child_process";
+import { execFile, fork, spawn, type ForkOptions } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -18,7 +18,7 @@ import { acquireRuntimeLease, prepareProviderDataDirectory } from "../src/deskto
 import { TaskManager } from "../src/bridge/manager.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
-import { openPilot, verifyModelSource } from "../src/opencode/pipe.js";
+import { inspectPilotHost, openPilot, verifyModelSource } from "../src/opencode/pipe.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
 import { pilotPin, pilotProtocol, pinHash, type PluginHost } from "../src/opencode/pilot.js";
 import { checkpointDigest, OpenCodeSession, prepareText } from "../src/opencode/session.js";
@@ -588,9 +588,25 @@ test("a renewal loaded before the next Desktop is identified keeps its history a
 
     const createArgs = [upgraded.root, String(peerId), db];
     const inspect = (id: number) => invoke("inspect-creation", db, upgraded.root, String(peerId), String(id));
-    // A Node test worker and its parent can have the exact same image
-    // identities as the simulated Desktop pair. Use an exited host.
-    await assert.rejects(inspect(reloaded.pid));
+    // Registration follows the executable pair across Desktop restarts.
+    // Windows may have recycled an exited host PID for another Node child.
+    // Hold a known different executable alive throughout the refusal check.
+    const executable = path.join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const foreign = spawn(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[void][Console]::ReadLine()"],
+      { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+    await once(foreign, "spawn");
+    const exited = once(foreign, "exit");
+    try {
+      const other = await inspectPilotHost(foreign.pid!);
+      const actual = await inspectPilotHost(newHost.pid);
+      assert.equal(other.app.pid, actual.app.pid);
+      assert.notEqual(other.programs.host, actual.programs.host);
+      await assert.rejects(inspect(foreign.pid!), /OpenCode pilot refused/u);
+      assert.equal(foreign.exitCode, null);
+    } finally {
+      foreign.stdin.end();
+      assert.deepEqual(await exited, [0, null]);
+    }
     const report = await inspect(newHost.pid);
     assert.equal(report.createSession, true);
     assert.equal(report.modelCount, 2);
