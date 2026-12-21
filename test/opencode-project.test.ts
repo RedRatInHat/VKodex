@@ -56,7 +56,9 @@ test("the Desktop loader keeps trying past ten offline relays with a bounded del
     assert.equal(await count(), 17);
   });
 
-test("one installed project relay connects an independently approved created chat without replacing the parent",
+for (const extended of [false, true]) test(
+  "one installed project relay connects an independently approved created chat without replacing the parent: " +
+    (extended ? "model picker" : "text only"),
   { skip: process.platform !== "win32", timeout: 90_000 }, async t => {
     const temp = realpathSync.native(tmpdir());
     const pid = String(process.pid);
@@ -65,10 +67,14 @@ test("one installed project relay connects an independently approved created cha
     const mod = await import(config.plugin[0]);
     const sessionID = "ses_Old", second = "ses_Fresh", projectID = "global";
     const selection = { model: { providerID: "qa", modelID: "small" }, agent: "build" };
+    const models = { providerID: "qa", ids: ["small", "large"] };
     const scope = { directory: project, projectID, version: "1.18.21" };
     const sent: string[] = [];
     let created: { id: string; title: string; time: { created: number } } | undefined;
-    const host: PluginHost = { directory: project, project: { id: projectID }, client: { session: {
+    const host: PluginHost = { directory: project, project: { id: projectID }, client: {
+      provider: { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa",
+        models: { small: { id: "small" }, large: { id: "large" } } }] } }) },
+      session: {
       get: async ({ path }) => ({ data: path.id === sessionID ? { ...scope, id: sessionID } : created }),
       list: async () => ({ data: created ? [created] : [] }),
       create: async ({ body }) => {
@@ -83,13 +89,19 @@ test("one installed project relay connects an independently approved created cha
           parts: [{ id: "prt_b", type: "text", messageID: "msg_b", sessionID, text: answer, time: { end: 1 } }] },
       ] }),
       status: async () => ({ data: {} }),
-      promptAsync: async ({ path }) => { sent.push(path.id); return { response: { status: 204 } }; },
+      promptAsync: async ({ path, body }) => {
+        assert.equal(body.model.modelID, extended ? "large" : "small");
+        sent.push(path.id);
+        return { response: { status: 204 } };
+      },
     } } };
     const plugin = await mod.VKodexPilot(host);
     t.after(async () => plugin.dispose());
     plugin.config({ share: "disabled" });
     const peer = "2000000018";
-    const parent = await invoke("pair-owner-create", root, peer, sessionID, "build", "qa", "small", "42", "101");
+    const parent = await invoke(extended ? "pair-owner-capabilities" : "pair-owner-create",
+      root, peer, sessionID, "build", "qa", "small", "42", "101",
+      ...(extended ? [JSON.stringify({ createSession: true, models })] : []));
     const connect = async (pilot: Awaited<ReturnType<typeof openPilot>>["pilot"]) => {
       for (let i = 0; i < 120 && !pilot.connection(); i++) await delay(100);
       const link = pilot.connection();
@@ -106,7 +118,7 @@ test("one installed project relay connects an independently approved created cha
     const journal = openCodeJournal(store)!;
     journal.scopeToCatalog(() => true);
     const b = journal.bind({ owner: 42, group: 101, peerId: Number(peer), source: old.pilot.source,
-      target: old.pilot.target, ownerText: true, floor: 1, boundary });
+      target: old.pilot.target, ownerText: true, floor: 1, boundary, ...(extended && { models }) });
     store.setValue("oc-state:" + b.id, { state: "idle", confirmed: Date.now() });
     const creation = new CreationJournal(store, { ownerId: 42, groupId: 101 }, b.target);
     const op = creation.reserve(null, crypto.randomUUID(), Date.now());
@@ -115,7 +127,10 @@ test("one installed project relay connects an independently approved created cha
     const result = await old.link.createSession!(op.ticket, "create");
     assert.deepEqual(result, { state: "created", sessionID: second });
     creation.finish(op, result);
-    const next = await invoke(...command);
+    for (const invalid of [{ files: true }, { compact: true }, { createSession: true },
+      { models: { ...models, ids: ["small", "other"] } }, { models: { ...models, providerID: "other" } }])
+      await assert.rejects(invoke(...command, JSON.stringify(invalid)));
+    const next = await invoke(...command, ...(extended ? [JSON.stringify({ models })] : []));
     assert.equal(next.bound, false);
     await assert.rejects(invoke(...command));
     first.close();
@@ -128,13 +143,18 @@ test("one installed project relay connects an independently approved created cha
     assert.equal(fresh.pilot.peerId, 2000000019);
     assert.deepEqual(await previous.link.attach(boundary), boundary);
     assert.equal((await fresh.link.attach()).created, true);
-    assert.equal((await fresh.link.read()).count, 0);
+    const empty = await fresh.link.read([], extended);
+    assert.equal(empty.count, 0);
+    assert.deepEqual(empty.models?.ids, extended ? models.ids : undefined);
+    if (extended) assert.match(empty.models!.after, /^empty-[a-f0-9]{64}$/u);
     assert.deepEqual(sent, []);
-    await fresh.link.submit(prepareText("new", selection));
+    const selected = extended ? { ...selection, model: { ...selection.model, modelID: "large" } } : selection;
+    await fresh.link.submit(prepareText("new", selected), empty.models?.after);
     assert.deepEqual(sent, [second]);
     assert.equal((await previous.link.read()).count, 2);
     restart.close();
-    const explicit = await openPilotSet([parent.pairing, next.pairing]);
+    if (extended) await assert.rejects(openPilot(next.pairing), /project approval/);
+    const explicit = await openPilotSet(extended ? [parent.pairing] : [parent.pairing, next.pairing]);
     t.after(() => explicit.close());
     assert.equal(explicit.unavailable, 0);
     assert.equal(explicit.conflicts, 0);

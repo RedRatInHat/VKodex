@@ -632,6 +632,59 @@ test("a confirmed empty OpenCode session accepts the first VK input without send
   await assert.rejects(again.read(), HistoryGap);
 });
 
+test("a created session offers the first model without a fake message and rejects a stale empty choice", async t => {
+  for (const race of [false, "input", "revision", "other"] as const) {
+    const f = blankProject();
+    const wire = pilot();
+    const models = { providerID: "test", ids: ["small", "large"] };
+    const ownerText = { source: f.receipt.ticket.id, peerId: 2_000_000_001, ownerId: 42, groupId: 101,
+      models, compact: true as const };
+    const witness = { receipt: f.receipt, fromSessionID: f.parent.sessionID, selection: { agent, model } };
+    const pin = { ...wire.pin, expires: null, texts: [], ownerText, witness };
+    const provider = { list: async () => ({ data: { connected: ["test"], all: [{ id: "test",
+      models: { small: { id: "small" }, large: { id: "large" } } }] } }) };
+    const host = { ...wire.host, client: { session: f.client, provider }, privateCreation: () => true };
+    const sent: unknown[] = [];
+    f.client.promptAsync = async ({ body }) => { sent.push(body); return { response: { status: 204 } }; };
+    f.client.summarize = async () => assert.fail("cannot compact an empty session");
+    const server = connectPilot(host, pin, wire.link);
+    t.after(server.dispose);
+    const client = new PilotClient(server.hello, req => {
+      void server.receive(req).then(() => {
+        for (const frame of wire.frames.splice(0)) client.receive(frame);
+        if (!wire.link.available()) client.close();
+      });
+    }, () => {}, 2000, process.pid);
+    assert.equal((await client.attach()).created, true);
+    const blank = await client.read([], true);
+    assert.deepEqual(blank.models?.ids, ["small", "large"]);
+    assert.match(blank.models!.after, /^empty-[a-f0-9]{64}$/u);
+    assert.equal(blank.compact?.after, undefined);
+    assert.throws(() => snapshotSchema.parse({ ...blank, status: "busy" }));
+    assert.throws(() => snapshotSchema.parse({ ...blank, models: { ...blank.models, after: "msg_fake" } }));
+    assert.deepEqual(sent, []);
+    const selected = { ...model, modelID: "large" };
+    const first = prepareText("test", { agent, model: selected });
+    if (race === "input") f.messages.push(user(), assistant("msg_local"));
+    if (race === "revision") Object.assign(f.row.time, { updated: f.row.time.created + 1 });
+    const position = race === "other" ? "empty-" + "a".repeat(64) : blank.models!.after;
+    assert.equal(await client.submit(first, position), race ? false : undefined);
+    assert.deepEqual(sent, race ? [] : [first]);
+    if (!race) {
+      const u = user(first.messageID, first.parts[0].text, first.parts[0].id);
+      const a = assistant("msg_answer");
+      f.messages.push({ ...u, info: { ...u.info, model: selected } },
+        { ...a, info: { ...a.info, ...selected, parentID: first.messageID } });
+      const done = await client.read([], true);
+      assert.equal(done.finals[0]?.verifiedModel, "large");
+      assert.equal(done.models?.after, "msg_answer");
+      assert.equal(done.compact?.after, "msg_answer");
+      assert.throws(() => snapshotSchema.parse({ ...done, models: blank.models }));
+    }
+    server.dispose();
+  }
+});
+
 test("a dedicated private pilot checks a creation receipt on attach without a second create or a prompt", async t => {
   const f = blankProject();
   const wire = pilot();

@@ -14,7 +14,7 @@ import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-pro
 import { commission, directoryId, inspectPilotHost, verifyCreationSource, verifyCreationUpgrade, verifyModelSource } from "../dist/src/opencode/pipe.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { desktopWitness, existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
-import { combined, inputCapabilities } from "../dist/src/opencode/capabilities.js";
+import { combined, hasInputCapabilities, inputCapabilities } from "../dist/src/opencode/capabilities.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
 const fs = new DefaultFilesystem();
@@ -29,7 +29,7 @@ const projectScope = z.object({
 const renewedProject = projectScope.extend({ projectID: z.literal("global"),
   prefixIds: z.union([z.tuple([]), projectScope.shape.prefixIds]) });
 const header = z.object({ existing: z.union([projectScope, renewedProject]).optional(), source: z.string().uuid(), app: shape, host: shape,
-  createdLinks: z.literal(true).optional(),
+  createdLinks: z.literal(true).optional(), createdCapabilities: z.literal(true).optional(),
   renewalOf: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   protocol: z.literal(pilotProtocol), expires: z.null(),
   relaySha256: z.string().regex(/^[0-9a-f]{64}$/), pluginSha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict();
@@ -304,7 +304,7 @@ async function prepare(parent, hostId, appId, { previous, nextStart } = {}, exis
   const pluginSha256 = sha(data);
   const module = path.join(root, entryName(pluginSha256));
   await fs.writeExclusive(module, data);
-  const record = header.parse({ existing, source, host, app, expires: stage.expires, createdLinks: true,
+  const record = header.parse({ existing, source, host, app, expires: stage.expires, createdLinks: true, createdCapabilities: true,
     ...(previous ? { renewalOf: pinHash(previous) } : {}),
     protocol: pilotProtocol, relaySha256: stage.relaySha256, pluginSha256 });
   if (expected) await json(path.join(root, "next-start.json"), { ...record, programs: expected.programs });
@@ -367,7 +367,9 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   const upgrade = resume?.upgrade;
   check(!!upgrade === await exists(file("model-plan.json")));
   const explicit = command === "pair-owner-capabilities"
-    ? inputCapabilities.refine(combined).parse(JSON.parse(options[2])) : undefined;
+    ? inputCapabilities.extend({ createSession: z.literal(true).optional() })
+      .refine(v => v.createSession ? hasInputCapabilities(v) : combined(v)).parse(JSON.parse(options[2])) : undefined;
+  if (explicit?.createSession) check(stage.createdCapabilities);
   const compact = resume ? !!resume.old.ownerText.compact : command === "pair-owner-compact";
   const models = resume ? !!(upgrade || resume.old.ownerText.models) : command === "pair-owner-model";
   const files = resume ? !!resume.old.ownerText.files : command === "pair-owner-files";
@@ -421,11 +423,14 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
 
 // Install only an independent, protected address. The plugin and relay are
 // already installed in the source project. Binding still belongs to VK.
-async function pairCreated(directory, originalPeer, file, ticket, peer, hostId) {
+async function pairCreated(directory, originalPeer, file, ticket, peer, hostId, capabilities) {
   check(path.isAbsolute(file) && /^[1-9]\d{9}$/.test(peer) && /^[1-9]\d{0,8}$/.test(hostId));
   const id = z.string().uuid().parse(ticket);
   const { pin, root, stage, token } = await priorApproval(directory, originalPeer);
   check(stage.createdLinks && stage.protocol === pilotProtocol && pin.ownerText?.createSession);
+  const requested = capabilities === undefined ? {} :
+    inputCapabilities.refine(hasInputCapabilities).parse(JSON.parse(capabilities));
+  if (hasInputCapabilities(requested)) check(stage.createdCapabilities);
   const approval = pinHash(pin);
   const verify = async () => {
     await verifyProjectEntry(root, stage);
@@ -439,7 +444,7 @@ async function pairCreated(directory, originalPeer, file, ticket, peer, hostId) 
   const { host, app } = await inspectPilotHost(Number(hostId));
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
   try {
-    const plan = () => pilotPin.parse({ ...planCreatedAccess(db, pin, id, Number(peer)), pid: host.pid, ppid: app.pid });
+    const plan = () => pilotPin.parse({ ...planCreatedAccess(db, pin, id, Number(peer), requested), pid: host.pid, ppid: app.pid });
     const candidate = plan();
     const pairing = path.join(child, "private");
     await fs.ensureProtectedDirectory(child);
@@ -456,7 +461,7 @@ async function pairCreated(directory, originalPeer, file, ticket, peer, hostId) 
 
 try {
   const [command, ...args] = process.argv.slice(2);
-  check((command === "prepare-project" && args.length === 7) || (command === "pair-created" && args.length === 6) ||
+  check((command === "prepare-project" && args.length === 7) || (command === "pair-created" && [6, 7].includes(args.length)) ||
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (command === "inspect-models" && [5, 6].includes(args.length)) ||
     (command === "prepare-models" && args.length === 8) ||

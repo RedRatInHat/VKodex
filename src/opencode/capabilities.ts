@@ -6,7 +6,24 @@ import { modelGrant } from "./models.js";
 export const inputCapabilities = z.object({
   compact: z.literal(true).optional(), models: modelGrant.optional(), files: z.literal(true).optional(),
 }).strict();
-type Capabilities = z.infer<typeof inputCapabilities>;
+export type Capabilities = z.infer<typeof inputCapabilities>;
+
+export function hasInputCapabilities({ compact, files, models }: Capabilities) {
+  return !!(compact || files || models);
+}
+
+// Legacy text-only approvals can have a distinct source UUID. The local
+// operator always keys extended approvals by the actual creation ticket.
+export function createdScope(scope: Capabilities & { source: string; createSession?: true | undefined }, ticket: string) {
+  return !scope.createSession && (!hasInputCapabilities(scope) || scope.source === ticket);
+}
+
+export function projectAllows(project: Capabilities, child: Capabilities) {
+  const allowed = project.models;
+  return (!child.files || !!project.files) && (!child.compact || !!project.compact) &&
+    (!child.models || (!!allowed && child.models.providerID === allowed.providerID &&
+      child.models.ids.every(id => allowed.ids.includes(id))));
+}
 
 export function combined({ compact, files, models }: Capabilities) {
   return [compact, files, models].filter(Boolean).length > 1;

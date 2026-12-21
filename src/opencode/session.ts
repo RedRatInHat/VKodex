@@ -296,9 +296,13 @@ function verifyPreviousWindow(base: SessionBoundary, fresh: Message[], evidence:
 export const recoveryChecks = z.array(z.object({ input: inputProofSchema, abandoned: z.boolean() }).strict()).max(limit);
 export type RecoveryChecks = z.infer<typeof recoveryChecks>;
 const messageID = z.string().startsWith("msg_").max(128);
+// An authenticated new session can select a model before the first prompt.
+// This boundary is never valid as a message ID or a compact target.
+const emptyBoundary = z.string().regex(/^empty-[a-f0-9]{64}$/u);
+export const modelBoundary = z.union([messageID, emptyBoundary]);
 export const snapshotSchema = z.object({
   checkpoint: boundarySchema,
-  models: z.object({ after: messageID, ids: modelIds }).strict().optional(),
+  models: z.object({ after: modelBoundary, ids: modelIds }).strict().optional(),
   compact: z.object({ after: messageID.optional(),
     completed: z.array(z.object({ marker: messageID, summary: messageID }).strict()).max(limit / 2),
   }).strict().optional(),
@@ -320,9 +324,11 @@ export const snapshotSchema = z.object({
   // At a verified summary only model selection is offered. Otherwise
   // concurrent controls have to address the very same finished answer.
   const afterSummary = pairs.some(pair => pair.summary === after);
+  const empty = s.checkpoint.created && !ids.length;
   if (s.compact?.after && (s.compact.after !== after || afterSummary)) return false;
-  if (s.models && s.compact && !s.compact.after && !afterSummary) return false;
-  if (after && (after !== ids.at(-1) || s.status !== "idle" || s.unresolved || s.count + 2 > limit))
+  if (s.models && s.compact && !s.compact.after && !afterSummary && !empty) return false;
+  if (after && ((empty ? !emptyBoundary.safeParse(after).success : after !== ids.at(-1)) ||
+      s.status !== "idle" || s.unresolved || s.count + 2 > limit))
     return false;
   if (pairs.some(({ marker, summary }) => !seen.get(marker) || !seen.get(summary) ||
       ids.indexOf(summary) !== ids.indexOf(marker) + 1)) return false;
@@ -539,9 +545,15 @@ export class OpenCodeSession {
     const latest = messages.findLast(m => m.info.role === "user");
     if (!latest && (!this.creation || messages.length)) throw new HistoryGap("history gap");
     const selection = context.parse(latest?.info ?? this.creation?.selection);
-    if (this.creation && (latest?.info.variant !== undefined ||
-        digest(selection) !== digest(context.parse(this.creation.selection))))
-      throw new HistoryGap("created session selection changed");
+    if (this.witness) {
+      const original = this.witness.selection;
+      const approved = this.models
+        ? latest?.info.variant === undefined && selection.agent === original.agent &&
+          permittedModel(this.models.grant, selection.model)
+        : (!this.creation || latest?.info.variant === undefined) &&
+          digest(selection) === digest(context.parse(original));
+      if (!approved) throw new HistoryGap(this.creation ? "created session selection changed" : "witness mismatch");
+    }
     if (this.witness && "prompt" in this.witness) {
       const prefix = this.witness.prefixIds ?? [];
       if (prefix.some((id, i) => messages[i]?.info.id !== id)) throw new HistoryGap("witness prefix mismatch");
@@ -551,16 +563,15 @@ export class OpenCodeSession {
       if (!latest || !start || start.info.role !== "user" || start.parts.length !== 1 || !part || part.type !== "text" ||
         part.synthetic || part.ignored || part.text !== this.witness.prompt ||
         !answer || answer.text !== this.witness.answer || answer.parentID !== start.info.id ||
-        digest(context.parse(start.info)) !== digest(context.parse(this.witness.selection)) ||
-        (this.models
-          ? latest.info.variant !== undefined || selection.agent !== this.witness.selection.agent ||
-            !permittedModel(this.models.grant, selection.model)
-          : digest(selection) !== digest(context.parse(this.witness.selection)))) throw new HistoryGap("witness mismatch");
+        digest(context.parse(start.info)) !== digest(context.parse(this.witness.selection))) throw new HistoryGap("witness mismatch");
     }
     // Keep creation identity on this link only. Existing persisted anchors
     // are still verified against the witness and exact message history.
     this.created ??= after?.created;
-    return { messages, bytes, silent, selection, status, changed };
+    // Unlike a final message ID, an empty history is not a unique position.
+    // Include the creation witness and the SDK revision when available.
+    const modelPosition = messages.at(-1)?.info.id ?? "empty-" + digest([this.fingerprint([]), after?.updated]);
+    return { messages, bytes, silent, selection, status, changed, modelPosition };
   }
 
   async attach(saved?: SessionBoundary, uncertain?: InputProof, legacyTextCount?: number): Promise<SessionBoundary> {
@@ -748,15 +759,17 @@ export class OpenCodeSession {
     const lastUser = b.messages.findLast(m => m.info.role === "user");
     let models: SessionSnapshot["models"];
     const summarized = !!last && !!compact?.completed.some(pair => pair.summary === last.info.id);
+    const empty = this.boundary.created && !last && choices.length > 0;
+    const finished = lastUser && lastUser.info.variant === undefined && b.selection.model.variant === undefined &&
+      last && (summarized ? choices.length > 0 : finalText(last) && last.info.agent !== "compaction") &&
+      last.info.parentID === lastUser.info.id && !this.attempted.has("compact:" + last.info.id);
     if ((compact || choices.length) && !this.pending && !this.inFlight && !unresolved &&
-        lastUser && lastUser.info.variant === undefined && b.selection.model.variant === undefined &&
         !a.changed && !b.changed && hasTurnSpace(a) && hasTurnSpace(b) && a.status === "idle" && b.status === "idle" &&
-        last && (summarized ? choices.length > 0 : finalText(last) && last.info.agent !== "compaction") &&
-        last.info.parentID === lastUser.info.id &&
-        !this.attempted.has("compact:" + last.info.id) && digest(a.messages) === digest(b.messages)) {
-      if (compact && !summarized) compact.after = last.info.id;
-      if (choices.length) models = { after: last.info.id, ids: choices };
-      this.ready = { after: last.info.id, fingerprint: this.fingerprint(b.messages), offered: [...choices],
+        (empty || finished) && a.modelPosition === b.modelPosition && digest(a.messages) === digest(b.messages)) {
+      const after = b.modelPosition;
+      if (compact && last && !summarized) compact.after = last.info.id;
+      if (choices.length) models = { after, ids: choices };
+      this.ready = { after, fingerprint: this.fingerprint(b.messages), offered: [...choices],
         compact: !!compact?.after };
     }
     this.boundary.observed = Array.from(settled.values());
@@ -813,7 +826,7 @@ export class OpenCodeSession {
       this.validate(current);
       if (this.creation && !this.boundary.observed.length && (current.messages.length || current.status !== "idle")) return false;
       if (current.status === "question" || current.status === "permission") return current.status;
-      if (after !== undefined && (current.status !== "idle" || current.selection.agent !== input.agent ||
+      if (after !== undefined && (current.modelPosition !== after || current.status !== "idle" || current.selection.agent !== input.agent ||
           this.fingerprint(current.messages) !== ready?.fingerprint)) return false;
       // Check both revision and capacity against the final SDK read.
       if (current.changed || !hasTurnSpace(current, input)) return false;

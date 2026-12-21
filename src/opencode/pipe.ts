@@ -10,6 +10,7 @@ import { readWindowsProcessIdentityAsync, readWindowsProcessPair } from "../desk
 import { PilotClient } from "./pilot-client.js";
 import { readControl, type ConnectionControl } from "./connection-control.js";
 import { MAX_PILOT_CONNECTIONS, permitsInput, pilotHello, pilotPin, pinCurrent, pinHash, renewalForPin } from "./pilot.js";
+import { hasInputCapabilities } from "./capabilities.js";
 import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
 import { catalogConflicts } from "./catalog.js";
@@ -342,6 +343,12 @@ export async function openPilot(directory: string) {
 async function listen(directory: string, { settings, approved, textProcess, ready, key, pipe }: LoadedPair,
   parent?: OpenCodePilot) {
   const { source, peerId, pin } = settings;
+  // An extended child is read through its approving project so a direct
+  // path cannot bypass the project's scope or revocation.
+  if (!parent && "receipt" in pin.witness && pin.ownerText && hasInputCapabilities(pin.ownerText)) {
+    key.fill(0);
+    throw Error("Missing OpenCode project approval");
+  }
   const sockets = new Set<TLSSocket>();
   let current: PilotClient | undefined;
   let closed = false, conflict = false;
@@ -431,6 +438,7 @@ async function listen(directory: string, { settings, approved, textProcess, read
     peerId, source, target: pin.target, authorized, conflicting: () => conflict, connection: () => enabled() ? current : undefined,
     ...(control ? { control } : {}),
     ...("receipt" in pin.witness ? { creation: pin.witness.receipt } : {}),
+    ...(parent && { projectParent: { source: parent.source, peerId: parent.peerId, sessionID: parent.target.sessionID } }),
     ...(pin.renewal ? { renewal: renewalForPin(pin, textProcess)! } : {}),
     ...(pin.ownerText ? { ownerText: pin.ownerText } : {}),
     permitsInput: text => permitsInput(pin, text),

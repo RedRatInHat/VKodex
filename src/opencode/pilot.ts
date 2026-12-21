@@ -4,10 +4,10 @@ import { ordinaryInput } from "./text.js";
 import { desktopWait } from "./interaction.js";
 import { createOrCheck, createdSession, creationRecord, creationTicket, creationMode, creationResult, type CreationClient } from "./creation.js";
 import { permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
-import { combined, inputCapabilities } from "./capabilities.js";
+import { combined, createdScope, inputCapabilities } from "./capabilities.js";
 import { z } from "zod";
 import {
-  HistoryGap, OpenCodeSession, boundarySchema, inputProofSchema, recoveryChecks, renewalEvidence, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
+  HistoryGap, OpenCodeSession, boundarySchema, inputProofSchema, modelBoundary, recoveryChecks, renewalEvidence, sessionHistoryLimit, snapshotSchema, textInputSchema, type DesktopWitness,
   SessionScopeChanged, type SessionClient, type SessionTarget,
 } from "./session.js";
 
@@ -48,8 +48,8 @@ export const pilotPin = z.object({
   witness: z.union([desktopWitness, createdWitness]),
 }).strict().refine(pin => pin.ownerText ? pin.texts.length === 0 : pin.texts.length !== 0 && pin.expires !== null)
   .refine(({ witness, ownerText, renewal, expires, target }) => !("receipt" in witness) ||
-    (!!ownerText && expires === null && !renewal && !ownerText.models && !ownerText.compact && !ownerText.files &&
-      !ownerText.createSession && witness.fromSessionID !== target.sessionID &&
+    (!!ownerText && expires === null && !renewal &&
+      createdScope(ownerText, witness.receipt.ticket.id) && witness.fromSessionID !== target.sessionID &&
       "sessionID" in witness.receipt.result && witness.receipt.result.sessionID === target.sessionID))
   .refine(pin => !pin.ownerText?.createSession || pin.expires === null)
   .refine(pin => pin.expires === null || !pin.ownerText || !combined(pin.ownerText))
@@ -104,7 +104,7 @@ const request = z.discriminatedUnion("kind", [
   z.object({ ...header, kind: z.literal("compact"), after: z.string().startsWith("msg_").max(128) }).strict(),
   z.object({ ...header, kind: z.literal("new-session"), mode: creationMode, ticket: creationTicket }).strict(),
   z.object({ ...header, kind: z.literal("submit"), input: textInputSchema,
-    after: z.string().startsWith("msg_").max(128).optional() }).strict(),
+    after: modelBoundary.optional() }).strict(),
 ]);
 export type PilotRequest = z.infer<typeof request>;
 const reply = { epoch: identity.epoch, seq: header.seq };
@@ -229,7 +229,8 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
         if ("receipt" in witness) {
           if (op.legacyTextCount !== undefined || (op.saved && !op.saved.created)) return dispose();
           session = await createdSession(host.client.session, { ...target, sessionID: witness.fromSessionID },
-            witness.receipt, witness.selection, authorized);
+            witness.receipt, witness.selection, authorized,
+            { compact: pin.ownerText?.compact, models, files: pin.ownerText?.files ? provider : undefined });
         }
         if (!session) return dispose();
         const boundary = await session.attach(op.saved, op.uncertain, op.legacyTextCount);

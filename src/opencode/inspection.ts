@@ -5,6 +5,7 @@ import { z } from "zod";
 import { checkCatalog, entryCode } from "./catalog.js";
 import { creationHistory, type CreationRecord } from "./creation-journal.js";
 import { matchesModelPin, readOpenCodeAccess } from "./access.js";
+import { createdScope } from "./capabilities.js";
 import type { OwnerText } from "./pilot.js";
 import { boundarySchema, checkpointDigest, sessionHistoryLimit, type SessionTarget } from "./session.js";
 
@@ -49,7 +50,7 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
   const stored = db.prepare("SELECT value FROM bridge_values WHERE key=?").pluck();
   const read = (key: string) => JSON.parse((stored.get(key) as string | undefined) ?? "null");
   if (!!checkpoint.created !== !!creation || read("oc-creation:" + id) !== (creation?.ticket.id ?? null) ||
-      (creation && (prefix.length || grant.createSession || grant.files || grant.compact || grant.models ||
+      (creation && (prefix.length || !createdScope(grant, creation.ticket.id) ||
         window || binding.permissionRevision || !creationHistory(grant, target, read).confirms(creation, target.sessionID))))
     throw Error("Unverified pilot creation");
   const ids = [...checkpoint.ids, ...checkpoint.observed.map(m => m.id)];

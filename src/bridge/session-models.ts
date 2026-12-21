@@ -20,7 +20,7 @@ type ModelOffer = {
   readonly kind: "nextMessage";
   alias?(id: string): string | undefined;
   readonly provider: string;
-  readonly current: string;
+  readonly current: string | null;
   readonly models: readonly string[];
 };
 
@@ -54,7 +54,9 @@ export function sessionModelPage(application: string, offer: ModelOffer,
   const text = offer.kind === "levels"
     ? "Модели " + application + " · " + (page + 1) + "/" + count + "\n\n" + lines.join("\n\n") +
       "\n\n/model <модель> [уровень] — выбрать настройки следующего хода одной командой."
-    : application + " · стандартный режим\nМодель последнего запроса — " + offer.provider + "/" + offer.current +
+    : application + " · стандартный режим\n" +
+      (offer.current === null ? "В этой сессии ещё нет запросов." :
+        "Модель последнего запроса — " + offer.provider + "/" + offer.current) +
       "\nВыбери модель для следующего сообщения из VK. Уровень рассуждения недоступен в этом подключении.\n" +
       (short.length ? short.join("\n") + "\n\n" : "") + lines.join("\n");
   return { page, view: { text, buttons } };

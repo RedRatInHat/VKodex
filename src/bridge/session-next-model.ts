@@ -24,7 +24,7 @@ interface NextModelMenu {
   // Only the adapter can name the current history boundary, attest to
   // the live client, and supply a fresh subset of the permitted catalog.
   observe(): Promise<{
-    epoch: string; after: string; current: string; ids: readonly string[];
+    epoch: string; after: string; current: string | null; ids: readonly string[];
     valid(): boolean;
   } | undefined>;
 }

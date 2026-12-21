@@ -3,6 +3,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { z } from "zod";
 import { MAX_PILOT_CONNECTIONS, pilotPin, pinHash, type PilotPin } from "./pilot.js";
 import { readControl } from "./connection-control.js";
+import { projectAllows } from "./capabilities.js";
 
 type Hooks = { dispose?: () => Promise<void>; event?: (raw: unknown) => Promise<void> };
 type Connect = (pin: PilotPin, pairing: string) => Promise<Hooks>;
@@ -16,7 +17,7 @@ export function approvedChildren(root: string, parent: PilotPin) {
   if (!owner?.createSession || parent.expires !== null || "receipt" in parent.witness)
     throw Error("Missing project grant");
   const digest = pinHash(parent);
-  const { peerId, ownerId, groupId } = owner;
+  const { peerId, ownerId, groupId, ...capabilities } = owner;
   async function ids() {
     const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
     return new Set(entries.filter(e => e.isDirectory() && !e.isSymbolicLink() && e.name.startsWith(prefix))
@@ -37,7 +38,7 @@ export function approvedChildren(root: string, parent: PilotPin) {
     const { target, witness, ownerText } = pin;
     if (record.approval !== digest || !("receipt" in witness) || witness.receipt.ticket.id !== id ||
         ownerText?.source !== id || ownerText.ownerId !== ownerId || ownerText.groupId !== groupId ||
-        ownerText.peerId === peerId || witness.fromSessionID !== parent.target.sessionID ||
+        ownerText.peerId === peerId || !projectAllows(capabilities, ownerText) || witness.fromSessionID !== parent.target.sessionID ||
         witness.selection.agent !== parent.witness.selection.agent ||
         witness.selection.model.providerID !== parent.witness.selection.model.providerID ||
         witness.selection.model.modelID !== parent.witness.selection.model.modelID ||

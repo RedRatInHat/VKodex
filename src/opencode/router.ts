@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { matchesModelPin } from "./access.js";
+import { createdScope, hasInputCapabilities, projectAllows } from "./capabilities.js";
 import { membershipIssues, MembershipUnavailable } from "../bridge/session-audience.js";
 import { SessionDirectory, SessionLane, type ManagerNotices } from "../bridge/session-directory.js";
 import type { ManagerControl, ManagerRequest } from "../bridge/manager-buttons.js";
@@ -34,6 +35,7 @@ export interface OpenCodePilot {
   readonly renewal?: Renewal & { readonly textWindow?: string };
   readonly ownerText?: OwnerText;
   readonly creation?: CreationRecord;
+  readonly projectParent?: { source: string; peerId: number; sessionID: string };
   readonly control?: ConnectionControl;
   readonly conflicting?: () => boolean;
   readonly connection: () => Link | undefined;
@@ -120,8 +122,7 @@ class SessionRoute {
     try {
       if (matches && !this.stopped && this.pilot.authorized?.() !== false) {
         const { creation, target } = this.pilot;
-        if (!creation || (scope && this.pilot.control && !this.pilot.renewal && !scope.createSession &&
-            !scope.models && !scope.files && !scope.compact &&
+        if (!creation || (scope && this.pilot.control && !this.pilot.renewal && createdScope(scope, creation.ticket.id) &&
             new CreationJournal(this.store, this.access, target).confirms(creation, target.sessionID))) return true;
       }
     } catch { /* Unavailable permission is a denial. */ }
@@ -370,6 +371,18 @@ class SessionRoute {
     } catch (e) { client.close(); throw e; }
   }
 
+  // Discovery verified the signed parent pin. Re-read effective permissions
+  // inside the bind transaction, after the last asynchronous VK/SDK checks.
+  private checkProjectGrant() {
+    const { projectParent: parent, target, ownerText: scope } = this.pilot;
+    if (!scope || !hasInputCapabilities(scope)) return;
+    const b = parent && this.journal.byPeer(parent.peerId);
+    if (!parent || !b?.ownerText || b.source !== parent.source || b.owner !== this.access.ownerId ||
+        b.group !== this.access.groupId || parent.sessionID === target.sessionID ||
+        !isDeepStrictEqual(b.target, { ...target, sessionID: parent.sessionID }) || !projectAllows(b, scope))
+      throw Error("Changed project permission");
+  }
+
   private activate(client: Link, boundary: SessionBoundary, floor: number) {
     this.store.atomic(() => {
       if (this.pilot.renewal) {
@@ -386,6 +399,7 @@ class SessionRoute {
       }
       if (this.pilot.creation && (!this.allowed() || !boundary.created || boundary.ids.length || boundary.observed.length))
         throw new HistoryGap("Changed creation receipt");
+      if (this.pilot.creation) this.checkProjectGrant();
       const b = this.journal.bind({ owner: this.access.ownerId, group: this.access.groupId, source: this.pilot.source,
         target: this.pilot.target, peerId: this.pilot.peerId, floor, boundary,
         ...(this.pilot.ownerText ? { ownerText: true } : {}), ...(this.pilot.ownerText?.compact ? { compact: true } : {}),
@@ -841,7 +855,7 @@ class SessionRoute {
         if (!list) return;
         await this.members();
         return {
-          epoch: client.epoch, after: list.after, ids: list.ids, current: snap.selection.model.modelID,
+          epoch: client.epoch, after: list.after, ids: list.ids, current: snap.count ? snap.selection.model.modelID : null,
           valid: () => {
             this.requireLive(b, client, context.receipt);
             return !this.blocking(b);

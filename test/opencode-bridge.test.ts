@@ -25,8 +25,9 @@ import type { CodexTasks, SubmitTaskRequest } from "../src/core/codex-tasks.js";
 import { OpenCodeRouter, type OpenCodePilot } from "../src/opencode/router.js";
 import { CreationJournal } from "../src/opencode/creation-journal.js";
 import { planCreatedAccess } from "../src/opencode/created-access.js";
+import { replaceModelAccess } from "../src/opencode/model-access.js";
 import { creationTitle, type CreationRecord } from "../src/opencode/creation.js";
-import { OpenCodeSession, prepareText, textInputSchema, type SessionClient, type TextInput } from "../src/opencode/session.js";
+import { checkpointDigest, OpenCodeSession, prepareText, textInputSchema, type SessionClient, type TextInput } from "../src/opencode/session.js";
 
 const access = { ownerId: 42, groupId: 101 };
 const peer = 2_000_000_005;
@@ -48,13 +49,28 @@ function admitted(body: TextInput) {
 
 async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false, persistent = false,
   createSession?: NonNullable<ReturnType<OpenCodePilot["connection"]>>["createSession"],
-  first?: "created" | "concurrent" | "unapproved") {
+  first?: "created" | "choose" | "revoked" | "concurrent" | "unapproved") {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
   let vkFloor = 1000;
   const baseline = answer("msg_before", "do not deliver");
   const ticket = { id: randomUUID(), at: Date.now() };
+  const models = first === "choose" || first === "revoked" ? { providerID: "qa", ids: ["small", "large"] } : undefined;
+  const parent = { source: randomUUID(), peerId: peer + 1, sessionID: "ses_Project" };
+  if (models) {
+    const seed = new BridgeStore(file, { applications: [openCodeStorage(true)] });
+    try {
+      seed.recover();
+      const journal = openCodeJournal(seed)!;
+      journal.scopeToCatalog(() => true);
+      const boundary = { ids: ["msg_q", "msg_a"], fingerprint: "1".repeat(64), observed: [] };
+      const b = journal.bind({ owner: 42, group: 101, peerId: parent.peerId, source: parent.source, floor: 1,
+        target: { ...target, sessionID: parent.sessionID }, ownerText: true, models, boundary,
+        ...(compact && { compact: true as const }) });
+      seed.setValue("oc-state:" + b.id, { state: "idle" });
+    } finally { seed.close(); }
+  }
   const witness = first ? { title: creationTitle(ticket), created: ticket.at, selection } : undefined;
   const messages: unknown[] = first ? [] : [initial(), { ...baseline, info: { ...baseline.info, parentID: "msg_control" } }];
   let creation: CreationRecord | undefined;
@@ -72,7 +88,9 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       inputs.push(body);
       if (flags.record) {
         const result = answer("msg_final_" + inputs.length, "Ответ " + inputs.length);
-        messages.push(admitted(body), { ...result, info: { ...result.info, parentID: body.messageID } });
+        const entry = admitted(body);
+        if (models) entry.info.model = body.model;
+        messages.push(entry, { ...result, info: { ...result.info, parentID: body.messageID, ...(models && body.model) } });
       }
       return { response: { status: 204 } };
     },
@@ -92,6 +110,12 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     pilotMembers: async () => {
       ++flags.memberChecks;
       if (first === "concurrent" && flags.memberChecks === 2) messages.push(initial());
+      if (first === "revoked" && flags.memberChecks === 2) {
+        const journal = openCodeJournal(state.store)!;
+        const b = journal.byPeer(parent.peerId)!;
+        replaceModelAccess(state.store["db"], { expected: b, checkpoint: checkpointDigest(journal.boundary(b.id)),
+          window: null, models: null });
+      }
       onMembers?.();
       return flags.allowed ? [42, -101] : [42, -101, 3];
     },
@@ -113,7 +137,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       return at < 0 || flags.dropReceipt ? null : { peerId, conversationMessageId: flags.staleReceipt || at + 1 + vkFloor };
     },
   };
-  const source = randomUUID();
+  const source = models ? ticket.id : randomUUID();
   let stateOfPair = { revision: randomUUID() as string, enabled: true };
   const control = { state: () => stateOfPair, set(revision: string, enabled: boolean) {
     assert.equal(revision, stateOfPair.revision);
@@ -128,17 +152,20 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     }
     const provider = { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa", models: {
       small: { id: "small", attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
+      ...(models && { large: { id: "large" } }),
     } }] } }) };
-    const session = new OpenCodeSession(sdk, target, witness, ownerText, compact, undefined, grant, files ? provider : undefined);
+    const session = new OpenCodeSession(sdk, target, witness, ownerText, compact, models && { grant: models, provider },
+      grant, files ? provider : undefined);
     const link = { epoch: randomUUID(), connectedAt: clock, attach: session.attach.bind(session), read: session.read.bind(session),
       ...(createSession ? { createSession } : {}),
       compact: (after: string) => session.compact(after, () => true),
-      submit: (body: TextInput) => session.submit(body, () => true), close: () => {} };
+      submit: (body: TextInput, after?: string) => session.submit(body, () => true, after), close: () => {} };
     const gateway = chat as unknown as BridgeChat;
     const applications = new ApplicationRegistry({ access, store, chat: gateway, now: () => clock,
       applications: [openCodeApplication({ pilots: [{ source, target, peerId: peer, ...(renewal ? { renewal } : {}),
       ...(creation && { creation }),
-      ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(compact ? { compact: true as const } : {}),
+      ...(models && { projectParent: parent }),
+      ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(models && { models }), ...(compact ? { compact: true as const } : {}),
         ...(files ? { files: true as const } : {}), ...(createSession ? { createSession: true as const } : {}) } } : {}),
       ...(persistent ? { control } : {}),
       connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }, ...extra] })] });
@@ -162,7 +189,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   assert.ok(button);
   await send(2, "", { peerId: 42, eventId: "callback:bind", action: button.action });
   await state.worker.flush();
-  assert.equal(openCodeJournal(state.store)!.bindings().length, first && first !== "created" ? 0 : 1);
+  assert.equal(!!openCodeJournal(state.store)!.byPeer(peer), !first || first === "created" || first === "choose");
   assert.equal(state.store.bindings().length, 0);
   return { get state() { return state; }, file, send, vk, edits, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     onMembers(check: () => void) { onMembers = check; },
@@ -2069,6 +2096,41 @@ test("shared publication on OpenCode", async t => {
     async recover() { s.reboot(); await sync(); },
   });
   assert.doesNotMatch(JSON.stringify(s.vk), /hidden|internal/u);
+});
+
+test("revoking the project model grant during the final audience check prevents an extended child binding", async t => {
+  const s = await scenario(t, false, true, false, false, true, undefined, "revoked");
+  const parent = openCodeJournal(s.state.store)!.byPeer(peer + 1)!;
+  assert.equal(parent.permissionRevision, 1);
+  assert.equal(parent.models, undefined);
+  assert.equal(s.inputs.length, 0);
+  assert.ok(!s.vk.some(x => x.view.text.startsWith("OpenCode подключён")));
+});
+
+test("created chat uses the shared model menu before the first prompt and verifies the reply after reconnect", async t => {
+  const s = await scenario(t, false, true, true, false, true, undefined, "choose");
+  const ask = async (id: number, text: string) => {
+    await s.send(id, text);
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  const home = await ask(10, "/menu");
+  assert.ok(home.buttons?.some(b => b.label === "Модель"));
+  assert.ok(!home.buttons?.some(b => b.label.includes("Сжать")));
+  const card = await ask(11, "/model");
+  assert.match(card.text, /ещё нет запросов/);
+  assert.doesNotMatch(card.text, /последнего запроса/);
+  assert.match(card.text, /qa\/large/);
+  assert.equal(s.inputs.length, 0);
+  assert.match((await ask(12, "/model large")).text, /qa\/large/);
+  await ask(13, "Первое сообщение");
+  assert.deepEqual(s.inputs.map(body => body.model), [{ providerID: "qa", modelID: "large" }]);
+  s.reboot();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.vk.filter(item => item.view.text === "Ответ 1").length, 1);
+  assert.match((await ask(14, "/model")).text, /последнего запроса — qa\/large/);
+  assert.equal(s.inputs.length, 1);
 });
 
 test("empty OpenCode session publishes the first answer once across restarts and repeated VK input", async t => {

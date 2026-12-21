@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ModelAccess, ModelProvider } from "./models.js";
 import { OpenCodeSession, privateRoot, sameDirectory, sessionData, sessionScope, type Selection,
   type SessionClient, type SessionTarget } from "./session.js";
 
@@ -53,14 +54,16 @@ export async function createOrCheck(client: SessionClient & CreationClient, targ
 // A ticket authorizes a lookup, never another create. The actual grant and VK
 // destination must still be confirmed separately by the manager.
 export async function createdSession(client: SessionClient & CreationClient, parent: SessionTarget, receipt: CreationRecord,
-  selection: Selection, authorized: () => boolean) {
+  selection: Selection, authorized: () => boolean,
+  access?: { compact: true | undefined; models: ModelAccess | undefined; files: ModelProvider | undefined }) {
   const { ticket, result } = creationRecord.parse(receipt);
   if (!("sessionID" in result)) throw Error("Missing creation receipt");
   const found = await resolveCreation(client, parent, ticket, "check", authorized);
   if (found.state !== "found" || found.sessionID !== result.sessionID || !authorized())
     throw Error("Unconfirmed session identity");
   return new OpenCodeSession(client, { ...parent, sessionID: found.sessionID },
-    { title: creationTitle(ticket), created: found.created, selection: structuredClone(selection) }, true);
+    { title: creationTitle(ticket), created: found.created, selection: structuredClone(selection) }, true,
+    !!access?.compact, access?.models, undefined, access?.files);
 }
 
 async function resolveCreation(client: SessionClient & CreationClient, target: SessionTarget, ticket: CreationTicket,
