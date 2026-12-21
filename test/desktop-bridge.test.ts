@@ -2209,6 +2209,29 @@ test("typed task commands publish fresh panels while navigating a card edits tha
   assert.equal(s.desktop.submissions.length, 0);
 });
 
+test("copied task navigation commands publish fresh screens and retain callback and stale checks", async t => {
+  const s = setup(t); s.attach();
+  await s.handle("/menu", peerId);
+  const copy = async (label: string) => {
+    const row = panelView(s).buttons!.find(b => b.label === label)!;
+    const count = s.chat.sent.length;
+    await s.handle("/button " + row.action, peerId);
+    assert.equal(s.chat.sent.length, count + 1, label);
+    assert.ok(s.chat.sent.at(-1)?.view.buttons?.length);
+    return row.action;
+  };
+  const original = await copy("Модель / рассуждение");
+  assert.match(panelView(s).text, /Модели Codex/u);
+  await copy("Меню задачи");
+  assert.equal(s.chat.edits.length, 0);
+  await s.handle("/button " + original, peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /устарел/u);
+  const current = s.chat.sent.filter(row => row.view.buttons?.length).at(-1)!.handle;
+  await clickPanel(s, "Модель / рассуждение");
+  assert.deepEqual(s.chat.edits.at(-1)?.handle, current);
+  assert.equal(s.desktop.selections.length + s.desktop.submissions.length, 0);
+});
+
 test("revoking model access rejects a displayed button and /models before reading the catalog", async t => {
   const s = setup(t); s.attach();
   await s.handle("/menu", peerId);
@@ -5533,6 +5556,32 @@ test("delivery flushes are bounded so a large stream backlog cannot hold the run
   await bounded.flush();
   assert.equal(s.chat.sent.length, 3);
   assert.equal(s.store.pendingDeliveries().length, 17);
+});
+
+test("Codex browser progress buffers the directive and sends one readable silent title, preserving literal text", async t => {
+  const s = setup(t); const binding = s.attach();
+  const line = '::browser-complete{title="Проверил страницу заказа" }';
+  const event = { type: "progress", id: "browser", turnId: "turn", text: line } as const;
+  for (let n = 1; n < line.length; n++) {
+    s.mirror.accept(binding.id, { ...event, text: line.slice(0, n) });
+    assert.equal(s.store.pendingDeliveries().length, 0, String(n));
+  }
+  s.mirror.accept(binding.id, event);
+  await s.worker.flush();
+  new TaskMirror(s.store).accept(binding.id, event);
+  await s.worker.flush();
+  assert.deepEqual(s.chat.sent.map(x => x.view), [{ text: "Браузер · Проверил страницу заказа", silent: true }]);
+  s.mirror.accept(binding.id, { ...event, id: "quote", text: '::browser-complete{title="Открыл \\"Входящие\\""}' });
+  await s.worker.flush();
+  assert.equal(s.chat.sent.at(-1)?.view.text, 'Браузер · Открыл "Входящие"');
+  for (const text of ["Пример " + line, line + "\nПодробности", "::note", "::browser-complete{other=\"abc\"}"]) {
+    s.mirror.accept(binding.id, { ...event, id: "example-" + s.chat.sent.length, text });
+    await s.worker.flush();
+    assert.equal(s.chat.sent.at(-1)?.view.text, text);
+  }
+  s.mirror.accept(binding.id, { ...event, type: "final", id: "answer" });
+  await s.worker.flush();
+  assert.ok(s.chat.sent.at(-1)?.view.text.includes(line));
 });
 
 test("long comments retain their text in silent chunks and stable handles", async t => {

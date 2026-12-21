@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { taskKey, type TaskEvent } from "../core/codex-tasks.js";
+import { codexProgressText } from "../core/codex-progress.js";
 import { comparablePath } from "../core/paths.js";
 import { sessionOutput, sessionProgress } from "./session-output.js";
 import { BridgeStore } from "./store.js";
@@ -184,7 +185,7 @@ export class TaskMirror {
     this.store.atomic(() => {
       if (event.type === "progress") {
         const key = `commentary:${binding.id}:${event.turnId}:${event.id}`;
-        const chunks = sessionProgress(event.text, { size: this.chunkSize });
+        const chunks = sessionProgress(codexProgressText(event.text), { size: this.chunkSize });
         const previousCount = this.store.getValue<number>(key) ?? 0;
         chunks.forEach((view, index) => {
           this.store.setValue(`commentary-base:${key}:${index}`, view);

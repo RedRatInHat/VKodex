@@ -9,7 +9,7 @@ import path from "node:path";
 import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, taskKey, type AccountUsage, type CodexTasks, type DesktopCapabilities, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, OwnerAccess, PanelAction, TaskTransferRecord, View } from "./contracts.js";
-import { MENU_BUTTON, taskChatTitle } from "./contracts.js";
+import { MENU_BUTTON, taskChatTitle, typedButton } from "./contracts.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore } from "./store.js";
 import { nativeDenials, readbackNotice } from "./delivery-readback.js";
@@ -621,22 +621,26 @@ export class TaskPanels {
   }
 
   private async runAction(input: BridgeInput, action: PanelAction, state: PanelState, projectSelector?: string): Promise<void> {
-    // A typed shortcut has no originating screen. Its reply must be visible
-    // at the bottom of the conversation even when a previous card still exists.
-    const fresh = !action.screenId;
+    // A copied token still needs its original authorization, but a text
+    // message doesn't identify a VK card to edit. Reply at the bottom.
+    const copied = state.bindingId !== null && input.action !== undefined && typedButton(input.text) === input.action;
+    const fresh = !action.screenId || copied;
     const nextPanel = (view: PanelState["view"]) => this.newState(input.peerId, state.bindingId, view, fresh);
     if (action.command === "applications") {
       this.renderApplications(action.page ?? 0, false);
       return;
     }
-    if (action.command === "home") { await this.home(input.peerId); return; }
+    if (action.command === "home") { await this.home(input.peerId, undefined, fresh); return; }
     if (action.command === "health" && input.peerId === this.access.ownerId) {
       if (!this.healthCheck) throw new ActionRejectedError("Активная health-проверка недоступна в этом запуске.");
       await this.healthCheck();
       this.renderManager(state);
       return;
     }
-    if (action.command === "limits" && input.senderId === this.access.ownerId) { await this.renderLimits(input.peerId, state); return; }
+    if (action.command === "limits" && input.senderId === this.access.ownerId) {
+      await this.renderLimits(input.peerId, copied ? nextPanel("home") : state);
+      return;
+    }
     if (action.command === "limitsReset" || action.command === "limitsResetApply") {
       this.checkResetAccess(input);
       const scope = this.panelScope(input.peerId, state);
