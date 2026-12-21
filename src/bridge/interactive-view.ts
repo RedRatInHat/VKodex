@@ -1,5 +1,14 @@
 import { VK_MAX_INLINE_BUTTONS, type Button, type View } from "./contracts.js";
 
+export const buttonHelp = "Ответь /buttons на сообщение с кнопками, чтобы получить их текстовые команды.";
+export const replyForButtons = "Отправь /buttons ответом на сообщение VKodex с кнопками.";
+export const noButtons = "Нет доступных кнопок. Открой или дождись обновления нужного меню.";
+
+/** A plain-text copy of the authorized keyboard, never a new action. */
+export function buttonCommands(buttons: readonly Button[]): View {
+  return { text: buttons.map(button => button.label + "\n/button " + button.action).join("\n\n"), silent: true };
+}
+
 /** A button without a text alternative always gets a slot. A whole group
  * can instead advertise its command or link to an existing paged catalog. */
 export type MenuItem = Button | {

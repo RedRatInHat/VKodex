@@ -13,7 +13,7 @@ import { BridgeStore, type EditableVkRequest } from "./store.js";
 import { currentCodexStream, settleCodexPrompt, submitCodexPrompt, trackCodexTurn } from "./codex-receipt.js";
 import { queuedPrompt, sessionControls, sessionVerb } from "./session-controls.js";
 import { TaskPanels } from "./panels.js";
-import { VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
+import { buttonCommands, buttonHelp, noButtons, replyForButtons, VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
 import { TaskFiles } from "./files.js";
 import { systemLoadText } from "./system-load.js";
 import { taskInput } from "../core/task-input.js";
@@ -34,7 +34,6 @@ const NEW_WORKSPACE_PAGE_SIZE = 5;
 interface WorkspaceChoice { readonly workspace: string; readonly label: string; readonly updatedAt: number }
 
 const sourcesHelp = "/sources, /projects [страница] — каталоги и ID проектов";
-const buttonHelp = "Ответь /buttons на сообщение с кнопками, чтобы получить их текстовые команды.";
 const unknownCommand = (help: string): string => `Команда не найдена.\n\n${help}`;
 
 function shortTitle(title: string, maxLength: number): string {
@@ -381,7 +380,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
   }
 
   private describeButtons(input: BridgeInput): void {
-    if (!input.replyToMessageId) throw new ActionRejectedError("Отправь /buttons ответом на сообщение VKodex с кнопками.");
+    if (!input.replyToMessageId) throw new ActionRejectedError(replyForButtons);
     const binding = this.store.byPeer(input.peerId);
     const available = binding ? this.suggestions.availableId(binding) : undefined;
     const keyboard = this.store.deliveredKeyboard(input.peerId, input.replyToMessageId);
@@ -393,9 +392,9 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       if (saved?.type === "panel") return this.panels.availableAction({ ...input, text: "", action }, saved);
       return !!saved && !this.applications.codexDisconnected && this.availableManagerAction(saved);
     }) ?? [];
-    if (!buttons.length) throw new ActionRejectedError("Нет доступных кнопок. Открой или дождись обновления нужного меню.");
+    if (!buttons.length) throw new ActionRejectedError(noButtons);
     this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
-      { text: buttons.map(button => `${button.label}\n/button ${button.action}`).join("\n\n"), silent: true }, binding?.id ?? null);
+      buttonCommands(buttons), binding?.id ?? null);
   }
 
   private managerHelp(unknown = false): string {

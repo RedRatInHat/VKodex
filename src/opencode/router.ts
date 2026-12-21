@@ -784,6 +784,12 @@ class SessionRoute {
         !this.blocking(b) && !this.awaiting(b, snap, this.now())) return after;
   }
 
+  private permitsCompact(b: OpenCodeBinding, epoch: string, after: string, button: string) {
+    const permit = this.store.getValue<CompactButton>(button);
+    return !!permit && permit.after === after && permit.bindingId === b.id && permit.generation === b.revision &&
+      permit.epoch === epoch && permit.until > this.now();
+  }
+
   private async compact(context: SessionContext, b: OpenCodeBinding, button?: string) {
     const { key, receipt: r } = context;
     const deadline = this.journal.dispatchDeadline(r);
@@ -800,9 +806,7 @@ class SessionRoute {
       const at = this.now();
       if (at >= deadline || this.blocking(b) || !context.current()) return;
       if (button) {
-        const permit = this.store.getValue<CompactButton>(button);
-        if (!permit || permit.after !== after || permit.bindingId !== b.id || permit.generation !== b.revision ||
-            permit.epoch !== client.epoch || permit.until <= at) return;
+        if (!this.permitsCompact(b, client.epoch, after, button)) return;
         this.store.setValue(button, null);
       }
       return this.journal.startCompact({ id: r.operationId, key, bindingId: b.id, generation: 1,
@@ -920,6 +924,8 @@ class SessionRoute {
       report: () => report, delivery: () => delivery,
     }, live: {
       selectable: !!selectable,
+      permitsModel: token => !!current && !!selectable && this.models(b).permits(token, current.client.epoch, selectable),
+      permitsCompact: token => !!current && !!after && this.permitsCompact(b, current.client.epoch, after, token),
       compact: current && after ? token => this.store.setValue(token, {
         bindingId: b.id, generation: b.revision, after, epoch: current.client.epoch, until: this.now() + 120_000,
       } satisfies CompactButton) : undefined,

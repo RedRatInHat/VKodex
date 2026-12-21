@@ -134,6 +134,49 @@ async function scenario(t: TestContext, approved = true) {
     restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
 }
 
+test("/buttons describes only the current session panel and copied shortcuts use the same one-shot proofs", async t => {
+  const f = await scenario(t);
+  const home = await f.send("/menu"), first = f.position();
+  const ask = (cmid: number) => f.send("/buttons", { replyToMessageId: cmid });
+  const commands = (view: View) => view.buttons!.map(b => b.label + "\n/button " + b.action).join("\n\n");
+  assert.deepEqual(await ask(first), { text: commands(home), silent: true });
+  const list = home.buttons!.find(b => b.label === "Модель")!.action;
+  const picker = await f.send("/button " + list), second = f.position();
+  const reads = f.flags.list;
+  assert.match((await ask(first)).text, /Нет доступных кнопок/u);
+  assert.match((await f.send("/buttons")).text, /ответом на сообщение/u);
+  assert.equal(f.flags.list, reads);
+  assert.deepEqual(await ask(second), { text: commands(picker), silent: true });
+  assert.deepEqual(f.edits, []);
+  const select = picker.buttons!.find(b => b.label.includes("org/v2"))!.action;
+  assert.match((await f.send("/button " + select)).text, /выбрана qa\/org\/v2/u);
+  assert.equal((await ask(second)).text.includes(select), false);
+  assert.equal(f.calls.length, 0);
+  await f.send("one");
+  assert.deepEqual(f.calls.map(call => call.model.modelID), ["org/v2"]);
+});
+
+test("/buttons withholds unavailable, changed or expired model actions and never intercepts ordinary replies", async t => {
+  const f = await scenario(t);
+  const picker = await f.send("/model"), cmid = f.position();
+  const reply = { replyToMessageId: cmid };
+  const back = picker.buttons!.at(-1)!;
+  const backOnly = async () => assert.equal((await f.send("/buttons", reply)).text, back.label + "\n/button " + back.action);
+  for (const extra of [{ hasAttachments: true }, { mergedEventIds: ["message:10"] }, { vkEditedAt: 3 }])
+    assert.doesNotMatch((await f.send("/buttons", { ...reply, ...extra })).text, /\/button /u);
+  assert.match((await f.send("answer", reply)).text, /На вопросы/u);
+  f.flags.busy = true;
+  await backOnly();
+  f.flags.busy = false;
+  f.desktop();
+  await backOnly();
+  assert.match((await f.send("/model")).text, /^Модели OpenCode/u);
+  reply.replyToMessageId = f.position();
+  f.jump();
+  await backOnly();
+  assert.equal(f.calls.length, 0);
+});
+
 test("session navigation edits the current panel only and a hidden position still requires a new model confirmation", async t => {
   const f = await scenario(t);
   const home = await f.send("/menu");

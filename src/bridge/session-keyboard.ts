@@ -26,6 +26,9 @@ export interface Availability {
   readonly selectable: boolean;
   /** Bind a visible one-shot action to the verified native history. */
   readonly compact: ((token: string) => void) | undefined;
+  /** Read-only checks for one-shot actions already present on a delivered panel. */
+  readonly permitsModel?: (token: string) => boolean;
+  readonly permitsCompact?: (token: string) => boolean;
 }
 
 export type SessionNavigation = PermissionSelection & { readonly prefix: string; readonly window?: string | undefined };

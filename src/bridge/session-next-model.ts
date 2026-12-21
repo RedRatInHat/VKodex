@@ -56,6 +56,10 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
     return saved && !currentGrant(saved) ? { ...saved, until: 0 } : saved;
   };
   const readCard = () => store.getValue<ModelCard>(cardKey);
+  function offered(card: ModelCard | null, button: string) {
+    if (!card || !currentGrant(card) || card.until <= now()) return;
+    return card.ids[card.actions.indexOf(button)];
+  }
 
   async function choose(context: SessionContext, request: ModelRequest, menu: NextModelMenu) {
     const { receipt } = context;
@@ -73,12 +77,12 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
     if (!keyboard.modelsEnabled) return unavailable();
     if (now() >= deadline) return expired();
     const card = button ? readCard() : null;
-    const index = button && card ? card.actions.indexOf(button) : -1;
-    if (button && (!card || !currentGrant(card) || index < 0 || !card.ids[index] || card.until <= now())) return stale();
+    const offeredId = button && offered(card, button);
+    if (button && !offeredId) return stale();
     if (!card && /\s/u.test(argument))
       return reply("Уровень рассуждения недоступен в этом подключении. Модель не выбрана. Пришли /model <модель> без уровня. Список — /models.");
     const names = sessionModelName(grant.providerID, grant.ids);
-    const id = card ? card.ids[index] : names.resolve(argument);
+    const id = card ? offeredId : names.resolve(argument);
     if (card && (!id || !grant.ids.includes(id))) return stale();
     if (argument && !id) return reply("Модель недоступна или имя неоднозначно. Выбери точный идентификатор из /models.");
     const live = await menu.observe();
@@ -126,6 +130,11 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
 
   return {
     choose, choice,
+    permits(button: string, epoch: string, live: { after: string; ids: readonly string[] }) {
+      const card = readCard();
+      const id = offered(card, button);
+      return !!card && !!id && card.epoch === epoch && card.after === live.after && live.ids.includes(id);
+    },
     awaitingConfirmation: () => !!order().confirmation,
     precedesChoice: (position: number) => position <= order().chosen,
     reset() {

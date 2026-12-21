@@ -166,6 +166,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
             presentPanel: (view, floor) => this.store.atomic(() => this.store.outbox.panel(
               route.panelKey?.(context) ?? "panel:" + receipt.operationId, context, view, floor)),
             permitsButton: action => this.store.outbox.permitsButton(context, action),
+            panelButtons: cmid => this.store.outbox.panelButtons(context, cmid),
           };
           const task = route.session(session);
           if (!task) return this.inactive(input);

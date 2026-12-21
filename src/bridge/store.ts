@@ -1177,15 +1177,15 @@ export class BridgeStore {
   }
 
   // Only a fully delivered keyboard can be a navigation target.
-  panelAction(key: string, bindingId: string, peerId: number, action: string, cmid?: number): boolean {
+  panelButtons(key: string, bindingId: string, peerId: number, cmid?: number) {
     const row = this.db.prepare("SELECT id,handle,view FROM bridge_delivery WHERE key=? AND binding_id=? AND peer_id=? " +
       "AND kind='panel' AND revision=delivered_revision AND handle IS NOT NULL")
       .get(key, bindingId, peerId) as { id: number; handle: string; view: string } | undefined;
-    if (!row || this.getValue<string>("delivered-view:" + key) !== row.view) return false;
+    if (!row || this.getValue<string>("delivered-view:" + key) !== row.view) return;
     const handle = JSON.parse(row.handle) as MessageHandle;
-    return this.validReceipt({ id: row.id, peerId }, handle) &&
-      (cmid === undefined || handle.conversationMessageId === cmid) &&
-      !!(JSON.parse(row.view) as View).buttons?.some(button => button.action === action);
+    if (!this.validReceipt({ id: row.id, peerId }, handle) ||
+        (cmid !== undefined && handle.conversationMessageId !== cmid)) return;
+    return (JSON.parse(row.view) as View).buttons;
   }
 
   // Only indicators and interactive panels are editable. Answers, markers and

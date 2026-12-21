@@ -1355,6 +1355,51 @@ const vkPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AA
 const fileUrl = "https://example.userapi.com/qa?access=private-test-link";
 const batch = (event: number) => ({ hasAttachments: true, pilotFileBatch: "batch-" + event, vkSentAtMs: Date.now() });
 
+test("VK direct reply /buttons preserves the session panel address without turning forwards or files into commands", async t => {
+  const s = await scenario(t, false, true, true);
+  let compactions = 0;
+  s.state.sdk.summarize = async () => { compactions++; return { data: true }; };
+  const vk = new VK({ token: "test-only" });
+  t.mock.method(vk.updates, "startPolling", async () => {});
+  t.mock.method(vk.updates, "stop", async () => {});
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "test-only", VK_GROUP_ID: "101", VK_OWNER_ID: "42" });
+  const gateway = new DesktopVkGateway(config, vk, 0, undefined, async () => "QA");
+  t.after(() => gateway.stop());
+  const received: BridgeInput[] = [];
+  await gateway.start(async (e, ingress) => { received.push(e); await s.state.manager.handle(e, ingress); }, s.state.store);
+  await s.send(10, "/menu");
+  await s.state.worker.flush();
+  const message = s.vk.at(-1)!.view;
+  const action = message.buttons!.find(b => b.label.includes("Сжать"))!.action;
+  const cmid = 1000 + s.vk.length;
+  const reply = { date: 100, peer_id: peer, from_id: -101, id: 0, conversation_message_id: cmid,
+    text: message.text, attachments: [] };
+  let n = cmid;
+  const ask = async (extra = {}) => {
+    const id = ++n;
+    const before = s.vk.length;
+    // Interleave bot receipts and owner messages in one VK conversation.
+    s.flags.staleReceipt = ++n;
+    await vk.updates.handleWebhookUpdate({ type: "message_new", group_id: 101, event_id: "buttons-" + id, v: "5.199",
+      object: { message: { peer_id: peer, from_id: 42, conversation_message_id: id, id: 0, reply_message: reply,
+        date: Math.floor(Date.now() / 1000), text: "/buttons", out: 0, attachments: [], ...extra }, client_info: {} } });
+    await s.state.manager.idle();
+    await s.state.worker.flush();
+    assert.equal(s.vk.length, before + 1);
+    return s.vk.at(-1)!.view.text;
+  };
+  const original = s.state.store.getValue(action);
+  assert.ok((await ask()).includes("/button " + action));
+  assert.equal(received.at(-1)?.replyToMessageId, cmid);
+  assert.deepEqual(s.state.store.getValue(action), original);
+  for (const extra of [{ attachments: [{ type: "unknown", unknown: {} }] }, { fwd_messages: [reply] }, { update_time: 101 }])
+    assert.doesNotMatch(await ask(extra), /\/button /u);
+  s.jump(130_000);
+  assert.equal((await ask()).includes(action), false);
+  assert.equal(compactions, 0);
+  assert.equal(s.inputs.length, 0);
+});
+
 test("VK file batch is consumed once, survives a late OpenCode receipt and leaves no URL or bytes in SQLite", async t => {
   const s = await scenario(t, false, true, false, true);
   s.flags.record = false;
@@ -1791,6 +1836,7 @@ test("owner text OpenCode menu navigates the bound task without submitting to ei
   assert.equal(info.text.includes(target.directory), false);
   assert.deepEqual(info, await show("/session"));
   const commands = await show("", help!.action);
+  assert.match(commands.text, /Ответь \/buttons/u);
   assert.match(commands.text, /\/menu[\s\S]*\/status[\s\S]*\/session/);
   assert.doesNotMatch(commands.text, /\/model|\/compact|\/goal|\/stop/);
   assert.deepEqual(commands, await show("/help"));

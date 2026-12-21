@@ -31,9 +31,11 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
   type Screen = { key: string; source: string; scope: string; until: number };
   const screenKey = (id: string) => prefix + "screen:" + id;
   const scope = (r: SessionReceipt) => JSON.stringify([r.address, r.revision, r.permissionRevision, r.window, r.connection]);
+  const screenButtons = (s: Screen, r: SessionReceipt, cmid?: number) =>
+    r.bindingId && r.provider === provider && owns(s.key) && s.scope === scope(r) && s.until > now()
+      ? store.panelButtons(s.key, r.bindingId, r.peerId, cmid) : undefined;
   const screenAction = (s: Screen, r: SessionReceipt, action: string, cmid?: number) =>
-    !!r.bindingId && r.provider === provider && owns(s.key) && s.scope === scope(r) && s.until > now() &&
-    store.panelAction(s.key, r.bindingId, r.peerId, action, cmid);
+    !!screenButtons(s, r, cmid)?.some(button => button.action === action);
   const outbox = {
     owns, pending,
     // Decode the persisted channel before any catalog or audience decision.
@@ -86,6 +88,12 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
       const source = store.currentInputReceipt(current.source);
       return !!source && source.senderId === access.ownerId && source.provider === provider &&
         source.peerId === d.peerId && source.bindingId === d.bindingId && scope(source) === current.scope;
+    },
+    panelButtons(context: SessionContext, cmid: number) {
+      const r = context.receipt;
+      if (!r.bindingId || !Number.isSafeInteger(cmid) || cmid <= 0 || !context.current()) return;
+      const current = store.getValue<Screen>(screenKey(r.bindingId));
+      if (current) return screenButtons(current, r, cmid);
     },
     permitsButton(context: SessionContext, token: string) {
       const r = context.receipt;

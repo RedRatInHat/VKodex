@@ -1,5 +1,5 @@
 import type { View } from "./contracts.js";
-import { taskCardLines, type TaskCard } from "./interactive-view.js";
+import { buttonHelp, taskCardLines, type TaskCard } from "./interactive-view.js";
 import type { Availability, SessionPage, sessionKeyboard } from "./session-keyboard.js";
 
 export interface SessionPanel extends Pick<TaskCard, "status" | "model" | "catalog" | "agent"> {
@@ -19,7 +19,7 @@ export interface SessionPanel extends Pick<TaskCard, "status" | "model" | "catal
 // Accept only public facts. The protocol supplies proofs for actions, never
 // native records, raw paths or a second VK keyboard.
 export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page: SessionPage,
-  info: SessionPanel, live: Availability): View {
+  info: SessionPanel, live: Availability, inspectable = false): View {
   const { activity, input, choice, client } = info;
   const { application, modelsEnabled } = keyboard;
   const idle = activity === "idle";
@@ -28,6 +28,7 @@ export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page:
   const writable = (idle || (activity === "busy" && input === "steer")) && input !== "desktop" && choice !== "stale";
   if (page === "help") {
     const commands = [application + " · Команды", ...help()];
+    if (inspectable) commands.push(buttonHelp);
     if (writable && input !== "control" && info.files) commands.push(info.files);
     if (!writable) commands.push("Ввод из VK сейчас недоступен. Проверь /status.");
     else if (input === "control") commands.push("В этой беседе принимаются только контрольные сообщения.");

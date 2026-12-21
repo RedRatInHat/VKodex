@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import type { BridgeInput, View } from "./contracts.js";
+import { buttonCommands, noButtons, replyForButtons } from "./interactive-view.js";
 import { messagePosition, type InputReceipt } from "./input-route.js";
 import type { SessionFileLimits, sessionFileReader } from "./session-files.js";
 import { inputKeyboard, type Availability, type SessionMenu, type SessionPage, type SessionRequest } from "./session-keyboard.js";
@@ -16,6 +18,7 @@ export interface SessionContext {
   /** Supplied by the shared directory. Standalone clients may only have immutable replies. */
   presentPanel?(view: View, floor?: number): string;
   permitsButton?(token: string): boolean;
+  panelButtons?(cmid: number): View["buttons"];
   readonly position: number;
   readonly sentAt: number | undefined;
   current(): boolean;
@@ -63,6 +66,32 @@ function restriction(context: SessionContext, task: SessionTask) {
   return task.pending?.() ?? (receipt.blocked ? "Прежний запрос требует сверки. Новый запрос не отправлен." : undefined);
 }
 
+/** Render existing tokens only. Never mint a selection or a compact permit
+ * during inspection. Re-read the receipt after any live availability check. */
+async function describePanel(cmid: number | undefined, context: SessionContext, task: SessionTask) {
+  if (!cmid) return task.reply({ text: replyForButtons });
+  const keyboard = inputKeyboard(task.menu, context.receipt);
+  const read = () => cmid > task.floor && cmid < context.position ? context.panelButtons?.(cmid) : undefined;
+  const rows = read();
+  if (!keyboard || !rows?.length) return task.reply({ text: noButtons });
+  const decode = (action: string) => keyboard.request({ text: "/button " + action });
+  const needsLive = rows.some(({ action }) => {
+    const request = decode(action);
+    return request.kind === "compact" || request.kind === "model";
+  });
+  const panel = needsLive && !restriction(context, task) ? await task.panel("home") : undefined;
+  if (!context.current()) return;
+  const live = panel?.info.activity === "idle" && !restriction(context, task) ? panel.live : undefined;
+  if (!isDeepStrictEqual(read(), rows)) return task.reply({ text: noButtons });
+  const buttons = rows.filter(({ action }) => {
+    const request = decode(action);
+    if (request.kind === "model") return live?.selectable && (!request.button || live.permitsModel?.(action));
+    if (request.kind === "compact") return live?.compact && live.permitsCompact?.(action);
+    return request.kind === "page";
+  });
+  task.reply(buttons.length ? buttonCommands(buttons) : { text: noButtons });
+}
+
 /** Interpret only the original admitted VK envelope. Native code receives
  * accepted operations, never title changes, rejected commands or file URLs. */
 export async function dispatchSessionInput(input: BridgeInput, context: SessionContext, task: SessionTask, files?: FileReader) {
@@ -71,6 +100,9 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
       !Number.isSafeInteger(task.floor) || task.floor < 0 || context.position <= task.floor)) return;
 
   const reject = (text: string) => task.reply({ text });
+  if (context.origin === "message" && input.text.trim() === "/buttons" && input.vkEditedAt === undefined &&
+      !input.mergedEventIds && !input.hasAttachments && !input.pilotFileBatch && !input.attachments?.length && !input.attachmentError)
+    return describePanel(input.replyToMessageId, context, task);
   if (input.replyToMessageId !== undefined ||
       (context.origin !== "button" && /^\/(?:answer|approve|reject)(?:\s|$)/iu.test(input.text.trim())))
     return reject("На вопросы и запросы разрешений отвечай в " + task.client + ". Сообщение не отправлено.");
@@ -96,7 +128,7 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
     const panel: SessionPanel = reason && info.activity !== "waiting"
       ? { ...info, activity: "held", choice: undefined, report: () => info.report() + "\n" + reason }
       : info;
-    const view = sessionPanel(keyboard, request.page, panel, live);
+    const view = sessionPanel(keyboard, request.page, panel, live, !!context.panelButtons);
     if (context.presentPanel) context.presentPanel(view, task.floor);
     else task.reply(view);
     return;

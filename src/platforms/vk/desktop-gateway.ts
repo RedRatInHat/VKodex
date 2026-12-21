@@ -348,6 +348,13 @@ export class DesktopVkGateway implements BridgeChat {
       // Only a live, direct owner event may carry a batch. Defer VK metadata
       // and downloads until the route has verified its grant and membership.
       const missing = timing && !completeVkParts(context, context.attachments.length);
+      // Preserve a direct reply address for session commands. Never flatten
+      // a reply, a forward or a partially decoded message into a prompt.
+      const reply = context.replyMessage?.conversationMessageId;
+      if (timing && !missing && !context.updatedAt && reply && Number.isSafeInteger(reply) && reply > 0 && reply < id &&
+          !context.forwards.length && !context.attachments.length && !hasVkAttachments(context))
+        return dispatch({ ...timing, eventId, peerId: context.peerId, senderId: context.senderId,
+          text: context.text ?? "", replyToMessageId: reply });
       if (timing && (missing || context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
         const input: BridgeInput = { ...timing, eventId, peerId: context.peerId, senderId: context.senderId,
           text: context.text ?? "", hasAttachments: true };
