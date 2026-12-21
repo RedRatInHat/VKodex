@@ -17,6 +17,12 @@ interface LoadedTask {
   effort: string | null;
 }
 
+interface PendingResume {
+  readonly threadId: string;
+  readonly work: Promise<JsonObject>;
+  observedTurn?: string | null;
+}
+
 interface PendingQuestion {
   readonly question: CodexQuestions;
   resolve(result: JsonObject): void;
@@ -46,7 +52,10 @@ function promptOperationError(error: unknown, request: SubmitTaskRequest,
 /** Command-side prototype for a VKodex-owned, profile-scoped App Server. */
 export class AppServerTaskExecutor {
   private readonly loaded = new Map<string, LoadedTask>();
-  private readonly resuming = new Map<string, Promise<JsonObject>>();
+  private readonly resuming = new Map<string, PendingResume>();
+  // The stream publishes its initial snapshot after returning through the
+  // start gate. Null means the shared resume already updated this executor.
+  private readonly streamBasis = new WeakMap<JsonObject, LoadedTask | null>();
   private readonly releasing = new Map<string, Promise<boolean>>();
   private readonly uncertainReleases = new Set<string>();
   private readonly questions = new Map<string, PendingQuestion>();
@@ -73,6 +82,7 @@ export class AppServerTaskExecutor {
    * Unsubscribe does not unload the writer or cancel its pending questions. */
   forget(task: TaskRef): void {
     this.loaded.delete(taskKey(task));
+    this.resuming.delete(taskKey(task));
     this.uncertainReleases.delete(taskKey(task));
   }
 
@@ -111,13 +121,18 @@ export class AppServerTaskExecutor {
    * command does not resume the same (potentially very large) task twice. */
   acceptResumedTask(task: TaskRef, result: JsonObject): LoadedTask {
     if (!isObject(result.thread) || result.thread.id !== task.threadId) throw new AppServerUnavailableError();
+    const previous = this.loaded.get(taskKey(task));
+    const basis = this.streamBasis.get(result);
+    if (basis !== undefined && basis !== previous) {
+      if (!previous) throw new AppServerUnavailableError();
+      return previous;
+    }
     const page = isObject(result.initialTurnsPage) && Array.isArray(result.initialTurnsPage.data)
       ? result.initialTurnsPage.data : [];
     // The requested page is newest first. An older inProgress row can be a
     // rebuilt interrupted turn and must never receive steer or interrupt.
     const latest = page[0];
     const active = isObject(latest) && latest.status === "inProgress" ? idOf(latest.id) : null;
-    const previous = this.loaded.get(taskKey(task));
     const runtimeActive = isObject(result.thread.status) && result.thread.status.type === "active";
     // A turn/start receipt may precede the first history row. An existing
     // newer row takes precedence over a cached ID.
@@ -591,17 +606,29 @@ export class AppServerTaskExecutor {
   private async resumeNative(task: TaskRef): Promise<JsonObject> {
     const key = taskKey(task);
     const pending = this.resuming.get(key);
-    if (pending) return pending;
-    const work = this.rpc.request("thread/resume", {
-      threadId: task.threadId, excludeTurns: true,
-      initialTurnsPage: { limit: 20, sortDirection: "desc", itemsView: "full" },
-    }, { timeoutMs: 180_000 }).then(result => {
-      this.acceptResumedTask(task, result);
-      return result;
+    if (pending) return pending.work;
+    const work: Promise<JsonObject> = Promise.resolve().then(async () => {
+      if (this.resuming.get(key) !== entry) throw new AppServerUnavailableError();
+      const result = await this.rpc.request("thread/resume", {
+        threadId: task.threadId, excludeTurns: true,
+        initialTurnsPage: { limit: 20, sortDirection: "desc", itemsView: "full" },
+      }, { timeoutMs: 180_000 });
+      if (this.resuming.get(key) !== entry) throw new AppServerUnavailableError();
+      const loaded = this.acceptResumedTask(task, result);
+      // A manual turn can arrive while there is no loaded cache entry.
+      // A terminal event or conflicting IDs require a fresh observation.
+      if (entry.observedTurn !== undefined) {
+        const activeTurnId = loaded.activeTurnId && loaded.activeTurnId !== entry.observedTurn ? null : entry.observedTurn;
+        this.remember(key, { ...loaded, activeTurnId, awaitingTurnId: !activeTurnId });
+      }
+      const snapshot = { ...result };
+      this.streamBasis.set(snapshot, null);
+      return snapshot;
     });
-    this.resuming.set(key, work);
+    const entry: PendingResume = { threadId: task.threadId, work };
+    this.resuming.set(key, entry);
     try { return await work; }
-    finally { if (this.resuming.get(key) === work) this.resuming.delete(key); }
+    finally { if (this.resuming.get(key) === entry) this.resuming.delete(key); }
   }
 
   /** A stream starting after a VK command already loaded the task uses reads
@@ -610,7 +637,7 @@ export class AppServerTaskExecutor {
     await this.waitForRelease(task);
     const key = taskKey(task);
     const pending = this.resuming.get(key);
-    if (pending) return pending;
+    if (pending) return pending.work;
     const loaded = this.loaded.get(key);
     if (!loaded) return this.resumeNative(task);
     const [read, turns] = await Promise.all([
@@ -627,17 +654,28 @@ export class AppServerTaskExecutor {
     const page = inProgress && !active
       ? { ...turns, data: [{ id: activeId, status: "inProgress", startedAt: Date.now() / 1_000, items: [] }, ...turns.data] }
       : turns;
-    return { thread, initialTurnsPage: page, model: loaded.model, reasoningEffort: loaded.effort, cwd: read.thread.cwd };
+    const snapshot = { thread, initialTurnsPage: page, model: loaded.model, reasoningEffort: loaded.effort, cwd: read.thread.cwd };
+    this.streamBasis.set(snapshot, loaded);
+    return snapshot;
   }
 
   private observe(notification: AppServerEnvelope): void {
     const threadId = idOf(notification.params.threadId);
     if (!threadId) return;
     if (notification.method === "thread/archived" || notification.method === "thread/closed" || notification.method === "thread/deleted") {
+      for (const [key, pending] of this.resuming) if (pending.threadId === threadId) this.resuming.delete(key);
       this.releaseArchive(threadId);
       this.retireQuestion(threadId, new Error("Task closed"));
       for (const key of this.loaded.keys()) {
         try { if ((JSON.parse(key) as unknown[])[1] === threadId) this.loaded.delete(key); } catch { /* Ignore malformed private cache keys. */ }
+      }
+    }
+    if ((notification.method === "turn/started" || notification.method === "turn/completed") && isObject(notification.params.turn)) {
+      const id = idOf(notification.params.turn.id);
+      if (id) for (const pending of this.resuming.values()) {
+        if (pending.threadId !== threadId) continue;
+        if (notification.method === "turn/started") pending.observedTurn = id;
+        else if (pending.observedTurn === undefined || pending.observedTurn === id) pending.observedTurn = null;
       }
     }
     const entries = [...this.loaded.entries()].filter(([key]) => {
@@ -698,12 +736,14 @@ export class AppServerTaskExecutor {
   }
 
   private connectionLost(error: Error): void {
+    this.resuming.clear();
     this.loaded.clear();
     this.uncertainReleases.clear();
     for (const threadId of this.questions.keys()) this.retireQuestion(threadId, error);
   }
 
   close(): void {
+    this.resuming.clear();
     this.unsubscribe(); this.unsubscribeDisconnect(); this.rpc.onServerRequest(null);
     for (const pending of this.questions.values()) pending.reject(new Error("Executor closed"));
     this.questions.clear(); this.loaded.clear(); this.uncertainReleases.clear(); this.archiving.clear(); this.archiveGroups.clear(); this.questionListeners.clear();

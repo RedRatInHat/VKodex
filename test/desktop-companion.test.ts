@@ -321,6 +321,37 @@ for (const [entry, client] of [["button", profile], ["command", ide]] as const) 
 }
 
 for (const client of [profile, ide]) {
+  test("the initial observer and VK use the same manual turn in " + client.client, async () => {
+    const listeners = new Set<Parameters<AppServerRpc["onNotification"]>[0]>();
+    const methods: string[] = [];
+    const routes = new CompanionRoutes([client], sources, () => ({
+      ...noNetwork(),
+      onNotification(callback) { listeners.add(callback); return () => { listeners.delete(callback); }; },
+      async request(method, params) {
+        methods.push(method);
+        if (method === "thread/unsubscribe") return { status: "unsubscribed" };
+        if (method === "thread/resume") {
+          const turn = { id: "manual", status: "inProgress", startedAt: Date.now() / 1000, items: [] };
+          for (const notify of listeners) notify({ method: "turn/started", params: { threadId, turn } });
+          return { thread: { id: threadId, status: { type: "idle" } }, initialTurnsPage: { data: [] } };
+        }
+        assert.equal(method, "turn/steer");
+        assert.equal(params?.expectedTurnId, "manual");
+        return { turnId: "manual" };
+      },
+    }));
+    const link = routes.forTask(task)!;
+    const states: unknown[] = [];
+    const observer = link.states.subscribe(task, state => states.push(state.runtimeStatus), assert.fail);
+    try {
+      await observer.start();
+      assert.deepEqual(states, ["active"]);
+      assert.deepEqual(await link.submit({ task, text: "continue", operationId: "input" }),
+        { mode: "steer", turnId: "manual" });
+      assert.deepEqual(methods, ["thread/resume", "turn/steer"]);
+    } finally { observer.close(); await routes.close(); }
+  });
+
   test("companion forwards files as one text item for start and steer in " + client.client, async () => {
     const writes: { method: string; params: Record<string, unknown> }[] = [];
     const routes = new CompanionRoutes([client], sources, () => ({

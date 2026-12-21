@@ -327,6 +327,103 @@ test("a native start, completion or disconnect during VK authorization cannot di
   }
 });
 
+test("the first native resume cannot hide a concurrent manual turn from VK", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  const send = rpc.request.bind(rpc);
+  rpc.request = async (method, params, options) => {
+    const response = await send(method, params, options);
+    if (method === "thread/resume") {
+      rpc.activeTurnId = "manual";
+      rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "manual" } } });
+    }
+    return response;
+  };
+  try {
+    const [receipt, stream] = await Promise.all([executor.submitWithReceipt(request()), executor.resumeForStream(task)]);
+    assert.deepEqual(receipt, { mode: "steer", turnId: "manual" });
+    executor.acceptResumedTask(task, stream);
+    assert.equal(executor.executionSnapshot(task).activeTurnId, "manual");
+    assert.deepEqual(rpc.requests.map(item => item.method), ["thread/resume", "turn/steer"]);
+  } finally { executor.close(); }
+});
+
+test("conflicting turn IDs during the initial resume never authorize a speculative steer or start", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  rpc.activeTurnId = "snapshot";
+  const send = rpc.request.bind(rpc);
+  rpc.request = async (method, params, options) => {
+    const response = await send(method, params, options);
+    if (method === "thread/resume")
+      rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "another" } } });
+    return response;
+  };
+  try {
+    await assert.rejects(executor.submitWithReceipt(request()), ActionRejectedError);
+    assert.equal(rpc.requests.filter(r => r.options.mutating).length, 0);
+    assert.equal(executor.executionSnapshot(task).activeTurnId, null);
+  } finally { executor.close(); }
+});
+
+test("a manual turn completed during a first resume requires a fresh state before starting", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  const send = rpc.request.bind(rpc);
+  rpc.request = async (method, params, options) => {
+    const response = await send(method, params, options);
+    if (method === "thread/resume") {
+      const params = { threadId: task.threadId, turn: { id: "manual" } };
+      rpc.emit({ method: "turn/started", params });
+      rpc.emit({ method: "turn/completed", params });
+    }
+    return response;
+  };
+  try {
+    await assert.rejects(executor.submitWithReceipt(request()), ActionRejectedError);
+    assert.equal(rpc.requests.filter(r => r.options.mutating).length, 0);
+    assert.deepEqual(await executor.submitWithReceipt({ ...request(), operationId: "fresh" }),
+      { mode: "start", turnId: "started-turn" });
+    assert.deepEqual(rpc.requests.map(r => r.method), ["thread/resume", "thread/read", "thread/turns/list", "turn/start"]);
+  } finally { executor.close(); }
+});
+
+test("an observer publishing an old snapshot cannot overwrite newer native events", async () => {
+  for (const warm of [false, true]) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    try {
+      if (warm) await executor.ensureOpen(task);
+      const snapshot = await executor.resumeForStream(task);
+      rpc.activeTurnId = "manual";
+      rpc.emit({ method: "turn/started", params: { threadId: task.threadId, turn: { id: "manual" } } });
+      executor.acceptResumedTask(task, snapshot);
+      assert.equal(executor.executionSnapshot(task).activeTurnId, "manual");
+      assert.deepEqual(await executor.submitWithReceipt(request()), { mode: "steer", turnId: "manual" });
+      assert.equal(rpc.requests.filter(r => r.method === "thread/resume").length, 1);
+    } finally { executor.close(); }
+  }
+});
+
+test("late native resume after disconnect or close cannot re-establish a writer", async () => {
+  for (const disconnect of [false, true]) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    const send = rpc.request.bind(rpc);
+    rpc.request = async (method, params, options) => {
+      const response = await send(method, params, options);
+      if (method === "thread/resume") {
+        if (disconnect) rpc.disconnect();
+        else rpc.emit({ method: "thread/closed", params: { threadId: task.threadId } });
+      }
+      return response;
+    };
+    try {
+      await assert.rejects(executor.submitWithReceipt(request()), TaskNotOpenError);
+      assert.equal(rpc.requests.filter(r => r.options.mutating).length, 0);
+      assert.equal(executor.executionSnapshot(task).blocked, false);
+      rpc.request = send;
+      assert.equal((await executor.submitWithReceipt(request())).mode, "start");
+      assert.equal(rpc.requests.filter(r => r.method === "thread/resume").length, 2);
+    } finally { executor.close(); }
+  }
+});
+
 test("a manual turn that arrives before the wire write cancels the stale VK command", async () => {
   const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
   const send = rpc.request.bind(rpc);
