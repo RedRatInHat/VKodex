@@ -73,6 +73,7 @@ test("the one-message model list keeps exact command case and never silently dro
   assert.throws(() => show(["1", "2", "3", "4", "5", "6", "7"]), /single-message/u);
   assert.deepEqual(issued, []);
   const { view } = show(["V1", "org/V2"]);
+  assert.match(view.text, /^Модели Example · 1\/1\n\nСтандартный режим/u);
   assert.deepEqual(view.buttons, [button("1. V1", "V1"), button("2. org/V2", "org/V2"), button("Меню задачи", "back")]);
   assert.deepEqual(issued, ["V1", "org/V2"]);
   assert.match(view.text, /\/model P\/V1\n\/model P\/org\/V2$/u);

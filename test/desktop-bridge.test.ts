@@ -2141,15 +2141,69 @@ test("task controls recheck the owner after loading the model catalog", async t 
 
 test("bare /model and /models open the same Codex picker without changing the next turn", async t => {
   const s = setup(t); s.attach();
+  await s.handle("/menu", peerId);
+  const count = () => s.chat.sent.filter(m => m.peerId === peerId && m.view.buttons?.length).length;
+  const previous = count();
   await s.handle("/models", peerId);
+  assert.equal(count(), previous + 1);
   const list = panelView(s);
   assert.ok(list.buttons!.some(b => b.label === "Model B"));
+  assert.match(list.text, /^Модели Codex · 1\//u);
+  assert.equal(list.buttons!.at(-1)?.label, "Меню задачи");
   for (const text of ["/model", "/MODEL"]) {
+    const before = count();
     await s.handle(text, peerId);
+    assert.equal(count(), before + 1);
     const picker = panelView(s);
     assert.equal(picker.text, list.text);
     assert.deepEqual(picker.buttons!.map(b => b.label), list.buttons!.map(b => b.label));
     assert.notEqual(picker.buttons![0]!.action, list.buttons![0]!.action);
+  }
+  const current = s.chat.sent.at(-1)!.handle;
+  await clickPanel(s, "Model B");
+  assert.equal(s.chat.edits.at(-1)!.handle.conversationMessageId, current.conversationMessageId);
+  await clickPanel(s, "Модели");
+  assert.equal(s.chat.edits.at(-1)!.handle.conversationMessageId, current.conversationMessageId);
+  assert.equal(count(), previous + 3);
+  await s.handle("", peerId, list.buttons![0]!.action);
+  assert.match(s.chat.sent.at(-1)!.view.text, /устарел/iu);
+  assert.equal(s.desktop.selections.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("a typed catalog page starts a new card and its navigation stays with that message", async t => {
+  const s = setup(t); s.attach();
+  s.desktop.models = Array.from({ length: 7 }, (_, i) => ({
+    id: "m" + i, title: "Model " + i, efforts: ["low"], defaultEffort: "low",
+  }));
+  await s.handle("/menu", peerId);
+  await s.handle("/models 2", peerId);
+  assert.equal(s.chat.sent.length, 2);
+  const message = s.chat.sent.at(-1)!.handle.conversationMessageId;
+  assert.match(panelView(s).text, /^Модели Codex · 2\/2/u);
+  await clickPanel(s, "Предыдущие");
+  assert.match(panelView(s).text, /^Модели Codex · 1\/2/u);
+  await clickPanel(s, "Меню задачи");
+  assert.ok(panelView(s).buttons!.some(b => b.label === "Модель / рассуждение"));
+  assert.equal(s.chat.sent.length, 2);
+  assert.deepEqual(s.chat.edits.map(e => e.handle.conversationMessageId), [message, message]);
+  assert.equal(s.desktop.selections.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("typed task commands publish fresh panels while navigating a card edits that card", async t => {
+  const s = setup(t); s.attach();
+  s.desktop.capabilities.goals = true;
+  await s.handle("/menu", peerId);
+  const original = s.chat.sent.at(-1)!.handle.conversationMessageId;
+  await clickPanel(s, "Модель / рассуждение");
+  assert.equal(s.chat.edits.at(-1)!.handle.conversationMessageId, original);
+  for (const command of ["/models 1", "/share", "/archive", "/rename", "/goal", "/menu"]) {
+    const before = s.chat.sent.length;
+    await s.handle(command, peerId);
+    assert.equal(s.chat.sent.length, before + 1, command);
+    assert.ok(s.chat.sent.at(-1)!.view.buttons?.length, command);
+    assert.notEqual(s.chat.sent.at(-1)!.handle.conversationMessageId, original);
   }
   assert.equal(s.desktop.selections.length, 0);
   assert.equal(s.desktop.submissions.length, 0);

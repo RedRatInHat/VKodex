@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { permissionTag, type PermissionSelection } from "./application-access.js";
 import type { BridgeInput, View } from "./contracts.js";
 import type { InputRoute } from "./input-route.js";
-import { sessionControls, unavailableCommand } from "./session-controls.js";
+import { sessionControls, TASK_MENU_LABEL, unavailableCommand } from "./session-controls.js";
 import { sessionModelPage } from "./session-models.js";
 
 const pages = ["home", "status", "session", "help"] as const;
@@ -60,7 +60,7 @@ export function inputKeyboard(menu: SessionMenu, receipt: Pick<InputRoute, "bind
  * receipt, epoch and live history again before admitting the operation. */
 export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection, window?: string) {
   const { prefix, action, list } = navigation(menu.prefix, binding, window);
-  const back = { label: "Меню задачи", action: action("home") };
+  const back = { label: TASK_MENU_LABEL, action: action("home") };
 
   function decode(token: string) {
     if (!token.startsWith(prefix)) return;

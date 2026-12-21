@@ -51,13 +51,14 @@ export function sessionModelPage(application: string, offer: ModelOffer,
   buttons.push(back);
   const short = offer.kind === "nextMessage"
     ? offer.models.map(id => offer.alias?.(id)).filter(Boolean).map(alias => "/model " + alias) : [];
-  const text = offer.kind === "levels"
-    ? "Модели " + application + " · " + (page + 1) + "/" + count + "\n\n" + lines.join("\n\n") +
+  const heading = "Модели " + application + " · " + (page + 1) + "/" + count;
+  const body = offer.kind === "levels"
+    ? lines.join("\n\n") +
       "\n\n/model <модель> [уровень] — выбрать настройки следующего хода одной командой."
-    : application + " · стандартный режим\n" +
+    : "Стандартный режим\n" +
       (offer.current === null ? "В этой сессии ещё нет запросов." :
         "Модель последнего запроса — " + offer.provider + "/" + offer.current) +
       "\nВыбери модель для следующего сообщения из VK. Уровень рассуждения недоступен в этом подключении.\n" +
       (short.length ? short.join("\n") + "\n\n" : "") + lines.join("\n");
-  return { page, view: { text, buttons } };
+  return { page, view: { text: heading + "\n\n" + body, buttons } };
 }

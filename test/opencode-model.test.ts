@@ -409,6 +409,7 @@ test("OpenCode model choice is scoped, is not itself a prompt and is confirmed b
   const f = await scenario(t);
   assert.equal(f.flags.list, 0);
   const menu = await f.send("/model");
+  assert.match(menu.text, /^Модели OpenCode · 1\/1\n\nСтандартный режим/u);
   assert.match(menu.text, /qa\/org\/v2/);
   assert.equal(menu.buttons?.length, 3);
   assert.equal(menu.buttons?.at(-1)?.label, "Меню задачи");

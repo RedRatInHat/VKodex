@@ -12,6 +12,8 @@ interface Presentation {
   readonly queueFiles?: boolean;
 }
 
+export const TASK_MENU_LABEL = "Меню задачи";
+
 // This order is also the default home layout. A connection supplies only
 // the actions it supports and a live permission check for each one.
 function controls(view: Presentation) {
@@ -19,7 +21,7 @@ function controls(view: Presentation) {
     models: { command: "/models", label: view.modelEffort ? "Модель / рассуждение" : "Модель",
       description: "доступные модели", ...(view.modelPages ? { arguments: "optional" as const, usage: "[страница]" } : {}) },
     home: { command: "/menu", label: view.page === "share" ? "Назад" :
-      view.page === "status" || view.page === "session" || view.page === "help" ? "Меню задачи" : "Обновить", description: "меню задачи" },
+      view.page === "status" || view.page === "session" || view.page === "help" ? TASK_MENU_LABEL : "Обновить", description: "меню задачи" },
     status: { command: "/status", label: view.page === "status" ? "Обновить" : "Статус", description: "состояние связи и доставки" },
     session: { command: "/session", label: view.page === "session" ? "Обновить" : "О сессии", description: "сведения о сессии" },
     help: { command: "/help", label: "Команды", description: "эта справка" },

@@ -1,6 +1,6 @@
 import { ApplicationRegistry } from "./applications.js";
 import { sessionModelPage } from "./session-models.js";
-import { sessionControls, sessionVerb, type SessionControl } from "./session-controls.js";
+import { sessionControls, sessionVerb, TASK_MENU_LABEL, type SessionControl } from "./session-controls.js";
 import { createHash, randomUUID } from "node:crypto";
 import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
@@ -621,6 +621,10 @@ export class TaskPanels {
   }
 
   private async runAction(input: BridgeInput, action: PanelAction, state: PanelState, projectSelector?: string): Promise<void> {
+    // A typed shortcut has no originating screen. Its reply must be visible
+    // at the bottom of the conversation even when a previous card still exists.
+    const fresh = !action.screenId;
+    const nextPanel = (view: PanelState["view"]) => this.newState(input.peerId, state.bindingId, view, fresh);
     if (action.command === "applications") {
       this.renderApplications(action.page ?? 0, false);
       return;
@@ -647,7 +651,7 @@ export class TaskPanels {
         if (matches.length !== 1) throw new ActionRejectedError("Не удалось подтвердить каталог для сброса. Обнови /limits.");
         const usage = matches[0];
         if (!usage || !usage.resetCredits) throw new ActionRejectedError("Для этого аккаунта нет доступного кредита сброса.");
-        const next = this.newState(input.peerId, state.bindingId, "limitsReset");
+        const next = nextPanel("limitsReset");
         next.resetSourceId = action.sourceId; next.resetSourceLabel = usage.sourceLabel ?? "не указан";
         next.resetAccountLabel = usage.accountLabel ?? "не определён"; next.resetOperationId = randomUUID();
         const confirm = this.button(input.peerId, next, "Сбросить лимит", "limitsResetApply", { sourceId: action.sourceId });
@@ -674,7 +678,7 @@ export class TaskPanels {
           scope.check();
           this.checkLimitsAccess();
           this.usageResetTask(input.peerId, state.bindingId, action.sourceId);
-          const next = this.newState(input.peerId, state.bindingId, "home");
+          const next = nextPanel("home");
           await this.renderLimits(input.peerId, next, notes[outcome]);
         } catch (error) {
           if (!(error instanceof ActionRejectedError)) throw error;
@@ -692,7 +696,7 @@ export class TaskPanels {
           if (!(changed instanceof ActionRejectedError)) throw changed;
           throw error; // Still uncertain. Never issue a retry button to another context.
         }
-        const retry = this.newState(input.peerId, state.bindingId, "limitsReset");
+        const retry = nextPanel("limitsReset");
         retry.resetSourceId = action.sourceId; retry.resetOperationId = state.resetOperationId;
         if (state.resetSourceLabel !== undefined) retry.resetSourceLabel = state.resetSourceLabel;
         if (state.resetAccountLabel !== undefined) retry.resetAccountLabel = state.resetAccountLabel;
@@ -739,7 +743,7 @@ export class TaskPanels {
         break;
       }
       case "move": {
-        const next = this.newState(input.peerId, binding.id, "move");
+        const next = nextPanel("move");
         const buttons: Button[] = [];
         const options = this.taskOptions(binding);
         if (options.moveTask) buttons.push(this.button(input.peerId, next, "В проект", "moveProject"));
@@ -753,7 +757,7 @@ export class TaskPanels {
         assertReady();
         const page = Math.max(0, Math.min(Math.floor(action.page ?? 0), Math.max(0, Math.ceil(projects.length / 6) - 1)));
         const visible = projects.slice(page * 6, page * 6 + 6);
-        const next = this.newState(input.peerId, binding.id, "moveProject");
+        const next = nextPanel("moveProject");
         next.page = page;
         const buttons = visible.map(project => this.button(input.peerId, next, project.title, "moveProjectApply", { projectId: project.id }));
         buttons.push(this.button(input.peerId, next, "Без проекта", "moveProjectApply", { projectId: null }));
@@ -782,7 +786,7 @@ export class TaskPanels {
       case "moveSource": {
         const sources = (this.desktop.listSources?.() ?? []).filter(source => source.id !== (binding.sourceId ?? ""));
         if (!sources.length) throw new ActionRejectedError("Других каталогов Codex в конфигурации нет.");
-        const next = this.newState(input.peerId, binding.id, "moveSource");
+        const next = nextPanel("moveSource");
         this.show(input.peerId, next, { text: `Куда перенести «${short(binding.title)}»?\n\nИстория будет скопирована штатным fork Codex. Рабочая папка и текущая VK-беседа сохранятся.`,
           buttons: [...sources.slice(0, 8).map(source => this.button(input.peerId, next, source.label, "moveSourceSelect", { sourceId: source.id })), this.button(input.peerId, next, "Назад", "move")] });
         break;
@@ -797,7 +801,7 @@ export class TaskPanels {
           ? await this.desktop.transferProjectId(current) : current.projectId;
         if (sourceProjectId === undefined) throw new ActionRejectedError("Не удалось проверить проект исходной задачи. Перенос не начат.");
         if (sourceProjectId === null) {
-          if (projectSelector === undefined) await this.renderTransferProjects(binding, assertReady, source.id, source.label, 0);
+          if (projectSelector === undefined) await this.renderTransferProjects(binding, assertReady, source.id, source.label, 0, fresh);
           else {
             const project = projectSelector === "none" ? null : commandProject(await this.desktop.listProjects(source.id), projectSelector);
             await this.showTransferConfirmation(binding, assertReady, source.id, source.label, project, undefined, project?.id ?? null, !input.action);
@@ -883,11 +887,11 @@ export class TaskPanels {
         const record = this.store.transfer(binding.id);
         if (!record || ["complete", "cancelled"].includes(record.phase)) throw new ActionRejectedError("Незавершённого переноса нет.");
         consume(); this.transfers.resume(binding.id);
-        await this.home(input.peerId); break;
+        await this.home(input.peerId, undefined, fresh); break;
       }
       case "moveSourceCancel": {
         consume(); this.transfers.cancel(binding.id);
-        await this.home(input.peerId, "Перенос отменён. Исходная задача снова принимает запросы. Скопированная история, если есть, сохранена; цель автоматически не запускается.");
+        await this.home(input.peerId, "Перенос отменён. Исходная задача снова принимает запросы. Скопированная история, если есть, сохранена; цель автоматически не запускается.", fresh);
         break;
       }
       case "moveSourceConflict": {
@@ -895,7 +899,7 @@ export class TaskPanels {
         if (!record?.target || record.phase !== "switched" || record.blockedReason !== "sourceChanged" || !sameTask(binding, record.target)) {
           throw new ActionRejectedError("Конфликт переноса уже изменился. Обнови /menu.");
         }
-        const next = this.newState(input.peerId, binding.id, "moveSourceConflict");
+        const next = nextPanel("moveSourceConflict");
         const confirm = this.button(input.peerId, next, "Оставить обе копии", "moveSourceConflictApply");
         this.show(input.peerId, next, { text: "После копирования и исходная, и целевая задачи получили собственные изменения. Автоматически объединить две истории Codex нельзя.\n\nОставить обе копии? VK-беседа продолжит целевую задачу. Исходная задача останется неархивированной и доступной в прежнем каталоге; её цель не возобновится автоматически. Операция переноса будет закрыта без удаления данных.",
           buttons: [confirm, this.button(input.peerId, next, "Назад", "home")] }, input.action ? undefined : confirm);
@@ -911,12 +915,12 @@ export class TaskPanels {
         const models = state.modelOptions ?? await this.desktop.listModels(binding);
         assertReady();
         if (action.command === "models") {
-          this.models(binding, action.page ?? 0, models);
+          this.models(binding, action.page ?? 0, models, nextPanel("models"));
           break;
         }
         const model = models.find(model => model.id === action.model);
         if (!model) throw new ActionRejectedError("Модель больше не доступна. Обнови список.");
-        const next = this.newState(input.peerId, binding.id, "efforts"); next.model = model.id; next.modelOptions = models;
+        const next = nextPanel("efforts"); next.model = model.id; next.modelOptions = models;
         this.show(input.peerId, next, { text: `${model.title}\nВыбери уровень рассуждения. Настройки применятся со следующего хода; текущий ход не прерывается.\nПо умолчанию: ${model.defaultEffort}`, buttons: model.efforts.slice(0, 8).map(effort => this.button(input.peerId, next, effort, "select", { model: model.id, effort })).concat(this.button(input.peerId, next, "Модели", "models"), this.button(input.peerId, next, "Отмена", "home")) }); break;
       }
       case "select": {
@@ -935,7 +939,7 @@ export class TaskPanels {
         break;
       }
       case "goal": {
-        const next = this.newState(input.peerId, binding.id, "goal", !input.action);
+        const next = nextPanel("goal");
         await this.renderGoal(binding, next);
         break;
       }
@@ -944,7 +948,7 @@ export class TaskPanels {
         const current = await this.goal(binding);
         if (goalIntentKey(current) !== state.goalBaselineKey)
           throw new ActionRejectedError("Цель изменилась после открытия меню. Обнови /goal.");
-        const next = this.newState(input.peerId, binding.id, "goalObjective");
+        const next = nextPanel("goalObjective");
         next.goalTokenBudget = current?.tokenBudget ?? null;
         next.goalBaselineKey = state.goalBaselineKey;
         this.show(input.peerId, next, {
@@ -955,7 +959,7 @@ export class TaskPanels {
       }
       case "goalBudget": {
         if (!["goalBudget", "goalBudgetInput"].includes(state.view) || !state.goalObjective || state.goalBaselineKey === undefined) throw new ActionRejectedError("Формулировка цели потеряна. Открой /goal и начни заново.");
-        const next = state.view === "goalBudget" ? state : this.newState(input.peerId, binding.id, "goalBudget");
+        const next = state.view === "goalBudget" ? state : nextPanel("goalBudget");
         next.goalObjective = state.goalObjective; if (state.goalTokenBudget !== undefined) next.goalTokenBudget = state.goalTokenBudget;
         next.goalBaselineKey = state.goalBaselineKey;
         this.showGoalBudget(binding, next);
@@ -963,7 +967,7 @@ export class TaskPanels {
       }
       case "goalBudgetInput": {
         if (state.view !== "goalBudget" || !state.goalObjective || state.goalBaselineKey === undefined) throw new ActionRejectedError("Формулировка цели потеряна. Открой /goal и начни заново.");
-        const next = this.newState(input.peerId, binding.id, "goalBudgetInput");
+        const next = nextPanel("goalBudgetInput");
         next.goalObjective = state.goalObjective; if (state.goalTokenBudget !== undefined) next.goalTokenBudget = state.goalTokenBudget;
         next.goalBaselineKey = state.goalBaselineKey;
         this.show(input.peerId, next, { text: "Пришли целое число токенов от 1 до 100 000 000. Этот текст не будет передан агенту.\n\n/cancel — отмена.", buttons: [this.button(input.peerId, next, "Назад", "goalBudget")] });
@@ -971,7 +975,7 @@ export class TaskPanels {
       }
       case "goalApply": {
         if (state.view !== "goalBudget" || !state.goalObjective || action.tokenBudget === undefined || state.goalBaselineKey === undefined) throw new ActionRejectedError("Настройка цели устарела. Открой /goal и повтори.");
-        await this.applyGoal(binding, state.goalObjective, action.tokenBudget, state.goalBaselineKey, consume);
+        await this.applyGoal(binding, state.goalObjective, action.tokenBudget, state.goalBaselineKey, consume, fresh);
         break;
       }
       case "goalPause": {
@@ -989,7 +993,7 @@ export class TaskPanels {
         if (!confirmed || confirmed.status !== "paused" || confirmed.threadId !== current.threadId
           || confirmed.objective !== current.objective || confirmed.createdAt !== current.createdAt
           || confirmed.tokenBudget !== current.tokenBudget) throw new UncertainActionError();
-        const next = this.newState(input.peerId, binding.id, "goal");
+        const next = nextPanel("goal");
         await this.renderGoal(binding, next, "Автоматическое продолжение приостановлено. Уже начатый ход может закончиться самостоятельно; /stop останавливает и его.");
         break;
       }
@@ -1010,7 +1014,7 @@ export class TaskPanels {
         let note: string;
         try { note = await this.goalContinuationNote(binding, current, attempt); }
         finally { this.resuming.delete(attempt.operationId); }
-        const next = this.newState(input.peerId, binding.id, "goal");
+        const next = nextPanel("goal");
         await this.renderGoal(binding, next, note);
         break;
       }
@@ -1020,7 +1024,7 @@ export class TaskPanels {
         if (!current) throw new ActionRejectedError("Цель уже отсутствует. Обнови /goal.");
         if (goalIntentKey(current) !== state.goalBaselineKey)
           throw new ActionRejectedError("Цель изменилась после открытия меню. Обнови /goal.");
-        const next = this.newState(input.peerId, binding.id, "goalClear");
+        const next = nextPanel("goalClear");
         next.goalBaselineKey = state.goalBaselineKey;
         const confirm = this.button(input.peerId, next, "Снять цель", "goalClearApply");
         this.show(input.peerId, next, { text: "Снять цель с этой задачи Codex?\n\nУчёт цели будет удалён. История задачи, файлы и VK-беседа сохранятся. Текущий ход сначала нужно завершить или остановить.", buttons: [confirm, this.button(input.peerId, next, "Отмена", "goal")] }, input.action ? undefined : confirm);
@@ -1039,19 +1043,19 @@ export class TaskPanels {
         const continuation = this.goalContinuationMarker(binding);
         if (!continuation || continuation !== "malformed" && ["accepted", "statusOnlyActive", "rejected"].includes(continuation.phase))
           this.store.setValue(`goal-continuation:${binding.id}`, null);
-        const next = this.newState(input.peerId, binding.id, "goal");
+        const next = nextPanel("goal");
         await this.renderGoal(binding, next, "Цель снята. История задачи и VK-беседа сохранены.");
         break;
       }
       case "rename": {
         if (!this.taskOptions(binding).renameTask) throw new ActionRejectedError("Переименование недоступно в текущем подключении.");
-        const next = this.newState(input.peerId, binding.id, "rename");
+        const next = nextPanel("rename");
         this.show(input.peerId, next, { text: `Текущее название: ${short(binding.title)}\n\nПришли новое название одной строкой (до 120 символов). Этот текст не будет передан агенту. /cancel — отмена.`, buttons: [this.button(input.peerId, next, "Отмена", "home")] }); break;
       }
       case "renameApply": {
         if (state.view !== "renameConfirm" || !action.title || action.title !== state.title) throw new ActionRejectedError("Подтверждение переименования устарело.");
         const generation = this.store.streamGeneration(binding.id);
-        consume(); this.waiting(binding, "Проверяю переименование в Codex…");
+        consume(); this.waiting(binding, "Проверяю переименование в Codex…", fresh);
         const result = await this.desktop.renameTask(binding, action.title);
         const renamed = (await this.desktop.listTasks()).find(task => sameTask(task, binding));
         if (!renamed || renamed.title !== action.title) throw new UncertainActionError();
@@ -1064,7 +1068,7 @@ export class TaskPanels {
         const rename = this.renameState(binding);
         if (state.view !== "home" || !rename || rename.vkTitleUpdated || action.title !== rename.title) throw new ActionRejectedError("Повтор переименования устарел. Открой /menu заново.");
         const generation = this.store.streamGeneration(binding.id);
-        consume(); this.waiting(binding, "Проверяю название VK-беседы…");
+        consume(); this.waiting(binding, "Проверяю название VK-беседы…", fresh);
         const current = (await this.desktop.listTasks()).find(task => sameTask(task, binding));
         if (!current || current.title !== rename.title) {
           if (current) this.store.ensureBinding(current);
@@ -1076,7 +1080,7 @@ export class TaskPanels {
       case "archive": {
         if (!this.taskOptions(binding).archiveTask) throw new ActionRejectedError("Архивирование недоступно в текущем подключении.");
         await this.refresh(binding); this.canArchive(binding);
-        const next = this.newState(input.peerId, binding.id, "archive");
+        const next = nextPanel("archive");
         const confirm = this.button(input.peerId, next, "Архивировать", "archiveApply");
         this.show(input.peerId, next, { text: `Архивировать «${short(binding.title)}» в Codex?\n\nТрансляция будет отключена. VK-беседа и рабочие файлы сохранятся. Вернуть задачу из архива можно в десктопе.`, buttons: [confirm, this.button(input.peerId, next, "Отмена", "home")] }, input.action ? undefined : confirm);
         break;
@@ -1090,7 +1094,7 @@ export class TaskPanels {
         this.store.enqueue(`archive:${input.action}`, this.access.ownerId, { text: `Задача «${short(binding.title)}» архивирована в Codex. Трансляция отключена; VK-беседа и файлы сохранены.` }); break;
       }
       case "share": {
-        const next = this.newState(input.peerId, binding.id, "share");
+        const next = nextPanel("share");
         this.show(input.peerId, next, this.taskControls(binding, next.view).render("Можно явно открыть задачу в настроенном приложении Codex, получить локальную ссылку или файл с видимой перепиской.\n\nОбычные сообщения из VK никогда не выводят окно приложения поверх остальных. Публичную ссылку этот мост не создаёт — для неё используй «Поделиться» в десктопе.",
           (label, command) => this.button(input.peerId, next, label, command))); break;
       }
@@ -1149,7 +1153,7 @@ export class TaskPanels {
         buttons.push(this.button(binding.peerId!, state, "Возобновить", "goalResume"));
       buttons.push(this.button(binding.peerId!, state, "Изменить", "goalObjective"), this.button(binding.peerId!, state, "Снять цель", "goalClear"));
     }
-    buttons.push(this.button(binding.peerId!, state, "Обновить", "goal"), this.button(binding.peerId!, state, "Меню задачи", "home"));
+    buttons.push(this.button(binding.peerId!, state, "Обновить", "goal"), this.button(binding.peerId!, state, TASK_MENU_LABEL, "home"));
     const previous = this.store.getValue<TransferredGoalUsage>(`transferred-goal:${taskKey(binding)}`);
     const carry = goal && previous?.objective === goal.objective && previous.targetCreatedAt === goal.createdAt ? previous : null;
     const history = carry ? `До переноса: ${number(carry.tokensUsed)} токенов, ${elapsed(carry.timeUsedSeconds)}. Этот расход сохранён в VKodex; Codex не умеет импортировать счётчики. Бюджет выше относится к оставшейся работе в этом каталоге.` : "";
@@ -1171,13 +1175,13 @@ export class TaskPanels {
   }
 
   private async renderTransferProjects(binding: Binding, assertReady: () => void, sourceId: string,
-    sourceLabel: string, requestedPage: number): Promise<void> {
+    sourceLabel: string, requestedPage: number, fresh = false): Promise<void> {
     const projects = await this.desktop.listProjects(sourceId);
     assertReady();
     const pageCount = Math.max(1, Math.ceil(projects.length / 6));
     const page = Math.max(0, Math.min(Math.floor(requestedPage), pageCount - 1));
     const visible = projects.slice(page * 6, page * 6 + 6);
-    const next = this.newState(binding.peerId!, binding.id, "moveSourceProject");
+    const next = this.newState(binding.peerId!, binding.id, "moveSourceProject", fresh);
     next.page = page; next.targetSourceId = sourceId; next.targetSourceLabel = sourceLabel;
     const buttons = visible.map(project => this.button(binding.peerId!, next, project.title, "moveSourceConfirm", { sourceId, projectId: project.id }));
     buttons.push(this.button(binding.peerId!, next, "Без проекта", "moveSourceConfirm", { sourceId, projectId: null }));
@@ -1191,11 +1195,11 @@ export class TaskPanels {
   }
 
   private async showTransferConfirmation(binding: Binding, assertReady: () => void, sourceId: string, sourceLabel: string,
-    targetProject: DesktopProject | null, sourceProject?: DesktopProject, projectlessSelection?: string | null, textConfirmation = false): Promise<void> {
+    targetProject: DesktopProject | null, sourceProject?: DesktopProject, projectlessSelection?: string | null, fromCommand = false): Promise<void> {
     assertReady();
     const account = await this.targetAccount(sourceId);
     assertReady();
-    const next = this.newState(binding.peerId!, binding.id, "moveSourceConfirm");
+    const next = this.newState(binding.peerId!, binding.id, "moveSourceConfirm", fromCommand);
     next.targetSourceId = sourceId; next.targetSourceLabel = sourceLabel;
     if (sourceProject) {
       next.sourceProjectId = sourceProject.id;
@@ -1211,7 +1215,7 @@ export class TaskPanels {
     this.show(binding.peerId!, next, {
       text: `Перенести задачу в «${sourceLabel}»?\n\nАккаунт назначения: ${account}\nПроект: ${next.targetProjectTitle}${projectNote}\n\nБудет создан новый thread ID с историей по последний завершённый ход. После проверки клиента, названия, проекта и цели эта VK-беседа переключится на него, а исходная задача будет архивирована. Активная цель сохранится на паузе; в новом аккаунте останется только неизрасходованный бюджет. Рабочие файлы не перемещаются. Во время переноса новые запросы в эту задачу не отправляются.`,
       buttons: [confirm, this.button(binding.peerId!, next, "Отмена", "home")],
-    }, textConfirmation ? confirm : undefined);
+    }, fromCommand ? confirm : undefined);
   }
 
   private async ensureTransferProject(binding: Binding, state: PanelState, assertReady: () => void) {
@@ -1266,7 +1270,7 @@ export class TaskPanels {
   }
 
   private async applyGoal(binding: Binding, objective: string, tokenBudget: number | null,
-    expectedGoalKey: string | null, beforeWrite?: () => void): Promise<void> {
+    expectedGoalKey: string | null, beforeWrite?: () => void, fresh = false): Promise<void> {
     const current = await this.goal(binding);
     const latest = await this.goal(binding);
     if (goalIntentKey(current) !== expectedGoalKey || goalIntentKey(latest) !== expectedGoalKey)
@@ -1291,7 +1295,7 @@ export class TaskPanels {
     const activationNote = !current || current.status === "complete"
       ? await this.goalContinuationNote(binding, updated, attempt!, true)
       : null;
-    const next = this.newState(binding.peerId!, binding.id, "goal");
+    const next = this.newState(binding.peerId!, binding.id, "goal", fresh);
     const note = activationNote ?? (current?.status === "active" ? "Активная цель обновлена." : "Цель обновлена; её прежний статус сохранён.");
     await this.renderGoal(binding, next, note);
   }
@@ -1456,13 +1460,12 @@ export class TaskPanels {
     }
   }
 
-  private models(binding: Binding, requestedPage: number, models: readonly DesktopModel[]): void {
-    const next = this.newState(binding.peerId!, binding.id, "models");
+  private models(binding: Binding, requestedPage: number, models: readonly DesktopModel[], next: PanelState): void {
     const { page, view } = sessionModelPage("Codex", {
       kind: "levels", models, requestedPage, alias: modelAlias,
       navigate: (label, target) => this.button(binding.peerId!, next, label, "models", { page: target }),
     }, (label, model) => this.button(binding.peerId!, next, label, "efforts", { model }),
-    this.button(binding.peerId!, next, "Отмена", "home"));
+    this.button(binding.peerId!, next, TASK_MENU_LABEL, "home"));
     next.page = page;
     next.modelOptions = models;
     this.show(binding.peerId!, next, view);
@@ -1729,7 +1732,11 @@ export class TaskPanels {
     buttons.push(this.button(this.access.ownerId, state, "Обновить", "home"));
     this.show(this.access.ownerId, state, inlineMenu(text.join("\n"), buttons));
   }
-  private waiting(binding: Binding, note: string): void { const state = this.newState(binding.peerId!, binding.id, "home"); state.note = note; this.renderTask(binding, state); }
+  private waiting(binding: Binding, note: string, fresh = false): void {
+    const state = this.newState(binding.peerId!, binding.id, "home", fresh);
+    state.note = note;
+    this.renderTask(binding, state);
+  }
   private usageResetTask(peerId: number, bindingId: string | null, sourceId: string): Binding | { hostId: "local"; threadId: string; sourceId?: string } {
     if (bindingId) {
       const binding = this.bound(peerId, bindingId);
