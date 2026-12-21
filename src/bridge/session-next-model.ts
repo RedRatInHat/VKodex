@@ -115,9 +115,12 @@ export function nextMessageModels(store: ApplicationStore, binding: PermissionSe
           ". Отправь его в течение двух минут. Сверю модель по ответу " + keyboard.application + ".");
       }
       const { view, actions } = keyboard.models(grant.providerID, live.current, live.ids, names.alias);
-      const delivery = store.outbox.sessionKey(menu.delivery);
+      // Reusing an older message cannot establish a position after a prior
+      // choice or submission when VK hides the position of a subsequent tap.
+      const delivery = context.presentPanel?.(view, Math.max(menu.floor, current.chosen, current.submitted)) ??
+        store.outbox.sessionKey(menu.delivery);
       store.setValue(cardKey, { ...stamp, delivery, ids: live.ids, actions } satisfies ModelCard);
-      menu.reply(view);
+      if (!context.presentPanel) menu.reply(view);
     });
   }
 

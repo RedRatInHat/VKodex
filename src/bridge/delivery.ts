@@ -154,6 +154,11 @@ export class DeliveryWorker {
         (scope.kind === "marker" && !this.chat.verifyPilotMarker)) throw Error("Unavailable application delivery");
 
     try {
+      if (d.kind === "panel") {
+        if (scope.kind !== "session") throw new SupersededDelivery();
+        await this.present(d, current, checkAudience, provider);
+        return;
+      }
       if (d.kind === "activity") {
         if (scope.kind !== "session" || this.store.activityInFlight(d.key)) throw new SupersededDelivery();
         const release = this.store.holdActivityFrame(d.key);

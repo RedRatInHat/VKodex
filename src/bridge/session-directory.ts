@@ -42,6 +42,8 @@ export interface SessionEndpoint extends CatalogSession {
   readonly lane: SessionLane;
   manage(context: SessionContext, request: ManagerRequest): Promise<void>;
   session(context: SessionContext): SessionTask | undefined;
+  /** A native journal can retain the delivery key and ordering fence of older receipts. */
+  panelKey?(context: SessionContext): string;
   failed?(context: SessionContext, error: unknown): void;
   exchanging(): boolean;
   inactiveReason?(menu: boolean): string;
@@ -159,9 +161,15 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
             });
             return await route.manage(context, manager);
           }
-          const task = route.session(context);
+          const session: SessionContext = {
+            ...context,
+            presentPanel: (view, floor) => this.store.atomic(() => this.store.outbox.panel(
+              route.panelKey?.(context) ?? "panel:" + receipt.operationId, context, view, floor)),
+            permitsButton: action => this.store.outbox.permitsButton(context, action),
+          };
+          const task = route.session(session);
           if (!task) return this.inactive(input);
-          await dispatchSessionInput(input, context, task, this.options.files);
+          await dispatchSessionInput(input, session, task, this.options.files);
         } catch (error) {
           if (!route.failed) throw error;
           route.failed(context, error);
@@ -190,7 +198,8 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     if (this.stopped) return false;
     const address = this.store.outbox.address(d.key);
     if (!address) return false;
-    if (d.kind === "activity") return address.kind === "session" && !!d.bindingId && !!this.route(d.peerId)?.exchanging();
+    if (d.kind === "activity" || d.kind === "panel")
+      return address.kind === "session" && !!d.bindingId && !!this.route(d.peerId)?.exchanging();
     if (d.kind !== "send" || d.revision !== 1) return false;
     if (address.kind === "marker") {
       const route = this.route(d.peerId);
@@ -212,7 +221,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     const route = this.route(d.peerId);
     if (!route) throw Error("Missing session destination");
     const audience = {
-      current: (cmid?: number) => route.ownsDelivery(d, cmid),
+      current: (cmid?: number) => (d.kind !== "panel" || this.store.outbox.currentPanel(d)) && route.ownsDelivery(d, cmid),
       audienceChecked: (reason?: MembershipIssue) => {
         if (d.bindingId === null) return;
         if (reason) this.held.set(d.peerId, { id: d.id, reason });

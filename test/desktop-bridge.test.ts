@@ -9220,6 +9220,25 @@ test("secret questions expose no answer buttons and refresh does not start a tur
 });
 
 
+test("VK callback keyboard position comes only from the event envelope", async t => {
+  const vk = new VK({ token: "fixture-token" });
+  t.mock.method(vk.updates, "startPolling", async () => {});
+  t.mock.method(vk.api, "callWithRequest", async () => 1);
+  const gateway = new DesktopVkGateway(loadDesktopBridgeConfig({
+    VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101",
+  }), vk);
+  const received: BridgeInput[] = [];
+  await gateway.start(async input => { received.push(input); });
+  for (const cmid of [125, undefined, -1, 1.2, Number.MAX_SAFE_INTEGER + 1]) {
+    const event = "keyboard-" + received.length;
+    await vk.updates.handleWebhookUpdate({ type: "message_event", group_id: access.groupId, event_id: event, v: "5.199", object: {
+      user_id: access.ownerId, peer_id: peerId, event_id: event, conversation_message_id: cmid,
+      payload: { action: "menu", callbackMessageId: 987, conversation_message_id: 987 },
+    } });
+  }
+  assert.deepEqual(received.map(input => input.callbackMessageId), [125, undefined, undefined, undefined, undefined]);
+});
+
 test("VK participants can click question buttons and reply to a question card", async t => {
   const s = setup(t); const binding = s.attach(); const state = questionState(2);
   s.desktop.questions = pendingCodexQuestions(state);

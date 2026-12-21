@@ -33,6 +33,7 @@ async function scenario(t: TestContext, approved = true) {
   const calls: TextInput[] = [];
   const events: unknown[] = [];
   const flags = { busy: false, connected: true, otherModel: false, list: 0, disappear: false, manual: false,
+    loseReceipt: false, recoverCmid: 0, onEdit: undefined as (() => Promise<void>) | undefined,
     renewal: undefined as PilotPin["renewal"],
     mismatch: undefined as "witness" | "project" | "peer" | "id" | undefined,
     concurrent: false, approved, floor: undefined as number | "hidden" | undefined,
@@ -54,14 +55,23 @@ async function scenario(t: TestContext, approved = true) {
     return { data: { all: [{ id: providerID, models }], connected: flags.connected ? [providerID] : [] } };
   } };
   const published: { peer: number; view: View }[] = [];
+  const edits: { cmid: number; view: View }[] = [];
   let id = 10, clock = Date.now();
   const chat = {
     pilotMembers: async () => [42, -137], pilotFloor: async () => { flags.onFloor?.(); return flags.floor ?? id; },
     sendChecked: async (peer: number, view: View, _id: number, before: () => Promise<void>) => {
       await before();
       published.push({ peer, view });
-      return { peerId: peer, conversationMessageId: ++id };
-    }, findSent: async () => null,
+      const conversationMessageId = ++id;
+      if (flags.loseReceipt) throw Error("VK accepted, response lost");
+      return { peerId: peer, conversationMessageId };
+    }, findSent: async () => flags.recoverCmid ? { peerId, conversationMessageId: flags.recoverCmid } : null,
+    edit: async (target: { peerId: number; conversationMessageId: number }, view: View, before: () => Promise<void>) => {
+      await flags.onEdit?.();
+      await before();
+      assert.equal(target.peerId, peerId);
+      edits.push({ cmid: target.conversationMessageId, view });
+    },
   } as unknown as BridgeChat;
   function pin(renewal: NonNullable<PilotPin["renewal"]>) {
     return pilotPin.parse({
@@ -108,18 +118,103 @@ async function scenario(t: TestContext, approved = true) {
   }
   let state = boot();
   t.after(() => state.store.close());
-  const send = async (text: string, changes: Partial<BridgeInput> = {}) => {
+  const receive = async (text: string, changes: Partial<BridgeInput> = {}) => {
     const eventId = changes.eventId ?? "message:" + ++id;
     if (eventId.startsWith("message:")) id = Math.max(id, Number(eventId.slice(8)));
     await state.manager.handle({ peerId, senderId: access.ownerId, eventId, text, ...changes });
+  };
+  const send = async (text: string, changes: Partial<BridgeInput> = {}) => {
+    await receive(text, changes);
     await state.worker.flush();
     return published.at(-1)!.view;
   };
   const menu = await send("/opencode", { peerId: 42 });
   await send("", { peerId: 42, eventId: "callback:activate", action: menu.buttons![0]!.action });
-  return { send, flags, calls, published, desktop, file, events, pin, get state() { return state; },
+  return { send, receive, flags, calls, published, edits, position: () => id, desktop, file, events, pin, get state() { return state; },
     restart() { state.store.close(); state = boot(); }, jump() { clock += 180_000; } };
 }
+
+test("session navigation edits the current panel only and a hidden position still requires a new model confirmation", async t => {
+  const f = await scenario(t);
+  const home = await f.send("/menu");
+  const cmid = f.position(), sent = f.published.length;
+  const button = (view: View, label: string) => view.buttons!.find(b => b.label.includes(label))!.action;
+  const tap = (action: string) => f.send("", { eventId: "callback:" + randomUUID(), action, callbackMessageId: cmid });
+  await tap(button(home, "Модель"));
+  assert.equal(f.published.length, sent);
+  const first = f.edits.at(-1)!.view;
+  assert.match(first.text, /^Модели OpenCode · 1\/1/u);
+  await tap(button(first, "Меню задачи"));
+  const again = f.edits.at(-1)!.view;
+  assert.match(again.text, /Меню задачи/u);
+  assert.deepEqual(f.edits.map(x => x.cmid), [cmid, cmid]);
+  await tap(button(first, "org/v2"));
+  assert.match(f.published.at(-1)!.view.text, /устарел|недоступ/iu);
+  await tap(button(again, "Модель"));
+  assert.deepEqual(f.edits.map(x => x.cmid), [cmid, cmid, cmid]);
+  f.flags.floor = "hidden";
+  await tap(button(f.edits.at(-1)!.view, "org/v2"));
+  assert.match(f.published.at(-1)!.view.text, /выбрана qa\/org\/v2/u);
+  assert.ok(f.position() > cmid);
+  await f.send("test");
+  assert.deepEqual(f.calls.map(call => call.model.modelID), ["org/v2"]);
+});
+
+test("session navigation never edits a different message, a reply or a superseded panel", async t => {
+  const f = await scenario(t);
+  const picker = await f.send("/model"), cmid = f.position();
+  const back = picker.buttons!.at(-1)!.action;
+  const tap = async (id: number) => f.send("", { eventId: "callback:" + randomUUID(), action: back, callbackMessageId: id });
+  await f.send("/model");
+  await tap(cmid);
+  const confirmation = await f.send("/model v1");
+  assert.match(confirmation.text, /выбрана/u);
+  await tap(f.position());
+  await tap(1);
+  assert.equal(f.edits.length, 0);
+  assert.equal(f.calls.length, 0);
+});
+
+test("session navigation verifies a lost send after restart and deduplicates the same callback", async t => {
+  const f = await scenario(t);
+  f.flags.loseReceipt = true;
+  const home = await f.send("/menu"), cmid = f.position(), sent = f.published.length;
+  assert.equal(f.state.store.pendingDeliveries().length, 1);
+  f.flags.loseReceipt = false;
+  f.restart();
+  await f.state.worker.flush();
+  assert.equal(f.state.store.pendingDeliveries().length, 1);
+  assert.equal(f.published.length, sent);
+  f.flags.recoverCmid = cmid;
+  f.restart();
+  await f.state.worker.flush();
+  assert.equal(f.state.store.pendingDeliveries().length, 0);
+  f.restart();
+  const click = { eventId: "callback:once", callbackMessageId: cmid, action: home.buttons!.find(b => b.label === "Модель")!.action };
+  await f.receive("", click);
+  await f.receive("", click);
+  await f.state.worker.flush();
+  await f.send("", click);
+  assert.equal(f.published.length, sent);
+  assert.deepEqual(f.edits.map(e => e.cmid), [cmid]);
+  assert.match(f.edits[0]!.view.text, /Модели OpenCode/u);
+});
+
+test("session navigation cancels a delayed edit when a newer command has replaced the screen", async t => {
+  const f = await scenario(t);
+  const picker = await f.send("/model"), cmid = f.position(), sent = f.published.length;
+  f.flags.onEdit = async () => {
+    f.flags.onEdit = undefined;
+    await f.receive("/model");
+  };
+  await f.send("", { eventId: "callback:back", callbackMessageId: cmid, action: picker.buttons!.at(-1)!.action });
+  await f.state.worker.flush();
+  assert.equal(f.edits.length, 0);
+  assert.equal(f.published.length, sent + 1);
+  assert.match(f.published.at(-1)!.view.text, /Модели OpenCode/u);
+  assert.equal(f.state.store.pendingDeliveries().length, 0);
+  assert.equal(f.calls.length, 0);
+});
 
 test("model permissions on a renewed text session preserve its window, history and current Desktop model", async t => {
   const f = await scenario(t, false);

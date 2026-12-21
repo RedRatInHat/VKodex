@@ -150,7 +150,7 @@ export class OpenCodeJournal {
           WHERE json_extract(v.value,'$.awaiting.id') IS NOT NULL) AS awaiting,
         count(*) AS deliveries, min(CASE WHEN json_type(q.value)='integer' THEN CAST(q.value AS INTEGER) ELSE 0 END) AS oldest
       FROM bridge_delivery d LEFT JOIN bridge_values q ON q.key='oc-queued:'||d.key
-      WHERE d.kind='send' AND d.revision>d.delivered_revision AND d.binding_id IN inactive`)
+      WHERE d.kind IN ('send','panel') AND d.revision>d.delivered_revision AND d.binding_id IN inactive`)
       .get(JSON.stringify(ids)) as { inputs: number; compactions: number; awaiting: number; deliveries: number; oldest: number | null };
     if (work.inputs || work.compactions || work.awaiting || work.deliveries) return work;
   }

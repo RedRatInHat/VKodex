@@ -2,6 +2,7 @@ import type { BridgeInput, Delivery, HistoryAddress, OwnerAccess, View } from ".
 import { permitReadback } from "./delivery-readback.js";
 import { observeSessionActivity, type SessionActivity } from "./activity.js";
 import { assertApplicationKey } from "./application-schema.js";
+import type { SessionContext, SessionReceipt } from "./session-input.js";
 import type { BridgeStore } from "./store.js";
 
 // The loader of a native journal is trusted database code. A running adapter
@@ -27,6 +28,12 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
   };
   const pending = () => store.pendingDeliveries().filter(d => owns(d.key));
   const queuedKey = (id: string) => legacy ? "oc-queued:" + id : prefix + "queued:" + id;
+  type Screen = { key: string; source: string; scope: string; until: number };
+  const screenKey = (id: string) => prefix + "screen:" + id;
+  const scope = (r: SessionReceipt) => JSON.stringify([r.address, r.revision, r.permissionRevision, r.window, r.connection]);
+  const screenAction = (s: Screen, r: SessionReceipt, action: string, cmid?: number) =>
+    !!r.bindingId && r.provider === provider && owns(s.key) && s.scope === scope(r) && s.until > now() &&
+    store.panelAction(s.key, r.bindingId, r.peerId, action, cmid);
   const outbox = {
     owns, pending,
     // Decode the persisted channel before any catalog or audience decision.
@@ -53,6 +60,40 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
       if (store.getValue<number>(since) === null) store.setValue(since, now());
       return id;
     }),
+    // VK's callback address is a hint, never the target of an edit. Only the
+    // current, acknowledged keyboard in this grant may supply a reusable key.
+    panel: (key: string, context: SessionContext, view: View, floor = 0) => store.atomic(() => {
+      requireActive();
+      const { receipt: r, callback } = context;
+      if (!r.bindingId || r.provider !== provider || !context.current()) throw Error("Inactive session panel");
+      const stateKey = screenKey(r.bindingId);
+      const current = store.getValue<Screen>(stateKey);
+      const reuse = current && callback && callback.cmid > floor && screenAction(current, r, callback.action, callback.cmid);
+      const id = reuse ? current.key : deliveryKey("session", key);
+      store.enqueueApplication(provider, access, id, view, { kind: "panel", bindingId: r.bindingId, reuse: !!reuse });
+      const at = now();
+      store.setValue(queuedKey(id), at);
+      store.setValue(stateKey, { key: id, source: context.key, scope: scope(r), until: at + 30 * 60_000 } satisfies Screen);
+      return id;
+    }),
+    currentPanel(d: Delivery) {
+      if (!d.bindingId || !owns(d.key)) return false;
+      // Reconcile an earlier claimed send even after another command. Its
+      // receipt cannot change the current screen or authorize an edit.
+      if (d.firstView && !d.handle) return true;
+      const current = store.getValue<Screen>(screenKey(d.bindingId));
+      if (current?.key !== d.key) return false;
+      const source = store.currentInputReceipt(current.source);
+      return !!source && source.senderId === access.ownerId && source.provider === provider &&
+        source.peerId === d.peerId && source.bindingId === d.bindingId && scope(source) === current.scope;
+    },
+    permitsButton(context: SessionContext, token: string) {
+      const r = context.receipt;
+      if (!r.bindingId || r.provider !== provider) return false;
+      const current = store.getValue<Screen>(screenKey(r.bindingId));
+      // Old immutable keyboards retain their own one-shot native proofs.
+      return !current || screenAction(current, r, token, context.callback?.cmid);
+    },
     queuedAt: (id: string) => owns(id) ? store.getValue<number>(queuedKey(id)) : null,
     marker: (key: string, peerId: number, text: string) =>
       store.enqueueApplication(provider, access, deliveryKey("marker", key), { text, silent: true }, { kind: "marker", peerId }),

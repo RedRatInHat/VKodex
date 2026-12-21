@@ -84,7 +84,7 @@ export function inspectBinding(db: Database.Database, target: SessionTarget, gra
       OR json_extract(handle,'$.peerId') IS NOT peer_id
       OR json_type(handle,'$.conversationMessageId') IS NOT 'integer'
       OR json_extract(handle,'$.conversationMessageId')<=CASE WHEN key GLOB ? THEN ? ELSE 0 END)) uncertain
-    FROM bridge_delivery WHERE kind='send' AND (key GLOB ? OR key GLOB ? OR key GLOB ? OR key GLOB ?)`)
+    FROM bridge_delivery WHERE kind IN ('send','panel') AND (key GLOB ? OR key GLOB ? OR key GLOB ? OR key GLOB ?)`)
     .get(ownerId, peerId, "oc:" + id + ":*", binding.floor,
       "oc:" + id + ":*", "oc:pair:" + code + ":*", "oc-private:" + code + ":*", "oc-private:list:*" + code + "*") as {
       pending: number; uncertain: number };

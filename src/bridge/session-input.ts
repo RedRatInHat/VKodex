@@ -12,6 +12,10 @@ export interface SessionContext {
   readonly key: string;
   readonly receipt: SessionReceipt;
   readonly origin: "button" | "message" | "edit";
+  readonly callback?: { readonly cmid: number; readonly action: string };
+  /** Supplied by the shared directory. Standalone clients may only have immutable replies. */
+  presentPanel?(view: View, floor?: number): string;
+  permitsButton?(token: string): boolean;
   readonly position: number;
   readonly sentAt: number | undefined;
   current(): boolean;
@@ -39,6 +43,7 @@ export function sessionContext(input: BridgeInput, key: string, receipt: InputRe
   const { senderId: _senderId, ...scope } = receipt;
   return {
     key, receipt: scope, current, sentAt: input.vkSentAtMs,
+    ...(input.action && input.callbackMessageId && { callback: { cmid: input.callbackMessageId, action: input.action } }),
     origin: input.action !== undefined ? "button" : input.editOfMessageId !== undefined ? "edit" : "message",
     position: messagePosition(input.eventId),
   };
@@ -91,12 +96,18 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
     const panel: SessionPanel = reason && info.activity !== "waiting"
       ? { ...info, activity: "held", choice: undefined, report: () => info.report() + "\n" + reason }
       : info;
-    task.reply(sessionPanel(keyboard, request.page, panel, live));
+    const view = sessionPanel(keyboard, request.page, panel, live);
+    if (context.presentPanel) context.presentPanel(view, task.floor);
+    else task.reply(view);
     return;
   }
   const reason = restriction(context, task);
   if (reason) return reject(reason);
-  if (request.kind !== "prompt") return task.execute(request);
+  if (request.kind !== "prompt") {
+    if (request.button && context.permitsButton && !context.permitsButton(request.button))
+      return reject("Кнопка устарела. Открой /menu в этой беседе.");
+    return task.execute(request);
+  }
   if (!input.text.trim()) return reject("Пришли текст отдельным сообщением.");
   return task.execute({
     kind: "prompt", text: input.text,

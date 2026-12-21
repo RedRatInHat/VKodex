@@ -396,7 +396,9 @@ export class DesktopVkGateway implements BridgeChat {
       const payload: unknown = context.eventPayload;
       if (!isObject(payload) || typeof payload.action !== "string" || payload.action.length > 100) return;
       const input: BridgeInput = { eventId: `callback:${context.eventId}`, peerId: context.peerId,
-        senderId: context.userId, text: "", action: payload.action };
+        senderId: context.userId, text: "", action: payload.action,
+        ...(Number.isSafeInteger(context.conversationMessageId) && context.conversationMessageId > 0 &&
+          { callbackMessageId: context.conversationMessageId }) };
       if (context.userId !== this.config.access.ownerId &&
         (context.peerId < 2_000_000_000 || !isSharedTaskCallback(input, actions))) return;
       const ingress = actions?.prepareIngress(input);

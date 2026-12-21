@@ -865,6 +865,15 @@ class SessionRoute {
     });
   }
 
+  panelKey(context: SessionContext) {
+    const { key, receipt: r } = context;
+    const b = this.binding();
+    if (!b || b.id !== r.bindingId || b.peerId !== r.peerId) throw Error("Wrong destination");
+    this.cancelPrepared(r.operationId);
+    if (context.origin === "message") this.store.setValue("oc-command:" + r.operationId, key);
+    return deliveryKey(b, r.operationId);
+  }
+
   private commandReply(b: OpenCodeBinding, context: SessionContext, view: View) {
     const { key, receipt: r } = context;
     this.store.atomic(() => {
@@ -938,9 +947,13 @@ class SessionRoute {
     };
   }
 
-  private decline(b: OpenCodeBinding, context: SessionContext, view: View) {
-    const pending = this.journal.operation(context.receipt.operationId);
+  private cancelPrepared(id: string) {
+    const pending = this.journal.operation(id);
     if (pending?.state === "prepared") this.journal.move(pending, "cancelled");
+  }
+
+  private decline(b: OpenCodeBinding, context: SessionContext, view: View) {
+    this.cancelPrepared(context.receipt.operationId);
     this.commandReply(b, context, view);
   }
 

@@ -123,6 +123,8 @@ export interface BridgeInput {
   readonly senderName?: string;
   readonly text: string;
   readonly action?: string;
+  /** VK message containing the pressed keyboard. Never an ordering fence for the tap. */
+  readonly callbackMessageId?: number;
   readonly hasAttachments?: boolean;
   readonly attachments?: readonly RemoteAttachment[];
   readonly attachmentError?: string;

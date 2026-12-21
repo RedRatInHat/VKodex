@@ -491,8 +491,11 @@ export class BridgeStore {
       for (const journal of this.journals.values()) journal.recover();
       // Do not replay the former command/file summaries after an upgrade.
       this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE kind = 'technical'").run();
-      // Menus are requested snapshots. Do not resurrect queued panels on restart.
-      this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE kind = 'panel'").run();
+      // Retire unsent snapshots and edits. A possibly accepted first send to
+      // an application still needs its original receipt (lookup only).
+      const pendingReceipt = this.inputs.durable ? ` AND NOT (revision=1 AND first_view IS NOT NULL AND handle IS NULL
+        AND EXISTS (SELECT 1 FROM bridge_bindings b WHERE b.id=bridge_delivery.binding_id AND b.provider<>'codex'))` : "";
+      this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE kind = 'panel'" + pendingReceipt).run();
       // Navigation now lives in replies; retire unsent standalone welcome cards.
       this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE key = 'welcome:manager' OR key LIKE 'welcome:task:%'").run();
       // Resume indicators only after a fresh, source-verified desktop snapshot.
@@ -1107,6 +1110,10 @@ export class BridgeStore {
   }
   currentInput(input: BridgeInput): boolean { return this.inputs.current(input); }
   inputReceipt(key: string) { return this.inputs.read(key); }
+  currentInputReceipt(key: string) {
+    const receipt = this.inputReceipt(key);
+    return receipt && this.inputs.currentReceipt(receipt) ? receipt : null;
+  }
   reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {
     const receipt = this.inputReceipt(key);
     if (!receipt || receipt.provider === "codex" || receipt.provider === "unbound") return true;
@@ -1138,7 +1145,8 @@ export class BridgeStore {
   // Resolve a session from its immutable address under the same writer lock
   // that creates its delivery. Only a neutral pairing marker may name a peer.
   enqueueApplication(provider: string, access: OwnerAccess, key: string, view: View,
-    target: { kind: "owner" } | { kind: "session" | "activity"; bindingId: string } | { kind: "marker"; peerId: number }): string {
+    target: { kind: "owner" } | { kind: "session" | "activity"; bindingId: string } |
+      { kind: "panel"; bindingId: string; reuse: boolean } | { kind: "marker"; peerId: number }): string {
     if (!this.enabledApplications.has(provider) || this.deliveryProvider(key) !== provider)
       throw Error("Invalid application delivery");
     return this.atomic(() => {
@@ -1150,21 +1158,45 @@ export class BridgeStore {
         ? peerId <= 0 || peerId > 2_000_000_000 : peerId <= 2_000_000_000) ||
         (target.kind === "marker" && this.applicationPeerReservation(provider, peerId)))
         throw Error("Invalid application recipient");
-      const indicator = target.kind === "activity";
+      const kind = target.kind === "activity" || target.kind === "panel" ? target.kind : "send";
+      if (kind === "panel" && (!view.buttons?.length || view.attachments || view.activityStatus))
+        throw Error("Invalid application panel");
+      if (target.kind === "panel" && !target.reuse) {
+        if (this.db.prepare("SELECT 1 FROM bridge_delivery WHERE key=?").get(key)) throw Error("Panel key already used");
+        // Supersede only undelivered navigation. Never erase an unresolved first send.
+        this.db.prepare(`UPDATE bridge_delivery SET delivered_revision=revision
+          WHERE binding_id=? AND peer_id=? AND kind='panel' AND delivered_revision<revision
+          AND (first_view IS NULL OR handle IS NOT NULL)`).run(bindingId, peerId);
+      }
       if (this.db.prepare("SELECT 1 FROM bridge_delivery WHERE key=? AND (binding_id IS NOT ? OR peer_id<>? OR kind<>?)")
-        .get(key, bindingId, peerId, indicator ? "activity" : "send"))
+        .get(key, bindingId, peerId, kind))
         throw Error("Application delivery address changed");
-      this.enqueue(key, peerId, view, bindingId, indicator ? "activity" : false);
+      this.enqueue(key, peerId, view, bindingId, kind === "send" ? false : kind);
       return key;
     });
   }
 
-  // Only bridge-generated indicators are editable. Answers, markers and
+  // Only a fully delivered keyboard can be a navigation target.
+  panelAction(key: string, bindingId: string, peerId: number, action: string, cmid?: number): boolean {
+    const row = this.db.prepare("SELECT id,handle,view FROM bridge_delivery WHERE key=? AND binding_id=? AND peer_id=? " +
+      "AND kind='panel' AND revision=delivered_revision AND handle IS NOT NULL")
+      .get(key, bindingId, peerId) as { id: number; handle: string; view: string } | undefined;
+    if (!row || this.getValue<string>("delivered-view:" + key) !== row.view) return false;
+    const handle = JSON.parse(row.handle) as MessageHandle;
+    return this.validReceipt({ id: row.id, peerId }, handle) &&
+      (cmid === undefined || handle.conversationMessageId === cmid) &&
+      !!(JSON.parse(row.view) as View).buttons?.some(button => button.action === action);
+  }
+
+  // Only indicators and interactive panels are editable. Answers, markers and
   // private commands keep the immutable first-send contract.
   currentApplicationDelivery(d: Delivery, provider: string): boolean {
     if (!provider || this.deliveryProvider(d.key) !== provider) return false;
     if (d.kind === "activity") {
       if (!d.bindingId || !d.view.silent || !d.view.activityStatus || d.view.buttons || d.view.attachments) return false;
+    } else if (d.kind === "panel") {
+      if (!d.bindingId || !d.view.buttons?.length || d.view.attachments || d.view.activityStatus ||
+          (!d.handle && (d.revision > 1 || (d.firstView && JSON.stringify(d.firstView) !== JSON.stringify(d.view))))) return false;
     } else if (d.kind !== "send" || d.revision !== 1 || d.handle) return false;
     // An unbound marker may introduce a session or renew its own binding.
     // It cannot be used to write to a peer reserved by another application.
@@ -1172,9 +1204,9 @@ export class BridgeStore {
         (!this.inputs.durable || this.applicationPeerReservation(provider, d.peerId))) return false;
     if (d.bindingId !== null && !this.db.prepare("SELECT 1 FROM bridge_bindings WHERE id=? AND peer_id=? " +
       "AND provider=? AND host_id=? AND attached=0").get(d.bindingId, d.peerId, provider, "@" + provider)) return false;
-    if (d.kind === "activity") return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id=? AND peer_id=? " +
-      "AND kind='activity' AND revision=? AND delivered_revision<revision AND view=?")
-      .get(d.id, d.key, d.bindingId, d.peerId, d.revision, JSON.stringify(d.view));
+    if (d.kind === "activity" || d.kind === "panel") return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id=? AND peer_id=? " +
+      "AND kind=? AND revision=? AND delivered_revision<revision AND view=?")
+      .get(d.id, d.key, d.bindingId, d.peerId, d.kind, d.revision, JSON.stringify(d.view));
     return !!this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id=? AND key=? AND binding_id IS ? AND peer_id=? " +
       "AND kind='send' AND revision=? AND delivered_revision<revision AND handle IS NULL AND view=? AND (first_view IS NULL OR first_view=view)")
       .get(d.id, d.key, d.bindingId, d.peerId, d.revision, JSON.stringify(d.view));
@@ -2243,7 +2275,7 @@ export class BridgeStore {
   }
   /** A VK cmid belongs to one message in one peer. A stale receipt must
    * never turn a later edit into a write to someone else's answer. */
-  validReceipt(d: Delivery, handle: MessageHandle | null): handle is MessageHandle {
+  validReceipt(d: Pick<Delivery, "id" | "peerId">, handle: MessageHandle | null): handle is MessageHandle {
     return handle?.peerId === d.peerId && Number.isSafeInteger(handle.conversationMessageId) &&
       handle.conversationMessageId > 0 && !this.db.prepare(`SELECT 1 FROM bridge_delivery
         WHERE peer_id=? AND handle IS NOT NULL
