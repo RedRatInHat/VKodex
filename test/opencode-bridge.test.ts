@@ -376,13 +376,15 @@ test("private creation buttons disappear from /buttons when the journal changes,
   };
   const create = (await dm("/opencode new")).buttons![0]!.action;
   const preview = 1000 + s.vk.length;
-  assert.ok((await dm("/buttons", preview)).text.includes("/button " + create));
-  const check = (await dm("/button " + create)).buttons![0]!.action;
+  const guide = await dm("/buttons", preview);
+  assert.match(guide.text, /Создать\n\/button 1\b/u);
+  assert.equal(guide.text.includes(create), false);
+  const check = (await dm("/button 1", 1000 + s.vk.length)).buttons![0]!.action;
   const unknown = 1000 + s.vk.length;
-  assert.equal((await dm("/buttons", preview)).text.includes(create), false);
-  assert.ok((await dm("/buttons", unknown)).text.includes("/button " + check));
+  assert.doesNotMatch((await dm("/buttons", preview)).text, /Создать\n/u);
+  assert.match((await dm("/buttons", unknown)).text, /\/button 1\b/u);
   assert.match((await dm("/button " + check)).text, /ses_New/u);
-  assert.equal((await dm("/buttons", unknown)).text.includes(check), false);
+  assert.doesNotMatch((await dm("/buttons", unknown)).text, /\/button \d/u);
   await dm("/button " + check);
   s.reboot();
   await dm("/button " + create);
@@ -1389,13 +1391,13 @@ test("VK direct reply /buttons preserves the session panel address without turni
     return s.vk.at(-1)!.view.text;
   };
   const original = s.state.store.getValue(action);
-  assert.ok((await ask()).includes("/button " + action));
+  assert.match(await ask(), /Сжать контекст\n\/button 1\b/u);
   assert.equal(received.at(-1)?.replyToMessageId, cmid);
   assert.deepEqual(s.state.store.getValue(action), original);
   for (const extra of [{ attachments: [{ type: "unknown", unknown: {} }] }, { fwd_messages: [reply] }, { update_time: 101 }])
     assert.doesNotMatch(await ask(extra), /\/button /u);
   s.jump(130_000);
-  assert.equal((await ask()).includes(action), false);
+  assert.doesNotMatch(await ask(), /Сжать контекст\n/u);
   assert.equal(compactions, 0);
   assert.equal(s.inputs.length, 0);
 });
@@ -1788,7 +1790,7 @@ test("a configured but unavailable OpenCode catalog still has a private status, 
     assert.match(status.text, /плагин/iu);
     assert.ok(entry);
     assert.match(help.text, /\/opencode/u);
-    assert.match((await ask(4, "/buttons", { replyToMessageId: 101 })).text, /\/button oc:menu/u);
+    assert.match((await ask(4, "/buttons", { replyToMessageId: 101 })).text, /OpenCode\n\/opencode\b/u);
     assert.equal((await ask(5, "/button oc:menu")).text, status.text);
     assert.equal((await ask(6, "", { action: entry.action, eventId: "callback:status" })).text, status.text);
     assert.equal((await ask(7, "", { action: "oc:" + randomUUID(), eventId: "callback:expired" })).text, status.text);

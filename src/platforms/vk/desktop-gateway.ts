@@ -351,6 +351,12 @@ export class DesktopVkGateway implements BridgeChat {
       // Preserve a direct reply address for session commands. Never flatten
       // a reply, a forward or a partially decoded message into a prompt.
       const reply = context.replyMessage?.conversationMessageId;
+      // A numbered action depends on an unambiguous direct reply. Older
+      // edited messages and forwarded content must not acquire that authority.
+      if (!timing && reply && /^\/button\s+\d+$/u.test(context.text?.trim() ?? "") &&
+          (edited || context.updatedAt || context.forwards.length || !completeVkParts(context, 0) || reply >= id))
+        return dispatch({ eventId, peerId: context.peerId, senderId: context.senderId, text: context.text ?? "",
+          hasAttachments: true, attachmentError: "Отправь команду ответом на список без вложений, правок и пересылок." });
       if (timing && !missing && !context.updatedAt && reply && Number.isSafeInteger(reply) && reply > 0 && reply < id &&
           !context.forwards.length && !context.attachments.length && !hasVkAttachments(context))
         return dispatch({ ...timing, eventId, peerId: context.peerId, senderId: context.senderId,

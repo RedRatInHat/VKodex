@@ -1574,7 +1574,9 @@ export class TaskPanels {
   private show(peerId: number, state: PanelState, view: View, textConfirmation?: Button): void {
     if (state.view === "home") state.expiresAt = Date.now() + 30 * 60_000;
     this.store.setValue(`panel:${peerId}`, state);
-    const text = textConfirmation ? `${view.text}\n\nПодтвердить командой: /button ${textConfirmation.action}` : view.text;
+    const text = textConfirmation
+      ? view.text + "\n\nДля подтверждения нажми «" + textConfirmation.label + "». Для ответа текстом ответь /buttons на эту карточку."
+      : view.text;
     this.store.enqueue(state.messageKey, peerId, boundedInteractiveView({ ...view, text, silent: true }), state.bindingId, "panel");
   }
   get managerOptions() {

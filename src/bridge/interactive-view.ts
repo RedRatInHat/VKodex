@@ -1,12 +1,33 @@
+import { createHash } from "node:crypto";
 import { VK_MAX_INLINE_BUTTONS, type Button, type View } from "./contracts.js";
 
 export const buttonHelp = "Ответь /buttons на сообщение с кнопками, чтобы получить их текстовые команды.";
 export const replyForButtons = "Отправь /buttons ответом на сообщение VKodex с кнопками.";
 export const noButtons = "Нет доступных кнопок. Открой или дождись обновления нужного меню.";
 
-/** A plain-text copy of the authorized keyboard, never a new action. */
-export function buttonCommands(buttons: readonly Button[]): View {
-  return { text: buttons.map(button => button.label + "\n/button " + button.action).join("\n\n"), silent: true };
+export function keyboardFingerprint(buttons: readonly Button[]): string {
+  return createHash("sha256").update(JSON.stringify(buttons)).digest("hex");
+}
+
+/** Undefined hides a control. Null means that only this exact button can
+ * authorize the action. Number those replies on the immutable guide, never
+ * on an editable keyboard where the same number could mean something else. */
+export function buttonCommands(source: number, buttons: readonly Button[],
+  describe: (button: Button) => string | null | undefined): View | undefined {
+  const lines: string[] = [], slots: number[] = [];
+  buttons.forEach((button, index) => {
+    const command = describe(button);
+    if (command === undefined) return;
+    if (command === null) slots.push(index);
+    lines.push(button.label + "\n" + (command ?? "/button " + slots.length));
+  });
+  if (!lines.length) return;
+  const text = lines.join("\n\n");
+  if (!slots.length) return { text, silent: true };
+  return {
+    text: text + "\n\nКоманды /button с номером отправляй ответом на этот список.",
+    silent: true, buttonGuide: { source, keyboard: keyboardFingerprint(buttons), slots },
+  };
 }
 
 /** A button without a text alternative always gets a slot. A whole group

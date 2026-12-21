@@ -82,6 +82,29 @@ function draftStep(action: ManagerAction): action is DraftAction & { readonly dr
   return Object.hasOwn(draftSteps, action.type);
 }
 
+// Describe the validated intent, never the caption or the callback token.
+// A direct command must not silently recreate an old confirmation.
+function buttonShortcut(action: ManagerAction): string | null {
+  const page = (verb: string, index = 0) => index ? verb + " " + (index + 1) : verb;
+  switch (action.type) {
+    case "browseProjects": return action.page ? page("/list projects", action.page) : "/list";
+    case "new": return "/new";
+    case "panel": {
+      switch (action.command) {
+        case "models": return action.page ? page(sessionVerb("models"), action.page) : "/model";
+        case "home": case "goal": case "limits": case "rename": case "archive": case "move":
+        case "share": case "path": case "link": case "export": case "openDesktop":
+          return sessionVerb(action.command);
+        case "applications": return page("/apps", action.page);
+        case "health": return "/health";
+        case "projects": return "/projects";
+        default: return null;
+      }
+    }
+    default: return null;
+  }
+}
+
 class ChangedInputRoute extends ActionRejectedError {}
 
 /** Keep the existing assembly API for runtime and embedded callers. */
@@ -212,6 +235,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       // A saved callback may expire while queued or during a restart. Settle
       // the inbox entry even when it no longer authorizes a shared action.
       if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input, this.store)) { finish(); return; }
+      if (!input.action && input.senderId !== this.access.ownerId && /^\/buttons?(?:\s|$)/u.test(text)) { finish(); return; }
       if (managerPeer && input.editOfMessageId !== undefined) { finish(); return; }
       if (!managerPeer) {
         let binding = this.store.byPeer(input.peerId);
@@ -321,7 +345,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
           }
           const token = typedButton(text);
           if (!token || (token !== MENU_BUTTON.action && !/^[a-f0-9-]{36}$/u.test(token)))
-            throw new ActionRejectedError("Формат: /button <код>. Ответь /buttons на сообщение с кнопками, чтобы получить коды.");
+            throw new ActionRejectedError("Ответь /buttons на актуальную карточку. Команду /button с номером отправь ответом на полученный список.");
           input = { ...input, action: token };
         }
       }
@@ -384,17 +408,19 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     const binding = this.store.byPeer(input.peerId);
     const available = binding ? this.suggestions.availableId(binding) : undefined;
     const keyboard = this.store.deliveredKeyboard(input.peerId, input.replyToMessageId);
-    const buttons = keyboard?.buttons.filter(({ action }) => {
-      if (keyboard.provider !== undefined) return this.applications.availableAction(input, action, keyboard.provider);
-      if (action === MENU_BUTTON.action || this.applications.availableAction(input, action) ||
-          (available && suggestionCallback(action)?.id === available)) return true;
+    const guide = keyboard && buttonCommands(input.replyToMessageId, keyboard.buttons, ({ action }) => {
+      if (this.applications.availableAction(input, action, keyboard.provider)) return this.applications.catalogCommand(action);
+      if (keyboard.provider !== undefined) return undefined;
+      if (action === MENU_BUTTON.action) return sessionVerb("home");
+      if (available && suggestionCallback(action)?.id === available) return null;
       const saved = this.store.scopedAction(action, input.peerId, input.peerId === this.access.ownerId);
-      if (saved?.type === "panel") return this.panels.availableAction({ ...input, text: "", action }, saved);
-      return !!saved && !this.applications.codexDisconnected && this.availableManagerAction(saved);
-    }) ?? [];
-    if (!buttons.length) throw new ActionRejectedError(noButtons);
-    this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId,
-      buttonCommands(buttons), binding?.id ?? null);
+      if (!saved) return undefined;
+      const permitted = saved.type === "panel" ? this.panels.availableAction({ ...input, text: "", action }, saved)
+        : !this.applications.codexDisconnected && this.availableManagerAction(saved);
+      return permitted ? buttonShortcut(saved) : undefined;
+    });
+    if (!guide) throw new ActionRejectedError(noButtons);
+    this.store.enqueue(`button-commands:${input.peerId}:${input.eventId}`, input.peerId, guide, binding?.id ?? null);
   }
 
   private managerHelp(unknown = false): string {

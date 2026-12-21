@@ -25,6 +25,8 @@ export interface View {
   readonly text: string; readonly buttons?: readonly Button[]; readonly silent?: boolean; readonly attachments?: readonly string[];
   /** Internal delivery metadata; VK serialization excludes it. */
   readonly activityStatus?: TaskDetails["status"] | "recovered";
+  /** Local references for numbered replies to an immutable command list. Never sent to VK. */
+  readonly buttonGuide?: { source: number; keyboard: string; slots: readonly number[] };
 }
 
 export const VK_MAX_INLINE_BUTTONS = 10;

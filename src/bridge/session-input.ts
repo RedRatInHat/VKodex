@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { BridgeInput, View } from "./contracts.js";
 import { buttonCommands, noButtons, replyForButtons } from "./interactive-view.js";
+import { sessionVerb } from "./session-controls.js";
 import { messagePosition, type InputReceipt } from "./input-route.js";
 import type { SessionFileLimits, sessionFileReader } from "./session-files.js";
 import { inputKeyboard, type Availability, type SessionMenu, type SessionPage, type SessionRequest } from "./session-keyboard.js";
@@ -83,13 +84,17 @@ async function describePanel(cmid: number | undefined, context: SessionContext, 
   if (!context.current()) return;
   const live = panel?.info.activity === "idle" && !restriction(context, task) ? panel.live : undefined;
   if (!isDeepStrictEqual(read(), rows)) return task.reply({ text: noButtons });
-  const buttons = rows.filter(({ action }) => {
+  const guide = buttonCommands(cmid, rows, ({ action }) => {
     const request = decode(action);
-    if (request.kind === "model") return live?.selectable && (!request.button || live.permitsModel?.(action));
-    if (request.kind === "compact") return live?.compact && live.permitsCompact?.(action);
-    return request.kind === "page";
+    if (request.kind === "page") return sessionVerb(request.page);
+    if (request.kind === "model" && live?.selectable) {
+      if (!request.button) return "/model";
+      if (live.permitsModel?.(action)) return null;
+    }
+    if (request.kind === "compact" && live?.compact && live.permitsCompact?.(action)) return null;
+    return undefined;
   });
-  task.reply(buttons.length ? buttonCommands(buttons) : { text: noButtons });
+  task.reply(guide ?? { text: noButtons });
 }
 
 /** Interpret only the original admitted VK envelope. Native code receives

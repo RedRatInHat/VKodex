@@ -7,6 +7,7 @@ import type { ApplicationJournal, StoredApplication } from "./applications.js";
 import { assertApplicationKey, assertProviderSupported, bindingColumns, hasProvider, installProviderColumn } from "./application-schema.js";
 import { InputJournal, installInputRoutes, messagePosition, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputSource } from "./input-route.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
+import { keyboardFingerprint } from "./interactive-view.js";
 import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, HistoryAddress, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
@@ -2191,20 +2192,51 @@ export class BridgeStore {
     return Boolean(this.db.prepare("SELECT 1 FROM bridge_delivery WHERE id = ? AND priority_revision >= ?").get(delivery.id, delivery.revision));
   }
 
-  deliveredKeyboard(peerId: number, conversationMessageId: number) {
-    const row = this.db.prepare(`SELECT key, view,
-      (kind='send' AND binding_id IS NULL AND revision=1 AND first_view=view) AS immutable
+  private deliveredCard(peerId: number, conversationMessageId: number) {
+    const row = this.db.prepare(`SELECT id, key, view, binding_id, kind, revision, (first_view=view) AS claimed
       FROM bridge_delivery WHERE peer_id = ? AND kind IN ('send', 'panel') AND handle IS NOT NULL
         AND revision = delivered_revision AND json_extract(handle, '$.peerId') = ?
         AND json_extract(handle, '$.conversationMessageId') = ?
       ORDER BY id DESC LIMIT 1`).get(peerId, peerId, conversationMessageId) as
-        { key: string; view: string; immutable: number | null } | undefined;
-    if (!row) return;
+        { id: number; key: string; view: string; binding_id: string | null; kind: string;
+          revision: number; claimed: number | null } | undefined;
+    if (!row || !this.validReceipt({ id: row.id, peerId }, { peerId, conversationMessageId })) return;
     // Registered applications persist a single claimed view before sending.
     // Editable native panels instead need proof of the last delivered edit.
     const provider = this.deliveryProvider(row.key);
-    if (provider !== undefined ? !row.immutable : this.getValue<string>(`delivered-view:${row.key}`) !== row.view) return;
-    return { provider, buttons: (JSON.parse(row.view) as View).buttons ?? [] };
+    if (provider !== undefined && row.kind === "send" ? row.revision !== 1 || !row.claimed
+      : this.getValue<string>(`delivered-view:${row.key}`) !== row.view) return;
+    return { ...row, provider, view: JSON.parse(row.view) as View };
+  }
+
+  deliveredKeyboard(peerId: number, conversationMessageId: number) {
+    const card = this.deliveredCard(peerId, conversationMessageId);
+    if (!card || card.provider !== undefined && (card.kind !== "send" || card.binding_id !== null)) return;
+    return { provider: card.provider, buttons: card.view.buttons ?? [] };
+  }
+
+  // Issue no new permissions. Restore only the original typed callback, then
+  // let the current route, issuer, screen and one-shot checks validate it.
+  resolveButtonReply(input: BridgeInput, ownerId: number): BridgeInput {
+    if (!input.replyToMessageId || input.senderId !== ownerId || input.action !== undefined ||
+        input.conversationTitle !== undefined || input.editOfMessageId !== undefined || input.vkEditedAt !== undefined ||
+        input.mergedEventIds || input.hasAttachments || input.pilotFileBatch || input.attachments?.length || input.attachmentError) return input;
+    const match = /^\/button\s+([1-9]\d?)$/u.exec(input.text.trim());
+    if (!match) return input;
+    const { replyToMessageId, ...original } = input;
+    const list = this.deliveredCard(input.peerId, replyToMessageId);
+    const guide = list?.view.buttonGuide;
+    if (!list || !guide || !Number.isSafeInteger(guide.source) || !Array.isArray(guide.slots) ||
+        list.kind !== "send" || list.revision !== 1) return input;
+    const slot = guide.slots[Number(match[1]) - 1];
+    if (!Number.isSafeInteger(slot) || slot < 0 || slot >= VK_MAX_INLINE_BUTTONS) return input;
+    const source = this.deliveredCard(input.peerId, guide.source);
+    if (!source || source.binding_id !== list.binding_id) return input;
+    if (list.provider === undefined ? !list.key.startsWith("button-commands:")
+      : list.provider !== source.provider || !list.binding_id || source.kind !== "panel") return input;
+    const buttons = source.view.buttons;
+    if (!buttons?.[slot] || keyboardFingerprint(buttons) !== guide.keyboard) return input;
+    return { ...original, text: "/button " + buttons[slot].action };
   }
 
   retireActivity(key: string): void {

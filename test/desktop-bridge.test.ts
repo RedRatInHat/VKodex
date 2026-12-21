@@ -2017,6 +2017,7 @@ test("an online task keeps its explicit open action in Share without adding it t
 
 test("button discovery follows the current panel and capability without running actions", async t => {
   const s = setup(t); s.attach();
+  s.desktop.capabilities.goals = true;
   await s.handle("/menu", peerId);
   const panel = s.chat.sent.at(-1)!;
   const list = async () => {
@@ -2027,10 +2028,17 @@ test("button discovery follows the current panel and capability without running 
   const token = panel.view.buttons!.find(b => b.label === "Модель / рассуждение")!.action;
   let reads = 0;
   s.desktop.listModels = async () => { reads++; return []; };
-  assert.ok((await list()).includes("/button " + token));
+  const guide = await list();
+  assert.deepEqual(guide.split("\n\n"), [
+    "Модель / рассуждение\n/model", "Обновить\n/menu", "Лимиты Codex\n/limits", "Цель\n/goal",
+    "Переименовать\n/rename", "Архивировать\n/archive", "Переместить\n/move", "Поделиться\n/share",
+    "Рабочая директория\n/path",
+  ]);
+  assert.doesNotMatch(guide, /\/button |[a-f0-9-]{36}/u);
   s.desktop.capabilities.selectModel = false;
   const filtered = await list();
   assert.equal(filtered.includes(token), false);
+  assert.doesNotMatch(filtered, /\/model/u);
   assert.match(filtered, /Обновить/u);
   s.desktop.capabilities.selectModel = true;
   await s.handle("/menu", peerId);
@@ -2054,7 +2062,9 @@ test("button discovery after rebinding offers goal refresh without the old resum
   await s.manager.handle({ ...s.input("/buttons", peerId), replyToMessageId: panel.handle.conversationMessageId });
   await s.worker.flush();
   const hints = s.chat.sent.at(-1)!.view.text;
-  assert.ok(hints.includes("/button " + refresh));
+  assert.match(hints, /Обновить\n\/goal/u);
+  assert.equal(hints.includes(refresh), false);
+  assert.doesNotMatch(hints, /Возобновить/u);
   assert.equal(hints.includes(resume), false);
   assert.deepEqual(s.desktop.goalUpdates, []);
   assert.equal(s.desktop.submissions.length, 0);
@@ -2453,22 +2463,38 @@ test("VK owner-only shortcuts preserve the button's peer, screen and one-shot co
   await s.handle("/archive", peerId);
   const preview = s.chat.sent.at(-1)!;
   const token = preview.view.buttons!.find(button => button.label === "Архивировать")!.action;
-  assert.match(preview.view.text, new RegExp(`/button ${token}`, "u"));
+  assert.match(preview.view.text, /\/buttons/u);
+  assert.equal(preview.view.text.includes(token), false);
   assert.equal(s.desktop.archives.length, 0);
   await s.manager.handle({ ...s.input("/buttons", peerId), replyToMessageId: preview.handle.conversationMessageId });
   await s.worker.flush();
-  assert.match(s.chat.sent.at(-1)!.view.text, new RegExp(`/button ${token}`, "u"));
+  const guide = s.chat.sent.at(-1)!;
+  assert.match(guide.view.text, /Архивировать\n\/button 1\b/u);
+  assert.equal(guide.view.text.includes(token), false);
+  const select = { replyToMessageId: guide.handle.conversationMessageId };
+  await s.manager.handle({ ...s.input("/button 1", peerId + 1), ...select });
+  await s.manager.handle({ ...s.input("/button 1", peerId), ...select, senderId: access.ownerId + 1 });
+  await s.handle("/button 1", peerId);
   await s.handle(`/button ${token}`, peerId + 1);
   await s.manager.handle({ ...s.input(`/button ${token}`, peerId), senderId: access.ownerId + 1 });
   assert.equal(s.desktop.archives.length, 0);
   await s.handle("/menu", peerId);
   await s.handle(`/button ${token}`, peerId);
+  await s.manager.handle({ ...s.input("/button 1", peerId), ...select });
   assert.equal(s.desktop.archives.length, 0);
   await s.handle("/archive", peerId);
-  const current = panelView(s).buttons!.find(button => button.label === "Архивировать")!.action;
-  await s.handle(`/button ${current}`, peerId);
-  await s.handle(`/button ${current}`, peerId);
+  const next = s.chat.sent.at(-1)!;
+  await s.manager.handle({ ...s.input("/buttons", peerId), replyToMessageId: next.handle.conversationMessageId });
+  await s.worker.flush();
+  const replyToMessageId = s.chat.sent.at(-1)!.handle.conversationMessageId;
+  await s.manager.handle({ ...s.input("/button 1", peerId), ...select });
+  await s.manager.handle({ ...s.input("/button 1", peerId), replyToMessageId, vkEditedAt: 8 });
+  await s.manager.handle({ ...s.input("/button 1", peerId), replyToMessageId, hasAttachments: true });
+  assert.equal(s.desktop.archives.length, 0);
+  await s.manager.handle({ ...s.input("/button 1", peerId), replyToMessageId });
+  await s.manager.handle({ ...s.input("/button 1", peerId), replyToMessageId });
   assert.equal(s.desktop.archives.length, 1);
+  assert.equal(s.desktop.submissions.length, 0);
   assert.equal(s.store.byPeer(peerId)?.attached, false);
 });
 

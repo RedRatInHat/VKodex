@@ -314,6 +314,13 @@ export class ApplicationRegistry {
     } finally { if (manager) this.managerInputs.delete(id); }
   }
 
+  catalogCommand(action: string) {
+    const prefix = catalogRequest("", action)?.prefix;
+    const app = prefix && this.addresses.get(prefix);
+    if (app && app.manager && app.catalog && catalogButton(app.catalog).action === action) return app.catalog.command;
+    return null;
+  }
+
   availableAction(input: BridgeInput, action: string, issuer?: string): boolean {
     if (this.closing || input.peerId !== this.ownerId || input.senderId !== this.ownerId) return false;
     const prefix = catalogRequest("", action)?.prefix;

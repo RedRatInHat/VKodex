@@ -97,6 +97,7 @@ export class BridgeInbox {
     const work = previous.then(() => {
       diagnosticEvent("input.started", { queueWaitMs: performance.now() - queuedAt });
       const key = JSON.stringify([input.peerId, input.eventId]);
+      input = this.store.resolveButtonReply(input, this.access.ownerId);
       const route = this.applications.select(input);
       if (route.kind === "denied") {
         this.rejectEvent(key);
