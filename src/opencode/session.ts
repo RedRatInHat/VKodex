@@ -583,7 +583,14 @@ export class OpenCodeSession {
       const base = boundarySchema.parse(saved);
       if (legacyTextCount !== undefined) {
         const ids = [...base.ids, ...base.observed.map(m => m.id)];
-        if (this.allowCompact || this.fileProvider || !this.shareProgress || !Number.isSafeInteger(legacyTextCount) ||
+        // A renewed text session can acquire additional capabilities after
+        // model selection. Its original prefix still uses the text schema.
+        // Never infer this exception from file or compact access alone.
+        if ((this.allowCompact || this.fileProvider) && (!this.renewal || !this.models ||
+            !this.witness || !("prompt" in this.witness) || legacyTextCount < base.ids.length + this.renewal.observed ||
+            (this.fileProvider && this.fileProvider !== this.models.provider)))
+          throw new HistoryGap("invalid history format boundary");
+        if (!this.shareProgress || !Number.isSafeInteger(legacyTextCount) ||
             (legacyTextCount !== 0 && legacyTextCount < base.ids.length) || legacyTextCount > ids.length)
           throw new HistoryGap("invalid history format boundary");
         this.legacyText = new Set(ids.slice(0, legacyTextCount));

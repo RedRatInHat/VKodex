@@ -1500,8 +1500,51 @@ function combinedFixture(files = true) {
   ]);
   const sent: unknown[] = [];
   f.client.promptAsync = async ({ body }) => { sent.push(body); return { response: { status: 204 } }; };
-  return { ...f, session, catalog, rich, selected, reads: () => reads, sent };
+  return { ...f, session, catalog, rich, selected, reads: () => reads, sent, grant, provider };
 }
+
+test("renewed model sessions retain only the proven text prefix when file and compact permissions change", async () => {
+  const f = combinedFixture();
+  const witness = { prompt: input.parts[0].text, answer: "ok", selection: { agent, model } };
+  const oldAnswer = assistant("msg_last");
+  f.messages[1] = { ...oldAnswer, info: { ...oldAnswer.info, ...model } };
+  const saved = await new OpenCodeSession(f.client, target, witness, true).attach();
+  const renewal = { checkpoint: checkpointDigest(saved), observed: 0, legacy: [] };
+  const models = { grant: f.grant, provider: f.provider };
+  const earlier = new OpenCodeSession(f.client, target, witness, true, false, models, renewal);
+  await earlier.attach(saved, undefined, 2);
+  const final = assistant("msg_new");
+  f.messages.push(user("msg_p2", "next", "prt_p2"),
+    { ...final, info: { ...final.info, ...model, parentID: "msg_p2" } });
+  const checkpoint = (await earlier.read()).checkpoint;
+  const reopen = (compact: boolean, files: boolean, renewed = true) => new OpenCodeSession(
+    f.client, target, witness, true, compact, models, renewed ? renewal : undefined, files ? f.provider : undefined);
+  for (const [compact, files] of [[true, true], [true, false], [false, true]] as const) {
+    const session = reopen(compact, files);
+    assert.deepEqual(await session.attach(checkpoint, undefined, 2), checkpoint);
+    const snapshot = await session.read([], true);
+    assert.deepEqual(snapshot.checkpoint, checkpoint);
+    assert.equal(snapshot.compact?.after, compact ? "msg_new" : undefined);
+    assert.deepEqual(snapshot.models?.ids, f.grant.ids);
+    await assert.rejects(reopen(compact, files, false).attach(checkpoint, undefined, 2), HistoryGap);
+    await assert.rejects(reopen(compact, files).attach(checkpoint, undefined, 4), HistoryGap);
+    await assert.rejects(reopen(compact, files).attach(checkpoint, undefined, 0), HistoryGap);
+  }
+  const foreign = { list: f.provider.list };
+  await assert.rejects(new OpenCodeSession(f.client, target, witness, true, true, models, renewal, foreign)
+    .attach(checkpoint, undefined, 2), HistoryGap);
+  const later = { checkpoint: checkpointDigest(checkpoint), observed: checkpoint.observed.length, legacy: [] };
+  await assert.rejects(new OpenCodeSession(f.client, target, witness, true, true, models, later)
+    .attach(checkpoint, undefined, 2), HistoryGap);
+  await assert.rejects(new OpenCodeSession(f.client, target, witness, true, true, undefined, renewal)
+    .attach(checkpoint, undefined, 2), HistoryGap);
+  await assert.rejects(new OpenCodeSession(f.client, target, undefined, true, true, models, renewal)
+    .attach(checkpoint, undefined, 2), HistoryGap);
+  f.messages[3] = { ...final, info: { ...final.info, ...f.selected, parentID: "msg_p2" } };
+  await assert.rejects(reopen(true, true).attach(checkpoint, undefined, 2), HistoryGap);
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.calls(), 0);
+});
 
 test("combined session offers both actions at one boundary and submits the chosen model with every file", async () => {
   const f = combinedFixture();
