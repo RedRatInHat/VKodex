@@ -16,6 +16,17 @@ export interface SessionPanel extends Pick<TaskCard, "status" | "model" | "catal
   delivery(): string;
 }
 
+export type SessionInputFacts = Pick<SessionPanel, "activity" | "input" | "choice">;
+
+/** Used both for instructions on the card and for the last read before dispatch.
+ * A control message additionally needs an exact grant from the adapter. */
+export function sessionInputMode({ activity, input, choice }: SessionInputFacts) {
+  if (input === "desktop" || choice === "stale") return "blocked";
+  if (activity === "busy" && input === "steer") return "steer";
+  if (activity !== "idle") return "blocked";
+  return input === "control" ? "control" : "text";
+}
+
 // Accept only public facts. The protocol supplies proofs for actions, never
 // native records, raw paths or a second VK keyboard.
 export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page: SessionPage,
@@ -25,7 +36,8 @@ export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page:
   const idle = activity === "idle";
   const selectable = idle && modelsEnabled && live.selectable;
   const { help, render } = keyboard.page(page, { selectable, compact: idle ? live.compact : undefined });
-  const writable = (idle || (activity === "busy" && input === "steer")) && input !== "desktop" && choice !== "stale";
+  const mode = sessionInputMode(info);
+  const writable = mode !== "blocked";
   if (page === "help") {
     const commands = [application + " · Команды", ...help()];
     if (inspectable) commands.push(buttonHelp);
@@ -60,8 +72,9 @@ export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page:
   if (choice === "stale") lines.push("Выбор модели устарел. Перед отправкой выбери модель заново через /model.");
   else if (activity !== "held" && input === "desktop")
     lines.push("Продолжи в " + client + ". Ввод из VK для этой сессии сейчас недоступен.");
-  else if (activity === "busy" && input === "steer") lines.push("Отправь уточнение сообщением в эту беседу.");
-  else if (idle) lines.push(input === "control" ? "Принимаются только контрольные сообщения." : "Сообщение в беседе продолжает эту задачу.");
+  else if (mode === "steer") lines.push("Отправь уточнение сообщением в эту беседу.");
+  else if (mode === "control") lines.push("Принимаются только контрольные сообщения.");
+  else if (mode === "text") lines.push("Сообщение в беседе продолжает эту задачу.");
   if (input !== "control" && !modelsEnabled) lines.push("Смена модели из VK для этой сессии не включена.");
   else if (modelsEnabled && idle && !selectable && choice !== "stale")
     lines.push("Выбор модели сейчас недоступен. Обнови меню после проверки провайдера.");

@@ -11,7 +11,7 @@ import test from "node:test";
 import DatabaseConstructor, { type Database } from "better-sqlite3";
 import { APIError, VK } from "vk-io";
 import type { BridgeChat, BridgeInput, MessageHandle, View, VkDocumentRecord } from "../src/bridge/contracts.js";
-import { ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, MENU_BUTTON } from "../src/bridge/contracts.js";
+import { ChatHistoryDeniedError, ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, MENU_BUTTON } from "../src/bridge/contracts.js";
 import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { TaskTransfers, transferStatus } from "../src/bridge/transfers.js";
@@ -29,6 +29,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { BridgeStore, migrateInboxJournal } from "../src/bridge/store.js";
+import { InputBatcher } from "../src/bridge/input-batcher.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
 import { ActionRejectedError, UncertainActionError, type AccountUsage, type CreateTaskRequest, type DesktopProject, type DesktopTask, type DesktopTasks, type EditLastUserTurnRequest, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskEvent, type TaskRef, type TaskDetails, type DesktopModel, type TaskGoal, type TaskGoalUpdate, type TaskRenameResult, type TransferTaskRequest, type UsageResetOutcome } from "../src/desktop/contracts.js";
 import { ModelUnavailableForAccountError, taskKey } from "../src/core/codex-tasks.js";
@@ -685,6 +686,78 @@ test("explicit Codex disconnect preserves the native receipt of an already sent 
   await restarted.handle(input);
   assert.equal(s.desktop.submissions.length, 1);
   assert.deepEqual(s.desktop.stops, []);
+});
+
+test("lost VK receipt is found below the latest 100 messages after a worker restart, without resending", async t => {
+  const s = setup(t);
+  const vk = new VK({ token: "fixture-token" });
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" });
+  const worker = () => new DeliveryWorker(new DesktopVkGateway(config, vk, 0), s.store, s.gate, 0, s.now);
+  const peer = access.ownerId;
+  const reads: number[] = [];
+  let writes = 0, randomId = 0;
+  t.mock.method(vk.api, "callWithRequest", async ({ method, params }: {
+    method: string; params: { random_id: number; conversation_message_ids: number[] } }) => {
+    if (method === "messages.send") {
+      writes++;
+      randomId = params.random_id;
+      return []; // sent, but the acknowledgement was lost
+    }
+    if (method === "messages.getHistory") {
+      reads.push(270);
+      return { count: 270, items: Array.from({ length: 100 }, (_, i) =>
+        ({ peer_id: peer, from_id: 101, conversation_message_id: 270 - i })) };
+    }
+    if (method !== "messages.getByConversationMessageId") throw Error("Unexpected VK call");
+    const ids = params.conversation_message_ids;
+    reads.push(ids[0]!);
+    const items = ids.includes(111) ? [{ peer_id: peer, from_id: -202, conversation_message_id: 111,
+      text: "receipt", random_id: randomId }] : [];
+    return { count: items.length, items };
+  });
+  s.store.enqueue("receipt", peer, { text: "receipt" });
+  const first = worker();
+  await first.flush();
+  assert.equal(writes, 1);
+  s.advance(15_000);
+  await first.flush();
+  assert.equal(s.store.deliveryHandle("receipt"), null);
+  assert.deepEqual(reads, [270, 170]);
+  s.store.recover();
+  await worker().flush();
+  assert.deepEqual(reads, [270, 170, 270, 120]);
+  assert.equal(writes, 1);
+  assert.deepEqual(s.store.deliveryHandle("receipt"), { peerId: peer, conversationMessageId: 111 });
+  assert.equal(s.store.pendingDeliveries().length, 0);
+});
+
+test("a VK receipt search rechecks the head and authorization without advancing past conflicts or denied pages", async t => {
+  const vk = new VK({ token: "fixture-token" });
+  const config = loadDesktopBridgeConfig({ VK_GROUP_TOKEN: "fixture-token", VK_GROUP_ID: "202", VK_OWNER_ID: "101" });
+  const gateway = new DesktopVkGateway(config, vk, 0);
+  const receipt = { peer_id: peerId, from_id: -202, random_id: 42, conversation_message_id: 201, text: "ok" };
+  const head = Array.from({ length: 100 }, (_, i) => ({ ...receipt, from_id: 101, conversation_message_id: 300 - i }));
+  let pages = 0, allowed = false, denied = false;
+  const search = { before: 100, authorize: async () => { if (!allowed) throw Error("revoked"); },
+    advance: () => assert.fail("a failed observation must not advance the cursor") };
+  t.mock.method(vk.api, "callWithRequest", async ({ method }: { method: string }) => {
+    if (method === "messages.getHistory") return { count: 300, items: head };
+    assert.equal(method, "messages.getByConversationMessageId");
+    pages++;
+    if (denied) throw new APIError({ error_code: 15, error_msg: "denied", request_params: [] });
+    return { count: 1, items: [{ ...receipt, conversation_message_id: 95, text: "conflict" }] };
+  });
+  const read = () => gateway.findSent(peerId, { text: "ok" }, 42, search);
+  await assert.rejects(read(), /revoked/u);
+  assert.equal(pages, 0);
+  allowed = true;
+  assert.equal(await read(), null);
+  denied = true;
+  await assert.rejects(read(), ChatHistoryDeniedError);
+  assert.equal(pages, 2);
+  head[99] = receipt;
+  assert.deepEqual(await read(), { peerId, conversationMessageId: 201 });
+  assert.equal(pages, 2);
 });
 
 test("common outbox rechecks disconnect at VK authorization and keeps private diagnostics available", async t => {
@@ -2013,6 +2086,50 @@ test("an online task keeps its explicit open action in Share without adding it t
   await clickPanel(s, "Поделиться");
   await clickPanel(s, "Открыть в Codex");
   assert.equal(s.desktop.opened.length, 1);
+});
+
+test("a crash behind a busy peer restores each sealed burst, intervening text and the collecting tail in order", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-burst-order-"));
+  const file = path.join(root, "queue.sqlite");
+  const first = new BridgeStore(file);
+  const binding = first.ensureBinding(task);
+  first.setChat(binding.id, peerId, 17);
+  const part = (n: number, text: string): BridgeInput =>
+    ({ eventId: "message:" + n, peerId, senderId: access.ownerId, text });
+  const one = [part(10, "a".repeat(3000)), part(11, "tail-a")];
+  const between = part(12, "independent");
+  const two = [part(13, "b".repeat(3000)), part(14, "tail-b")];
+  const three = [part(15, "c".repeat(3000)), part(16, "tail-c")];
+  const all = [...one, between, ...two, ...three];
+  const time = Date.now() - 30_000;
+  const pending = new InputBatcher(() => new Promise(() => {}), () => true, 60_000, 3000, first);
+  try {
+    // Put the first fragment at the end of a recovery page. A fresh
+    // incoming event must not jump ahead of the rest of the old journal.
+    for (let i = 1; i <= 99; i++) first.receiveInput({ ...part(i, "/help"), peerId: access.ownerId }, time - 1);
+    for (const input of all) {
+      first.receiveInput(input, time);
+      if (input !== between) void pending.handle(input);
+      if (input === one[1] || input === two[1]) void pending.flush(peerId);
+    }
+  } finally { pending.abandon(); first.close(); }
+  const store = new BridgeStore(file);
+  t.after(() => store.close());
+  store.recover();
+  assert.deepEqual(store.inputBatches().map(row => row.parts), [one, two, three]);
+  assert.equal(store.inputBatchStats().dispatching, 2);
+  const chat = new Chat(), desktop = new Desktop();
+  const manager = new TaskManager(access, desktop, chat, store, new AccessGate(access, store));
+  manager.recoverInputs();
+  const live = manager.handle({ ...part(17, "newest"), senderId: 999 });
+  await manager.idle();
+  await live;
+  for (const input of all) await manager.handle(input);
+  assert.deepEqual(desktop.submissions.map(s => s.text), [
+    one.map(p => p.text).join("\n"), between.text, two.map(p => p.text).join("\n"), three.map(p => p.text).join("\n"), "newest",
+  ]);
+  assert.deepEqual(store.inputBatches(), []);
+  assert.equal(store.replayableInputStats().count, 0);
 });
 
 test("button discovery follows the current panel and capability without running actions", async t => {
@@ -8043,7 +8160,9 @@ test("VK health does not queue readiness probes behind an in-flight message writ
       gateway.health(),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error("health queued behind message write")), 200)),
     ]);
-    assert.equal(result.find(check => check.name === "vk_api")?.state, "ok");
+    assert.equal(result.find(check => check.name === "vk_api")?.state, "degraded");
+    assert.equal(result.find(check => check.name === "vk_inbound_reconciliation")?.state, "degraded");
+    assert.match(result.find(check => check.name === "vk_inbound_reconciliation")?.detail ?? "", /ещё не выполнена/u);
     assert.match(result.find(check => check.name === "vk_api")?.detail ?? "", /отложена/u);
     assert.deepEqual(methods, ["messages.send"]);
   } finally {

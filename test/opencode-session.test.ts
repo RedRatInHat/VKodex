@@ -1718,6 +1718,19 @@ test("OpenCode V1 guard: a manual change while reading the last page invalidates
   assert.equal((await f.session.read()).compact?.after, undefined);
 });
 
+test("a change between steer and idle at the last SDK read cannot silently change the requested operation", async () => {
+  for (const startBusy of [true, false]) {
+    const f = fixture();
+    await f.session.attach();
+    let busy = startBusy;
+    f.client.status = async () => ({ data: busy ? { ses_A: { type: "busy" } } : {} });
+    assert.equal((await f.session.read()).status, startBusy ? "busy" : "idle");
+    busy = !busy;
+    assert.equal(await f.session.submit(input, () => true), false);
+    assert.equal(f.sent(), 0);
+  }
+});
+
 test("OpenCode V1 guard: busy updates remain readable and stable steering needs only one page", async () => {
   const f = fixture();
   const time = { created: 1, updated: 2 };

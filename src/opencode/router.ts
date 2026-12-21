@@ -18,7 +18,8 @@ import { CreationJournal, type CreationRecord } from "./creation-journal.js";
 import { isDeepStrictEqual } from "node:util";
 import type { ApplicationChat } from "../bridge/applications.js";
 import type { Delivery, HealthCheckResult, OwnerAccess, View } from "../bridge/contracts.js";
-import type { SessionContext, SessionOperationRequest, SessionReceipt, SessionTask } from "../bridge/session-input.js";
+import type { PromptInspection, SessionContext, SessionOperationRequest, SessionReceipt, SessionTask } from "../bridge/session-input.js";
+import type { SessionInputFacts } from "../bridge/session-panel.js";
 import type { ApplicationStore } from "../bridge/application-store.js";
 import { openCodeJournal, type CompactAttempt, type Destination, type OpenCodeBinding, type OpenCodeJournal, type Operation, type Renewal } from "./journal.js";
 import { firstUnanswered, HistoryGap, prepareText, sessionHistoryLimit, textInputSchema, withFiles, type SessionBoundary, type SessionSnapshot, type SessionTarget } from "./session.js";
@@ -28,6 +29,10 @@ import type { OwnerText } from "./pilot.js";
 import type { ConnectionControl } from "./connection-control.js";
 import { protectedText } from "./text.js";
 import { modelGrant } from "./models.js";
+
+const dispatchExpired = "Срок отправки истёк. Запрос не отправлен.";
+const choiceChanged = "Выбор модели устарел. Запрос не отправлен. Сначала выбери модель через /model.";
+const waitingForChoice = "Доставка подтверждения выбора модели ещё не проверена. Запрос не отправлен. Дождись ответа или выбери модель через /model.";
 
 type Link = Pick<PilotClient, "epoch" | "attach" | "read" | "submit" | "close"> & Partial<Pick<PilotClient, "compact" | "connectedAt" | "createSession">>;
 export interface OpenCodePilot {
@@ -886,42 +891,50 @@ class SessionRoute {
     });
   }
 
+  private inputFacts(b: OpenCodeBinding, current: { client: Link; snap: SessionSnapshot } | undefined,
+    held: boolean, choice: ModelChoice | null | undefined): SessionInputFacts {
+    const snap = current?.snap;
+    const activity = snap?.status === "question" || snap?.status === "permission" ? "waiting"
+      : !snap || held || snap.unresolved || (snap.status === "idle" && this.awaiting(b, snap, this.now())) ? "held"
+      : snap.status === "idle" || snap.status === "busy" ? snap.status : "other";
+    const canSend = snap && snap.count + 2 <= sessionHistoryLimit && !snap.selection.model.variant;
+    return {
+      activity, input: !canSend ? "desktop" : b.ownerText ? "steer" : "control",
+      choice: !choice || !b.models ? undefined : activity === "idle" && current &&
+        this.selectableModels(b, current.snap) && this.currentChoice(b, current.client, current.snap, choice)
+        ? { model: b.models.providerID + "/" + choice.id } : "stale",
+    };
+  }
+
   private async taskPanel(b: OpenCodeBinding, page: SessionPage, blocked: boolean): ReturnType<SessionTask["panel"]> {
     // A help screen which advertises text, files or mutations needs the same
     // current state as the home screen. A blocked receipt cannot enable them.
     const current = page === "help" && blocked ? undefined
-      : await this.observe(b, !!b.models && page !== "session").catch(error => this.lost(b, error));
+      : await this.observe(b, !!b.models && page !== "session").catch(error => { this.lost(b, error); return undefined; });
     const snap = current?.snap;
     const observation = this.currentStatus(b);
-    const { state } = observation;
     const { status, report, delivery, held: pending } = this.summary(b, observation);
-    const held = blocked || pending;
-    const idle = !held && snap?.status === "idle" && !this.awaiting(b, snap, this.now());
+    const models = b.models && this.models(b);
+    const unconfirmed = models?.awaitingConfirmation();
+    const facts = this.inputFacts(b, current, blocked || pending || !!unconfirmed, models?.choice());
+    const idle = snap && facts.activity === "idle";
     const selectable = idle && this.selectableModels(b, snap);
     const after = page !== "session" && current && idle && this.readyForCompact(b, current.client, current.snap);
-    const activity = snap?.status === "question" || snap?.status === "permission" ? "waiting"
-      : held || !current || (state === "idle" && !idle) ? "held"
-      : idle ? "idle" : state === "busy" ? "busy" : "other";
     const selection = snap?.selection;
     const model = selection?.model;
     const name = model && modelGrant.safeParse({ providerID: model.providerID, ids: [model.modelID] }).success
       ? model.providerID + "/" + model.modelID : undefined;
     const agent = selection?.agent;
     const project = projectLabel(this.pilot);
-    const choice = b.models && this.models(b).choice();
-    const canSend = snap && snap.count + 2 <= sessionHistoryLimit && !snap.selection.model.variant;
     return { info: {
       client: "OpenCode Desktop", version: b.target.version, manager: picker.controls.command,
-      status, activity, model: name,
+      status, ...facts, model: name,
       agent: agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent) ? agent : undefined,
       catalog: current && !protectedText(project) ? project : undefined,
       history: snap ? { count: snap.count, shortId: b.target.sessionID.slice(4).slice(-8) } : undefined,
       create: page === "help" && this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
       files: b.files ? "К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ." : undefined,
-      input: !b.ownerText ? "control" : canSend ? "steer" : "desktop",
-      choice: !choice || !b.models ? undefined : selectable && current && this.currentChoice(b, current.client, current.snap, choice)
-        ? { model: b.models.providerID + "/" + choice.id } : "stale",
-      report: () => report, delivery: () => delivery,
+      report: () => unconfirmed ? report + "\n" + waitingForChoice : report, delivery: () => delivery,
     }, live: {
       selectable: !!selectable,
       permitsModel: token => !!current && !!selectable && this.models(b).permits(token, current.client.epoch, selectable),
@@ -949,7 +962,12 @@ class SessionRoute {
       create: () => this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
       panel: page => this.taskPanel(b, page, !!r.blocked),
       reply: view => this.decline(b, context, view),
-      execute: request => this.execute(context, b, request),
+      inspectPrompt: text => this.inspectPrompt(context, b, text),
+      execute: request => {
+        if (request.kind === "model") return this.chooseModel(context, b, request);
+        if (request.kind === "compact") return this.compact(context, b, request.button);
+        throw Error("OpenCode requires a current prompt inspection");
+      },
     };
   }
 
@@ -963,32 +981,38 @@ class SessionRoute {
     this.commandReply(b, context, view);
   }
 
-  private async execute(context: SessionContext, b: OpenCodeBinding, request: SessionOperationRequest) {
-    const { key, receipt: r } = context;
-    const refuse = (text: string) => this.decline(b, context, { text });
-    if (request.kind === "model") return this.chooseModel(context, b, request);
-    if (request.kind === "compact") return this.compact(context, b, request.button);
-    const { text, files } = request;
+  private async inspectPrompt(context: SessionContext, b: OpenCodeBinding, text: string): Promise<PromptInspection> {
+    const { receipt: r } = context;
+    const refuse = (refusal: string) => ({ refusal });
     if (text.length > 8192) return refuse("Сообщение длиннее 8192 символов. Сократи его и отправь снова.");
-    if (this.pilot.permitsInput?.(text) === false) return refuse("Такая команда или тип сообщения недоступны в этой сессии OpenCode.");
-    const expired = "Срок отправки истёк. Запрос не отправлен.";
-    if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(expired);
+    const permitted = this.pilot.permitsInput?.(text);
+    if (permitted === false) return refuse("Такая команда или тип сообщения недоступны в этой сессии OpenCode.");
+    if (this.now() >= this.journal.dispatchDeadline(r)) return refuse(dispatchExpired);
     const models = b.models && this.models(b);
     const position = context.position;
-    if (models?.awaitingConfirmation())
-      return refuse("Доставка подтверждения выбора модели ещё не проверена. Запрос не отправлен. Дождись ответа или выбери модель через /model.");
+    if (models?.awaitingConfirmation()) return refuse(waitingForChoice);
     if (models?.precedesChoice(position))
       return refuse("Сообщение пришло из истории до выбора модели. Запрос не отправлен.");
     const choice = models?.choice() ?? null;
     const { client, snap } = await this.observe(b, !!choice);
     if (snap.status === "question" || snap.status === "permission") return refuse(waitingNotice(snap.status));
-    const changed = "Выбор модели устарел. Запрос не отправлен. Сначала выбери модель через /model.";
-    if (choice && !this.currentChoice(b, client, snap, choice)) return refuse(changed);
+    if (choice && !this.currentChoice(b, client, snap, choice)) return refuse(choiceChanged);
     if (snap.status === "compacting") return refuse("OpenCode сжимает контекст. Запрос не отправлен и не поставлен в очередь.");
     const capacity = "Достигнут предел проверяемой истории OpenCode. Запрос не отправлен. Продолжи в приложении.";
     if (snap.count + 2 > sessionHistoryLimit) return refuse(capacity);
     if (snap.status === "retry" || snap.selection.model.variant || snap.unresolved)
       return refuse("Состояние сессии OpenCode требует проверки. Запрос не отправлен.");
+    const info = this.inputFacts(b, { client, snap }, !!r.blocked || this.summary(b).held, choice);
+    return { info, controlApproved: permitted === true,
+      submit: request => this.submitPrompt(context, b, request, client, snap, choice) };
+  }
+
+  private async submitPrompt(context: SessionContext, b: OpenCodeBinding,
+    { text, files }: Extract<SessionOperationRequest, { kind: "prompt" }>, client: Link, snap: SessionSnapshot,
+    choice: ModelChoice | null) {
+    const { key, receipt: r, position } = context;
+    const refuse = (text: string) => this.decline(b, context, { text });
+    const models = b.models && this.models(b);
     const selection = choice && b.models ?
       { agent: snap.selection.agent, model: { providerID: b.models.providerID, modelID: choice.id } } : snap.selection;
     const prior = this.journal.operation(r.operationId);
@@ -1025,7 +1049,7 @@ class SessionRoute {
       this.store.markInputSending([key]);
       return this.journal.move(prepared, "dispatching", { epoch: client.epoch, until: this.now() + 20_000 });
     });
-    if (!op) return refuse(this.now() >= prepared.expires ? expired : changed);
+    if (!op) return refuse(this.now() >= prepared.expires ? dispatchExpired : choiceChanged);
     const result = await dispatchOperation<false | DesktopWait>(op, {
       submit: async () => {
         const attempted = await client.submit(payload, choice?.after);

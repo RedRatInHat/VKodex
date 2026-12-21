@@ -173,6 +173,14 @@ export interface SavedInputBatch {
   readonly updatedAt: number;
   readonly state: "collecting" | "dispatching";
 }
+
+// A peer has one open burst, but any number of immutable bursts waiting
+// behind earlier work. Keep the legacy slot readable across an upgrade.
+const inputBatchRows = `
+  SELECT peer_id, batch_id, parts, started_at, updated_at, 'dispatching' AS state, rowid AS sequence
+  FROM bridge_sealed_input_batches
+  UNION ALL
+  SELECT peer_id, batch_id, parts, started_at, updated_at, state, NULL AS sequence FROM bridge_input_batches`;
 function binding(row: BindingRow): Binding {
   return { id: row.id, hostId: row.host_id, threadId: row.thread_id, title: row.title, peerId: row.peer_id, chatId: row.chat_id, chatState: row.chat_state, attached: row.attached === 1, paused: row.paused === 1,
     ...(row.source_id ? { sourceId: row.source_id } : {}), ...(row.source_label ? { sourceLabel: row.source_label } : {}), ...(row.rollout_path ? { rolloutPath: row.rollout_path } : {}) };
@@ -308,6 +316,10 @@ export class BridgeStore {
       CREATE TABLE IF NOT EXISTS bridge_input_batches (
         peer_id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, parts TEXT NOT NULL, started_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL, state TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS bridge_sealed_input_batches (
+        peer_id INTEGER NOT NULL, batch_id TEXT NOT NULL, parts TEXT NOT NULL,
+        started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(peer_id, batch_id)
       );
       CREATE TABLE IF NOT EXISTS bridge_actions (id TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS bridge_values (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -521,6 +533,10 @@ export class BridgeStore {
         "SELECT 1 FROM bridge_inbox WHERE id=substr(bridge_values.key, ?) AND state IN ('received','retryable'))")
         .run(pendingRoutePrefix + "*", pendingRoutePrefix.length + 1);
       this.db.prepare("UPDATE bridge_inbox SET replay_after = 0 WHERE state IN ('received', 'retryable')").run();
+      // An older release kept even a sealed batch in the collecting slot.
+      this.db.exec(`INSERT INTO bridge_sealed_input_batches(peer_id,batch_id,parts,started_at,updated_at)
+        SELECT peer_id,batch_id,parts,started_at,updated_at FROM bridge_input_batches WHERE state='dispatching';
+        DELETE FROM bridge_input_batches WHERE state='dispatching'`);
       this.db.prepare("UPDATE bridge_operations SET state = 'uncertain' WHERE state = 'sending'").run();
       const draft = this.getDraft();
       if (draft?.stage === "creating") this.saveDraft({ ...draft, stage: "uncertain" });
@@ -1290,6 +1306,9 @@ export class BridgeStore {
       WHERE id = ? AND state IN ('received', 'retryable')`).run(payload, now, now + 10_000, id);
     return true;
   }
+  hasReplayPayload(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM bridge_inbox WHERE id=? AND state IN ('received','retryable') AND payload IS NOT NULL").get(id);
+  }
   reserveReplayableInputs(now = Date.now(), limit = 100): readonly BridgeInput[] {
     // Most ticks have no backlog. Avoid taking an SQLite writer lock just to
     // observe an empty journal while another process updates Codex metadata.
@@ -1330,14 +1349,24 @@ export class BridgeStore {
   hasInput(id: string): boolean { const state = this.inputState(id); return state !== null && state !== "received" && state !== "retryable"; }
   inputSettled(id: string): boolean { return ["done", "uncertain"].includes(this.inputState(id) ?? ""); }
   saveInputBatch(batch: SavedInputBatch): void {
-    this.db.prepare(`INSERT INTO bridge_input_batches(peer_id, batch_id, parts, started_at, updated_at, state)
-      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(peer_id) DO UPDATE SET
-      batch_id = excluded.batch_id, parts = excluded.parts, started_at = excluded.started_at,
-      updated_at = excluded.updated_at, state = excluded.state`)
-      .run(batch.peerId, batch.id, JSON.stringify(batch.parts), batch.startedAt, batch.updatedAt, batch.state);
+    const parts = JSON.stringify(batch.parts);
+    if (batch.state === "dispatching") {
+      this.atomic(() => {
+        this.db.prepare(`INSERT INTO bridge_sealed_input_batches(peer_id, batch_id, parts, started_at, updated_at)
+          VALUES (?, ?, ?, ?, ?)`).run(batch.peerId, batch.id, parts, batch.startedAt, batch.updatedAt);
+        this.db.prepare("DELETE FROM bridge_input_batches WHERE peer_id=? AND batch_id=?").run(batch.peerId, batch.id);
+      });
+      return;
+    }
+    const result = this.db.prepare(`INSERT INTO bridge_input_batches(peer_id, batch_id, parts, started_at, updated_at, state)
+      VALUES (?, ?, ?, ?, ?, 'collecting') ON CONFLICT(peer_id) DO UPDATE SET
+      parts=excluded.parts, updated_at=excluded.updated_at
+      WHERE batch_id=excluded.batch_id AND state='collecting'`)
+      .run(batch.peerId, batch.id, parts, batch.startedAt, batch.updatedAt);
+    if (!result.changes) throw Error("Another VK burst is still collecting");
   }
   inputBatches(): readonly SavedInputBatch[] {
-    return (this.db.prepare("SELECT peer_id, batch_id, parts, started_at, updated_at, state FROM bridge_input_batches ORDER BY peer_id").all() as
+    return (this.db.prepare(`SELECT * FROM (${inputBatchRows}) ORDER BY peer_id, sequence IS NULL, sequence`).all() as
       { peer_id: number; batch_id: string; parts: string; started_at: number; updated_at: number; state: string }[]).map(row => {
         const parts: unknown = JSON.parse(row.parts);
         if (!Array.isArray(parts) || !parts.length || !parts.every(part => part && typeof part === "object"
@@ -1350,10 +1379,23 @@ export class BridgeStore {
   inputBatchStats(): { count: number; oldestAt: number | null; dispatching: number } {
     return this.db.prepare(`SELECT COUNT(*) AS count, MIN(updated_at) AS oldestAt,
       SUM(CASE WHEN state = 'dispatching' THEN 1 ELSE 0 END) AS dispatching
-      FROM bridge_input_batches`).get() as { count: number; oldestAt: number | null; dispatching: number };
+      FROM (${inputBatchRows})`).get() as { count: number; oldestAt: number | null; dispatching: number };
   }
   removeInputBatch(peerId: number, batchId: string): void {
-    this.db.prepare("DELETE FROM bridge_input_batches WHERE peer_id = ? AND batch_id = ?").run(peerId, batchId);
+    if (!this.db.prepare("DELETE FROM bridge_sealed_input_batches WHERE peer_id=? AND batch_id=?").run(peerId, batchId).changes)
+      this.db.prepare("DELETE FROM bridge_input_batches WHERE peer_id=? AND batch_id=?").run(peerId, batchId);
+  }
+  quarantineInputBatch(batch: SavedInputBatch): void {
+    this.atomic(() => {
+      for (const part of batch.parts) {
+        const key = JSON.stringify([batch.peerId, part.eventId]);
+        const state = this.inputState(key);
+        // Preserve final receipts. A sibling with no independent outcome
+        // cannot be interpreted as a new command after a partial crash.
+        if (state === "received" || state === "retryable") this.finishInput(key, true);
+      }
+      this.removeInputBatch(batch.peerId, batch.id);
+    });
   }
   oldestRetryableMessage(peerId: number): number | null {
     let oldest: number | null = null;

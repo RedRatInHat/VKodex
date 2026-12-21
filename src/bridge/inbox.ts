@@ -18,6 +18,7 @@ export function replyToManager(store: BridgeStore, access: OwnerAccess, input: B
 /** Single durable ingress for private commands and application sessions.
  * Replay uses the original event and receipt. */
 export class BridgeInbox {
+  private static readonly replayLimit = 100;
   private readonly inputBatcher: InputBatcher;
   private readonly activeInputs = new Set<string>();
   private readonly tails = new Map<string, Promise<void>>();
@@ -56,17 +57,25 @@ export class BridgeInbox {
     catch (error) { this.activeInputs.delete(key); throw error; }
   }
 
-  recoverInputs(): void { this.inputBatcher.restore(); this.replaySavedInputs(); }
-  replaySavedInputs(): void {
+  recoverInputs(): void {
+    this.inputBatcher.restore(true);
+    // Queue the startup backlog in journal order before opening live ingress.
+    // A fixed horizon keeps retries from entering the same pass a second time.
+    const horizon = Date.now();
+    while (this.replayPage(horizon) === BridgeInbox.replayLimit) { /* next page */ }
+  }
+  replaySavedInputs(): void { this.replayPage(Date.now()); }
+  private replayPage(horizon: number): number {
     let inputs: readonly BridgeInput[];
     try {
-      inputs = this.store.reserveReplayableInputs();
+      inputs = this.store.reserveReplayableInputs(horizon, BridgeInbox.replayLimit);
       if (this.store.getValue("inbound-recovery-error") !== null) this.store.setValue("inbound-recovery-error", null);
     } catch {
       this.store.setValue("inbound-recovery-error", { at: Date.now() });
       throw new Error("Durable VK input journal could not be replayed");
     }
     for (const input of inputs) void this.handle(input).catch(() => {});
+    return inputs.length;
   }
 
   private rejectEvent(key: string) {

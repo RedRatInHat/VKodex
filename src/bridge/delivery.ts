@@ -75,8 +75,15 @@ export class DeliveryWorker {
     if (d.firstView) {
       if (!this.chat.findSent) throw Error("VK readback unavailable");
       await authorize();
-      try { receipt = await this.chat.findSent(d.peerId, d.firstView, d.id); }
-      catch (error) {
+      const cursor = "vk-readback-before:" + d.peerId + ":" + d.id;
+      const before = this.store.getValue<number>(cursor);
+      try {
+        receipt = await this.chat.findSent(d.peerId, d.firstView, d.id, {
+          before, authorize,
+          advance: next => { if (next !== before && current()) this.store.setValue(cursor, next); },
+        });
+        if (before !== null && receipt) this.store.setValue(cursor, null);
+      } catch (error) {
         if (error instanceof ChatHistoryDeniedError) this.store.denyReadback(d, this.gate.access);
         throw error;
       }

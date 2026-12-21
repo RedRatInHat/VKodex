@@ -82,6 +82,13 @@ export interface BridgeHealthSnapshot {
 
 export const taskChatTitle = (title: string): string => `[VKodex] ${title}`.slice(0, 200);
 
+/** Exclusive upper bound for the next page of a lost VK acknowledgement. */
+export interface ReceiptSearch {
+  readonly before: number | null;
+  authorize(): Promise<void>;
+  advance(before: number | null): void;
+}
+
 export interface BridgeChat {
   createConversation(title: string): Promise<{ readonly peerId: number; readonly chatId: number }>;
   /** Read-only proof for a single pending creation. A chat name alone is insufficient. */
@@ -91,7 +98,7 @@ export interface BridgeChat {
   send(peerId: number, view: View, randomId: number): Promise<MessageHandle>;
   /** Authorize inside the rate-limited write slot, immediately before the VK call. */
   sendChecked?(peerId: number, view: View, randomId: number, authorize: () => Promise<void>): Promise<MessageHandle>;
-  findSent?(peerId: number, view: View, randomId: number): Promise<MessageHandle | null>;
+  findSent?(peerId: number, view: View, randomId: number, search?: ReceiptSearch): Promise<MessageHandle | null>;
   pilotMembers?(peerId: number): Promise<readonly number[]>;
   pilotFiles?(input: BridgeInput): Promise<readonly RemoteAttachment[]>;
   pilotFloor?(peerId: number): Promise<number | "hidden">;

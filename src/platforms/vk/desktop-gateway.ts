@@ -4,7 +4,7 @@ import { diagnosticError, diagnosticEvent } from "../../bridge/diagnostics.js";
 import { boundedInteractiveView } from "../../bridge/interactive-view.js";
 import { diagnosticOutput } from "../../lib/console-output.js";
 import type { Logger } from "pino";
-import type { BridgeChat, BridgeInput, HealthCheckResult, HistoryAccess, MessageHandle, View } from "../../bridge/contracts.js";
+import type { BridgeChat, BridgeInput, HealthCheckResult, HistoryAccess, MessageHandle, ReceiptSearch, View } from "../../bridge/contracts.js";
 import { ChatHistoryDeniedError, ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, VK_MAX_INLINE_BUTTONS, isSharedTaskCallback, suggestionCallback, type VkDocumentRecord } from "../../bridge/contracts.js";
 import type { DesktopBridgeConfig } from "../../bridge/config.js";
 import { ActionRejectedError, UncertainActionError } from "../../core/codex-tasks.js";
@@ -453,10 +453,15 @@ export class DesktopVkGateway implements BridgeChat {
     const writeAge = this.writeStartedAt ? Date.now() - this.writeStartedAt : 0;
     const writesState = writeAge > 30_000 ? "failed" : this.queuedWrites > 10 || this.lastWriteFailureAt > this.lastWriteSuccessAt ? "degraded" : "ok";
     const pollingActive = this.pollingStarted && this.vk.updates.isStarted;
+    const recovered = this.recoveredAt > 0 && Date.now() - this.recoveredAt < 15 * 60_000;
+    const reconciled = this.reconcileCheckedAt > 0 && Date.now() - this.reconcileCheckedAt <= 120_000;
     return [
-      { name: "vk_inbound_reconciliation", state: this.reconcileError || (this.reconcileCheckedAt > 0 && Date.now() - this.reconcileCheckedAt > 120_000) ? "degraded" : this.recoveredAt && Date.now() - this.recoveredAt < 15 * 60_000 ? "degraded" : "ok", detail: this.reconcileError ? "Не удалось сверить входящие сообщения с VK." : this.recoveredAt && Date.now() - this.recoveredAt < 15 * 60_000 ? "Обнаружены и восстановлены сообщения, пропущенные Long Poll." : `Последняя сверка входящих: ${this.reconcileCheckedAt ? new Date(this.reconcileCheckedAt).toISOString() : "ещё не выполнена"}.` },
+      { name: "vk_inbound_reconciliation", state: this.reconcileError || !reconciled || recovered ? "degraded" : "ok",
+        detail: this.reconcileError ? "Не удалось сверить входящие сообщения с VK."
+          : recovered ? "Обнаружены и восстановлены сообщения, пропущенные Long Poll."
+          : "Последняя сверка входящих: " + (this.reconcileCheckedAt ? new Date(this.reconcileCheckedAt).toISOString() : "ещё не выполнена") + "." },
       { name: "vk_long_poll", state: pollingActive ? "ok" : "failed", detail: pollingActive ? "Локальный Bots Long Poll запущен." : "Внутренний polling-цикл vk-io не работает." },
-      deferred ? { name: "vk_api", state: this.lastVkApiCheck?.state ?? "ok",
+      deferred ? { name: "vk_api", state: this.lastVkApiCheck?.state === "failed" ? "failed" : "degraded",
         detail: [this.lastVkApiCheck?.detail, "Новая проверка VK API отложена до освобождения очереди отправки."].filter(Boolean).join(" ") }
         : this.lastVkApiCheck!,
       { name: "vk_writes", state: writesState, detail: `Запросов на запись в очереди: ${this.queuedWrites}${writeAge ? `; текущий выполняется ${Math.round(writeAge / 1_000)} с` : ""}.` },
@@ -559,18 +564,45 @@ export class DesktopVkGateway implements BridgeChat {
       m.random_id === randomId && m.text === text;
   }
 
-  async findSent(peer: number, view: View, randomId: number): Promise<MessageHandle | null> {
-    const result = await this.vk.api.messages.getHistory({ peer_id: peer, count: 100, group_id: this.config.access.groupId })
-      .catch((error: unknown) => {
-        if (error instanceof APIError && error.code === 15) throw new ChatHistoryDeniedError();
-        throw error;
-      });
-    const hits = result.items.filter(m => m.peer_id === peer && m.from_id === -this.config.access.groupId && m.random_id === randomId);
-    const m = hits[0];
-    if (hits.length !== 1 || !m || m.deleted || m.text !== boundedInteractiveView(view).text ||
-      !sameAttachments(view.attachments, m.attachments) || !Number.isSafeInteger(m.conversation_message_id) ||
-      m.conversation_message_id < 1) return null;
-    return { peerId: peer, conversationMessageId: m.conversation_message_id };
+  async findSent(peer: number, view: View, randomId: number, search?: ReceiptSearch): Promise<MessageHandle | null> {
+    const group = this.config.access.groupId;
+    // A conflicting candidate must stop the search. Never look past it for
+    // another message which would be more convenient to acknowledge.
+    const match = (messages: readonly Objects.MessagesMessage[]) => {
+      const hits = messages.filter(m => m.peer_id === peer && m.from_id === -group && m.random_id === randomId);
+      if (!hits.length) return undefined;
+      const m = hits[0];
+      if (hits.length !== 1 || !m || m.deleted || m.text !== boundedInteractiveView(view).text ||
+          !sameAttachments(view.attachments, m.attachments) || !Number.isSafeInteger(m.conversation_message_id) ||
+          m.conversation_message_id < 1) return null;
+      return { peerId: peer, conversationMessageId: m.conversation_message_id };
+    };
+    try {
+      // Always check recent messages. A previously missing acknowledgment
+      // may become visible while the worker is still scanning older IDs.
+      const { items } = await this.vk.api.messages.getHistory({ peer_id: peer, count: 100, group_id: group });
+      const recent = match(items);
+      if (recent !== undefined || items.length < 100) return recent ?? null;
+      if (items.some(m => m.peer_id !== peer || !Number.isSafeInteger(m.conversation_message_id))) return null;
+      // Conversation-local IDs do not shift under concurrent traffic.
+      // Limit each retry to one older window, even for a very busy lane.
+      const oldest = Math.min(...items.map(m => m.conversation_message_id));
+      const upper = Math.min(search?.before ?? oldest, oldest);
+      if (!Number.isSafeInteger(upper) || upper <= 1) return null;
+      const ids = Array.from({ length: Math.min(50, upper - 1) }, (_, i) => upper - 1 - i);
+      await search?.authorize();
+      const page = await this.vk.api.messages.getByConversationMessageId({ peer_id: peer, group_id: group,
+        conversation_message_ids: ids });
+      if (page.count !== page.items.length || page.items.some(m => m.peer_id !== peer || !ids.includes(m.conversation_message_id)))
+        return null;
+      const found = match(page.items);
+      if (found !== undefined) return found;
+      search?.advance(upper - ids.length > 1 ? upper - ids.length : null);
+      return null;
+    } catch (error) {
+      if (error instanceof APIError && error.code === 15) throw new ChatHistoryDeniedError();
+      throw error;
+    }
   }
 
   async send(peerId: number, view: View, randomId: number): Promise<MessageHandle> {

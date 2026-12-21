@@ -168,6 +168,8 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       ...(ownerText ? { ownerText: { ...access, source, peerId: peer, ...(models && { models }), ...(compact ? { compact: true as const } : {}),
         ...(files ? { files: true as const } : {}), ...(createSession ? { createSession: true as const } : {}) } } : {}),
       ...(persistent ? { control } : {}),
+      // A real control-only pin explicitly approves its test markers.
+      ...(!ownerText && { permitsInput: (text: string) => text !== "unapproved marker" }),
       connection: () => flags.offline || !stateOfPair.enabled ? undefined : link, authorized: () => flags.authorized }, ...extra] })] });
     const router = applications.connection("opencode");
     assert.ok(router instanceof OpenCodeRouter);
@@ -790,6 +792,16 @@ test("the common inbox isolates both Codex profiles and OpenCode across duplicat
   assert.equal(submissions.length, others.reduce((n, target) => n + target.submitted().length, 0));
 });
 
+test("a control-only pilot must approve the requested marker before dispatch", async t => {
+  const s = await scenario(t);
+  await s.send(8, "unapproved marker");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 0);
+  assert.match(s.vk.at(-1)!.view.text, /недоступны/u);
+  await s.send(9, "approved marker");
+  assert.equal(s.inputs.length, 1);
+});
+
 test("one gateway isolates OpenCode, deduplicates by event and never merges two long identical prompts", async t => {
   const s = await scenario(t);
   await s.send(7, "before");
@@ -820,7 +832,13 @@ test("204 is uncertain across restart, another request is refused, a late exact 
   await s.state.router.sync();
   s.flags.record = true;
   await s.send(10, "blocked");
-  await s.send(11, "second");
+  await s.send(11, "recorded but still unanswered");
+  assert.equal(s.inputs.length, 1);
+  const result = answer("msg_first_result", "first outcome");
+  s.messages.push({ ...result, info: { ...result.info, parentID: s.inputs[0]!.messageID } });
+  await s.state.router.sync();
+  await s.send(11, "recorded but still unanswered");
+  await s.send(12, "second");
   assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["first", "second"]);
 });
 
@@ -1200,7 +1218,14 @@ test("owner-only warning and guarded release preserve the old ID, reject stale c
   s.messages.push(admitted(s.inputs[1]!));
   await s.state.router.sync();
   await s.send(9, "first");
-  await s.send(13, "third");
+  await s.send(13, "both recorded but unanswered");
+  assert.equal(s.inputs.length, 2);
+  for (const [i, input] of s.inputs.entries()) {
+    const result = answer("msg_outcome_" + i, "confirmed " + i);
+    s.messages.push({ ...result, info: { ...result.info, parentID: input.messageID } });
+  }
+  await s.state.router.sync();
+  await s.send(14, "third");
   assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["first", "second", "third"]);
 });
 
@@ -2284,6 +2309,26 @@ test("unapproved, protected and incomplete step text cannot leak or arrive after
   }
 });
 
+test("an idle session with no matched VK outcome holds ordinary input but a real busy session allows steer", async t => {
+  const s = await scenario(t, false, true);
+  s.flags.record = false;
+  await s.send(8, "original question");
+  s.messages.push(admitted(s.inputs[0]!));
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  await s.send(9, "/help");
+  await s.state.worker.flush();
+  assert.match(s.vk.at(-1)!.view.text, /Ввод из VK сейчас недоступен/u);
+  await s.send(10, "should wait for the matched reply");
+  await s.state.worker.flush();
+  assert.equal(s.inputs.length, 1);
+  assert.match(s.vk.at(-1)!.view.text, /сверк|сопостав|результат/iu);
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  await s.send(11, "steer the current turn");
+  assert.equal(s.inputs.length, 2);
+  assert.equal(s.inputs[1]!.parts[0].text, "steer the current turn");
+});
+
 test("idle after a recorded VK input needs a matched outcome, not a tool step or another Desktop answer", async t => {
   const s = await scenario(t, false, true);
   s.flags.record = false;
@@ -2327,8 +2372,13 @@ async function withOnlySecondReply(t: import("node:test").TestContext) {
   await flush();
   assert.equal(traceOpenCode(s.file, peer, 8)?.state, "recorded");
 
+  // The second message is a steer. An idle session cannot accept new input
+  // until the missing terminal outcome has been reconciled.
+  const status = s.state.sdk.status;
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
   s.flags.record = true;
   await s.send(9, "second VK input");
+  s.state.sdk.status = status;
   await flush();
   assert.equal(traceOpenCode(s.file, peer, 9)?.fragments[0]?.state, "delivered");
   assert.deepEqual(traceOpenCode(s.file, peer, 8)?.fragments, []);

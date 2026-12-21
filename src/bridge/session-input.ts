@@ -5,7 +5,7 @@ import { sessionVerb } from "./session-controls.js";
 import { messagePosition, type InputReceipt } from "./input-route.js";
 import type { SessionFileLimits, sessionFileReader } from "./session-files.js";
 import { inputKeyboard, type Availability, type SessionMenu, type SessionPage, type SessionRequest } from "./session-keyboard.js";
-import { sessionPanel, type SessionPanel } from "./session-panel.js";
+import { sessionInputMode, sessionPanel, type SessionInputFacts, type SessionPanel } from "./session-panel.js";
 
 type FileCheck = Pick<SessionFileLimits, "deadline" | "check">;
 type FileReader = ReturnType<typeof sessionFileReader>;
@@ -29,6 +29,13 @@ export type SessionOperationRequest =
   | Extract<SessionRequest, { kind: "model" | "compact" }>
   | { kind: "prompt"; text: string; files?: (limits: FileCheck) => ReturnType<FileReader> };
 
+type Prompt = Extract<SessionOperationRequest, { kind: "prompt" }>;
+export type PromptInspection = { refusal: string } | {
+  info: SessionInputFacts;
+  controlApproved?: boolean;
+  submit(request: Prompt): Promise<void>;
+};
+
 export interface SessionTask {
   readonly menu: SessionMenu;
   readonly floor: number;
@@ -39,7 +46,16 @@ export interface SessionTask {
   create?(): string | undefined;
   panel(page: SessionPage): Promise<{ info: SessionPanel; live: Availability }>;
   reply(view: View): void;
+  // Retain the native snapshot for this single write if required. Otherwise
+  // the directory checks the same panel facts as /menu before execute().
+  inspectPrompt?(text: string): Promise<PromptInspection>;
   execute(request: SessionOperationRequest): Promise<void>;
+}
+
+async function inspect(task: SessionTask, text: string): Promise<PromptInspection> {
+  if (task.inspectPrompt) return task.inspectPrompt(text);
+  const { info } = await task.panel("home");
+  return { info, submit: request => task.execute(request) };
 }
 
 export function sessionContext(input: BridgeInput, key: string, receipt: InputReceipt,
@@ -146,7 +162,17 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
     return task.execute(request);
   }
   if (!input.text.trim()) return reject("Пришли текст отдельным сообщением.");
-  return task.execute({
+  const check = await inspect(task, input.text);
+  if (!context.current()) return;
+  const blocked = restriction(context, task);
+  if (blocked) return reject(blocked);
+  if ("refusal" in check) return reject(check.refusal);
+  const mode = sessionInputMode(check.info);
+  if (mode === "blocked")
+    return reject("Ввод из VK сейчас недоступен. Запрос не отправлен. Проверь /status для сверки результата.");
+  if (mode === "control" && (!check.controlApproved || hasFiles))
+    return reject("В этой беседе принимаются только контрольные сообщения. Запрос не отправлен.");
+  return check.submit({
     kind: "prompt", text: input.text,
     ...(canRead && files && grant && { files: ({ deadline, check }: FileCheck) => files(input, {
       maxFiles: grant.maxFiles, maxBytes: grant.maxBytes, deadline,

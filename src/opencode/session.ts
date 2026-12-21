@@ -474,6 +474,7 @@ export class OpenCodeSession {
   private pending?: InputProof;
   private readonly attempted = new Set<string>();
   private inFlight = false;
+  private observedTurn?: { status: SessionSnapshot["status"]; user: string | undefined };
   private ready?: { after: string; fingerprint: string; offered: readonly string[]; compact: boolean };
   private legacyText?: ReadonlySet<string>;
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
@@ -780,6 +781,7 @@ export class OpenCodeSession {
         compact: !!compact?.after };
     }
     this.boundary.observed = Array.from(settled.values());
+    this.observedTurn = { status: b.status, user: lastUser?.info.id };
     return { checkpoint: structuredClone(this.boundary), status: b.status, selection: b.selection, confirmed,
       count: b.messages.length, admission: proof, finals, progress, outcomes, unresolved,
       ...(compact ? { compact } : {}), ...(models ? { models } : {}) };
@@ -833,6 +835,10 @@ export class OpenCodeSession {
       this.validate(current);
       if (this.creation && !this.boundary.observed.length && (current.messages.length || current.status !== "idle")) return false;
       if (current.status === "question" || current.status === "permission") return current.status;
+      // Neither a just-finished turn nor a new Desktop turn may inherit
+      // an input that the bridge admitted for a different operation.
+      if (this.observedTurn && (this.observedTurn.status !== current.status ||
+          this.observedTurn.user !== current.messages.findLast(m => m.info.role === "user")?.info.id)) return false;
       if (after !== undefined && (current.modelPosition !== after || current.status !== "idle" || current.selection.agent !== input.agent ||
           this.fingerprint(current.messages) !== ready?.fingerprint)) return false;
       // Check both revision and capacity against the final SDK read.

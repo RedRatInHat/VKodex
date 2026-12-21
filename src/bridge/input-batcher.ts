@@ -13,7 +13,8 @@ interface Pending {
   reject: ((error: unknown) => void)[];
 }
 
-type BatchStore = Pick<BridgeStore, "saveInputBatch" | "inputBatches" | "removeInputBatch" | "inputState">;
+type BatchStore = Pick<BridgeStore, "saveInputBatch" | "inputBatches" | "removeInputBatch" |
+  "quarantineInputBatch" | "inputState" | "hasReplayPayload">;
 
 function mergedInput(parts: readonly BridgeInput[]): BridgeInput {
   const first = parts[0]!;
@@ -26,32 +27,39 @@ function mergedInput(parts: readonly BridgeInput[]): BridgeInput {
 /** VK does not provide a split-message ID. Collect a short burst after a long part. */
 export class InputBatcher {
   private readonly pending = new Map<number, Pending>();
+  private readonly recovered = new Map<string, SavedInputBatch>();
   private readonly flushing = new Set<string>();
   constructor(private readonly send: (input: BridgeInput) => Promise<void>, private readonly eligible: (input: BridgeInput) => boolean,
     private readonly delayMs = 1500, private readonly threshold = 3000, private readonly store?: BatchStore) {}
 
   /** Call after BridgeStore.recover, before accepting new VK events. */
-  restore(): void {
+  restore(inJournalOrder = false): void {
     if (!this.store) return;
     for (const saved of this.store.inputBatches()) {
-      if (this.pending.has(saved.peerId)) continue;
       const state = this.store.inputState(JSON.stringify([saved.peerId, mergedInput(saved.parts).eventId]));
       const partStates = saved.parts.map(part => this.store!.inputState(JSON.stringify([saved.peerId, part.eventId])));
       // A dispatched batch that may have reached Codex must not be replayed.
       // A collecting batch is also unsafe to resend if a part was processed elsewhere.
       if (["processing", "sending", "done", "uncertain"].includes(state ?? "")
         || partStates.some(value => ["processing", "sending", "done", "uncertain"].includes(value ?? ""))) {
-        this.store.removeInputBatch(saved.peerId, saved.id);
+        this.store.quarantineInputBatch(saved);
         continue;
       }
-      const batch: Pending = { id: saved.id, sealed: saved.state === "dispatching", parts: [...saved.parts], timer: setTimeout(() => {}, 0),
-        started: saved.startedAt, updated: saved.updatedAt, resolve: [], reject: [] };
-      this.pending.set(saved.peerId, batch);
-      clearTimeout(batch.timer);
-      const delay = saved.state === "dispatching" || Date.now() - saved.startedAt >= 10_000
-        ? 0 : Math.max(0, this.delayMs - (Date.now() - saved.updatedAt));
-      batch.timer = setTimeout(() => { void this.flush(saved.peerId); }, delay);
+      // A bare text or a command may have separated two batches in this
+      // lane. Rebuild each at its FIRST original event, not ahead of them.
+      const key = JSON.stringify([saved.peerId, saved.parts[0]!.eventId]);
+      if (inJournalOrder && this.store.hasReplayPayload(key)) this.recovered.set(key, saved);
+      else this.restoreBatch(saved); // Legacy batches may predate raw receipts.
     }
+  }
+
+  private restoreBatch(saved: SavedInputBatch): void {
+    if (this.pending.has(saved.peerId)) void this.flush(saved.peerId);
+    const delay = Date.now() - saved.startedAt >= 10_000 ? 0 : Math.max(0, this.delayMs - (Date.now() - saved.updatedAt));
+    const timer = setTimeout(() => { void this.flush(saved.peerId); }, delay);
+    this.pending.set(saved.peerId, { id: saved.id, sealed: saved.state === "dispatching", parts: [...saved.parts], timer,
+      started: saved.startedAt, updated: saved.updatedAt, resolve: [], reject: [] });
+    if (saved.state === "dispatching" || delay === 0) void this.flush(saved.peerId);
   }
 
   /** Recovery also replays the raw journal. While a batch owns a part it
@@ -62,6 +70,15 @@ export class InputBatcher {
   }
 
   handle(input: BridgeInput): Promise<void> {
+    if (this.recovered.size) {
+      const key = JSON.stringify([input.peerId, input.eventId]);
+      const saved = this.recovered.get(key);
+      if (saved) {
+        this.recovered.delete(key);
+        this.restoreBatch(saved);
+        return Promise.resolve();
+      }
+    }
     const previous = this.pending.get(input.peerId);
     const plain = (previous || input.text.length >= this.threshold) && !input.action && input.editOfMessageId === undefined && input.replyToMessageId === undefined
       && !input.text.trimStart().startsWith("/") && !!input.text.trim()
@@ -97,7 +114,7 @@ export class InputBatcher {
     if (!batch) return;
     this.pending.delete(peerId); clearTimeout(batch.timer);
     const input = mergedInput(batch.parts);
-    this.store?.saveInputBatch({ id: batch.id, peerId, parts: batch.parts, startedAt: batch.started,
+    if (!batch.sealed) this.store?.saveInputBatch({ id: batch.id, peerId, parts: batch.parts, startedAt: batch.started,
       updatedAt: batch.updated, state: "dispatching" } satisfies SavedInputBatch);
     const ids = batch.parts.map(part => JSON.stringify([peerId, part.eventId]));
     for (const id of ids) this.flushing.add(id);

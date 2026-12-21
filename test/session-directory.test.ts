@@ -83,6 +83,29 @@ function fixture(t: TestContext, admission: Omit<ApplicationInputState, "revisio
     advance: (delta: number) => { now += delta; } };
 }
 
+test("prompt admission agrees with the shared panel before calling a new adapter", async t => {
+  const f = fixture(t);
+  const original = f.a.session.bind(f.a);
+  const d = f.directory(f.a);
+  let n = 10;
+  for (const [activity, input, choice, accepted] of [
+    ["held", "text", undefined, false], ["idle", "desktop", undefined, false], ["busy", "text", undefined, false],
+    ["idle", "control", undefined, false], ["waiting", "steer", undefined, false], ["idle", "text", "stale", false],
+    ["idle", "text", undefined, true], ["busy", "steer", undefined, true],
+  ] as const) {
+    f.a.session = ctx => {
+      const task = original(ctx)!;
+      return { ...task, async panel(page) {
+        const { info, live } = await task.panel(page);
+        return { info: { ...info, activity, input, choice }, live };
+      } };
+    };
+    const previous = f.received.length;
+    await d.handle(...f.input(n++));
+    assert.equal(f.received.length - previous, Number(accepted), activity + "/" + input);
+  }
+});
+
 test("a running directory filters inactive messages before asking its journal and reports privately once", async t => {
   const f = fixture(t, { blocked: true, inactive: true });
   const directory = f.directory(f.a);
@@ -376,7 +399,7 @@ for (const [reason, admission] of [
   });
 }
 
-test("a matching connection admits fresh work and fences a reconnect during a page read", async t => {
+test("a reconnect during a prompt preflight prevents the write", async t => {
   const f = fixture(t, { connection: "live" });
   const d = f.directory(f.a);
   const open = f.a.session;
@@ -386,6 +409,25 @@ test("a matching connection admits fresh work and fences a reconnect during a pa
     return { ...task, connection: () => ({ epoch, connectedAt: 15 }), async panel(page) {
       const result = await task.panel(page);
       epoch = "new";
+      return result;
+    } };
+  };
+  await d.handle(...f.input(20));
+  assert.deepEqual(f.calls, []);
+  assert.match(f.replies[0]!.text, /сменилась/u);
+  await d.stop();
+});
+
+test("a matching connection admits fresh work and fences a reconnect during a page read", async t => {
+  const f = fixture(t, { connection: "live" });
+  const d = f.directory(f.a);
+  const open = f.a.session;
+  let epoch = "live";
+  f.a.session = context => {
+    const task = open(context)!;
+    return { ...task, connection: () => ({ epoch, connectedAt: 15 }), async panel(page) {
+      const result = await task.panel(page);
+      if (context.position === 21) epoch = "new";
       return result;
     } };
   };
