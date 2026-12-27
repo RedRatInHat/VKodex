@@ -984,6 +984,71 @@ test("VK edit without a distinct confirmed replacement keeps the old answer and 
   }
 });
 
+test("paired VK edits reconcile after a lost response only for the unchanged binding and revision", async t => {
+  for (const scenario of ["stable", "rotated", "different operation", "different text", "newer input"]) {
+    const s = setup(t); const binding = s.attach();
+    const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Old request" };
+    await s.manager.handle(original);
+    const origin = s.store.editableRequest(binding.id)!;
+    const author = { id: access.ownerId, name: "Test VK Author" };
+    const outboxDir = "/fixture/original/outbox";
+    s.store.saveEditableRequest(binding.id, { ...origin, author, outboxDir });
+    const operationId = randomUUID(), turnId = randomUUID();
+    const edit = { ...original, eventId: "message-edit:41:updated", text: "Correction", editOfMessageId: 41, vkEditedAt: 13 };
+    const key = JSON.stringify([peerId, edit.eventId]);
+    let writes = 0, reads = 0;
+    s.desktop.editLastUserTurn = async request => {
+      const check = await request.beforeSend!();
+      check?.();
+      const prepared = desktopTaskInput(request).text;
+      assert.ok(prepared.includes(author.name) && prepared.includes(outboxDir));
+      request.nativeEdit!.reserve({
+        operationId, threadId: binding.threadId, bindingId: binding.id, sourceId: binding.sourceId ?? "",
+        expectedOperationId: origin.operationId, expectedTurnId: origin.turnId!, rollout: randomUUID(),
+        generation: randomUUID(), inputDigest: createHash("sha256").update(prepared).digest("hex"),
+      });
+      assert.equal(s.store.editableRequest(binding.id)?.pendingEdit?.proof.operationId, operationId);
+      writes++;
+      throw new UncertainActionError();
+    };
+    await s.manager.handle(edit);
+    assert.equal(s.store.inputState(key), "uncertain");
+    assert.equal(s.store.isReplacedTurn(binding, origin.turnId!), false);
+    const paired = Object.assign(s.desktop, {
+      async lastTurnEditResult() {
+        reads++;
+        if (scenario === "rotated") {
+          s.store.stopStreaming(binding.id);
+          s.store.setAttached(binding.id, true);
+        }
+        if (scenario === "newer input") s.store.saveEditableRequest(binding.id, { ...origin, messageId: 42 });
+        return { turnId, operationId: scenario === "different operation" ? randomUUID() : operationId };
+      },
+    });
+    const reopen = () => new TaskManager(access, paired, s.chat, s.store, s.gate);
+    if (scenario === "different text")
+      s.store.saveEditableRequest(binding.id, { ...s.store.editableRequest(binding.id)!, text: "Another edit" });
+    await reopen().reconcileEdits();
+    await reopen().handle(edit);
+    assert.equal(reads, scenario === "different text" ? 0 : 1);
+    assert.equal(writes, 1);
+    const ok = scenario === "stable";
+    assert.equal(s.store.isReplacedTurn(binding, origin.turnId!), ok);
+    assert.equal(s.store.inputState(key), ok ? "done" : "uncertain");
+    assert.equal(s.store.operationState(operationId), ok ? "accepted" : null);
+    if (ok) {
+      const saved = s.store.editableRequest(binding.id)!;
+      assert.equal(saved.turnId, turnId);
+      assert.equal(saved.vkEditedAt, 13);
+      assert.equal(saved.outboxDir, outboxDir);
+      assert.deepEqual(saved.author, author);
+      assert.equal(saved.pendingEdit, undefined);
+      await reopen().reconcileEdits();
+      assert.equal(reads, 1);
+    }
+  }
+});
+
 test("VK edit may not cross a detach or overwrite the next binding generation", async t => {
   for (const during of [false, true]) {
     const s = setup(t); const binding = s.attach();

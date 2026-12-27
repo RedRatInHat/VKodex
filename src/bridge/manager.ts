@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type { LastTurnEditProof } from "../core/codex-tasks.js";
 import { acceptsSender, BridgeInbox, replyToManager } from "./inbox.js";
 import { ApplicationRegistry, type ApplicationInput, type InputScheduling } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
@@ -111,6 +112,7 @@ class ChangedInputRoute extends ActionRejectedError {}
 export class TaskManager extends BridgeInbox {
   readonly panels: TaskPanels;
   readonly questions: TaskQuestions;
+  readonly reconcileEdits: () => Promise<void>;
 
   constructor(...args: ConstructorParameters<typeof BridgeCommands>) {
     const commands = new BridgeCommands(...args);
@@ -120,6 +122,7 @@ export class TaskManager extends BridgeInbox {
     super(access, store, applications);
     this.panels = commands.panels;
     this.questions = commands.questions;
+    this.reconcileEdits = () => commands.reconcileEdits();
   }
 }
 
@@ -1317,21 +1320,41 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         && saved.operationId === previous.operationId && saved.turnId === previous.turnId;
     };
     if (!matches("start")) throw new ActionRejectedError("Исходный запрос или привязка изменились. Правка осталась только в VK.");
+    const current = () => {
+      if (!matches("unconfirmed") || this.store.transferBlocksInput(binding.id) || this.store.bindingRepeaterRoute(binding.id))
+        throw new ActionRejectedError("Привязка задачи изменилась. Замена запроса остановлена.");
+      assertReady();
+    };
     const request = {
       task: binding, operationId: previous.operationId, expectedOperationId: previous.operationId,
       expectedTurnId: previous.turnId, text, ...(previous.author ? { author: previous.author } : {}),
       ...(previous.outboxDir ? { outboxDir: previous.outboxDir } : {}),
+      nativeEdit: {
+        bindingId: binding.id,
+        reserve: (proof: LastTurnEditProof) => this.store.atomic(() => {
+          current();
+          if (proof.bindingId !== binding.id || proof.threadId !== binding.threadId
+            || proof.sourceId !== (binding.sourceId ?? "") || proof.expectedOperationId !== previous.operationId
+            || proof.expectedTurnId !== previous.turnId || proof.operationId === previous.operationId
+            || this.store.operationState(proof.operationId) || this.store.editableRequest(binding.id)?.pendingEdit
+            || proof.inputDigest !== createHash("sha256").update(preparedText).digest("hex"))
+            throw new ActionRejectedError("Не удалось подтвердить исходный запрос. Правка не отправлена.");
+          this.store.saveEditableRequest(binding.id, { ...previous, mode: "unconfirmed", text,
+            pendingEdit: { proof, generation, eventId: input.eventId, peerId: input.peerId } });
+        }),
+      },
       beforeSend: async () => {
-        if (!await this.gate.check(input.peerId, true) || !matches("unconfirmed") || this.store.transferBlocksInput(binding.id)
-          || this.store.bindingRepeaterRoute(binding.id))
+        if (!await this.gate.check(input.peerId, true))
           throw new ActionRejectedError("Доступ к задаче изменился. Замена запроса остановлена.");
-        assertReady();
+        current();
+        return current;
       },
     };
     // Reserve the original before any interrupt or edit. A crash or lost ACK
     // must not let a different VK revision repeat the same mutation.
+    const preparedText = taskInput(request).text;
     this.store.atomic(() => {
-      this.store.expectEditedUser(binding.id, taskInput(request).text);
+      this.store.expectEditedUser(binding.id, preparedText);
       this.store.saveEditableRequest(binding.id, { ...previous, mode: "unconfirmed" });
     });
     diagnosticEvent("input.adapter", { stage: "edit", outcome: "start", turnId: previous.turnId, operationId: previous.operationId });
@@ -1339,16 +1362,19 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     try { result = await this.desktop.editLastUserTurn!(request); }
     catch (error) {
       if (matches("unconfirmed")) {
-        this.store.clearExpectedEditedUser(binding.id);
-        if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError)
+        if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError) {
+          this.store.clearExpectedEditedUser(binding.id);
           this.store.saveEditableRequest(binding.id, previous);
+        } else if (!this.store.editableRequest(binding.id)?.pendingEdit) this.store.clearExpectedEditedUser(binding.id);
       }
       throw error;
     }
     const { turnId, operationId } = result;
     return this.store.atomic(() => {
       if (!matches("unconfirmed")) throw new UncertainActionError();
+      const pending = this.store.editableRequest(binding.id)?.pendingEdit;
       if (!turnId || !operationId || turnId === previous.turnId || operationId === previous.operationId
+        || pending && (operationId !== pending.proof.operationId || pending.eventId !== input.eventId)
         || this.store.operationState(operationId) || this.store.isReplacedTurn(binding, turnId)) {
         this.store.clearExpectedEditedUser(binding.id);
         diagnosticEvent("input.result", { stage: "edit", outcome: "unknown", reason: "replacement-unconfirmed" });
@@ -1357,19 +1383,65 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         }, binding.id);
         return false;
       }
-      this.store.recordOperation(operationId, binding, JSON.stringify([input.peerId, input.eventId]), binding.id);
-      this.store.settlePromptDispatch(operationId, "accepted");
-      this.store.settleAcceptedTurn(binding.id, previous.turnId);
-      trackCodexTurn(this.store, binding, turnId, operationId);
-      this.store.confirmEditedUser(binding.id, turnId);
-      this.store.deleteTurnDeliveries(binding, previous.turnId);
-      this.store.saveEditableRequest(binding.id, { ...previous, text, operationId, turnId, mode: "start" });
-      this.store.enqueue(`edit-confirmed:${binding.id}:${input.eventId}`, input.peerId, {
-        text: "Запрос обновлён в Codex. Исправленный ход запущен заново. Изменения файлов, уже сделанные старым ходом, автоматически не отменяются.",
-        silent: true,
-      }, binding.id);
-      diagnosticEvent("input.result", { stage: "edit", outcome: "accepted", turnId, operationId });
+      this.confirmEdit(binding, input, { ...previous, text }, turnId, operationId);
       return true;
     });
+  }
+
+  private confirmEdit(binding: Binding, input: Pick<BridgeInput, "peerId" | "eventId">,
+    saved: EditableVkRequest, turnId: string, operationId: string): void {
+    if (!saved.turnId) throw new UncertainActionError();
+    const { pendingEdit: _, ...request } = saved;
+    const key = JSON.stringify([input.peerId, input.eventId]);
+    this.store.recordOperation(operationId, binding, key, binding.id);
+    this.store.settlePromptDispatch(operationId, "accepted");
+    this.store.settleAcceptedTurn(binding.id, saved.turnId);
+    trackCodexTurn(this.store, binding, turnId, operationId);
+    this.store.confirmEditedUser(binding.id, turnId);
+    this.store.deleteTurnDeliveries(binding, saved.turnId);
+    this.store.saveEditableRequest(binding.id, { ...request, operationId, turnId, mode: "start" });
+    this.store.enqueue(`edit-confirmed:${binding.id}:${input.eventId}`, input.peerId, {
+      text: "Запрос обновлён в Codex. Исправленный ход запущен заново. Изменения файлов, уже сделанные старым ходом, автоматически не отменяются.",
+      silent: true,
+    }, binding.id);
+    diagnosticEvent("input.result", { stage: "edit", outcome: "accepted", turnId, operationId });
+  }
+
+  private lastEditReadback = 0;
+  async reconcileEdits(): Promise<void> {
+    const read = this.desktop.lastTurnEditResult;
+    if (!read || this.applications.codexDisconnected || Date.now() - this.lastEditReadback < 15_000) return;
+    this.lastEditReadback = Date.now();
+    for (const binding of this.store.bindings()) {
+      if (!binding.attached || binding.paused || binding.peerId === null) continue;
+      const saved = this.store.editableRequest(binding.id);
+      const pending = saved?.pendingEdit;
+      if (!pending || !saved || saved.mode !== "unconfirmed" || !saved.turnId
+        || typeof saved.text !== "string" || !saved.text.trim() || saved.inputFiles?.length
+        || typeof pending.eventId !== "string" || !pending.eventId) continue;
+      const { proof, peerId, eventId, generation } = pending;
+      const key = JSON.stringify([peerId, eventId]);
+      const eligible = () => {
+        const current = this.store.byPeer(peerId);
+        return !this.applications.codexDisconnected && current?.attached && !current.paused && current.id === binding.id
+          && current.rolloutPath === binding.rolloutPath && sameTask(current, binding)
+          && generation === this.store.streamGeneration(binding.id) && !this.store.transferBlocksInput(binding.id)
+          && !this.store.bindingRepeaterRoute(binding.id) && this.store.inputState(key) === "uncertain"
+          && isDeepStrictEqual(this.store.editableRequest(binding.id), saved);
+      };
+      if (!proof || !proof.operationId || proof.operationId === saved.operationId
+        || proof.bindingId !== binding.id || proof.sourceId !== (binding.sourceId ?? "")
+        || proof.threadId !== binding.threadId || proof.expectedTurnId !== saved.turnId
+        || proof.expectedOperationId !== saved.operationId || peerId !== binding.peerId || !eligible()
+        || createHash("sha256").update(taskInput(saved).text).digest("hex") !== proof.inputDigest) continue;
+      const result = await read.call(this.desktop, binding, proof).catch(() => null);
+      const turnId = result?.turnId;
+      if (!turnId || turnId === saved.turnId || result?.operationId !== proof.operationId
+        || !eligible() || !await this.gate.check(peerId, true)) continue;
+      this.store.atomic(() => {
+        if (eligible() && !this.store.operationState(proof.operationId) && !this.store.isReplacedTurn(binding, turnId))
+          this.confirmEdit(binding, pending, saved, turnId, proof.operationId);
+      });
+    }
   }
 }

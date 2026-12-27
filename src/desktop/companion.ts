@@ -20,6 +20,7 @@ import { activeAppServerTurn, AppServerStartGate, AppServerTaskStateTransport } 
 import { readCompanionProfile, validateProfile, validThreadId, type CompanionProfile } from "./companion-profile.js";
 import { openBindingReader } from "./companion-bindings.js";
 import { CompanionGoals } from "./companion-goals.js";
+import { CompanionEdits } from "./companion-edits.js";
 export { readCompanionProfile, validateProfile, type CompanionProfile } from "./companion-profile.js";
 
 // Every post-initialize RPC has a private namespace. A stock App Server must
@@ -56,6 +57,7 @@ class Link {
   readonly executor: AppServerTaskExecutor;
   readonly states: AppServerTaskStateTransport;
   readonly goals: CompanionGoals;
+  readonly edits: CompanionEdits | undefined;
 
   constructor(
     readonly client: string,
@@ -63,8 +65,10 @@ class Link {
     startGate: AppServerStartGate,
     private readonly allowModelSelection: boolean,
     allowGoalResume: boolean,
+    allowLastTextEdit: boolean,
   ) {
     this.goals = new CompanionGoals(rpc, allowGoalResume);
+    this.edits = allowLastTextEdit ? new CompanionEdits(rpc) : undefined;
     // Companion v1 accepts exactly one text item. The primary runs on the
     // same machine and can open the files already staged in the VK inbox.
     this.executor = new AppServerTaskExecutor(rpc, "paths");
@@ -299,7 +303,7 @@ export class CompanionRoutes {
           const task = { hostId: "local", threadId, ...(source.id ? { sourceId: source.id } : {}) };
           if (this.routes.has(taskKey(task))) throw new Error("Multiple VKodex-Codex clients for the same task");
           const link = new Link(profile.client, connect(profile, threadId), startGate,
-            profile.allowModelSelection === true, profile.allowGoalResume === true);
+            profile.allowModelSelection === true, profile.allowGoalResume === true, profile.allowLastTextEdit === true);
           this.routes.set(taskKey(task), link);
           entries.push({ task, link });
           return link;

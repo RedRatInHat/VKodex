@@ -5,7 +5,7 @@ import { ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedErro
   type EditLastUserTurnResult, type QueuedSubmissionOutcome, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskCreationUpdate,
   type TaskDetails, type TaskGoal, type TaskGoalUpdate, type TaskRef, type TaskRenameResult,
   type TransferCheckpoint, type TransferTaskRequest, type UsageResetOutcome, type GoalContinuationReceipt,
-  type GoalResumeGuard, type GoalResumeProof, type GoalResumeResult,
+  type GoalResumeGuard, type GoalResumeProof, type GoalResumeResult, type LastTurnEditProof,
   type NativeGoalActivation, type ExecutionDrainResult, type ExecutionDrainDiagnostic, taskKey } from "./codex-tasks.js";
 
 export interface CodexTaskOwner {
@@ -183,13 +183,16 @@ export class RoutedCodexTasks implements CodexTasks {
     }
     return this.base.findQueuedSubmissionOutcome?.(task, operationId) ?? null;
   }
+  async lastTurnEditResult(task: TaskRef, proof: LastTurnEditProof): Promise<EditLastUserTurnResult | null> {
+    if (this.owner(task)?.routingPolicy === "exclusive" || !this.base.lastTurnEditResult) return null;
+    return this.base.lastTurnEditResult(task, proof);
+  }
   async editLastUserTurn(request: EditLastUserTurnRequest): Promise<EditLastUserTurnResult> {
     const owner = this.owner(request.task);
     if (owner?.routingPolicy === "exclusive") this.unsupportedExclusive();
     if (!this.base.editLastUserTurn) throw new ActionRejectedError("Редактирование последнего хода недоступно.");
-    // This path attaches only to an already-open native UI owner and validates
-    // the exact latest turn/operation before its targeted edit. A read-only
-    // profile-owner inspect is not proof that such a UI owner is absent.
+    // The connected client checks the exact last turn via its configured
+    // Companion or existing UI connection. An inspect cannot acquire a writer.
     return this.base.editLastUserTurn(request);
   }
   async interrupt(task: TaskRef): Promise<void> {

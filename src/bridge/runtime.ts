@@ -1469,6 +1469,7 @@ export class BridgeRuntime {
     }
     this.scheduleRolloutFallbacks(bindings);
     this.background("panels", "panels", () => this.manager.panels.tick());
+    this.background("edit-readback", "panels", () => this.manager.reconcileEdits());
     void this.delivery.flush().catch(() => {});
   }
 

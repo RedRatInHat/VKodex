@@ -8,7 +8,7 @@ import { assertApplicationKey, assertProviderSupported, bindingColumns, hasProvi
 import { InputJournal, installInputRoutes, messagePosition, pendingRoutePrefix, type IngressReceipt, type InputIdentity, type InputSource } from "./input-route.js";
 import { ActionRejectedError } from "../core/codex-tasks.js";
 import { keyboardFingerprint } from "./interactive-view.js";
-import { taskKey, type DesktopTask, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
+import { taskKey, type DesktopTask, type LastTurnEditProof, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, HistoryAddress, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, ReceiptConflict, TaskTransferRecord, View } from "./contracts.js";
 import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { diagnosticEvent } from "./diagnostics.js";
@@ -135,6 +135,13 @@ export interface DeliveryHealthStats {
 }
 
 export interface EditableVkRequest {
+  /** Present only across a paired write and its read-only reconciliation. */
+  readonly pendingEdit?: {
+    readonly proof: LastTurnEditProof;
+    readonly generation: number;
+    readonly peerId: number;
+    readonly eventId: string;
+  };
   readonly messageId: number;
   /** Absent on legacy requests and inputs unsuitable for history reconciliation. */
   readonly vkSentAtMs?: number;

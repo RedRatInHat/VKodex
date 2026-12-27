@@ -122,6 +122,20 @@ export type QueuedSubmissionOutcome =
 export interface EditLastUserTurnRequest extends SubmitTaskRequest {
   readonly expectedTurnId: string;
   readonly expectedOperationId: string;
+  /** Only the paired owner can issue a durable replacement receipt. */
+  readonly nativeEdit?: { readonly bindingId: string; reserve(proof: LastTurnEditProof): void };
+}
+
+export interface LastTurnEditProof {
+  readonly threadId: string;
+  readonly sourceId: string;
+  readonly bindingId: string;
+  readonly expectedTurnId: string;
+  readonly expectedOperationId: string;
+  readonly generation: string;
+  readonly rollout: string;
+  readonly operationId: string;
+  readonly inputDigest: string;
 }
 
 export interface EditLastUserTurnResult {
@@ -397,6 +411,8 @@ export interface CodexTasks {
   findQueuedSubmission?(task: TaskRef, operationId: string): Promise<string | null>;
   findQueuedSubmissionOutcome?(task: TaskRef, operationId: string): Promise<QueuedSubmissionOutcome | null>;
   editLastUserTurn?(request: EditLastUserTurnRequest): Promise<EditLastUserTurnResult>;
+  /** Read-only reconciliation. Never start a turn to fill a missing result. */
+  lastTurnEditResult?(task: TaskRef, proof: LastTurnEditProof): Promise<EditLastUserTurnResult | null>;
   interrupt(task: TaskRef): Promise<void>;
   moveTask(task: TaskRef, projectId: string | null): Promise<void>;
   transferTask?(request: TransferTaskRequest): Promise<DesktopTask>;

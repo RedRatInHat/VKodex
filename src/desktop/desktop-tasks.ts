@@ -1,6 +1,6 @@
 import { ActionRejectedError, DesktopRequestRejectedError, DesktopUnavailableError, TaskConnectionLostError, TaskNotOpenError, UncertainActionError, ProjectAssignmentUnconfirmedError, sameTask, type AccountUsageProvider, type CreateTaskRequest, type DesktopCompatibility, type DesktopGoals, type DesktopMetadata, type DesktopTaskCreator, type DesktopTaskLauncher, type DesktopTasks, type DesktopTaskTransfer, type EditLastUserTurnRequest, type EditLastUserTurnResult, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskGoalUpdate, type TaskRef, type TransferTaskRequest } from "./contracts.js";
 import { LocalDesktopCatalog } from "./catalog.js";
-import { NativeGoalReceiptUnavailableError, type GoalResumeGuard, type GoalResumeProof,
+import { NativeGoalReceiptUnavailableError, type GoalResumeGuard, type GoalResumeProof, type LastTurnEditProof,
   type GoalResumeResult, type NativeGoalActivation } from "./contracts.js";
 import { DesktopIpcClient, isObject, type IpcObject } from "./ipc-client.js";
 import { TaskSubscription } from "./subscription.js";
@@ -863,11 +863,25 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     throw new TaskConnectionLostError();
   }
 
+  async lastTurnEditResult(task: TaskRef, proof: LastTurnEditProof): Promise<EditLastUserTurnResult | null> {
+    const link = this.live?.companions?.forTask(task);
+    if (!link?.edits) return null;
+    const result = await link.edits.read(task, proof);
+    return this.live?.companions?.forTask(task) === link ? result : null;
+  }
+
   async editLastUserTurn(request: EditLastUserTurnRequest): Promise<EditLastUserTurnResult> {
     if (request.inputFiles?.length || !request.expectedOperationId || !request.expectedTurnId)
       throw new ActionRejectedError("Можно заменить только подтверждённый текстовый запрос без вложений.");
     const prepared = taskInput(request);
     const task = await this.pairedCatalogTask(request.task);
+    const link = this.live?.companions?.forTask(task);
+    if (link?.edits) {
+      return link.edits.replace(request, prepared.text, () => {
+        if (this.live?.companions?.forTask(task) !== link)
+          throw new ActionRejectedError("Подключение к задаче изменилось. Замена не отправлена.");
+      });
+    }
     return this.follow(task, async (subscription, client) => {
       const owner = subscription.owner!;
       if (task.rolloutPath && (!subscription.task.rolloutPath || !sameRolloutSource(task.rolloutPath, subscription.task.rolloutPath)))

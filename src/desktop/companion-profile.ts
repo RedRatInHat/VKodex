@@ -30,6 +30,7 @@ export interface CompanionProfile {
   readonly bindingSource?: CompanionBindingSource;
   readonly allowModelSelection?: boolean;
   readonly allowGoalResume?: boolean;
+  readonly allowLastTextEdit?: boolean;
 }
 
 export const validThreadId = (id: unknown): id is string =>
@@ -55,6 +56,8 @@ export function validateProfile(value: unknown): CompanionProfile {
     (p.allowModelSelection !== undefined && typeof p.allowModelSelection !== "boolean") ||
     (p.allowGoalResume !== undefined && typeof p.allowGoalResume !== "boolean") ||
     (p.allowGoalResume === true && !p.bindingSource) ||
+    (p.allowLastTextEdit !== undefined && typeof p.allowLastTextEdit !== "boolean") ||
+    (p.allowLastTextEdit === true && !p.bindingSource) ||
     !Array.isArray(p.threads) ||
     (p.bindingSource === undefined ? p.threads.length < 1
       : p.threads.length !== 0 || !validBindingSource(p.bindingSource, p.home)) ||
@@ -77,12 +80,13 @@ export function readCompanionProfile(file: string): CompanionProfile {
 
 /** Launchers share the same public spec. Only the bridge holds the bearer. */
 export function companionSpec(profile: CompanionProfile): string {
-  const { protocol, client, home, port, threads, token, allowModelSelection, allowGoalResume, bindingSource } = validateProfile(profile);
+  const { protocol, client, home, port, threads, token, allowModelSelection, allowGoalResume, allowLastTextEdit, bindingSource } = validateProfile(profile);
   return JSON.stringify({
     protocol, client, home, port, threads,
     tokenSha256: createHash("sha256").update(token).digest("hex"),
     ...(bindingSource ? { bindingSource } : {}),
     ...(allowModelSelection === true ? { allowModelSelection: true } : {}),
     ...(allowGoalResume === true ? { allowGoalResume: true } : {}),
+    ...(allowLastTextEdit === true ? { allowLastTextEdit: true } : {}),
   });
 }
