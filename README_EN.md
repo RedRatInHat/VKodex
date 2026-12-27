@@ -630,6 +630,14 @@ An explicit no-dispatch recovery policy is available through `npm run service:co
 
 `reconcile-only` restricts recovery only: it does not prove a safe stop, physical predecessor-backend release, or Desktop readiness. Normal bridge startup still enables observation and regular input handling. A safe deployment separately requires a qualified build and a maintenance boundary covering every affected backend; do not use this command to bypass another owner's hold on a chat.
 
+### Restore ChatGPT tabs after switching accounts
+
+In the Windows notification area, open the VKodex tray menu and select **Вкладки ChatGPT…** (ChatGPT tabs). On first use, confirm that you want to save tabs. VKodex Supervisor handles this in your interactive Windows session.
+
+After signing in to Desktop, click the VKodex notification or reopen the tray menu. Choose a saved list, check the pages you want, then click **Восстановить выбранные** (Restore selected). VKodex reopens pages in their original chats and skips open tabs. If Desktop cannot confirm that a page opened, check it manually. VKodex will not retry automatically.
+
+Tab lists and opening records stay in the `browser-tabs` folder under the Desktop bridge data directory. Windows encrypts them for the current user. VKodex does not send the addresses to VK. Recovery excludes passwords, cookies and unsaved form data.
+
 ### Dedicated process for TUN rules
 
 On Windows, VKodex commands use a dedicated Node.js copy:
