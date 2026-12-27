@@ -105,6 +105,7 @@ export class BridgeRuntime {
   private readonly enabledFallbacks = new Set<string>();
   /** Next position in the stable binding order for a detached-rollout poll. */
   private historyPollCursor = 0;
+  private activeHistoryPollCursor = 0;
   private lastPassiveAttempt?: string;
   /** Native resume of a large task may take minutes; it must not hold the health/update loop. */
   private readonly connecting = new Map<string, Promise<void>>();
@@ -1480,22 +1481,38 @@ export class BridgeRuntime {
   private scheduleRolloutFallbacks(bindings: readonly Binding[]): void {
     const candidates = bindings.filter(binding => binding.attached && binding.peerId !== null
       && !!binding.rolloutPath && (this.enabledFallbacks.has(binding.id) || this.historyRecovery.pollAgentMessages));
-    if (!candidates.length) { this.historyPollCursor = 0; return; }
+    if (!candidates.length) { this.historyPollCursor = this.activeHistoryPollCursor = 0; return; }
     const active = [...this.maintenance.values()].filter(job => job.phase === "history").length;
     const slots = Math.max(0, MAX_CONCURRENT_ROLLOUT_FALLBACK_POLLS - active);
     if (!slots) return;
-    const start = this.historyPollCursor % candidates.length;
-    let scheduled = 0;
-    for (let offset = 0; offset < candidates.length && scheduled < slots; offset++) {
-      const index = (start + offset) % candidates.length;
-      const binding = candidates[index]!;
+    const schedule = (binding: Binding): boolean => {
       const generation = this.store.streamGeneration(binding.id);
       const key = `history:${JSON.stringify([binding.id, taskKey(binding), generation])}`;
-      if (this.maintenance.has(key)) continue;
+      if (this.maintenance.has(key)) return false;
       this.background(key, "history", async () => {
         if (this.enabledFallbacks.has(binding.id)) await this.mirrorRolloutFallback(binding);
         await this.mirrorAgentMessages(binding);
       }, binding.id);
+      return true;
+    };
+    // A missing native listener can leave the rollout as the only live feed.
+    // Rotate one slot through those busy tasks. Always keep the last slot for
+    // the full rotation so cold starts and agent mail still get discovered.
+    let scheduled = 0;
+    if (slots > 1 && candidates.length > slots) {
+      const busy = candidates.filter(b => this.enabledFallbacks.has(b.id) && this.isObservingActiveTurn(b.id));
+      for (let offset = 0; offset < busy.length; offset++) {
+        const index = (this.activeHistoryPollCursor + offset) % busy.length;
+        if (!schedule(busy[index]!)) continue;
+        this.activeHistoryPollCursor = (index + 1) % busy.length;
+        scheduled++;
+        break;
+      }
+    }
+    const start = this.historyPollCursor % candidates.length;
+    for (let offset = 0; offset < candidates.length && scheduled < slots; offset++) {
+      const index = (start + offset) % candidates.length;
+      if (!schedule(candidates[index]!)) continue;
       scheduled++;
       this.historyPollCursor = (index + 1) % candidates.length;
     }

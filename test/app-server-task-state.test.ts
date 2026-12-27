@@ -357,6 +357,52 @@ test("native state stream bounds history, drops tool output, buffers races and f
   transport.close();
 });
 
+test("a burst of text deltas publishes bounded snapshots and never delays the completed message", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const rpc = new FakeRpc();
+  rpc.responses.set("thread/resume", [resume([turn("t", "inProgress", [item("m", "", "commentary")])])]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const transport = new AppServerTaskStateTransport(rpc);
+  t.after(() => transport.close());
+  const texts: string[] = [];
+  const stream = transport.subscribe({ hostId: "h", threadId: "task" }, state => {
+    const [{ items }] = state.turns as [{ items: [{ text: string }] }];
+    texts.push(items[0].text);
+  }, assert.fail);
+  await stream.start();
+  const delta = () => rpc.notify("item/agentMessage/delta", { threadId: "task", turnId: "t", itemId: "m", delta: "x" });
+  for (let i = 0; i < 100; i++) delta();
+  assert.deepEqual(texts, ["", "x"]);
+  t.mock.timers.tick(400);
+  assert.deepEqual(texts, ["", "x", "x".repeat(100)]);
+  delta();
+  rpc.notify("item/completed", { threadId: "task", turnId: "t", item: item("m", "complete", "commentary") });
+  assert.equal(texts.at(-1), "complete");
+  t.mock.timers.tick(1_000);
+  assert.equal(texts.length, 4);
+});
+
+for (const action of ["close", "disconnect"] as const) {
+  test("a pending delta cannot publish after " + action, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const rpc = new FakeRpc();
+    rpc.responses.set("thread/resume", [resume([turn("t", "inProgress", [item("m", "", "commentary")])])]);
+    rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+    const transport = new AppServerTaskStateTransport(rpc);
+    t.after(() => transport.close());
+    let snapshots = 0;
+    const stream = transport.subscribe({ hostId: "h", threadId: "task" }, () => snapshots++, () => {});
+    await stream.start();
+    for (let i = 0; i < 10; i++) rpc.notify("item/agentMessage/delta", {
+      threadId: "task", turnId: "t", itemId: "m", delta: "x",
+    });
+    assert.equal(snapshots, 2);
+    if (action === "close") stream.close(); else rpc.disconnect();
+    t.mock.timers.tick(1_000);
+    assert.equal(snapshots, 2);
+  });
+}
+
 test("native state stream starts at most two profile reads concurrently", async () => {
   const rpc = new FakeRpc(); let active = 0; let maximum = 0;
   const releases: Array<() => void> = [];

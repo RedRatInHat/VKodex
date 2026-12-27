@@ -3369,6 +3369,38 @@ test("rollout fallback polls no more than four detached tasks at once and rotate
   }
 });
 
+test("busy fallback chats share a fast rotation without starving passive history or agent messages", async t => {
+  const polls: string[] = [], mail: string[] = [];
+  const history: TaskHistoryRecovery = {
+    enable() {}, disable() {},
+    async poll(id) { polls.push(id); return null; },
+    async pollAgentMessages(id) { mail.push(id); return null; },
+  };
+  const s = runtimeSetup(t, undefined, undefined, undefined, undefined, history);
+  const tasks = Array.from({ length: 49 }, (_, i) => ({ ...ref, threadId: `work-${i}`,
+    title: "Work", workspace: "/fixture", updatedAt: i + 1, rolloutPath: `C:/work/sessions/${i}.jsonl` }));
+  const ids = tasks.map((task, i) => {
+    const { id } = s.store.ensureBinding(task);
+    s.store.setChat(id, s.peerId + i + 1, i + 18);
+    s.store.setValue("task-stream-mode:" + id, "detached");
+    s.store.setValue("task-details:" + id, { status: i >= tasks.length - 2 ? "running" : "idle" });
+    return id;
+  });
+  s.desktop.listTasks = async () => tasks;
+  for (let i = 0; i < 17; i++) {
+    const start = polls.length;
+    await s.runtime.tick(false);
+    await new Promise(resolve => setImmediate(resolve));
+    const wave = polls.slice(start);
+    assert.equal(wave.length, 4);
+    assert.equal(new Set(wave).size, wave.length);
+    if (i % 2 === 1) for (const id of ids.slice(-2)) assert.ok(polls.slice(-8).includes(id));
+    s.advance(1_000);
+  }
+  assert.deepEqual(new Set(polls), new Set(ids));
+  assert.deepEqual(new Set(mail), new Set(ids));
+});
+
 test("a stalled panel refresh does not block background attach or terminal release", async t => {
   let release!: () => void; let entered!: () => void; let started!: () => void; let released!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });

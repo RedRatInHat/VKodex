@@ -215,10 +215,16 @@ export function observeAppServerTaskState(state: TaskState, previous: TaskObserv
   };
 }
 
+// Persisting a snapshot involves copying recent turns and updating the bridge
+// journal. Bound that work per stream, even if the server emits one token at a time.
+const DELTA_INTERVAL_MS = 400;
+
 class AppServerTaskStream implements TaskStateStream {
   private unsubscribeNotification: (() => void) | null = null;
   private unsubscribeDisconnect: (() => void) | null = null;
   private snapshot: NativeSnapshot | null = null;
+  private deltaTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingDelta = false;
   private readonly queued: AppServerEnvelope[] = [];
   private closed = false;
   private starting = false;
@@ -247,6 +253,7 @@ class AppServerTaskStream implements TaskStateStream {
     this.unsubscribeNotification = this.rpc.onNotification(notification => this.receive(notification));
     this.unsubscribeDisconnect = this.rpc.onDisconnect?.(error => {
       this.disconnected = true;
+      this.cancelDelta();
       this.report({ phase: "disconnect", outcome: "failed", reason: "disconnected" });
       if (!this.closed) this.onError(error);
     }) ?? null;
@@ -322,10 +329,34 @@ class AppServerTaskStream implements TaskStateStream {
   }
 
   private receive(notification: AppServerEnvelope): void {
-    if (notification.params.threadId !== this.task.threadId) return;
+    if (this.closed || this.disconnected || notification.params.threadId !== this.task.threadId) return;
     if (!this.snapshot) { this.queued.push(notification); return; }
     this.apply(notification);
-    if (!this.closed) this.onState(this.snapshot, false);
+    if (notification.method === "item/agentMessage/delta") {
+      if (this.deltaTimer) this.pendingDelta = true;
+      else this.publishDelta();
+      return;
+    }
+    // This snapshot already contains the pending text. Deliver completions,
+    // steering and status changes synchronously and never replay an older frame.
+    this.cancelDelta();
+    this.onState(this.snapshot, false);
+  }
+
+  private publishDelta(): void {
+    if (this.closed || this.disconnected || !this.snapshot) return;
+    this.pendingDelta = false;
+    this.deltaTimer = setTimeout(() => {
+      this.deltaTimer = null;
+      if (this.pendingDelta) this.publishDelta();
+    }, DELTA_INTERVAL_MS);
+    this.onState(this.snapshot, false);
+  }
+
+  private cancelDelta(): void {
+    if (this.deltaTimer) clearTimeout(this.deltaTimer);
+    this.deltaTimer = null;
+    this.pendingDelta = false;
   }
 
   private apply(notification: AppServerEnvelope): void {
@@ -385,13 +416,15 @@ class AppServerTaskStream implements TaskStateStream {
   }
 
   refreshQuestions(): void {
-    if (!this.snapshot || this.closed) return;
+    if (!this.snapshot || this.closed || this.disconnected) return;
+    this.cancelDelta();
     this.snapshot = { ...this.snapshot, questions: this.questions(this.task.threadId) };
     this.onState(this.snapshot, false);
   }
 
   close(): void {
     if (this.closed) return;
+    this.cancelDelta();
     this.closed = true; this.unsubscribeNotification?.(); this.unsubscribeDisconnect?.();
     this.unsubscribeNotification = null; this.unsubscribeDisconnect = null; this.queued.length = 0;
     if (!this.starting) this.finishClose();
