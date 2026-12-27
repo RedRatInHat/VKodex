@@ -45,7 +45,9 @@ export function observeSessionActivity(store: BridgeStore, access: OwnerAccess, 
       checking: "Ожидаю подтверждения результата.", unavailable: "Связь с агентом потеряна." }[state];
     store.settleActivity(previous.key, label, false, state === "idle" ? "idle" : state === "waiting" ? "approval" : "unavailable");
     store.prioritizeDelivery(previous.key);
-    store.setValue(slot, null);
+    // A temporarily idle session may still owe a reply. Keep its VK handle
+    // so a retry or a late result edits the same notice, even after restart.
+    if (state !== "checking") store.setValue(slot, null);
     return;
   }
   if (previous && (now < previous.nextAt || store.activityInFlight(previous.key))) return;

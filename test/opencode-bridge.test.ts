@@ -2483,6 +2483,27 @@ test("OpenCode thinking reconciles a lost VK receipt without resending or mistak
   assert.equal(s.flags.reads, 1);
   assert.match(s.edits.at(-1)!.view.text, /подтверждения результата/u);
   assert.equal(s.inputs.length, 1);
+
+  // The same request can appear idle between attempts, including after
+  // a restart. The final must close the original notice, not leave copies.
+  const original = s.edits.at(-1)!.cmid;
+  s.reboot();
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  s.jump(20_000);
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  await flush();
+  s.state.sdk.status = async () => ({ data: {} });
+  await flush();
+  assert.match(s.edits.at(-1)!.view.text, /подтверждения результата/u);
+  const result = answer("msg_recovered", "confirmed after retry");
+  s.messages.push({ ...result, info: { ...result.info, parentID: s.inputs[0]!.messageID } });
+  await flush();
+  await flush();
+  assert.equal(s.vk.filter(x => x.view.activityStatus).length, 1);
+  assert.equal(s.edits.at(-1)!.view.text, "Готово.");
+  assert.equal(s.edits.at(-1)!.cmid, original);
+  assert.equal(s.vk.filter(x => x.view.text === "confirmed after retry").length, 1);
+  assert.equal(s.inputs.length, 1);
 });
 
 test("busy OpenCode is not a missing result; an explicit interruption also settles the observation", async t => {
