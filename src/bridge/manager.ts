@@ -1179,18 +1179,26 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       throw new ActionRejectedError("Не удалось подготовить запрос. Запрос не отправлен.");
     }
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
+    const assertDestination = () => {
+      assertReady();
+      if (!current() || this.store.transferBlocksInput(binding.id))
+        throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
+      if (JSON.stringify(this.store.bindingRepeaterRoute(binding.id)) !== JSON.stringify(repeaterRoute))
+        throw new ActionRejectedError("Маршрут ретранслятора изменился во время подготовки. Сообщение не отправлено.");
+    };
     const request = { task: binding, operationId, text: dispatchText,
       ...(repeaterRoute ? { repeaterTransport: true as const } : {}), ...(author ? { author } : {}), ...prepared,
       ...(nativeQueue ? { queueWithoutLiveConnection: true as const } : {}), beforeSend: async () => {
-      assertReady();
-      if (this.store.transferBlocksInput(binding.id) || generation !== this.store.streamGeneration(binding.id) || !await this.gate.check(input.peerId, true) || generation !== this.store.streamGeneration(binding.id)) throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
-      assertReady();
-      if (JSON.stringify(this.store.bindingRepeaterRoute(binding.id)) !== JSON.stringify(repeaterRoute))
-        throw new ActionRejectedError("Маршрут ретранслятора изменился во время подготовки. Сообщение не отправлено.");
+      assertDestination();
+      if (!await this.gate.check(input.peerId, true))
+        throw new ActionRejectedError("Не удалось подтвердить доступ к беседе. Сообщение не отправлено.");
+      assertDestination();
       if (suggestionId) {
         await this.suggestions.verifyGeneratedTurn(binding, suggestionId, operationId);
         this.assertInputRoute(input);
+        assertDestination();
       }
+      return assertDestination;
     } };
     const result = await submitCodexPrompt(this.desktop, request, queued, current);
     if (result.kind === "confirmed") {

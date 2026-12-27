@@ -208,15 +208,17 @@ export class AppServerTaskExecutor {
     const generation = this.rpc.currentInitializedSession?.()?.generation;
     // Both VK authorization and RPC startup can yield to a manual turn.
     // Never reinterpret an admitted start as a steer (or the reverse).
+    const assertDestination = await request.beforeSend?.();
     const assertBeforeWrite = () => {
       this.assertWritable(request.task.threadId);
+      assertDestination?.();
       if (this.loaded.get(key) !== loaded || this.releasing.has(key) || this.uncertainReleases.has(key) ||
         this.questions.has(request.task.threadId) ||
         (generation !== undefined && this.rpc.currentInitializedSession?.()?.generation !== generation))
         throw new ActionRejectedError("Состояние задачи изменилось. Сообщение не отправлено. Проверь /menu.");
     };
-    const options = { mutating: true, assertBeforeWrite, ...(generation !== undefined && { expectedGeneration: generation }) };
-    await request.beforeSend?.();
+    const session = generation === undefined ? {} : { expectedGeneration: generation };
+    const options = { mutating: true, assertBeforeWrite, ...session };
     assertBeforeWrite();
     try {
       if (loaded.activeTurnId) {
@@ -227,6 +229,16 @@ export class AppServerTaskExecutor {
         const turnId = idOf(result.turnId);
         if (!turnId || turnId !== loaded.activeTurnId) throw new UncertainActionError();
         return { mode: "steer", turnId };
+      }
+      // A primary can start while VK checks membership without delivering
+      // turn/started. Native turn/start can then append to that manual turn
+      // and acknowledge its ID. Steer already carries expectedTurnId.
+      if (request.beforeSend) {
+        const { thread } = await this.rpc.request("thread/read",
+          { threadId: request.task.threadId, includeTurns: false }, session);
+        assertBeforeWrite();
+        if (!isObject(thread) || thread.id !== request.task.threadId || !isObject(thread.status) || thread.status.type !== "idle")
+          throw new ActionRejectedError("Codex не подтвердил, что задача свободна. Сообщение не отправлено. Проверь /menu.");
       }
       // A fast turn can finish before its ACK without a started notification.
       // Correlate only terminal IDs seen during this request on this client.

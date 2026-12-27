@@ -104,7 +104,9 @@ export interface SubmitTaskRequest {
   readonly inputFiles?: readonly LocalInputFile[];
   readonly outboxDir?: string;
   readonly queueWithoutLiveConnection?: true;
-  readonly beforeSend?: () => Promise<void>;
+  /** A caller that must await native state after authorization can recheck
+   * the local destination synchronously at the wire, without another VK call. */
+  readonly beforeSend?: () => Promise<void | (() => void)>;
 }
 
 export type SubmitTaskReceipt =

@@ -309,6 +309,39 @@ test("App Server executor rechecks access before dispatch and does not mutate af
   } finally { executor.close(); }
 });
 
+test("an unannounced manual start during authorization never turns a VK start into an implicit steer", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  try {
+    await assert.rejects(executor.submitWithReceipt(request(async () => {
+      rpc.activeTurnId = "manual";
+      rpc.runtimeStatus = "active";
+      // No turn/started on this connection. Native turn/start would append to the manual turn.
+    })), ActionRejectedError);
+    assert.equal(rpc.activeTurnId, "manual");
+    assert.equal(rpc.requests.some(r => r.options.mutating), false);
+    assert.equal(rpc.requests.filter(r => r.method === "thread/resume").length, 1);
+  } finally { executor.close(); }
+});
+
+test("a changed VK destination during the last idle read cancels the write without repeating authorization", async () => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  let authorized = 0, current = true;
+  const send = rpc.request.bind(rpc);
+  rpc.request = async (method, params, options) => {
+    const response = await send(method, params, options);
+    if (method === "thread/read" && authorized) current = false;
+    return response;
+  };
+  try {
+    await assert.rejects(executor.submitWithReceipt({ ...request(), beforeSend: async () => {
+      authorized++;
+      return () => { if (!current) throw new ActionRejectedError("changed destination"); };
+    } }), /changed destination/u);
+    assert.equal(authorized, 1);
+    assert.equal(rpc.requests.some(r => r.options.mutating), false);
+  } finally { executor.close(); }
+});
+
 test("a native start, completion or disconnect during VK authorization cannot dispatch a stale start or steer", async () => {
   for (const change of ["start", "complete", "disconnect", "replace"] as const) {
     const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);

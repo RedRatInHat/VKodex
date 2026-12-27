@@ -109,7 +109,7 @@ export class ManagedStockVkSubmitter {
     catch { return false; }
   }
 
-  #command(request: SubmitTaskRequest): Readonly<{ command: WorkerCommand; beforeSend?: () => Promise<void> }> {
+  #command(request: SubmitTaskRequest): Readonly<{ command: WorkerCommand; beforeSend?: NonNullable<SubmitTaskRequest['beforeSend']> }> {
     if (!request || request.task?.hostId !== 'local' || request.task.threadId !== this.#options.taskId ||
       (request.task.sourceId ?? '') !== this.#options.sourceId || !uuid.test(request.operationId) ||
       typeof request.text !== 'string' || !request.text.trim() || request.text.length > 64_000 ||
