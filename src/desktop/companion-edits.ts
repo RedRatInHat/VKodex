@@ -23,6 +23,8 @@ function receipt(reply: Record<string, unknown>, proof: LastTurnEditProof, writi
     || reply.operationId !== proof.operationId) throw new UncertainActionError();
   if (reply.state === "started" && id(reply.turnId) && reply.turnId !== proof.expectedTurnId)
     return { operationId: proof.operationId, turnId: reply.turnId };
+  if (!writing && reply.state === "changed" && reply.turnId == null)
+    return { operationId: proof.operationId, turnId: null };
   if (writing && reply.turnId == null && (reply.state === "changed" || reply.state === "queued" || reply.state === "unavailable"))
     throw new ActionRejectedError("Codex отклонил правку. Проверь последний запрос, очередь и подключение.");
   throw new UncertainActionError();
@@ -93,20 +95,23 @@ export class CompanionEdits {
         timeoutMs: 4_000, onResponseEnvelope: () => { wire = this.rpc.currentInitializedSession?.()?.generation; },
       });
       const result = receipt(reply, proof, false);
+      const original = result.turnId === null;
       if (wire === undefined || this.rpc.currentInitializedSession?.()?.generation !== wire) return null;
       const page = await this.rpc.request("thread/turns/list", {
         threadId, limit: 1, sortDirection: "desc", itemsView: "full",
       }, { expectedGeneration: wire, timeoutMs: 5_000 });
       const turn: unknown = Array.isArray(page.data) ? page.data[0] : undefined;
-      if (!isObject(turn) || turn.id !== result.turnId || !Array.isArray(turn.items)
+      if (!isObject(turn) || turn.id !== (original ? expectedTurnId : result.turnId) || !Array.isArray(turn.items)
         || this.rpc.currentInitializedSession?.()?.generation !== wire) return null;
       const users = turn.items.filter(isObject).filter(item => item.type === "userMessage" || item.type === "steeringUserMessage");
       const input = users[0];
-      if (users.length !== 1 || input?.type !== "userMessage" || input.clientId !== operationId
+      if (users.length !== 1 || input?.type !== "userMessage" || input.clientId !== (original ? expectedOperationId : operationId)
         || !Array.isArray(input.content) || input.content.length !== 1) return null;
       const content: unknown = input.content[0];
-      return isObject(content) && content.type === "text" && typeof content.text === "string"
-        && digest(content.text) === inputDigest ? result : null;
+      if (!isObject(content) || content.type !== "text" || typeof content.text !== "string" || !content.text.trim()) return null;
+      const observed = digest(content.text);
+      if (original) return { ...result, unchanged: { turnId: expectedTurnId, inputDigest: observed } };
+      return observed === inputDigest ? result : null;
     } catch { return null; }
   }
 }

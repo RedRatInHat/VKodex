@@ -142,6 +142,8 @@ export interface EditLastUserTurnResult {
   /** The replacement turn is normally visible in the owner snapshot before the IPC reply. */
   readonly turnId: string | null;
   readonly operationId: string | null;
+  /** Readback only. A terminal refusal with the original standalone turn still at the head. */
+  readonly unchanged?: { readonly turnId: string; readonly inputDigest: string };
 }
 
 export interface DesktopModel {

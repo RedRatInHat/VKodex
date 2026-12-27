@@ -1340,7 +1340,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
             || proof.inputDigest !== createHash("sha256").update(preparedText).digest("hex"))
             throw new ActionRejectedError("Не удалось подтвердить исходный запрос. Правка не отправлена.");
           this.store.saveEditableRequest(binding.id, { ...previous, mode: "unconfirmed", text,
-            pendingEdit: { proof, generation, eventId: input.eventId, peerId: input.peerId } });
+            pendingEdit: { proof, generation, eventId: input.eventId, peerId: input.peerId, originalText: previous.text } });
         }),
       },
       beforeSend: async () => {
@@ -1435,9 +1435,28 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         || proof.expectedOperationId !== saved.operationId || peerId !== binding.peerId || !eligible()
         || createHash("sha256").update(taskInput(saved).text).digest("hex") !== proof.inputDigest) continue;
       const result = await read.call(this.desktop, binding, proof).catch(() => null);
-      const turnId = result?.turnId;
-      if (!turnId || turnId === saved.turnId || result?.operationId !== proof.operationId
-        || !eligible() || !await this.gate.check(peerId, true)) continue;
+      if (result?.operationId !== proof.operationId || !eligible() || !await this.gate.check(peerId, true)) continue;
+      const { turnId, unchanged } = result;
+      if (unchanged) {
+        const { originalText } = pending;
+        if (turnId !== null || unchanged.turnId !== saved.turnId || typeof originalText !== "string" || !originalText.trim()
+          || createHash("sha256").update(taskInput({ ...saved, text: originalText }).text).digest("hex") !== unchanged.inputDigest)
+          continue;
+        this.store.atomic(() => {
+          if (!eligible() || this.store.operationState(proof.operationId) || this.store.isReplacedTurn(binding, unchanged.turnId)) return;
+          // Keep the latest VK edit timestamp so a redelivery cannot reapply the rejected revision.
+          const { pendingEdit: _, ...original } = saved;
+          this.store.clearExpectedEditedUser(binding.id);
+          this.store.saveEditableRequest(binding.id, { ...original, text: originalText, mode: "start" });
+          this.store.finishInputs([key]);
+          this.store.enqueue(`edit-cancelled:${binding.id}:${eventId}`, peerId, {
+            text: "В Codex сохранился исходный запрос. Исправленный текст не запускался. Можно снова отредактировать сообщение в VK.",
+          }, binding.id);
+          diagnosticEvent("input.result", { stage: "edit", outcome: "rejected", turnId: unchanged.turnId, operationId: proof.operationId });
+        });
+        continue;
+      }
+      if (!turnId || turnId === saved.turnId) continue;
       this.store.atomic(() => {
         if (eligible() && !this.store.operationState(proof.operationId) && !this.store.isReplacedTurn(binding, turnId))
           this.confirmEdit(binding, pending, saved, turnId, proof.operationId);

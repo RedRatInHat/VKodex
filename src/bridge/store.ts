@@ -138,6 +138,8 @@ export interface EditableVkRequest {
   /** Present only across a paired write and its read-only reconciliation. */
   readonly pendingEdit?: {
     readonly proof: LastTurnEditProof;
+    /** Absent on old reservations, which cannot prove a rejected revision. */
+    readonly originalText?: string;
     readonly generation: number;
     readonly peerId: number;
     readonly eventId: string;

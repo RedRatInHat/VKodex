@@ -102,16 +102,19 @@ async function install({ commit, base, binary, version }, [source, ...extra]) {
 async function pair([home, client, ...threads]) {
   const { validateProfile } = await import("../dist/src/desktop/companion-profile.js");
   const options = new Set();
-  while (["--allow-model-selection", "--allow-goal-resume"].includes(threads[0])) {
+  while (["--allow-model-selection", "--allow-goal-resume", "--allow-last-text-edit"].includes(threads[0])) {
     const flag = threads.shift();
     if (options.has(flag)) throw new Error("Duplicate pairing option");
     options.add(flag);
   }
   const allowModelSelection = options.has("--allow-model-selection");
   const allowGoalResume = options.has("--allow-goal-resume");
+  const allowLastTextEdit = options.has("--allow-last-text-edit");
   const { prepareCompanionDirectory } = await import("../dist/src/desktop/diagnostic-private-directory.js");
   if (!home || !path.isAbsolute(home) || !threads.length)
-    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...] or [--allow-goal-resume] --bound-chats <absolute-vkodex.sqlite>");
+    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...] or [--allow-goal-resume] [--allow-last-text-edit] --bound-chats <absolute-vkodex.sqlite>");
+  if ((allowLastTextEdit || allowGoalResume) && threads[0] !== "--bound-chats")
+    throw new Error("Last-message edits and goal resumption require --bound-chats");
   let bindingSource;
   if (threads[0] === "--bound-chats") {
     if (threads.length !== 2 || !path.isAbsolute(threads[1])) throw new Error("Expected the absolute path of the bridge database");
@@ -133,6 +136,7 @@ async function pair([home, client, ...threads]) {
     ...(bindingSource ? { bindingSource } : {}),
     ...(allowModelSelection ? { allowModelSelection } : {}),
     ...(allowGoalResume ? { allowGoalResume } : {}),
+    ...(allowLastTextEdit ? { allowLastTextEdit } : {}),
     token: randomBytes(32).toString("base64url"),
   });
   if (!(await prepareCompanionDirectory(privateDir))) throw new Error("Cannot secure the pairing directory");

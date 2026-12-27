@@ -6,7 +6,9 @@ import { ActionRejectedError, UncertainActionError, type EditLastUserTurnRequest
 import { CompanionEdits } from "../src/desktop/companion-edits.js";
 import { validateProfile } from "../src/desktop/companion-profile.js";
 
-function fixture(fault?: "wire" | "queued" | "lost" | "different" | "bad-history" | "guard") {
+function fixture(fault?: "wire" | "queued" | "lost" | "different" | "bad-history" | "guard"
+  | "cancelled" | "cancelled-newer" | "cancelled-steer" | "cancelled-mismatch" | "cancelled-wrong-client") {
+  const cancelled = fault?.startsWith("cancelled");
   const threadId = randomUUID(), bindingId = randomUUID(), turnId = randomUUID();
   const generation = randomUUID(), rollout = randomUUID();
   const expectedOperationId = randomUUID(), expectedTurnId = randomUUID();
@@ -45,7 +47,7 @@ function fixture(fault?: "wire" | "queued" | "lost" | "different" | "bad-history
         assert.equal(saved[0]!.inputDigest, createHash("sha256").update(text).digest("hex"));
         assert.notEqual(saved[0]!.operationId, expectedOperationId);
         writes++;
-        if (fault === "lost" || fault === "bad-history") { wire++; throw new Error("lost"); }
+        if (fault === "lost" || fault === "bad-history" || cancelled) { wire++; throw new Error("lost"); }
         return { ...snapshot, operationId: params!.operationId, turnId, state: "started",
           bindingId: fault === "different" ? randomUUID() : bindingId };
       }
@@ -53,12 +55,17 @@ function fixture(fault?: "wire" | "queued" | "lost" | "different" | "bad-history
         assert.equal(params!.generation, generation);
         assert.equal(params!.inputDigest, saved[0]!.inputDigest);
         assert.equal(params!.text, undefined);
-        const result = { ...snapshot, operationId: params!.operationId, turnId, state: "started" };
+        const result = { ...snapshot, operationId: params!.operationId, turnId: cancelled ? null : turnId,
+          state: cancelled ? "changed" : "started", rollout: fault === "cancelled-mismatch" ? randomUUID() : rollout };
         options?.onResponseEnvelope?.({ result });
         return result;
       }
       assert.equal(method, "thread/turns/list");
       assert.equal(options!.expectedGeneration, wire);
+      if (cancelled) return { data: [{ id: fault === "cancelled-newer" ? turnId : expectedTurnId,
+        items: [{ type: "userMessage", clientId: fault === "cancelled-wrong-client" ? randomUUID() : expectedOperationId,
+          content: [{ type: "text", text: "original with footer" }] },
+        ...(fault === "cancelled-steer" ? [{ type: "steeringUserMessage" }] : [])] }] };
       return { data: [{ id: turnId, items: [{ type: "userMessage", clientId: saved[0]!.operationId,
         content: [{ type: "text", text: fault === "bad-history" ? "other" : text }] }] }] };
     },
@@ -104,5 +111,18 @@ test("read-only recovery requires matching author input in the actual corrected 
     assert.equal(result?.turnId ?? null, fault === "lost" ? f.turnId : null);
     assert.equal(f.writes(), 1);
     assert.deepEqual(f.calls, ["edit/check", "edit/replace", "edit/result", "thread/turns/list"]);
+  }
+});
+
+test("a cancelled edit requires the exact original standalone turn after a lost response", async () => {
+  for (const fault of ["cancelled", "cancelled-newer", "cancelled-steer", "cancelled-mismatch", "cancelled-wrong-client"] as const) {
+    const f = fixture(fault);
+    await assert.rejects(f.run(), UncertainActionError);
+    const result = await f.read();
+    assert.deepEqual(result, fault === "cancelled" ? {
+      turnId: null, operationId: f.saved[0]!.operationId,
+      unchanged: { turnId: f.request.expectedTurnId, inputDigest: createHash("sha256").update("original with footer").digest("hex") },
+    } : null);
+    assert.equal(f.writes(), 1);
   }
 });

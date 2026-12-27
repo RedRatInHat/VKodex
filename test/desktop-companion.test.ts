@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -40,6 +40,39 @@ const profile: CompanionProfile = {
 const ide = { ...profile, client: "VS Code", port: 18890, token: randomBytes(32).toString("base64url") };
 const sources = [{ id: "", home }];
 const companionScript = fileURLToPath(new URL("../scripts/companion.mjs", import.meta.url));
+
+test("pairing grants last-message edits only by explicit opt-in on dynamically bound chats", t => {
+  const dir = realpathSync.native(mkdtempSync(path.join(home, "vkodex-pair-edits-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "vkodex.sqlite");
+  const store = new BridgeStore(file);
+  try {
+    store.assertPrimaryHome(dir);
+    store.assertOwner(3, 4);
+  } finally { store.close(); }
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir };
+  const launch = (args: string[]) => spawnSync(process.execPath, args, {
+    env, encoding: "utf8", windowsHide: true, timeout: 15_000,
+  });
+  assert.equal(launch(["-p", "require('node:os').homedir()"]).stdout.trim(), dir);
+  const pair = (...args: string[]) => launch([companionScript, "pair", dir, "Codex Desktop", ...args]);
+  const option = "--allow-last-text-edit";
+  assert.equal(pair(option, threadId).status, 1);
+  assert.equal(pair(option, option, "--bound-chats", file).status, 1);
+  for (const enabled of [true, false]) {
+    const result = pair("--allow-goal-resume", ...(enabled ? [option] : []), "--allow-model-selection", "--bound-chats", file);
+    assert.equal(result.status, 0, result.stderr);
+    const profilePath = result.stdout.trim();
+    assert.equal(path.dirname(profilePath), path.join(dir, ".vkodex-companions"));
+    const selected = readCompanionProfile(profilePath);
+    assert.equal(selected.allowLastTextEdit, enabled ? true : undefined);
+    const spec = JSON.parse(companionSpec(selected));
+    assert.equal(spec.allowGoalResume, true);
+    assert.equal(spec.allowModelSelection, true);
+    assert.equal(spec.allowLastTextEdit, enabled ? true : undefined);
+    assert.equal(spec.token, undefined);
+  }
+});
 
 test("supported client versions resolve to distinct pinned installation directories", () => {
   const resolve = (version: string) => {
