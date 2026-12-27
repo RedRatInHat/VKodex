@@ -194,12 +194,20 @@ export class DeliveryWorker {
   // background updates, admit new replies behind the original foreground
   // batch. Keep the same attempt budget and blocked lanes across both.
   private *batch(attempts: () => number) {
-    const pending = this.store.pendingDeliveries();
+    // Reconciling earlier manager alerts can consume an entire batch after a
+    // restart. Keep first sends and the store's order within each lane intact.
+    const priority = (d: Delivery) => {
+      if (d.kind !== "send" && d.kind !== "panel") return 2;
+      if (d.kind === "send" && d.firstView && !d.handle && d.bindingId === null &&
+          d.peerId === this.gate.access.ownerId && d.key.startsWith("health-alert:")) return 1;
+      return 0;
+    };
+    const pending = this.store.pendingDeliveries().sort((a, b) => priority(a) - priority(b));
     let cursor = pending.reduce((id, entry) => Math.max(id, entry.id), 0);
     let checked = 0;
     for (const delivery of pending) {
       if (attempts() >= this.maxDeliveriesPerFlush) return;
-      if (delivery.kind !== "send" && delivery.kind !== "panel" && attempts() !== checked) {
+      if (priority(delivery) !== 0 && attempts() !== checked) {
         for (const fresh of this.store.pendingDeliveries({ interactiveAfter: cursor })) {
           if (attempts() >= this.maxDeliveriesPerFlush) return;
           cursor = Math.max(cursor, fresh.id);

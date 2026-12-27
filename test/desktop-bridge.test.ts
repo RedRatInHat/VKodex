@@ -5774,6 +5774,44 @@ test("delivery flushes are bounded so a large stream backlog cannot hold the run
   assert.equal(s.store.pendingDeliveries().length, 17);
 });
 
+test("manager health readbacks leave room for new replies and panels without replaying alerts", async t => {
+  const s = setup(t);
+  const owner = access.ownerId;
+  for (let i = 0; i < 10; i++) s.store.enqueue(`health-alert:${i}:failed`, owner, { text: `old ${i}` });
+  s.store.enqueue("reply:previous", owner, { text: "previous" });
+  for (const d of s.store.pendingDeliveries()) assert.ok(s.store.sending(d));
+  const held = s.store.pendingDeliveries("unconfirmed");
+  s.store.enqueue("health-alert:11:failed", owner, { text: "new alert" });
+  s.store.enqueue("reply:next", owner, { text: "reply" });
+  s.store.enqueue("panel:manager", owner, { text: "menu" }, null, "panel");
+  const calls: string[] = [];
+  s.chat.findSent = async (_peer, view) => { calls.push("lookup " + view.text); return null; };
+  const send = s.chat.send.bind(s.chat);
+  s.chat.send = async (peer, view, id) => { calls.push(view.text); return send(peer, view, id); };
+  const worker = new DeliveryWorker(s.chat, s.store, s.gate, 0, s.now, 5);
+  await worker.flush();
+  assert.deepEqual(calls, ["lookup previous", "new alert", "reply", "menu", "lookup old 0"]);
+  await worker.flush();
+  await worker.flush();
+  assert.deepEqual(calls.slice(4), Array.from({ length: 10 }, (_, i) => "lookup old " + i));
+  assert.deepEqual(s.store.pendingDeliveries(), held);
+});
+
+test("a panel arriving during a manager health readback preempts the next lookup", async t => {
+  const s = setup(t);
+  for (let i = 0; i < 3; i++) s.store.enqueue(`health-alert:${i}:failed`, access.ownerId, { text: "old" });
+  for (const d of s.store.pendingDeliveries()) assert.ok(s.store.sending(d));
+  let reads = 0;
+  s.chat.findSent = async () => {
+    if (++reads === 1) s.store.enqueue("panel:manager", access.ownerId, { text: "menu" }, null, "panel");
+    return null;
+  };
+  await new DeliveryWorker(s.chat, s.store, s.gate, 0, s.now, 2).flush();
+  assert.equal(reads, 1);
+  assert.deepEqual(s.chat.sendAttempts.map(x => x.view.text), ["menu"]);
+  assert.equal(s.store.pendingDeliveries("unconfirmed").length, 3);
+});
+
 test("Codex browser progress buffers the directive and sends one readable silent title, preserving literal text", async t => {
   const s = setup(t); const binding = s.attach();
   const line = '::browser-complete{title="Проверил страницу заказа" }';
