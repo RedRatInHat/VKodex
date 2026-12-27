@@ -16,9 +16,13 @@ foreach ($required in @($source, $icon, $compiler)) {
   if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Required launcher build input missing: $required" }
 }
 New-Item -ItemType Directory -Path (Split-Path $output -Parent) -Force | Out-Null
-$compileArgs = @('/nologo', '/target:exe', '/platform:anycpu', '/optimize+')
-if ($Kind -eq 'Owner') { $compileArgs += '/r:System.Web.Extensions.dll' }
-$compileArgs += "/win32icon:$icon", "/out:$output", $source
+$compileArgs = @('/nologo', '/target:exe', '/platform:anycpu', '/optimize+', '/r:System.Web.Extensions.dll')
+$compileArgs += "/win32icon:$icon", "/out:$output"
+if ($Kind -eq 'Supervisor') {
+  $compileArgs += '/codepage:65001', '/r:System.Security.dll', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll'
+  $compileArgs += (Join-Path $PSScriptRoot 'VKodexTabs.cs'), (Join-Path $PSScriptRoot 'VKodexTabsTray.cs')
+}
+$compileArgs += $source
 & $compiler @compileArgs
 if ($LASTEXITCODE -ne 0) { throw 'VKodex launcher compilation failed.' }
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($output)

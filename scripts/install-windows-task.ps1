@@ -36,7 +36,8 @@ function Get-Sha256Prefix([string]$Path, [int]$Length) {
     $stream.Dispose()
   }
 }
-$launcherVersion = "{0}-{1}" -f (Get-Sha256Prefix $launcherSource 12), (Get-Sha256Prefix $iconPath 8)
+$launcherVersion = (@($launcherSource, "$PSScriptRoot\VKodexTabs.cs", "$PSScriptRoot\VKodexTabsTray.cs",
+  "$PSScriptRoot\build-windows-launcher.ps1", $iconPath) | ForEach-Object { Get-Sha256Prefix $_ 12 }) -join '-'
 $launcherPath = Join-Path $env:LOCALAPPDATA "VKodex\runtime\VKodexSupervisor-$launcherVersion.exe"
 if (-not (Test-Path -LiteralPath $launcherPath -PathType Leaf)) {
   & (Join-Path $PSScriptRoot 'build-windows-launcher.ps1') -Destination $launcherPath

@@ -117,7 +117,8 @@ internal static class Program
             using (var child = Process.Start(startInfo))
             {
                 if (child == null) throw new InvalidOperationException();
-                child.WaitForExit();
+                using (VKodex.DesktopTabs.Tray.Start(Path.Combine(projectRoot, "data", "desktop")))
+                    child.WaitForExit();
                 return child.ExitCode;
             }
         }
@@ -204,7 +205,10 @@ internal static class Program
                             try { watchdog = Process.Start(watcher); } catch { Console.Error.WriteLine("VKodex diagnostic watchdog could not start."); }
                         }
                         Stage("child-wait");
-                        child.WaitForExit();
+                        // The interactive parent owns the tray across worker restarts.
+                        // Validation, run-once and one-shot supervisors never touch Desktop.
+                        using (operation == "supervise" ? VKodex.DesktopTabs.Tray.Start(trust.DataDirectory) : null)
+                            child.WaitForExit();
                         if (watchdog != null && !watchdog.WaitForExit(30000))
                             Console.Error.WriteLine("VKodex diagnostic watchdog did not finish promptly.");
                         return child.ExitCode;

@@ -5,6 +5,7 @@ import { link, mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import Database from "better-sqlite3";
 import { copyReleaseInventory, prepareRelease, type ReleasePreparationOptions } from "../src/desktop/release-preparation.js";
 import { validateDeploymentBinding } from "../src/desktop/deployment-binding.js";
 
@@ -15,6 +16,34 @@ const runnerTemp = process.env.GITHUB_ACTIONS === "true" ? process.env.RUNNER_TE
 const parent = await realpath(runnerTemp || tmpdir());
 const root = await mkdtemp(path.join(parent, "vkodex-release-preparation-fixture-"));
 const noopBuild = async () => {};
+
+test("Windows supervisor tabs preserve encrypted checkpoints and never replay uncertain links",
+  { skip: process.platform !== "win32" }, async () => {
+    const home = await mkdtemp(path.join(root, "tabs-"));
+    const chat = "11111111-2222-3333-4444-555555555555";
+    const tabId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const other = "55555555-4444-3333-2222-111111111111";
+    const settings = new Database(path.join(home, ".codex-global-state.sqlite"));
+    const threads = new Database(path.join(home, "state_5.sqlite"));
+    try {
+      threads.exec("CREATE TABLE threads (id TEXT, title TEXT, archived INT)");
+      threads.prepare("INSERT INTO threads VALUES (?,?,0)").run(chat, "Fixture");
+      settings.exec("CREATE TABLE settings (scope TEXT, key TEXT, value TEXT)");
+      const add = settings.prepare("INSERT INTO settings VALUES (?,?,?)");
+      add.run("global", "electron-renderer-content-owner", JSON.stringify("a".repeat(64)));
+      const params = { browserConversationId: chat, browserTabId: tabId, restoreUrl: "https://example.org/тест?a=1#top" };
+      add.run("atom", "thread-tab-routes-v1:" + chat, JSON.stringify({ version: 1,
+        topology: { right: { tabIds: [tabId, other] } }, routes: [
+          { tabId, kind: "browser", payloadVersion: 1, params },
+          { tabId: other, kind: "browser", payloadVersion: 1, params: { ...params, browserTabId: other, browserConversationId: other } },
+        ] }));
+    } finally { settings.close(); threads.close(); }
+    const exe = path.join(home, "tabs-test.exe");
+    const compiler = path.join(process.env.WINDIR!, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+    await execFile(compiler, ["/nologo", "/codepage:65001", "/r:System.Security.dll", "/r:System.Web.Extensions.dll",
+      "/out:" + exe, path.resolve("scripts/VKodexTabs.cs"), path.resolve("test/support/windows-browser-tabs.cs")], { windowsHide: true });
+    await execFile(exe, [home], { windowsHide: true });
+  });
 
 after(async () => {
   if (runnerTemp || process.platform !== "win32") return;
@@ -54,6 +83,7 @@ async function fixture(name: string, sdkVersion = "0.177.4", externalDependencie
     "package.json": JSON.stringify(packageFile), "package-lock.json": JSON.stringify(lockFile),
     "docs/logo.ico": "fixture-logo", "scripts/run-windows-supervisor.ps1": "throw 'fixture'\n",
     "scripts/watch-windows-bridge.ps1": "throw 'fixture'\n", "scripts/VKodexSupervisor.cs": "// fixture\n",
+    "scripts/VKodexTabs.cs": "// fixture\n", "scripts/VKodexTabsTray.cs": "// fixture\n",
     "scripts/read-vk-document-token.ps1": "throw 'fixture'\n",
     "scripts/desktop-runtime.ps1": "throw 'fixture'\n",
     "scripts/desktop-profile.ps1": "throw 'fixture'\n",
