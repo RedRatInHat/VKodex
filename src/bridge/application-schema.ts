@@ -1,4 +1,5 @@
 import type { Database } from "better-sqlite3";
+import { assertPriorPermissionFormat } from "./application-access.js";
 
 const base = `id TEXT PRIMARY KEY, host_id TEXT NOT NULL, thread_id TEXT NOT NULL, title TEXT NOT NULL,
   peer_id INTEGER UNIQUE, chat_id INTEGER, chat_state TEXT NOT NULL DEFAULT 'planned',
@@ -79,6 +80,7 @@ export function assertRollbackQueuesEmpty(db: Database): void {
     throw Error("Cannot roll back with sealed inputs");
   if (exists.get("bridge_input_batches") && db.prepare("SELECT 1 FROM main.bridge_input_batches LIMIT 1").get())
     throw Error("Cannot roll back with pending input batches");
+  if (exists.get("bridge_values")) assertPriorPermissionFormat(db);
   if (exists.get("bridge_values") && db.prepare("SELECT 1 FROM main.bridge_values WHERE key GLOB 'vk-receipt-conflict:*' LIMIT 1").get() &&
       db.prepare(`SELECT 1 FROM main.bridge_delivery d JOIN main.bridge_values v ON v.key='vk-receipt-conflict:' || d.peer_id || ':' || d.id
         WHERE d.first_view IS NOT NULL AND d.handle IS NULL AND d.revision > d.delivered_revision LIMIT 1`).get())

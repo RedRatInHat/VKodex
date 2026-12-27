@@ -3,6 +3,7 @@ import { strict as assert } from "node:assert";
 import Database from "better-sqlite3";
 import { assertRollbackQueuesEmpty, bindingColumns, installProviderColumn, migrateBindingProviders } from "../src/bridge/application-schema.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import { readPermissions, replacePermissions } from "../src/bridge/application-access.js";
 
 function setup(quoted = false) {
   const db = new Database(":memory:");
@@ -46,6 +47,25 @@ test("legacy rollback protects both generations of an input even without a forma
     store.removeInputBatch(peerId, "next");
     migrateBindingProviders(db, "legacy");
   }
+});
+
+test("offline rollback recognizes new permission formats independently of the installed adapters", t => {
+  const store = new BridgeStore(":memory:", { applications: [{ key: "other" }] });
+  t.after(() => store.close());
+  const db = store["db"];
+  const target = { provider: "lab", id: "example", address: "approved" };
+  const write = db.transaction((revision?: number, format?: 2) =>
+    replacePermissions(db, target, revision, { text: true }, format));
+  const original = write();
+  assertRollbackQueuesEmpty(db);
+  const extended = write(original, 2);
+  assert.throws(() => assertRollbackQueuesEmpty(db), /extended application permissions/u);
+  assert.throws(() => migrateBindingProviders(db, "legacy"), /extended application permissions/u);
+  assert.equal(readPermissions(db, target, extended)?.format, 2);
+  const back = write(extended);
+  assert.equal(readPermissions(db, target, back)?.format, undefined);
+  assertRollbackQueuesEmpty(db);
+  assert.throws(() => readPermissions(db, target, original));
 });
 
 test("rollback detects pending VK conflicts but ignores unrelated historical markers", t => {

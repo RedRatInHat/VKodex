@@ -4,6 +4,37 @@ import { inputCapabilities, projectAllows, type Capabilities } from "./capabilit
 import { inspectBinding, requireIdle } from "./inspection.js";
 import { pilotPin, type PilotPin } from "./pilot.js";
 
+// During a local project upgrade an omitted directory must not silently
+// orphan a registered conversation. Compare against this project's tickets,
+// including the ones that no longer occupy the creation menu.
+export function inspectProjectChildren(db: Database, parent: PilotPin, children: readonly PilotPin[]) {
+  const owner = parent.ownerText;
+  if (!owner?.createSession) {
+    if (children.length) throw Error("Missing OpenCode project approval");
+    return [];
+  }
+  const get = db.prepare("SELECT value FROM bridge_values WHERE key=?").pluck();
+  const history = creationHistory(owner, parent.target, key => JSON.parse((get.get(key) as string | undefined) ?? "null"));
+  if (history.current()?.result.state === "unknown") throw Error("Pending OpenCode creation");
+  const ids = db.prepare(`SELECT json_extract(c.value,'$') FROM bridge_bindings b
+    JOIN bridge_values c ON c.key='oc-creation:'||b.id
+    JOIN bridge_values op ON op.key=?||':'||json_extract(c.value,'$')
+    WHERE b.provider='opencode'`).pluck().all(history.head);
+  const pending = new Set(ids);
+  if (pending.size !== ids.length || children.length !== ids.length) throw Error("Incomplete OpenCode child set");
+  return children.map(pin => {
+    const { ownerText, target, witness } = pin;
+    if (!ownerText || !("receipt" in witness) || !pending.delete(witness.receipt.ticket.id) ||
+        witness.fromSessionID !== parent.target.sessionID || ownerText.source !== witness.receipt.ticket.id ||
+        target.directory !== parent.target.directory || target.projectID !== parent.target.projectID ||
+        ownerText.groupId !== owner.groupId || ownerText.ownerId !== owner.ownerId ||
+        !projectAllows(owner, ownerText)) throw Error("Changed OpenCode child grant");
+    const next = inspectBinding(db, target, ownerText, [], witness.receipt);
+    requireIdle(next.summary);
+    return next;
+  });
+}
+
 // Local operator preflight only. Use the same connection ID on a retry,
 // even if it supplies a different peer. The final bind checks VK again.
 export function planCreatedAccess(db: Database, original: PilotPin, ticket: string, peerId: number, requested: Capabilities = {}) {

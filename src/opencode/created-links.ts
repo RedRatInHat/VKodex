@@ -18,8 +18,14 @@ export function approvedChildren(root: string, parent: PilotPin) {
     throw Error("Missing project grant");
   const digest = pinHash(parent);
   const { peerId, ownerId, groupId, ...capabilities } = owner;
-  async function ids() {
-    const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+  async function ids(strict = false) {
+    const entries = await readdir(root, { withFileTypes: true }).catch(error => {
+      if (strict) throw error;
+      return [];
+    });
+    if (strict && entries.some(e => e.name.startsWith(prefix) &&
+        (!e.isDirectory() || e.isSymbolicLink() || !z.string().uuid().safeParse(e.name.slice(prefix.length)).success)))
+      throw Error("Invalid OpenCode child registration");
     return new Set(entries.filter(e => e.isDirectory() && !e.isSymbolicLink() && e.name.startsWith(prefix))
       .map(e => e.name.slice(prefix.length)).filter(id => z.string().uuid().safeParse(id).success).sort());
   }

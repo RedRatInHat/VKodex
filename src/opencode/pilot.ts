@@ -71,10 +71,34 @@ export function pinHash(pin: PilotPin) {
   return createHash("sha256").update(JSON.stringify(pilotPin.parse(pin))).digest("hex");
 }
 
-export type TextOrigin = Pick<PilotPin, "pid" | "ppid"> & { beforeCreation?: true | undefined };
+export type TextOrigin = Pick<PilotPin, "pid" | "ppid"> & {
+  beforeCreation?: true | undefined;
+  beforeInputs?: true | undefined;
+};
+
+// A project input rotation can replace two flags and the running process
+// only. Reconstruct the entire approved predecessor, including the witness.
+export function inputTransition(old: PilotPin, history: TextOrigin, next: PilotPin): TextOrigin {
+  const prior = old.ownerText;
+  const grant = next.ownerText;
+  if (old.expires !== null || !old.renewal || !prior?.models || !grant?.models ||
+      !!history.beforeInputs !== !!(prior.files || prior.compact) ||
+      (prior.files === grant.files && prior.compact === grant.compact) ||
+      pinHash({ ...next, pid: old.pid, ppid: old.ppid,
+        ownerText: { ...grant, files: prior.files, compact: prior.compact } }) !== pinHash(old))
+    throw Error("Changed project input scope");
+  const { beforeInputs, ...original } = history;
+  const origin = grant.files || grant.compact ? { ...original, beforeInputs: true as const } : original;
+  if (renewalForPin(old, history)?.textWindow !== renewalForPin(next, origin)?.textWindow)
+    throw Error("Changed project input history");
+  return origin;
+}
+
 export function renewalForPin(pin: PilotPin, originalProcess?: TextOrigin) {
   if (originalProcess?.beforeCreation && (!pin.renewal || !pin.ownerText?.models || !pin.ownerText.createSession))
     throw Error("Invalid creation predecessor");
+  if (originalProcess?.beforeInputs && (!pin.renewal || !pin.ownerText?.models ||
+      !(pin.ownerText.files || pin.ownerText.compact))) throw Error("Invalid input predecessor");
   if (!pin.renewal) return;
   // IPC always authenticates the complete current pin. A permanent text
   // window can predate the model grant. Derive its exact former identity
@@ -82,6 +106,7 @@ export function renewalForPin(pin: PilotPin, originalProcess?: TextOrigin) {
   const textWindow = pin.expires === null && pin.ownerText?.models
     ? pinHash({ ...pin, pid: originalProcess?.pid ?? pin.pid, ppid: originalProcess?.ppid ?? pin.ppid,
       ownerText: { ...pin.ownerText, models: undefined,
+        ...(originalProcess?.beforeInputs && { compact: undefined, files: undefined }),
         ...(originalProcess?.beforeCreation && { createSession: undefined }) } }) : undefined;
   return { bindingId: pin.renewal.bindingId, checkpoint: pin.renewal.checkpoint,
     previous: pin.renewal.previous, tag: pinHash(pin), prefixIds: pin.witness.prefixIds,

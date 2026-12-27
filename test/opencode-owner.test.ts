@@ -18,7 +18,9 @@ import { acquireRuntimeLease, prepareProviderDataDirectory } from "../src/deskto
 import { TaskManager } from "../src/bridge/manager.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
-import { inspectPilotHost, openPilot, verifyModelSource } from "../src/opencode/pipe.js";
+import { inspectPilotHost, openPilot, openPilotSet, verifyModelSource } from "../src/opencode/pipe.js";
+import { CreationJournal } from "../src/opencode/creation-journal.js";
+import { creationTitle } from "../src/opencode/creation.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
 import { pilotPin, pilotProtocol, pinHash, type PluginHost } from "../src/opencode/pilot.js";
 import { checkpointDigest, OpenCodeSession, prepareText } from "../src/opencode/session.js";
@@ -429,15 +431,15 @@ function projectHost(t: import("node:test").TestContext) {
     return Promise.race([message.then(([value]) => value), exited.then(() => "host exited")]);
   } };
 }
-async function ready(pipe: Awaited<ReturnType<typeof openPilot>>) {
+async function ready(pipe: Pick<Awaited<ReturnType<typeof openPilot>>, "pilot">) {
   for (let i = 0; i < 250 && !pipe.pilot.connection(); i++) await delay(100);
   const connection = pipe.pilot.connection();
   assert.ok(connection);
   return connection;
 }
 
-test("a renewal loaded before the next Desktop is identified keeps its history across a model upgrade",
-  { skip: process.platform !== "win32", timeout: 150_000 }, async t => {
+test("a renewed project keeps its history and linked child across model, creation and input upgrades",
+  { skip: process.platform !== "win32", timeout: 240_000 }, async t => {
     const parent = realpathSync.native(tmpdir());
     const before = projectHost(t);
     const prior = await invoke("prepare", parent, String(before.pid), String(process.pid));
@@ -641,6 +643,85 @@ test("a renewal loaded before the next Desktop is identified keeps its history a
     assert.ok(lastClient.createSession);
     assert.deepEqual(await lastClient.attach(boundary), boundary);
     assert.deepEqual((await lastClient.read(undefined, true)).models?.ids, ["v1", "v2"]);
+
+    // The project now owns a separately approved, text-only chat.
+    const book = new BridgeStore(db, { applications: [openCodeStorage(true)] });
+    const history = new CreationJournal(book, access, target);
+    const ticket = history.reserve(null, crypto.randomUUID(), Date.now());
+    const second = { ...target, sessionID: "ses_Child" };
+    const inputs = JSON.stringify({ files: true, compact: true });
+    const inspectInputs = (scope: string) => invoke("inspect-inputs", db, staged.root, String(peerId), String(auto.pid), scope);
+    try {
+      await assert.rejects(inspectInputs(inputs));
+      history.finish(ticket, { state: "created", sessionID: second.sessionID });
+    } finally { book.close(); }
+    await writeFile(path.join(prior.project, "created.json"), JSON.stringify({ ...target, id: second.sessionID,
+      title: creationTitle(ticket.ticket), time: { created: ticket.ticket.at } }));
+    const child = await invoke("pair-created", staged.root, String(peerId), db, ticket.ticket.id, String(peerId + 1), String(auto.pid));
+    await assert.rejects(inspectInputs(inputs));
+    const childPipe = await openPilot(child.pairing);
+    const saved = await (async () => {
+      try { return await (await ready(childPipe)).attach(); }
+      finally { childPipe.close(); }
+    })();
+    const childStore = new BridgeStore(db, { applications: [openCodeStorage(true)] });
+    const source = ticket.ticket.id;
+    const childId = (() => {
+      try {
+        const journal = openCodeJournal(childStore)!;
+        journal.scopeToCatalog(() => true);
+        const { id } = journal.bind({ target: second, owner: access.ownerId, group: access.groupId, source,
+          ownerText: true, peerId: peerId + 1, boundary: saved, floor: 2 });
+        childStore.setValue("oc-creation:" + id, source);
+        childStore.setValue("oc-state:" + id, { state: "idle" });
+        return id;
+      } finally { childStore.close(); }
+    })();
+    await assert.rejects(inspectInputs("{}"));
+    await assert.rejects(inspectInputs('{"createSession":true}'));
+    const reportInputs = await inspectInputs(inputs);
+    assert.equal(reportInputs.children.length, 1);
+    assert.equal(reportInputs.children[0].checkpoint, checkpointDigest(saved));
+    const accessArgs = [staged.root, String(peerId), db, inputs];
+    const rotation = await invoke("prepare-inputs", await mkdtemp(path.join(parent, "inputs-")),
+      String(auto.pid), String(process.pid), ...accessArgs);
+    await auto.stop();
+    lastPipe.close();
+    await writeFile(config, await readFile(rotation.config));
+    const current = projectHost(t);
+    assert.equal(await current.load({ ...rotation, privateCreation: true }), true);
+    await arm(current.pid, process.pid, rotation.root);
+    for (let i = 0; i < 50 && !(await readdir(rotation.root)).includes("detected"); i++) await delay(100);
+    await assert.rejects(invoke("pair-inputs", rotation.root, ...accessArgs.slice(0, -1), '{"files":true}'));
+    const paired = await invoke("pair-inputs", rotation.root, ...accessArgs);
+    assert.equal(paired.enabled, false);
+    const activate = () => invoke("activate-inputs", rotation.root, ...accessArgs);
+    const issued = await activate();
+    assert.deepEqual(issued, { enabled: true, revision: 2, modelCount: 2, inputs: JSON.parse(inputs) });
+    await assert.rejects(activate());
+    const set = await openPilotSet([paired.pairing]);
+    t.after(() => set.close());
+    assert.equal(set.unavailable, 0);
+    assert.equal(set.pilots.length, 2);
+    const [p, sub] = set.pilots;
+    assert.equal(p!.renewal?.textWindow, digest);
+    assert.equal(p!.ownerText?.files, true);
+    assert.equal(p!.ownerText?.createSession, true);
+    assert.equal(sub!.source, source);
+    assert.deepEqual(sub!.ownerText, { ...access, peerId: peerId + 1, source });
+    const rootLink = await ready({ pilot: p! });
+    assert.deepEqual(await rootLink.attach(boundary, undefined, boundary.ids.length), boundary);
+    assert.ok((await rootLink.read(undefined, true)).compact);
+    assert.deepEqual(await (await ready({ pilot: sub! })).attach(saved), saved);
+    const after = new BridgeStore(db, { applications: [openCodeStorage(true)] });
+    try {
+      const journal = openCodeJournal(after)!;
+      journal.scopeToCatalog(() => true);
+      assert.equal(journal.byPeer(peerId)!.permissionRevision, 2);
+      assert.equal(journal.byPeer(peerId + 1)!.id, childId);
+      assert.deepEqual(journal.boundary(childId), saved);
+      assert.equal(after.getValue("vk-inbound-cursor:" + peerId), 10);
+    } finally { after.close(); }
   });
 
 test("owner pairing survives a Desktop PID change and either startup order without reapproval",

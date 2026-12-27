@@ -3,8 +3,8 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { BridgeStore } from "../src/bridge/store.js";
-import { migrateBindingProviders } from "../src/bridge/application-schema.js";
-import { replaceModelAccess } from "../src/opencode/model-access.js";
+import { assertRollbackQueuesEmpty, migrateBindingProviders } from "../src/bridge/application-schema.js";
+import { replaceModelAccess, replaceInputAccess } from "../src/opencode/model-access.js";
 import { inspectBinding } from "../src/opencode/inspection.js";
 import { checkpointDigest } from "../src/opencode/session.js";
 
@@ -89,6 +89,65 @@ test("revocation never approves a broader provider catalog or an unpinned altern
   assert.throws(() => inspect({ ...models, ids: [...models.ids, "v3"] }));
   assert.throws(() => inspect({ ...models, providerID: "unknown" }));
   assert.deepEqual(journal.window(off), window);
+});
+
+test("a paired project can grant and withdraw files and compaction without changing addresses or authorizing old input", t => {
+  const { db, journal, store, request } = fixture(t);
+  const expected = replaceModelAccess(db, request);
+  const old = store.prepareIngress(input);
+  const original = db.prepare("SELECT * FROM opencode_sessions").get();
+  const change = { ...request, expected, inputs: { files: true, compact: true } as const };
+  assertRollbackQueuesEmpty(db);
+  const issued = replaceInputAccess(db, change);
+  assert.deepEqual(issued, { ...expected, files: true, compact: true, permissionRevision: 2 });
+  assert.throws(() => assertRollbackQueuesEmpty(db), /Cannot roll back/u);
+  assert.throws(() => migrateBindingProviders(db, "legacy"), /extended application permissions/u);
+  assert.throws(() => replaceInputAccess(db, change));
+  assert.deepEqual(journal.admission(issued), { window, legacyTextCount: 2 });
+  assert.equal(store.prepareIngress(input).receipt.address, old.receipt.address);
+  const files = replaceInputAccess(db, { ...change, expected: issued, inputs: { files: true } });
+  assert.deepEqual(files, { ...expected, files: true, permissionRevision: 3 });
+  const revoked = replaceInputAccess(db, { ...change, expected: files, inputs: {} });
+  assert.deepEqual(revoked, { ...expected, permissionRevision: 4 });
+  assertRollbackQueuesEmpty(db);
+  assert.deepEqual(db.prepare("SELECT * FROM opencode_sessions").get(), original);
+  assert.deepEqual(journal.window(revoked), window);
+  assert.ok(store.receiveInput(input, Date.now(), old));
+  assert.equal(store.currentInput(input), false);
+});
+
+test("changing project inputs cannot select a different model, a new address or an unsettled boundary", t => {
+  const { db, store, journal, request } = fixture(t);
+  const expected = replaceModelAccess(db, request);
+  const change = { ...request, expected, inputs: { compact: true } as const };
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  for (const delta of [{ checkpoint: "bad" }, { window: "0".repeat(64) }, { expected: request.expected },
+    { inputs: {} }, { inputs: { files: false } }, { inputs: { createSession: true } },
+    { models: { ...models, ids: ["v1"] } }, { expected: { ...expected, peerId: 2_000_000_030 } }])
+    assert.throws(() => replaceInputAccess(db, { ...change, ...delta } as typeof change));
+  assert.equal(db.prepare("SELECT total_changes()").pluck().get(), before);
+  store.setValue("oc-compact:" + expected.id, { id: randomUUID() });
+  assert.throws(() => replaceInputAccess(db, change));
+  store.setValue("oc-compact:" + expected.id, null);
+  db.exec("CREATE TRIGGER fail_input BEFORE UPDATE OF value ON bridge_values WHEN OLD.key GLOB 'oc-window:*' BEGIN SELECT RAISE(ABORT, 'simulated'); END;");
+  assert.throws(() => replaceInputAccess(db, change), /simulated/u);
+  assert.deepEqual(journal.byPeer(peerId), expected);
+  assertRollbackQueuesEmpty(db);
+});
+
+test("an extended input policy and its format marker must agree in both directions", t => {
+  for (const extended of [false, true]) {
+    const { db, journal, request } = fixture(t);
+    const expected = replaceModelAccess(db, request);
+    if (extended) {
+      replaceInputAccess(db, { ...request, expected, inputs: { files: true } });
+      db.exec("UPDATE bridge_values SET value=json_remove(value,'$.format') WHERE key GLOB 'application-access:*'");
+    } else {
+      db.exec("UPDATE bridge_values SET value=json_set(value,'$.format',2) WHERE key GLOB 'application-access:*'");
+    }
+    assert.throws(() => journal.byPeer(peerId), /quarantined/u);
+    assert.ok(journal.ownsPeer(peerId));
+  }
 });
 
 test("a stale plan, non-idle state, invalid models and a failed commit preserve the entire prior policy", t => {

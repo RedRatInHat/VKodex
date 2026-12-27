@@ -4,7 +4,7 @@ import { z } from "zod";
 import { readPermissions } from "../bridge/application-access.js";
 import type { OpenCodeBinding } from "./journal.js";
 import { modelGrant, type ModelGrant } from "./models.js";
-import { validInputScope } from "./capabilities.js";
+import { inputFlags, projectInputs, validInputScope } from "./capabilities.js";
 import { sessionHistoryLimit } from "./session.js";
 
 const admission = z.object({ tag: z.string().regex(/^[a-f0-9]{64}$/u), floor: z.number().int().safe().positive(),
@@ -17,7 +17,7 @@ const versioned = z.object({
   version: z.literal(2), permissionRevision: z.number().int().safe().positive(), window: admission.nullable(),
   legacyTextCount: z.number().int().min(0).max(sessionHistoryLimit),
 }).strict();
-const rights = z.object({ catalog: modelGrant, select: z.boolean() }).strict();
+const rights = projectInputs.extend({ catalog: modelGrant, select: z.boolean() });
 
 // A plugin may continue to verify its own current model after the owner
 // has disabled changes from VK. The text-only plugin enforces its witness.
@@ -58,8 +58,11 @@ export function readOpenCodeAccess(db: Database, id: string, address: string) {
   if (!record) return { binding: base, window, legacyTextCount };
   if (!base.ownerText || base.compact || base.files || (base.models ? legacyTextCount !== 0 : !legacyTextCount))
     throw Error("Incompatible OpenCode scope");
-  const { catalog, select } = rights.parse(record.rights);
-  const binding: OpenCodeBinding = { ...base, permissionRevision: record.revision };
+  const { catalog, select, ...inputs } = rights.parse(record.rights);
+  if (!!(inputs.compact || inputs.files) !== (record.format === 2) ||
+      (record.format === 2 && (!window || !legacyTextCount || !select)))
+    throw Error("Expected a renewed model grant");
+  const binding: OpenCodeBinding = { ...base, ...inputFlags(inputs), permissionRevision: record.revision };
   if (select) binding.models = catalog;
   else {
     delete binding.models;

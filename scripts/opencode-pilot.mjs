@@ -11,10 +11,12 @@ import { z } from "zod";
 import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-state.js";
 import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
-import { commission, directoryId, inspectPilotHost, verifyCreationSource, verifyCreationUpgrade, verifyModelSource } from "../dist/src/opencode/pipe.js";
+import { commission, directoryId, inspectPilotHost, verifiedChildren, verifyCreationSource, verifyCreationUpgrade,
+  verifyInputUpgrade, verifyModelSource } from "../dist/src/opencode/pipe.js";
+import { checkpointDigest } from "../dist/src/opencode/session.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { desktopWitness, existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
-import { combined, hasInputCapabilities, inputCapabilities } from "../dist/src/opencode/capabilities.js";
+import { combined, hasInputCapabilities, inputCapabilities, projectInputs } from "../dist/src/opencode/capabilities.js";
 
 const base = fileURLToPath(new URL("../", import.meta.url));
 const fs = new DefaultFilesystem();
@@ -168,22 +170,32 @@ async function accessPlan(file, directory, peer, request, hostId, replaced = fal
   if (replaced) await verifyStageFiles(root, stage);
   else await verifyProjectEntry(root, stage);
   let predecessor;
-  if (hostId !== undefined || request.createSession) {
+  if (hostId !== undefined || request.createSession || request.inputs) {
     check(/^[1-9]\d{0,8}$/u.test(hostId));
     const args = [path.join(root, "private"), pinHash(pin), token, Number(hostId)];
-    if (request.createSession) predecessor = await verifyCreationUpgrade(...args);
+    if (request.inputs) predecessor = await verifyInputUpgrade(...args);
+    else if (request.createSession) predecessor = await verifyCreationUpgrade(...args);
     else await verifyModelSource(...args);
   }
-  const { planRenewedModelAccess, planCreationUpgrade } = await import("../dist/src/opencode/model-access.js");
+  const { planRenewedModelAccess, planCreationUpgrade, planInputUpgrade } = await import("../dist/src/opencode/model-access.js");
+  const children = request.inputs ? await verifiedChildren(root, pin, Number(hostId)) : [];
   const { default: Database } = await import("better-sqlite3");
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
   try {
-    const plan = request.createSession ? planCreationUpgrade(db, pin, predecessor.history) :
+    const plan = request.inputs ? planInputUpgrade(db, pin, predecessor.history, request.inputs, children.map(c => c.pin)) :
+      request.createSession ? planCreationUpgrade(db, pin, predecessor.history) :
       planRenewedModelAccess(db, pin, request);
     const receipt = { checkpoint: plan.change.checkpoint, previous: pinHash(pin),
       candidate: pinHash(plan.pin), revision: plan.change.expected.permissionRevision ?? 0,
-      modelCount: plan.change.models.ids.length, ...(request.createSession && { createSession: true }) };
-    return { receipt, pin, token, root, stage, plan };
+      modelCount: plan.change.models.ids.length, ...(request.createSession && { createSession: true }),
+      ...(request.inputs && { inputs: plan.change.inputs, control: predecessor.revision,
+        children: plan.change.project.members.map(({ pin, checkpoint }, i) =>
+          ({ approval: pinHash(pin), checkpoint: checkpointDigest(checkpoint), control: children[i].revision })) }) };
+    const recheck = request.inputs ? () => {
+      predecessor.recheck();
+      for (const child of children) child.recheck();
+    } : undefined;
+    return { receipt, pin, token, root, stage, plan, recheck };
   } finally { db.close(); }
 }
 
@@ -206,22 +218,40 @@ async function pairAccess(request, apply, directory, previous, peer, file) {
   const read = async name => JSON.parse(Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8"));
   const stage = header.parse(await read("stage.json"));
   if (request.createSession) check(stage.createdLinks);
-  const old = await accessPlan(file, previous, peer, request, request.createSession ? stage.host.pid : undefined, true);
+  if (request.inputs) check(stage.createdCapabilities);
+  const old = await accessPlan(file, previous, peer, request, request.createSession || request.inputs ? stage.host.pid : undefined, true);
   check(stage.existing && stage.existing.directoryId === old.stage.existing.directoryId &&
     stage.renewalOf === old.receipt.previous && JSON.stringify(await read("model-plan.json")) === JSON.stringify(old.receipt));
   await verifyProjectEntry(root, stage, old);
   const source = { directory: path.join(old.root, "private"), activation: old.token, approval: old.receipt.previous,
-    ...(request.createSession && { addCreation: true }) };
+    ...(request.createSession && { addCreation: true }), ...(request.inputs && { changeInputs: true }) };
   const { pin } = old.plan;
-  if (apply) {
-    if (!request.createSession) await verifyModelSource(source.directory, source.approval, source.activation, stage.host.pid);
-    const { activateModelAccess } = await import("../dist/src/opencode/model-activation.js");
-    const candidate = pilotPin.parse({ ...pin, pid: stage.host.pid, ppid: stage.app.pid });
-    return activateModelAccess(file, path.join(root, "private"), pinHash(candidate), old.plan.change);
+  const candidate = pilotPin.parse({ ...pin, pid: stage.host.pid, ppid: stage.app.pid });
+  const children = (old.plan.change.project?.members ?? []).map(({ pin }) =>
+    pilotPin.parse({ ...pin, pid: stage.host.pid, ppid: stage.app.pid }));
+  async function verifyChildren() {
+    const current = await verifiedChildren(root, candidate, stage.host.pid);
+    check(current.length === children.length && current.every((c, i) => pinHash(c.pin) === pinHash(children[i])));
   }
-  return activate("pair-renewal", root, peer, pin.target.sessionID, pin.witness.selection.agent,
+  if (apply) {
+    if (!request.createSession && !request.inputs)
+      await verifyModelSource(source.directory, source.approval, source.activation, stage.host.pid);
+    const { activateModelAccess } = await import("../dist/src/opencode/model-activation.js");
+    if (request.inputs) await verifyChildren();
+    return activateModelAccess(file, path.join(root, "private"), pinHash(candidate), old.plan.change, old.recheck);
+  }
+  const paired = await activate("pair-renewal", root, peer, pin.target.sessionID, pin.witness.selection.agent,
     pin.witness.selection.model.providerID, pin.witness.selection.model.modelID,
     { old: old.pin, renewal: pin.renewal, upgrade: { pin, source } });
+  // The parent is disabled. Each previously bound child gets an independent
+  // new local pairing and keeps its exact old audience, witness and grant.
+  if (request.inputs) {
+    for (const child of children)
+      await installChild(root, candidate, child, stage.host, stage.app, old.recheck);
+    await verifyChildren();
+    old.recheck();
+  }
+  return paired;
 }
 
 async function expired(directory, peer) {
@@ -414,7 +444,8 @@ async function activate(command, directory, peer, sessionID, agent, providerID, 
   check(await running());
   if (normal) await json(file("ready-" + token), { enabled: !upgrade, revision: randomUUID() });
   else await write(file("ready-" + token), "ready");
-  if (upgrade) return { pairing, mode: upgrade.source.addCreation ? "owner-text-create" : "owner-text-model",
+  if (upgrade) return { pairing, mode: upgrade.source.changeInputs ? "owner-text-inputs" :
+    upgrade.source.addCreation ? "owner-text-create" : "owner-text-model",
     enabled: false, expires: null };
   if (explicit) return { pairing, mode: "owner-text-capabilities", capabilities: explicit, expires: stage.expires };
   return normal ? { pairing, mode: models ? "owner-text-model" : compact ? "owner-text-compact" : files ? "owner-text-files" : createSession ? "owner-text-create" : "owner-text", expires: stage.expires } :
@@ -439,24 +470,33 @@ async function pairCreated(directory, originalPeer, file, ticket, peer, hostId, 
   await verify();
   const { planCreatedAccess } = await import("../dist/src/opencode/created-access.js");
   const { default: Database } = await import("better-sqlite3");
-  const child = path.join(root, safeName(id));
-  check(!await exists(child));
   const { host, app } = await inspectPilotHost(Number(hostId));
   const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
   try {
     const plan = () => pilotPin.parse({ ...planCreatedAccess(db, pin, id, Number(peer), requested), pid: host.pid, ppid: app.pid });
     const candidate = plan();
-    const pairing = path.join(child, "private");
-    await fs.ensureProtectedDirectory(child);
-    await commission(pairing, { pin: candidate, staged: true, directoryId: directoryId(pin.target.directory),
-      source: id, peerId: Number(peer), activation: id, host, app, replies: [] });
-    await json(path.join(child, "stage.json"), { source: id, protocol: pilotProtocol });
-    await json(path.join(child, "approval-" + id + ".json"), { approval, pin: candidate });
-    await verify();
-    check(pinHash(plan()) === pinHash(candidate) && !await exists(path.join(child, "stopped")));
-    await json(path.join(child, "ready-" + id), { enabled: true, revision: randomUUID() });
+    const pairing = await installChild(root, pin, candidate, host, app, async () => {
+      await verify();
+      check(pinHash(plan()) === pinHash(candidate));
+    });
     return { pairing, mode: "created", enabled: true, bound: false };
   } finally { db.close(); }
+}
+
+async function installChild(root, parent, candidate, host, app, verify) {
+  const { source: id, peerId } = candidate.ownerText;
+  const child = path.join(root, safeName(id));
+  check(!await exists(child));
+  const pairing = path.join(child, "private");
+  await fs.ensureProtectedDirectory(child);
+  await commission(pairing, { pin: candidate, staged: true, directoryId: directoryId(parent.target.directory),
+    source: id, peerId, activation: id, host, app, replies: [] });
+  await json(path.join(child, "stage.json"), { source: id, protocol: pilotProtocol });
+  await json(path.join(child, "approval-" + id + ".json"), { approval: pinHash(parent), pin: candidate });
+  await verify();
+  check(!await exists(path.join(child, "stopped")));
+  await json(path.join(child, "ready-" + id), { enabled: true, revision: randomUUID() });
+  return pairing;
 }
 
 try {
@@ -468,11 +508,14 @@ try {
     (["pair-models", "activate-models"].includes(command) && args.length === 6) ||
     (command === "prepare-creation" && args.length === 6) ||
     (["inspect-creation", "pair-creation", "activate-creation"].includes(command) && args.length === 4) ||
+    (command === "prepare-inputs" && args.length === 7) ||
+    (["inspect-inputs", "pair-inputs", "activate-inputs"].includes(command) && args.length === 5) ||
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
     (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (["pair-owner-model", "pair-owner-capabilities"].includes(command) && [9, 10].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact", "pair-owner-files", "pair-owner-create"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   let request;
+  if (command.endsWith("-inputs")) request = { inputs: projectInputs.parse(JSON.parse(args.pop())) };
   if (command.endsWith("-creation")) request = { createSession: true };
   if (command.endsWith("-models")) {
     const [providerID, ids] = args.splice(command === "inspect-models" ? 3 : args.length - 2, 2);

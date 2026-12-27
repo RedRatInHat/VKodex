@@ -8,6 +8,15 @@ export const inputCapabilities = z.object({
 }).strict();
 export type Capabilities = z.infer<typeof inputCapabilities>;
 
+// An explicit replacement, including {} to withdraw both permissions.
+// The provider, model catalog and ability to create sessions are separate.
+export const projectInputs = inputCapabilities.pick({ files: true, compact: true });
+export type ProjectInputs = z.infer<typeof projectInputs>;
+
+export function inputFlags(value: ProjectInputs) {
+  return { ...(value.compact && { compact: true as const }), ...(value.files && { files: true as const }) };
+}
+
 export function hasInputCapabilities({ compact, files, models }: Capabilities) {
   return !!(compact || files || models);
 }

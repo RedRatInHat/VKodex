@@ -9,7 +9,7 @@ import { DefaultFilesystem, WindowsDpapiProtector } from "../desktop/managed-wor
 import { readWindowsProcessIdentityAsync, readWindowsProcessPair } from "../desktop/windows-process-identity.js";
 import { PilotClient } from "./pilot-client.js";
 import { readControl, type ConnectionControl } from "./connection-control.js";
-import { MAX_PILOT_CONNECTIONS, permitsInput, pilotHello, pilotPin, pinCurrent, pinHash, renewalForPin } from "./pilot.js";
+import { inputTransition, MAX_PILOT_CONNECTIONS, permitsInput, pilotHello, pilotPin, pinCurrent, pinHash, renewalForPin } from "./pilot.js";
 import { hasInputCapabilities } from "./capabilities.js";
 import { protectedText } from "./text.js";
 import type { OpenCodePilot } from "./router.js";
@@ -35,8 +35,10 @@ const config = z.object({ pin: pilotPin, host: identity, app: identity, source: 
 type Pair = z.infer<typeof config>;
 const programs = z.object({ host: z.string().min(1), app: z.string().min(1) }).strict();
 const sealed = z.object({ config, programs: programs.optional(), secret: z.string().regex(/^[a-f0-9]{64}$/),
-  textProcess: z.object({ pid: positive, ppid: positive, beforeCreation: z.literal(true).optional() }).strict().optional() })
+  textProcess: z.object({ pid: positive, ppid: positive, beforeCreation: z.literal(true).optional(),
+    beforeInputs: z.literal(true).optional() }).strict().optional() })
   .strict().refine(pair => !pair.textProcess?.beforeCreation || pair.config.pin.ownerText?.createSession)
+  .refine(pair => !pair.textProcess?.beforeInputs || pair.config.pin.ownerText?.files || pair.config.pin.ownerText?.compact)
   .refine(pair => (pair.config.pin.expires === null) === !!pair.programs &&
     (!pair.textProcess || (pair.programs && pair.config.pin.renewal && pair.config.pin.ownerText?.models)));
 const file = "opencode-pilot.v1.dpapi";
@@ -100,7 +102,7 @@ function checkPath(directory: string) {
 
 // Deliberately not exposed to VK. Never rotate/replace a live operator pin.
 export async function commission(directory: string, value: unknown,
-  original?: { directory: string; activation: string; approval: string; addCreation?: true }): Promise<void> {
+  original?: { directory: string; activation: string; approval: string; addCreation?: true; changeInputs?: true }): Promise<void> {
   checkPath(directory);
   const pair = config.parse(value);
   await validate(pair);
@@ -108,7 +110,11 @@ export async function commission(directory: string, value: unknown,
   // Only a verified predecessor can supply the historical process IDs.
   // Recompute the complete old pin from the candidate before sealing it.
   let textProcess;
-  if (original?.addCreation) {
+  if (original?.changeInputs) {
+    if (original.addCreation || !approved) throw Error("Invalid input upgrade");
+    const prior = await verifyInputUpgrade(original.directory, original.approval, original.activation, pair.host.pid);
+    textProcess = inputTransition(prior.pin, prior.history, pair.pin);
+  } else if (original?.addCreation) {
     const prior = await verifyCreationUpgrade(original.directory, original.approval, original.activation, pair.host.pid);
     const { pin } = pair;
     if (!approved || !pin.ownerText?.createSession || !pin.ownerText.models || !pin.renewal ||
@@ -183,17 +189,43 @@ export async function verifyCreationSource(directory: string, approval: string, 
 
 export async function verifyCreationUpgrade(directory: string, approval: string, activation: string, hostPid: number) {
   const { process, history } = await verifySource(directory, approval, activation, hostPid, "add-creation");
-  if (!history || history.beforeCreation) throw Error("Missing original text process");
+  if (!history || history.beforeCreation || history.beforeInputs) throw Error("Missing original text process");
   return { process, history };
 }
 
+export async function verifyInputUpgrade(directory: string, approval: string, activation: string, hostPid: number) {
+  const { pin, history, revision, recheck } = await verifySource(directory, approval, activation, hostPid, "change-inputs");
+  if (!history) throw Error("Missing original text process");
+  return { pin, history, revision, recheck };
+}
+
+// Operator rotations must account for every prior approval. A partial
+// directory read is safe for startup discovery but never for a transfer.
+export async function verifiedChildren(root: string, parent: Pair["pin"], hostPid: number) {
+  if (!parent.ownerText?.createSession) return [];
+  const children = approvedChildren(root, parent);
+  const ids = await children.ids(true);
+  if (ids.size >= MAX_PILOT_CONNECTIONS) throw Error("Too many OpenCode registrations");
+  const result = [];
+  for (const id of ids) {
+    const child = await children.read(id);
+    if (!child?.control.enabled) throw Error("Inactive OpenCode child registration");
+    const source = await verifySource(child.pairing, pinHash(child.pin), id, hostPid, "child");
+    if (source.revision !== child.control.revision) throw Error("Changed OpenCode child control");
+    result.push({ pin: source.pin, revision: source.revision, recheck: source.recheck });
+  }
+  return result;
+}
+
 async function verifySource(directory: string, approval: string, activation: string, hostPid: number,
-  use: "model" | "creation" | "add-creation") {
+  use: "model" | "creation" | "add-creation" | "change-inputs" | "child") {
   const pair = await readPair(directory);
   try {
     const { settings, approved, ready } = pair;
     const { renewal, ownerText } = settings.pin;
-    const granted = use === "model" ? renewal && !ownerText?.models :
+    const granted = use === "child" ? "receipt" in settings.pin.witness && settings.source === activation :
+      use === "change-inputs" ? renewal && ownerText?.models :
+      use === "model" ? renewal && !ownerText?.models :
       use === "add-creation" ? renewal && ownerText?.models && !ownerText.createSession : ownerText?.createSession;
     if (!approved || !ready || !settings.directoryId || !granted ||
         settings.activation !== activation || pinHash(settings.pin) !== approval)
@@ -201,10 +233,14 @@ async function verifySource(directory: string, approval: string, activation: str
     const control = readControl(ready);
     if (!control.enabled) throw Error("Disabled OpenCode registration");
     await verifyHost(hostPid, approved);
-    const current = readControl(ready);
-    if (!permitted(directory, settings) || !current.enabled || current.revision !== control.revision)
-      throw Error("Changed OpenCode registration");
-    return { process: { pid: settings.pin.pid, ppid: settings.pin.ppid }, history: pair.textProcess };
+    const recheck = () => {
+      const current = readControl(ready);
+      if (!permitted(directory, settings) || !current.enabled || current.revision !== control.revision)
+        throw Error("Changed OpenCode registration");
+    };
+    recheck();
+    return { process: { pid: settings.pin.pid, ppid: settings.pin.ppid }, history: pair.textProcess,
+      pin: settings.pin, revision: control.revision, recheck };
   } finally { pair.key.fill(0); }
 }
 

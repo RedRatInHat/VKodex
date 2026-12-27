@@ -10,7 +10,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { availableModels, modelGrant } from "../src/opencode/models.js";
-import { pilotPin, pinHash, renewalForPin, type PilotPin } from "../src/opencode/pilot.js";
+import { inputTransition, pilotPin, pinHash, renewalForPin, type PilotPin } from "../src/opencode/pilot.js";
 import { planRenewedModelAccess, replaceModelAccess } from "../src/opencode/model-access.js";
 import { checkpointDigest, OpenCodeSession, type TextInput } from "../src/opencode/session.js";
 import { BridgeStore } from "../src/bridge/store.js";
@@ -323,6 +323,29 @@ test("model permissions on a renewed text session preserve its window, history a
   assert.equal(approved.change.window, window.tag);
   assert.equal(approved.change.expected.permissionRevision, 1);
   assert.deepEqual(approved.pin, creating);
+  const { planInputUpgrade } = await import("../src/opencode/model-access.js");
+  const textOrigin = { ...history, beforeCreation: true as const };
+  const inputs = { compact: true, files: true } as const;
+  const rich = planInputUpgrade(db, creating, textOrigin, inputs);
+  assert.deepEqual(rich.pin.ownerText, { ...creating.ownerText, ...inputs });
+  assert.equal(rich.change.window, window.tag);
+  assert.equal(rich.change.checkpoint, checkpointDigest(oldHistory));
+  assert.equal(rich.change.expected.permissionRevision, 1);
+  assert.notEqual(renewalForPin(rich.pin, textOrigin)?.textWindow, window.tag);
+  assert.equal(renewalForPin(rich.pin, { ...textOrigin, beforeInputs: true })?.textWindow, window.tag);
+  const restarted = { ...rich.pin, pid: 300, ppid: 301 };
+  const prior = inputTransition(creating, textOrigin, restarted);
+  assert.deepEqual(prior, { ...textOrigin, beforeInputs: true });
+  assert.deepEqual(inputTransition(restarted, prior, creating), textOrigin);
+  assert.throws(() => inputTransition(restarted, textOrigin, creating));
+  assert.throws(() => inputTransition(creating, textOrigin, { ...restarted, target: { ...restarted.target, projectID: "other" } }));
+  for (const change of [{ createSession: undefined }, { ownerId: 5454 }, { models: { ...grant, ids: ["v1"] } }])
+    assert.throws(() => inputTransition(creating, textOrigin, { ...restarted, ownerText: { ...restarted.ownerText!, ...change } }));
+  assert.throws(() => planInputUpgrade(db, creating, history, inputs));
+  assert.throws(() => planInputUpgrade(db, creating, textOrigin, {}));
+  assert.throws(() => planInputUpgrade(db, { ...creating, expires: Date.now() + 1000 }, textOrigin, inputs));
+  assert.throws(() => planInputUpgrade(db, { ...creating, ownerText: { ...creating.ownerText!,
+    models: { ...grant, ids: ["v1"] } } }, textOrigin, inputs));
   assert.throws(() => planCreationUpgrade(db, reloaded, { ...history, pid: 39 }));
   assert.throws(() => planCreationUpgrade(db, approved.pin, history));
   assert.throws(() => planCreationUpgrade(db, { ...reloaded, target: { ...reloaded.target, projectID: "other" } }, history));
