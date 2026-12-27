@@ -6,7 +6,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { writeFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { writeFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
@@ -17,15 +17,21 @@ import { gunzipSync, zstdDecompressSync } from "node:zlib";
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const [exe, historyMode = "paginated", client = "primary-local-test"] = process.argv.slice(2);
 const goalTest = process.argv.slice(5).includes("--goal-resume");
+const editTest = process.argv.slice(5).includes("--last-text-edit");
+const crashDuringEdit = process.argv.slice(5).includes("--crash-before-admission");
+const afterAnswer = process.argv.slice(5).includes("--after-answer");
 const standalone = process.argv.slice(5).includes("--standalone");
 assert(isAbsolute(exe) && isAbsolute(repo));
 assert(["paginated", "legacy"].includes(historyMode));
+assert(!editTest || (!goalTest && historyMode === "paginated"), "Edits require a separate paginated test");
+assert(editTest || !(crashDuringEdit || afterAnswer), "Edit options require --last-text-edit");
 import { companionRpc, CompanionRoutes } from "../dist/src/desktop/companion.js";
 import { companionSpec } from "../dist/src/desktop/companion-profile.js";
 import { bindingSource } from "../dist/src/desktop/companion-bindings.js";
 import { BridgeStore } from "../dist/src/bridge/store.js";
 import { TaskPanels } from "../dist/src/bridge/panels.js";
-import { AccessGate } from "../dist/src/bridge/delivery.js";
+import { AccessGate, DeliveryWorker } from "../dist/src/bridge/delivery.js";
+import { TaskManager } from "../dist/src/bridge/manager.js";
 import { ConnectedDesktopTasks } from "../dist/src/desktop/desktop-tasks.js";
 import { DesktopTaskStateTransport } from "../dist/src/desktop/state-transport.js";
 import { createDesktopRouting } from "../dist/src/desktop/desktop-routing.js";
@@ -37,11 +43,11 @@ function check(name, condition, details = undefined) {
   checks.push(name);
   console.log("PASS", name, details === undefined ? "" : JSON.stringify(details));
 }
-async function until(name, pred, ms = 7000) {
+async function until(name, pred, ms = 7000, interval = 25) {
   const now = Date.now();
   while (Date.now() - now < ms) {
     if (pred()) return;
-    await delay(25);
+    await delay(interval);
   }
   throw Error("Timeout: " + name);
 }
@@ -258,6 +264,147 @@ async function openPrimary(spec) {
   };
 }
 const txt = (text) => [{ type: "text", text, text_elements: [] }];
+
+// Observe the isolated owner's durable handoff. Do not inject a special RPC
+// or silently pass if admission has already won the race.
+async function interruptPreparation(operation) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const names = readdirSync(home).filter(name => /^state_\d+\.sqlite$/u.test(name));
+  assert.equal(names.length, 1);
+  const file = join(home, names[0]);
+  assert.equal(realpathSync.native(file), file);
+  assert.equal(dirname(realpathSync.native(root)), temp);
+  const owner = child, terminal = exited;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=500");
+    const installed = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vkodex_prepared_edits_v1'");
+    await until("unsubmitted edit", () => installed.get() && db.prepare(
+      "SELECT 1 FROM vkodex_prepared_edits_v1 p JOIN vkodex_thread_edits_v1 e USING(operation, thread_id, fingerprint) " +
+      "WHERE p.operation=? AND e.state='replaced' AND e.turn_id IS NULL",
+    ).get(operation), 9000, 1);
+    assert(owner === child && owner.spawnfile === exe && owner.pid > 0 && owner.exitCode === null && owner.signalCode === null);
+    assert(owner.kill("SIGKILL"));
+    const status = await Promise.race([terminal, delay(9000, null, { ref: false })]);
+    assert(status && status[0] !== 0);
+    assert(db.prepare("SELECT 1 FROM vkodex_prepared_edits_v1 WHERE operation=?").get(operation));
+  } finally { db.close(); }
+}
+
+async function testLastTextEdit() {
+  const file = join(root, "vkodex.sqlite"), peerId = 2_000_000_002;
+  const access = { ownerId: 111, groupId: 222 };
+  const openStore = () => {
+    const store = new BridgeStore(file);
+    store.assertPrimaryHome(home);
+    store.assertOwner(access.ownerId, access.groupId);
+    return store;
+  };
+  let store = openStore();
+  const profile = { protocol: 1, client, home, port, token, threads: [], allowLastTextEdit: true,
+    bindingSource: bindingSource(file, home) };
+  const primary = () => openPrimary(JSON.parse(companionSpec(profile)));
+  const forbidden = () => assert.fail("unexpected fallback or external effect");
+  const sent = [], writes = [];
+  const chat = {
+    async sendChecked(id, view, _, claim) {
+      assert.equal(id, peerId);
+      await claim();
+      sent.push(view);
+      return { peerId, conversationMessageId: 100 + sent.length };
+    },
+    send: forbidden, edit: forbidden, delete: forbidden, findSent: forbidden,
+  };
+  let cutting = false, crashed = false;
+  const connect = async ref => {
+    routes = new CompanionRoutes([profile], [{ id: "", home }], (scope, id) => {
+      const wire = companionRpc(scope, id);
+      return { ...wire, async request(method, params, opts) {
+        if (method === "turn/start" || method === "turn/steer" || method === "edit/replace") writes.push(method);
+        if (method !== "edit/replace" || !crashDuringEdit || crashed) return wire.request(method, params, opts);
+        cutting = true;
+        const pending = wire.request(method, params, opts).then(() => false, () => true);
+        await interruptPreparation(params.operationId);
+        crashed = await pending;
+        throw new AppServerUncertainError();
+      } };
+    }, file);
+    const base = new ConnectedDesktopTasks({ listTasks: async () => [ref], listProjects: async () => [] },
+      forbidden, undefined, undefined, undefined, { companions: routes });
+    const { tasks } = createDesktopRouting(base, { readOnly: true, subscribe: forbidden, close() {} }, [], store);
+    stream = routes.forTask(ref).states.subscribe(ref, () => {}, error => { if (!cutting) assert.fail(error); });
+    await stream.start();
+    await stream.verifyOwner();
+    return new TaskManager(access, tasks, chat, store, new AccessGate(access, store));
+  };
+  try {
+    A = await primary();
+    const start = await A.request("thread/start", { model: "mock-model", modelProvider: "mock_provider", historyMode, cwd: wd });
+    const threadId = start.thread.id;
+    const ref = { hostId: "local", threadId, title: "Edit fixture", workspace: wd, updatedAt: 1 };
+    const history = async () => (await A.request("thread/turns/list", { threadId, limit: 10, itemsView: "full", sortDirection: "desc" })).data;
+    const complete = id => until("completed", () => seen(seenA, "turn/completed", id, "completed"), 12000);
+    const manual = async text => (await A.request("turn/start", { threadId, input: txt(text) })).turn.id;
+    instant = true;
+    const seed = await manual("history-seed");
+    await complete(seed);
+    const { id } = store.ensureBinding(ref);
+    store.setChat(id, peerId, 2);
+    let manager = await connect(ref);
+    const original = { peerId, senderId: access.ownerId, eventId: "message:41", text: "alpha-origin" };
+    instant = afterAnswer;
+    await manager.handle(original);
+    const first = store.editableRequest(id);
+    check("original VK request has one native turn", first?.mode === "start" && first.turnId && first.operationId);
+    await until("original reaches model", () => calls.length === 2 && seen(seenA, "turn/started", first.turnId));
+    if (afterAnswer) await complete(first.turnId);
+    check("requested edit boundary", (await history())[0].status === (afterAnswer ? "completed" : "inProgress"));
+    instant = true;
+    const change = { ...original, eventId: "message-edit:41:17", editOfMessageId: 41, vkEditedAt: 17, text: "charlie-next" };
+    await manager.handle(change);
+    if (crashDuringEdit) {
+      const key = JSON.stringify([peerId, change.eventId]);
+      check("crash retained the uncertain revision", crashed && calls.length === 2 && store.inputState(key) === "uncertain");
+      stream.close();
+      await routes.close();
+      store.close();
+      store = openStore();
+      cutting = false;
+      A = await primary();
+      const resumed = await A.request("thread/resume", { threadId, excludeTurns: true });
+      assert.equal(resumed.thread.id, threadId);
+      assert.deepEqual((await history()).map(turn => turn.id), [first.turnId, seed]);
+      manager = await connect(ref);
+      await manager.reconcileEdits();
+      const saved = store.editableRequest(id);
+      check("restored the original without replay", saved?.mode === "start" && saved.turnId === first.turnId
+        && saved.operationId === first.operationId && saved.text === original.text && saved.vkEditedAt === 17
+        && !saved.pendingEdit && !store.isReplacedTurn(store.byPeer(peerId), first.turnId) && store.inputState(key) === "done");
+      await new DeliveryWorker(chat, store, new AccessGate(access, store), 0, Date.now, 100).flush();
+      assert.equal(sent.filter(view => view.text?.startsWith("В Codex сохранился исходный запрос.")).length, 1);
+      await manager.handle({ ...change, eventId: "message-edit:41:late" });
+      assert.deepEqual(writes, ["turn/start", "edit/replace"]);
+      await manager.handle({ ...change, text: "echo-return", vkEditedAt: 18, eventId: "message-edit:41:18" });
+    }
+    const replacement = store.editableRequest(id);
+    check("confirmed exactly one new turn", replacement?.mode === "start" && replacement.turnId !== first.turnId
+      && replacement.operationId !== first.operationId && store.isReplacedTurn(store.byPeer(peerId), first.turnId));
+    await complete(replacement.turnId);
+    await manager.handle(change);
+    assert.deepEqual(writes, ["turn/start", "edit/replace", ...(crashDuringEdit ? ["edit/replace"] : [])]);
+    const turns = await history();
+    assert.deepEqual(turns.map(turn => turn.id), [replacement.turnId, seed]);
+    const inputs = turns[0].items.filter(item => item.type === "userMessage" || item.type === "steeringUserMessage");
+    check("replacement keeps the original position", inputs.length === 1 && inputs[0].clientId === replacement.operationId
+      && calls.length === 3 && calls[2].labels.includes(crashDuringEdit ? "echo-return" : "charlie-next")
+      && !calls[2].labels.includes("alpha-origin") && (!crashDuringEdit || !calls[2].labels.includes("charlie-next")));
+    stream.close();
+    await routes.close();
+    await complete(await manual("delta-alone"));
+    check("manual input still works after disconnect", calls.length === 4 && calls[3].labels.includes("delta-alone"));
+  } finally { store.close(); }
+}
+
 async function testGoalResume() {
   const file = join(root, "vkodex.sqlite");
   let store = new BridgeStore(file);
@@ -733,6 +880,7 @@ async function testCompanion() {
 
 try {
   if (goalTest) await testGoalResume();
+  else if (editTest) await testLastTextEdit();
   else await testCompanion();
   console.log("ALL PASSED", checks.length);
 } catch (e) {

@@ -205,6 +205,28 @@ npm run companion:test -- $cli legacy "VS Code"
 Для работы с ВКонтакте дополнительно настройте сообщество и доступ владельца согласно
 [основному руководству](../README.md), затем выполните `npm run desktop:start`.
 
+### Проверка правки и восстановления
+
+Для совместимой сборки VKodex-Codex после `npm run build` выполните
+следующие команды. В `$cli` укажите абсолютный путь к проверяемому
+исполняемому файлу Codex. Для отдельного `codex-app-server` добавьте
+`--standalone` в конец каждой команды.
+
+```powershell
+npm run companion:test -- $cli paginated "Codex Desktop" --last-text-edit
+npm run companion:test -- $cli paginated "Codex Desktop" --last-text-edit --after-answer
+npm run companion:test -- $cli paginated "Codex Desktop" --last-text-edit --crash-before-admission
+npm run companion:test -- $cli paginated "Codex Desktop" --last-text-edit --crash-before-admission --after-answer
+```
+
+Каждый запуск создаёт отдельный профиль и использует локальные имитации VK
+и модели. Последние две команды принудительно завершают свой дочерний
+процесс после переключения истории, пока исправленный запрос ещё не допущен
+к запуску. Тест открывает профиль заново, проверяет исходный запрос,
+повтор события VK, следующую правку и ручной ввод после отключения моста.
+Если окно сбоя пропущено, тест завершается ошибкой. Старые операции
+без явной отметки подготовки автоматически не откатываются.
+
 ## Несколько клиентов
 
 Для каждого экземпляра нужны собственные файл привязки, порт и ключ. Добавьте пути
