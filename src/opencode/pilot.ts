@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import path from "node:path";
 import { ordinaryInput } from "./text.js";
-import { desktopWait } from "./interaction.js";
+import { DesktopRequests, desktopWait } from "./interaction.js";
 import { createOrCheck, createdSession, creationRecord, creationTicket, creationMode, creationResult, type CreationClient } from "./creation.js";
 import { permittedModel, type ModelGrant, type ModelProvider } from "./models.js";
 import { combined, createdScope, inputCapabilities } from "./capabilities.js";
@@ -180,7 +180,7 @@ function refuseChangedScope(error: unknown): false {
   throw error;
 }
 
-export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink) {
+export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink, observations?: DesktopRequests) {
   const pin = pilotPin.parse(config);
   const { target, witness } = pin;
   const privateProject = () => host.project.id === target.projectID && path.isAbsolute(host.directory) &&
@@ -197,6 +197,8 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const canCreate = !!pin.ownerText?.createSession && !!host.client.session.create &&
     !!host.client.session.list && host.privateCreation?.() === true;
   const key = target.sessionID;
+  const requests = observations ?? new DesktopRequests(key);
+  if (requests.sessionID !== key) throw Error("unpaired observations");
   const prev = live.get(key);
   if (prev) { prev(); link.close(); throw Error("ambiguous host"); }
   const grant = pin.ownerText?.models;
@@ -204,7 +206,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   const models = grant && provider && { grant, provider };
   if ((grant || pin.ownerText?.files) && !provider) throw Error("Model catalog unavailable");
   let session = "receipt" in witness ? undefined : new OpenCodeSession(host.client.session, target, witness, !!pin.ownerText,
-    pin.ownerText?.compact === true, models, pin.renewal, pin.ownerText?.files ? provider : undefined);
+    pin.ownerText?.compact === true, models, pin.renewal, pin.ownerText?.files ? provider : undefined, requests);
   const epoch = randomUUID();
   let seq = 0, closed = false, running = false, attached = false, dirty = false, failed = false;
   const expiry = pin.expires === null ? undefined : setTimeout(dispose, pin.expires - Date.now());
@@ -224,7 +226,8 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
   }
   function event(raw: unknown) {
     if (closed) return;
-    const notice = session?.notice(raw);
+    // A created session may still be matching its receipt during attach.
+    const notice = !!pin.ownerText && requests.event(raw);
     if (dirty || (!notice && !concerns(raw, key))) return;
     dirty = true;
     if (attached && valid()) {
@@ -255,7 +258,7 @@ export function connectPilot(host: PluginHost, config: PilotPin, link: PilotLink
           if (op.legacyTextCount !== undefined || (op.saved && !op.saved.created)) return dispose();
           session = await createdSession(host.client.session, { ...target, sessionID: witness.fromSessionID },
             witness.receipt, witness.selection, authorized,
-            { compact: pin.ownerText?.compact, models, files: pin.ownerText?.files ? provider : undefined });
+            { compact: pin.ownerText?.compact, models, files: pin.ownerText?.files ? provider : undefined, requests });
         }
         if (!session) return dispose();
         const boundary = await session.attach(op.saved, op.uncertain, op.legacyTextCount);

@@ -2,6 +2,7 @@ import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { DesktopRequests } from "./interaction.js";
 import { bindPilotChild } from "./pilot-ipc.js";
 import { pilotPin, pinCurrent, pinHash, type PilotPin, type PluginHost } from "./pilot.js";
 
@@ -42,6 +43,9 @@ export function desktopPilot(options: DesktopLoader) {
       (pin.expires === null || (process.pid === pin.pid && process.ppid === pin.ppid)) &&
       host.project.id === pin.target.projectID && path.isAbsolute(host.directory) && !path.relative(pin.target.directory, host.directory);
     if (!allowed()) return {};
+    // Only Desktop observes permission events. A replacement relay has a
+    // new epoch but the same live tools. Never share this across loaders.
+    const observations = pin.ownerText ? new DesktopRequests(pin.target.sessionID) : undefined;
     let disposed = false, attempts = 0;
     let child: ChildProcess | undefined;
     let active: ReturnType<typeof bindPilotChild> | undefined;
@@ -66,17 +70,21 @@ export function desktopPilot(options: DesktopLoader) {
           child = undefined;
           active = undefined;
           if (disposed || !allowed()) return;
-          // Re-arm only the observation channel. No requests survive a
-          // disconnect; a new epoch must attach from the bridge checkpoint.
+          // No commands survive a disconnect. The new epoch must still
+          // attach from the bridge checkpoint and verify live history.
           attempts = Math.min(15, attempts + 1);
           timer = setTimeout(() => { void start(); }, 2000 * attempts);
           timer.unref();
         });
         // Count consecutive connection failures, not successful bridge restarts.
-        active = bindPilotChild(host, pin, next, () => { if (child === next) attempts = 0; });
+        active = bindPilotChild(host, pin, next, () => { if (child === next) attempts = 0; }, observations);
       } catch { await dispose(); }
     };
     await start();
-    return { event: async (event: unknown) => { await active?.event(event); }, dispose };
+    return { event: async (event: unknown) => {
+      if (disposed || !allowed()) return;
+      if (active && child?.connected) await active.event(event);
+      else observations?.event(event);
+    }, dispose };
   };
 }

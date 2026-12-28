@@ -171,6 +171,76 @@ for (const extended of [false, true]) test(
     assert.deepEqual(await readdir(project), ["opencode.json"]);
   });
 
+test("only the same live project loader remembers pending permissions across bridge restarts",
+  { skip: process.platform !== "win32", timeout: 60_000 }, async t => {
+    const { root, project, prompt, answer } = await invoke("prepare", realpathSync.native(tmpdir()),
+      String(process.pid), String(process.ppid));
+    const config = JSON.parse(await readFile(path.join(project, "opencode.json"), "utf8"));
+    const mod = await import(config.plugin[0]);
+    const sessionID = "ses_Wait", projectID = "global", messageID = "msg_tool", callID = "private-call";
+    const selection = { agent: "build", model: { providerID: "qa", modelID: "small" } };
+    const messages: unknown[] = [
+      { info: { sessionID, id: "msg_a", role: "user", ...selection },
+        parts: [{ id: "prt_a", sessionID, messageID: "msg_a", type: "text", text: prompt }] },
+      { info: { sessionID, id: "msg_b", role: "assistant", parentID: "msg_a", finish: "stop", time: { completed: 1 } },
+        parts: [{ id: "prt_b", sessionID, messageID: "msg_b", type: "text", text: answer, time: { end: 1 } }] },
+    ];
+    const host: PluginHost = { directory: project, project: { id: projectID }, client: { session: {
+      get: async () => ({ data: { directory: project, id: sessionID, projectID, version: "1.18.21" } }),
+      messages: async () => ({ data: messages }),
+      status: async () => ({ data: messages.length > 2 ? { [sessionID]: { type: "busy" } } : {} }),
+      promptAsync: async () => assert.fail("Reconnecting must never submit"),
+    } } };
+    const plugin = await mod.VKodexPilot(host);
+    t.after(() => plugin.dispose());
+    const { pairing } = await invoke("pair-owner", root, "2000000020", sessionID, "build", "qa", "small", "42", "101");
+    const connect = async () => {
+      const pipe = await openPilot(pairing);
+      t.after(() => pipe.close());
+      for (let i = 0; i < 100 && !pipe.pilot.connection(); i++) await delay(100);
+      const link = pipe.pilot.connection();
+      assert.ok(link);
+      return { link, close: pipe.close };
+    };
+    const first = await connect();
+    const saved = await first.link.attach();
+    messages.push({ info: { sessionID, id: "msg_c", role: "user", ...selection },
+      parts: [{ id: "prt_c", sessionID, messageID: "msg_c", type: "text", text: "manual" }] },
+    { info: { sessionID, id: messageID, role: "assistant", parentID: "msg_c" },
+      parts: [{ id: "prt_tool", sessionID, messageID, type: "tool", tool: "read", callID,
+        state: { status: "running", input: {}, time: { start: 10 } } }] });
+    const ask = (id: string, session = sessionID) => plugin.event({ event: { type: "permission.asked",
+      properties: { sessionID: session, id, tool: { messageID, callID } } } });
+    await ask("pending");
+    assert.equal((await first.link.read()).status, "permission");
+    first.close();
+    const second = await connect();
+    assert.notEqual(second.link.epoch, first.link.epoch);
+    await second.link.attach(saved);
+    assert.equal((await second.link.read()).status, "permission");
+    second.close();
+    await delay(400);
+    await plugin.event({ event: { type: "permission.replied", properties: { sessionID, requestID: "pending" } } });
+    await ask("pending");
+    await ask("foreign", "ses_other");
+    const third = await connect();
+    await third.link.attach(saved);
+    assert.equal((await third.link.read()).status, "busy");
+    third.close();
+    await delay(400);
+    await ask("new");
+    const fourth = await connect();
+    await fourth.link.attach(saved);
+    assert.equal((await fourth.link.read()).status, "permission");
+    fourth.close();
+    await plugin.dispose();
+    const replacement = await mod.VKodexPilot(host);
+    t.after(() => replacement.dispose());
+    const fresh = await connect();
+    await fresh.link.attach(saved);
+    assert.equal((await fresh.link.read()).status, "busy");
+  });
+
 test("operator builds a separate project, waits for the exact control, pairs once and can stop without a turn",
   { skip: process.platform !== "win32", timeout: 90_000 }, async t => {
     await assert.rejects(invoke("prepare", process.cwd(), String(process.pid), String(process.ppid)));

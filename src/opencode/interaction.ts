@@ -34,13 +34,15 @@ const permission = z.discriminatedUnion("type", [
 const notice = z.object({ event: permission });
 
 // A permission event by itself is never proof of an active request. Keep
-// only scoped correlations for this connection. Replies fence late updates.
+// only scoped correlations for one live Desktop loader. Replies fence late
+// updates, including when the bridge is disconnected.
 export class DesktopRequests {
   private readonly requests = new Map<string, z.infer<typeof call> | null>();
+  constructor(readonly sessionID: string) {}
 
-  event(raw: unknown, sessionID: string): boolean {
+  event(raw: unknown): boolean {
     const parsed = notice.safeParse(raw);
-    if (!parsed.success || parsed.data.event.properties.sessionID !== sessionID) return false;
+    if (!parsed.success || parsed.data.event.properties.sessionID !== this.sessionID) return false;
     const { type, properties } = parsed.data.event;
     if (type === "permission.replied") {
       this.requests.set(properties.permissionID ?? properties.requestID!, null);

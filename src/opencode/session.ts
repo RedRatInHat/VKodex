@@ -468,7 +468,6 @@ function manualSummary(first: Message[], latest: Message[], at: number, models?:
 // One existing V1 session. The caller serializes requests and owns
 // persistence. A snapshot may repeat finals; their IDs are stable outbox keys.
 export class OpenCodeSession {
-  private readonly requests = new DesktopRequests();
   private boundary?: SessionBoundary;
   private created: number | undefined;
   private pending?: InputProof;
@@ -480,10 +479,13 @@ export class OpenCodeSession {
   constructor(private readonly client: SessionClient, private readonly target: SessionTarget,
     private readonly witness?: DesktopWitness | CreationWitness, private readonly shareProgress = false,
     private readonly allowCompact = false, private readonly models?: ModelAccess,
-    private readonly renewal?: RenewalEvidence, private readonly fileProvider?: ModelProvider) {}
+    private readonly renewal?: RenewalEvidence, private readonly fileProvider?: ModelProvider,
+    private readonly requests = new DesktopRequests(target.sessionID)) {
+    if (requests.sessionID !== target.sessionID) throw new SessionScopeChanged("different observation scope");
+  }
 
   notice(raw: unknown) {
-    return this.shareProgress && this.requests.event(raw, this.target.sessionID);
+    return this.shareProgress && this.requests.event(raw);
   }
 
   private get creation() { return this.witness && "created" in this.witness ? this.witness : undefined; }
