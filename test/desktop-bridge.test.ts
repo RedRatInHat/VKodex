@@ -2620,6 +2620,39 @@ test("session dispatch checks rename access on confirmation and its direct comma
   assert.equal(s.desktop.submissions.length, 0);
 });
 
+test("Codex cards separate the observed turn, connection and this chat's pending VK results", async t => {
+  const s = setup(t);
+  const binding = s.store.ensureBinding({ ...task, sourceId: "work", sourceLabel: ".codex-work" });
+  s.store.setChat(binding.id, peerId, 17);
+  const other = s.store.ensureBinding({ ...task, threadId: "other" });
+  s.store.setChat(other.id, peerId + 1, 18);
+  s.desktop.details = { ...s.desktop.details, status: "running" };
+  s.store.enqueue("elsewhere", peerId + 1, { text: "other-chat" }, other.id);
+  s.store.enqueue("former-peer", peerId + 2, { text: "old-chat" }, binding.id);
+  s.store.enqueue("oc:not-codex", peerId, { text: "other-provider" }, binding.id);
+  s.store.enqueue("marker", peerId, { text: "thinking" }, binding.id, "activity");
+  s.store.enqueue("progress", peerId, { text: "private-progress" }, binding.id, true);
+  s.store.enqueue("answer", peerId, { text: "private-result" }, binding.id);
+  const read = async (command: string, senderId = access.ownerId) => {
+    await s.manager.handle({ ...s.input(command, peerId), senderId });
+    const panel = s.store.pendingDeliveries().filter(d => d.kind === "panel").at(-1)!;
+    assert.doesNotMatch(panel.view.text, /other-chat|old-chat|other-provider|private-|thinking/u);
+    return panel.view.text;
+  };
+  const menu = await read("/menu");
+  assert.match(menu, /Каталог: \.codex-work\nСтатус: Выполняется/u);
+  assert.match(menu, /Codex на связи\.\nК отправке в VK — 2\./u);
+  const progress = s.store.pendingDeliveries().find(d => d.key === "progress")!;
+  assert.ok(s.store.sending(progress));
+  assert.match(await read("/status"), /Доставка в VK требует сверки\./u);
+  s.store.delivered(progress, { peerId, conversationMessageId: 43 });
+  s.store.enqueue("progress", peerId, { text: "updated" }, binding.id, true);
+  const shared = await read("/menu", 999);
+  assert.match(shared, /К отправке в VK — 2\.[\s\S]*Режим просмотра/u);
+  assert.doesNotMatch(shared, /требует сверки|Сообщение в беседе продолжает/u);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
 test("menu remains usable offline and invalidates a former mutation confirmation", async t => {
   const s = setup(t); s.attach();
   await s.handle("/menu", peerId); await clickPanel(s, "Архивировать");
@@ -2628,6 +2661,9 @@ test("menu remains usable offline and invalidates a former mutation confirmation
   await s.handle("/menu", peerId);
   const menu = panelView(s);
   assert.match(menu.text, /Нет связи с задачей/u);
+  assert.match(menu.text, /Статус: состояние агента неизвестно[\s\S]*Нет связи с задачей Codex\.\nК отправке в VK — 0\./u);
+  assert.match(menu.text, /Модель: model-a \(по последним данным\)/u);
+  assert.doesNotMatch(menu.text, /Сообщение в беседе продолжает|повтори(ть)? сообщение|Следующий ход:/u);
   assert.match(menu.text, /\/open/u);
   assert.ok(menu.buttons!.some(button => button.label === "Открыть в Codex"));
   assert.equal(s.desktop.opened.length, 0);
@@ -2635,8 +2671,10 @@ test("menu remains usable offline and invalidates a former mutation confirmation
   assert.equal(s.desktop.archives.length, 0);
   assert.match(s.chat.sent.at(-1)!.view.text, /устарело/u);
   s.desktop.inspectError = null;
-  await s.handle("/menu", peerId);
+  await clickPanel(s, "Обновить");
   assert.match(panelView(s).text, /Ожидает сообщения/u);
+  assert.match(panelView(s).text, /Codex на связи\.\nК отправке в VK — 0\./u);
+  assert.doesNotMatch(panelView(s).text, /Модель: [^\n]+по последним данным/u);
 });
 
 test("ticks, snapshots and restarts never open or revive menus", async t => {
@@ -4872,7 +4910,7 @@ test("shared menu falls back to task data offline and refuses a rebind during re
   await s.manager.handle({ ...s.input("/menu", peerId), senderId: 999 });
   await s.worker.flush();
   assert.match(s.chat.sent.at(-1)!.view.text, /последние известные данные/u);
-  assert.match(s.chat.sent.at(-1)!.view.text, /Модель: model-a/u);
+  assert.match(s.chat.sent.at(-1)!.view.text, /Модель: model-a \(по последним данным\)/u);
   const count = s.chat.sent.length;
   s.desktop.inspectTask = async () => {
     s.store.stopStreaming(s.store.byPeer(peerId)!.id);

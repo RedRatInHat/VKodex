@@ -81,6 +81,10 @@ export interface TaskCard {
   readonly context?: { value: string; source: string };
 }
 
+export function taskDeliveryLine(state: { count: number; unconfirmed: boolean }): string {
+  return state.unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + state.count + ".";
+}
+
 export function taskCardLines(card: TaskCard): string[] {
   const lines = [card.title];
   if (card.catalog) lines.push("Каталог: " + card.catalog);

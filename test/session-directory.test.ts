@@ -560,6 +560,25 @@ test("a lost result after a registered write cannot be replayed by the session d
   await d.stop();
 });
 
+test("session delivery counts results separately from navigation and recognises edits of confirmed messages", async t => {
+  const f = fixture(t);
+  const d = f.directory(f.a);
+  const { id } = f.binding;
+  const key = f.scoped.outbox.session("result", id, { text: "answer" });
+  const [original] = f.scoped.outbox.pending();
+  f.store.enqueue("application:lab:session:navigation", peerId, { text: "menu" }, id, "panel");
+  f.store.enqueue("oc:another", peerId, { text: "not ours" }, id);
+  assert.equal(f.store.taskDeliveryState(id, "opencode").count, 0);
+  assert.match(f.status(id).detail, /^К отправке в VK — 1\./u);
+  assert.ok(f.store.sending(original!));
+  assert.match(f.status(id).detail, /требует сверки/u);
+  f.store.delivered(original!, { peerId, conversationMessageId: 51 });
+  assert.match(f.status(id).detail, /^К отправке в VK — 0\. Ожидание обновления меню/u);
+  f.store.enqueue(key, peerId, { text: "revision" }, id, true);
+  assert.match(f.status(id).detail, /^К отправке в VK — 1\./u);
+  await d.stop();
+});
+
 test("a held receipt stays visible until its own VK check succeeds and a duplicate never resets its age", async t => {
   const f = fixture(t);
   const d = f.directory(f.a, f.b);

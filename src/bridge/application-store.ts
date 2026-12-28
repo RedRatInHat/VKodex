@@ -102,7 +102,10 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
       // Old immutable keyboards retain their own one-shot native proofs.
       return !current || screenAction(current, r, token, context.callback?.cmid);
     },
-    queuedAt: (id: string) => owns(id) ? store.getValue<number>(queuedKey(id)) : null,
+    deliveryState: (bindingId: string) => {
+      const state = store.taskDeliveryState(bindingId, provider);
+      return { ...state, since: state.first && store.getValue<number>(queuedKey(state.first.key)) };
+    },
     marker: (key: string, peerId: number, text: string) =>
       store.enqueueApplication(provider, access, deliveryKey("marker", key), { text, silent: true }, { kind: "marker", peerId }),
     handle: (id: string) => owns(id) ? store.deliveryHandle(id) : null,

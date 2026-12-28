@@ -7,6 +7,7 @@ import type { sessionFileReader } from "./session-files.js";
 import type { ManagerRequest } from "./manager-buttons.js";
 import { ManagerCatalog, type CatalogSession } from "./manager-catalog.js";
 import { membershipIssues, type MembershipIssue } from "./session-audience.js";
+import { taskDeliveryLine } from "./interactive-view.js";
 import type { sessionCatalog } from "./session-catalog.js";
 
 // Foreground requests and observations share one sequence per session.
@@ -234,18 +235,17 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
   }
 
   private deliveryStatus(bindingId: string) {
-    const pending = this.store.outbox.pending().filter(d => d.bindingId === bindingId && d.kind !== "activity");
-    const first = pending[0];
-    const since = first && this.store.outbox.queuedAt(first.key);
+    const delivery = this.store.outbox.deliveryState(bindingId);
+    const { first, since, unconfirmed } = delivery;
     const now = this.now();
     const age = since != null && Number.isSafeInteger(since) && since <= now ? now - since : undefined;
-    const unconfirmed = pending.some(d => d.firstView);
     // A successful native observation cannot clear a held VK write.
     const current = first && this.held.get(first.peerId);
     const hold = current && current.id === first?.id ? current : undefined;
+    const waiting = first?.kind === "panel" ? "Ожидание обновления меню" : first?.kind === "delete" ? "Ожидание удаления" : "Ожидание доставки";
     const detail = (hold ? "Доставка приостановлена — " + membershipIssues[hold.reason] + ". " : "") +
-      (unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + pending.length + ".") +
-      (pending.length ? " Ожидание доставки — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "");
+      taskDeliveryLine(delivery) +
+      (first ? " " + waiting + " — " + (age === undefined ? "неизвестно" : Math.floor(age / 1000) + " с") + "." : "");
     return { detail, ok: !unconfirmed && !hold && (!first || (age !== undefined && age < 30_000)) };
   }
 

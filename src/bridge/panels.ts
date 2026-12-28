@@ -14,7 +14,7 @@ import { AccessGate } from "./delivery.js";
 import { BridgeStore } from "./store.js";
 import { nativeDenials, readbackNotice } from "./delivery-readback.js";
 import { formatHealthSummary } from "./health.js";
-import { boundedInteractiveView, inlineMenu, pageSize, taskCardLines, type MenuItem } from "./interactive-view.js";
+import { boundedInteractiveView, inlineMenu, pageSize, taskCardLines, taskDeliveryLine, type MenuItem } from "./interactive-view.js";
 import { TaskTransfers, transferStatus, type TransferredGoalUsage } from "./transfers.js";
 import { commandModel, commandPage, commandProject, commandSource, modelAlias } from "./command-selectors.js";
 
@@ -132,7 +132,7 @@ function validGoalContinuation(value: unknown): value is GoalContinuationState {
 }
 
 const unknownDetails: TaskDetails = { status: "unavailable", workspace: null, model: null, effort: null, nextModel: null, nextEffort: null, context: null };
-const statuses: Record<TaskDetails["status"], string> = { running: "Выполняется", idle: "Ожидает сообщения", failed: "Ход завершился с ошибкой", interrupted: "Ход остановлен", approval: "Нужен ответ или подтверждение", unavailable: "Нет связи с задачей" };
+const statuses: Record<TaskDetails["status"], string> = { running: "Выполняется", idle: "Ожидает сообщения", failed: "Ход завершился с ошибкой", interrupted: "Ход остановлен", approval: "Нужен ответ или подтверждение", unavailable: "состояние агента неизвестно" };
 const short = (text: string, length = 120): string => text.replace(/\s+/gu, " ").trim().slice(0, length);
 const projectRoots = (project: DesktopProject): string[] => [...(project.workspaceRoots?.length ? project.workspaceRoots : project.workspace ? [project.workspace] : [])];
 const sameProject = (left: DesktopProject, right: DesktopProject): boolean => left.title === right.title
@@ -216,19 +216,6 @@ export function accountUsageText(usages: readonly AccountUsage[]): string {
     if (usage.resetCredits !== null) lines.push(`Доступных сбросов лимита: ${usage.resetCredits}`);
   }
   lines.push("", "Это аккаунтные лимиты Codex. Заполнение контекста конкретной задачи показывается в её меню отдельно.");
-  return lines.join("\n");
-}
-
-export function taskCardText(binding: Binding, details: TaskDetails): string {
-  const context = details.context ? `${details.context.percent.toFixed(1)}% · ${number(details.context.used)} / ${number(details.context.window)} токенов` : "нет данных";
-  const next = details.nextModel && (details.nextModel !== details.model || details.nextEffort !== details.effort)
-    ? { model: details.nextModel, detail: details.nextEffort ?? "по умолчанию" } : undefined;
-  const lines = taskCardLines({
-    title: short(binding.title), status: statuses[details.status], model: details.model, catalog: binding.sourceLabel,
-    effort: details.effort ?? "нет данных", failure: details.status === "failed" ? taskFailureText(details.failure) : undefined,
-    next, context: { value: context, source: "Контекст — по последним данным Codex, не суммарный расход за задачу." },
-  });
-  lines.push("", "Сообщение в беседе продолжает эту задачу. /menu — открыть меню снова.");
   return lines.join("\n");
 }
 
@@ -332,7 +319,7 @@ export class TaskPanels {
     const suggestion = this.suggestions.menuButton(current);
     this.store.enqueue(`shared-menu:${input.peerId}:${input.eventId}`, input.peerId,
       boundedInteractiveView({
-        text: [taskCardText(current, this.details(binding.id)), note,
+        text: [this.cardText(current, "viewer"), note,
           "Режим просмотра. Управление задачей доступно владельцу VKodex."].filter(Boolean).join("\n\n"),
         buttons: [{ label: "Обновить", action: MENU_BUTTON.action }, ...(suggestion ? [suggestion] : [])], silent: true,
       }), binding.id, "panel");
@@ -1639,6 +1626,27 @@ export class TaskPanels {
     throw new ActionRejectedError("Действие недоступно в текущем подключении. Обнови /menu.");
   }
 
+  private cardText(binding: Binding, role: "owner" | "viewer"): string {
+    const details = this.details(binding.id);
+    const delivery = taskDeliveryLine(this.store.taskDeliveryState(binding.id));
+    const connected = details.status !== "unavailable";
+    const model = !connected && details.model ? details.model + " (по последним данным)" : details.model;
+    const context = details.context ? `${details.context.percent.toFixed(1)}% · ${number(details.context.used)} / ${number(details.context.window)} токенов` : "нет данных";
+    const next = connected && details.nextModel && (details.nextModel !== details.model || details.nextEffort !== details.effort)
+      ? { model: details.nextModel, detail: details.nextEffort ?? "по умолчанию" } : undefined;
+    const lines = taskCardLines({
+      title: short(binding.title), status: statuses[details.status], model, catalog: binding.sourceLabel,
+      effort: connected ? details.effort ?? "нет данных" : undefined, failure: details.status === "failed" ? taskFailureText(details.failure) : undefined,
+      next, context: { value: context, source: "Контекст — по последним данным Codex, не суммарный расход за задачу." },
+    });
+    lines.push(connected ? "Codex на связи." : "Нет связи с задачей Codex.", delivery);
+    if (role === "owner") {
+      const canContinue = connected && !binding.paused && !this.store.transferBlocksInput(binding.id);
+      lines.push("", canContinue ? "Сообщение в беседе продолжает эту задачу. /menu — открыть меню снова." : "/menu — обновить состояние.");
+    }
+    return lines.join("\n");
+  }
+
   private renderTask(binding: Binding, state: PanelState): void {
     if (binding.peerId === null) return;
     const button = (label: string, command: PanelAction["command"]) => this.button(binding.peerId!, state, label, command);
@@ -1656,7 +1664,7 @@ export class TaskPanels {
     const transferNote = transfer && !["complete", "cancelled"].includes(transfer.phase) ? transferStatus(transfer) : "";
     const suggestion = this.suggestions.menuButton(binding);
     if (suggestion) extra.push({ choices: [() => suggestion], fallback: "/suggest — следующий промт" });
-    const text = [taskCardText(binding, this.details(binding.id)), renameStatus, transferNote, state.note].filter(Boolean).join("\n\n");
+    const text = [this.cardText(binding, "owner"), renameStatus, transferNote, state.note].filter(Boolean).join("\n\n");
     this.show(binding.peerId, state, this.taskControls(binding).render(text, button, extra));
   }
   private applicationIndex() {
@@ -1781,7 +1789,9 @@ export class TaskPanels {
     if (binding) {
       try { await this.refresh(binding); }
       catch (error) {
-        state.note = error instanceof DesktopUnavailableError ? error.message : "Не удалось обновить состояние Codex. /open — открыть задачу в настроенном приложении; затем повтори сообщение.";
+        state.note = error instanceof DesktopUnavailableError && !(error instanceof TaskNotOpenError) ? error.message
+          : this.taskOptions(binding).openDesktop ? "Проверь подключение в выбранном каталоге. /open — открыть задачу в приложении Codex."
+          : "Проверь подключение в выбранном каталоге Codex.";
       }
       this.renderTask(this.store.getBinding(binding.id)!, state);
     }

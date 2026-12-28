@@ -184,6 +184,9 @@ export interface SavedInputBatch {
   readonly state: "collecting" | "dispatching";
 }
 
+// A held delivery in the status card must match the worker's first write.
+const deliveryOrder = "CASE d.kind WHEN 'send' THEN 0 WHEN 'panel' THEN 1 WHEN 'commentary' THEN 2 WHEN 'activity' THEN 3 ELSE 4 END, d.id";
+
 // A peer has one open burst, but any number of immutable bursts waiting
 // behind earlier work. Keep the legacy slot readable across an upgrade.
 const inputBatchRows = `
@@ -2314,12 +2317,34 @@ export class BridgeStore {
     this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE key = ? AND kind = 'activity'").run(key);
   }
 
+  // Cards and health read only pending metadata at the current address. Never
+  // deserialize other conversations' messages to render a single task.
+  taskDeliveryState(bindingId: string, provider?: string) {
+    const rows = this.db.prepare(`SELECT d.id, d.key, d.peer_id AS peerId, d.kind,
+        (d.first_view IS NOT NULL AND d.handle IS NULL) AS unconfirmed
+      FROM bridge_delivery d INDEXED BY bridge_delivery_pending
+      JOIN bridge_bindings b ON b.id=d.binding_id AND b.peer_id=d.peer_id
+      WHERE d.binding_id=? AND d.revision>d.delivered_revision
+        AND ${this.inputs.durable ? "b.provider" : "'codex'"}=?
+        AND d.kind IN ('send','commentary','panel','delete')
+      ORDER BY ${deliveryOrder}`)
+      .all(bindingId, provider ?? "codex") as (Pick<Delivery, "id" | "key" | "peerId" | "kind"> & { unconfirmed: number })[];
+    const pending = rows.filter(row => this.deliveryProvider(row.key) === provider);
+    // Navigation and cleanup can still block delivery or need reconciliation,
+    // but they are not agent messages in the queue.
+    return {
+      first: pending[0],
+      count: pending.filter(row => row.kind === "send" || row.kind === "commentary").length,
+      unconfirmed: pending.some(row => row.unconfirmed),
+    };
+  }
+
   pendingDeliveries(only?: "unconfirmed" | { interactiveAfter: number }): Delivery[] {
     const filter = only === "unconfirmed" ? "AND first_view IS NOT NULL AND handle IS NULL"
       : only ? "AND id > ? AND kind IN ('send','panel')" : "";
-    const rows = this.db.prepare(`SELECT * FROM bridge_delivery WHERE revision > delivered_revision ${filter}
+    const rows = this.db.prepare(`SELECT * FROM bridge_delivery d WHERE revision > delivered_revision ${filter}
       AND kind IN ('send', 'commentary', 'panel', 'activity', 'delete')
-      ORDER BY CASE kind WHEN 'send' THEN 0 WHEN 'panel' THEN 1 WHEN 'commentary' THEN 2 WHEN 'activity' THEN 3 ELSE 4 END, id`)
+      ORDER BY ${deliveryOrder}`)
       .all(...(typeof only === "object" ? [only.interactiveAfter] : [])) as {
       id: number; key: string; binding_id: string | null; peer_id: number; kind: Delivery["kind"]; view: string; first_view: string | null; handle: string | null; revision: number; delivered_revision: number;
     }[];
