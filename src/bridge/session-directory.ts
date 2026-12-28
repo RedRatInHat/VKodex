@@ -207,7 +207,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
       const route = this.route(d.peerId);
       return d.bindingId === null && !!route?.markerFailed && route.ownsDelivery(d);
     }
-    if (address.kind === "session") return d.bindingId !== null && !!this.route(d.peerId)?.exchanging();
+    if (address.kind === "session") return this.store.outbox.sessionSendReady(d) && !!this.route(d.peerId)?.exchanging();
     if (d.peerId !== this.access.ownerId || d.bindingId !== null || !address.key.startsWith(this.privatePrefix)) return false;
     const suffix = address.key.slice(this.privatePrefix.length);
     if (suffix.startsWith("inactive:" + this.access.groupId + ":"))

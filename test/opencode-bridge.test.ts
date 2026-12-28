@@ -842,6 +842,135 @@ test("204 is uncertain across restart, another request is refused, a late exact 
   assert.deepEqual(s.inputs.map(i => i.parts[0].text), ["first", "second"]);
 });
 
+function desktopWait(s: Awaited<ReturnType<typeof scenario>>, kind: "question" | "permission") {
+  const manual = admitted(prepareText("private-manual", selection));
+  const id = "msg_wait_" + s.messages.length;
+  const tool = { type: "tool", sessionID, messageID: id, id: "prt_" + id, callID: "private-call",
+    tool: kind === "question" ? "question" : "shell", state: { status: "running",
+      input: { questions: [{ header: "private-title", question: "private-prompt", options: [] }] }, time: { start: 10 } } };
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  const info = { id, sessionID, role: "assistant", parentID: manual.info.id };
+  s.messages.push(manual, { info, parts: [tool] });
+  if (kind === "permission") s.state.session.notice({ event: { type: "permission.asked",
+    properties: { id: "private-approval", sessionID, tool: { messageID: id, callID: tool.callID } } } });
+  return () => {
+    Object.assign(tool.state, { status: "completed", output: "private-result", time: { start: 10, end: 11 } });
+    Object.assign(info, { finish: "tool-calls", time: { completed: 11 } });
+    const result = answer(id + "_final", "Итог из Desktop");
+    s.messages.push({ ...result, info: { ...result.info, parentID: manual.info.id } });
+    s.state.sdk.status = async () => ({ data: {} });
+  };
+}
+
+test("OpenCode announces a Desktop wait without a prior indicator or VK request, once per observed wait", async t => {
+  const s = await scenario(t, false, true);
+  const start = s.vk.length;
+  const finish = desktopWait(s, "question");
+  const flush = async () => { await s.state.router.sync(); await s.state.worker.flush(); };
+  await flush();
+  assert.equal(s.vk.length, start + 1);
+  const first = s.vk[start]!;
+  assert.equal(first.peerId, peer);
+  assert.match(first.view.text, /вопрос.*OpenCode Desktop/isu);
+  assert.ok(!first.view.silent && !first.view.buttons);
+  s.reboot();
+  await flush();
+  await flush();
+  assert.equal(s.vk.length, start + 1);
+  finish();
+  await flush();
+  assert.equal(s.vk.at(-1)!.view.text, "Итог из Desktop");
+  desktopWait(s, "permission");
+  await flush();
+  await flush();
+  assert.equal(s.vk.length, start + 3);
+  assert.match(s.vk.at(-1)!.view.text, /разрешение.*OpenCode Desktop/isu);
+  assert.doesNotMatch(JSON.stringify(s.vk.slice(start)), /private-|shell|msg_|prt_/u);
+  assert.deepEqual(s.inputs, []);
+});
+
+test("OpenCode retires unsent waits but still reconciles an attempted alert after restart", async t => {
+  for (const attempted of [false, true]) {
+    const s = await scenario(t, false, true);
+    const start = s.vk.length;
+    const finish = desktopWait(s, "question");
+    await s.state.router.sync();
+    assert.ok(s.state.store.pendingDeliveries().some(d => d.peerId === peer && /вопрос/u.test(d.view.text)));
+    if (attempted) {
+      s.flags.loseVK = true;
+      await s.state.worker.flush();
+      s.flags.loseVK = false;
+    }
+    s.reboot();
+    finish();
+    const reads = s.flags.reads;
+    if (attempted) {
+      await s.state.worker.flush();
+      assert.equal(s.flags.reads, reads + 1);
+      assert.equal(s.vk.length, start + 1);
+    }
+    await s.state.router.sync();
+    await s.state.worker.flush();
+    assert.equal(s.vk.length, start + Number(attempted) + 1);
+    assert.equal(s.vk.at(-1)!.view.text, "Итог из Desktop");
+    assert.equal(s.flags.reads - reads, Number(attempted));
+    assert.deepEqual(s.state.store.pendingDeliveries(), []);
+  }
+});
+
+test("OpenCode wait alerts recheck the audience and never reuse a silent activity edit", async t => {
+  const s = await scenario(t, false, true);
+  s.state.sdk.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  const indicator = s.vk.at(-1)!;
+  assert.equal(indicator.view.activityStatus, "running");
+  const start = s.vk.length;
+  desktopWait(s, "question");
+  await s.state.router.sync();
+  s.flags.allowed = false;
+  await s.state.worker.flush();
+  assert.equal(s.vk.length, start);
+  assert.equal(s.edits.length, 0);
+  s.flags.allowed = true;
+  s.jump();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.vk.length, start + 1);
+  assert.notEqual(s.vk.at(-1)!.randomId, indicator.randomId);
+  assert.match(s.vk.at(-1)!.view.text, /вопрос.*OpenCode Desktop/isu);
+  assert.equal(s.edits.at(-1)?.view.activityStatus, "approval");
+  assert.deepEqual(s.inputs, []);
+});
+
+test("OpenCode holds an unsent wait across a cold start until the session has been read", async t => {
+  for (const resolved of [false, true]) {
+    const s = await scenario(t, false, true);
+    const start = s.vk.length;
+    const finish = desktopWait(s, "question");
+    await s.state.router.sync();
+    s.reboot();
+    if (resolved) finish();
+    await s.state.worker.flush();
+    assert.equal(s.vk.length, start);
+    await s.state.router.sync();
+    await s.state.worker.flush();
+    assert.equal(s.vk.length, start + 1);
+    assert.match(s.vk.at(-1)!.view.text, resolved ? /^Итог из Desktop$/u : /вопрос.*OpenCode Desktop/isu);
+    assert.deepEqual(s.state.store.pendingDeliveries(), []);
+  }
+});
+
+test("a control-only OpenCode connection never posts a Desktop wait to VK", async t => {
+  const s = await scenario(t);
+  const start = s.vk.length;
+  desktopWait(s, "question");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.vk.length, start);
+  assert.deepEqual(s.state.store.pendingDeliveries(), []);
+});
+
 test("Desktop waits show only the action in VK and never steer a question, even on the last preflight read", async t => {
   for (const race of [false, true]) {
     const s = await scenario(t, false, true);

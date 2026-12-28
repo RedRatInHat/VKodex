@@ -728,7 +728,7 @@ class SessionRoute {
           this.queue(b, compact.id + ":done", { text: "В сессии OpenCode подтверждено завершение сжатия." });
         }
       }
-      this.publish(b, snap);
+      this.publish(b, snap, source === "stream");
       this.status(b, snap.status, snap.unresolved ? "ambiguous" : undefined, snap);
       if (source === "stream" && b.ownerText && (snap.status === "busy" || snap.status === "compacting"))
         this.store.outbox.activity(this.activityAddress(b), b.id, "running");
@@ -736,7 +736,7 @@ class SessionRoute {
     return { client, snap, bindingId: b.id, confirmedOperations };
   }
 
-  private publish(b: OpenCodeBinding, snap: SessionSnapshot) {
+  private publish(b: OpenCodeBinding, snap: SessionSnapshot, stream: boolean) {
     const window = this.journal.window(b);
     const factKey = (id: string) => "oc-fact:" + b.id + ":" + b.revision + ":" + id;
     publishSessionEvents({
@@ -764,6 +764,17 @@ class SessionRoute {
         return { selected: b.models.providerID + "/" + chosen, confirmed };
       },
     });
+    // V1 reports the reason for waiting, not an addressable question. Never
+    // expose tool input or imply that a reply in VK can approve anything.
+    if (b.ownerText) {
+      const { status, checkpoint } = snap;
+      const position = checkpoint.observed.length;
+      const waiting = status === "question" || status === "permission";
+      this.store.outbox.observeWait(this.activityAddress(b), b.id, waiting && position > (window?.observed ?? 0) ? {
+        kind: status, position, announce: stream,
+        text: "OpenCode — " + desktopAction[status] + ". Текущее состояние — /status.",
+      } : null);
+    }
   }
 
   private async reviewCompact(input: ManagerControl, context: SessionContext, b: OpenCodeBinding, op: CompactAttempt, kind: Decision) {

@@ -30,6 +30,8 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
   const queuedKey = (id: string) => legacy ? "oc-queued:" + id : prefix + "queued:" + id;
   type Screen = { key: string; source: string; scope: string; until: number };
   const screenKey = (id: string) => prefix + "screen:" + id;
+  const waitSlot = (id: string) => "session-wait:" + provider + ":" + id;
+  const observedWaits = new Map<string, string>();
   const scope = (r: SessionReceipt) => JSON.stringify([r.address, r.revision, r.permissionRevision, r.window, r.connection]);
   const screenButtons = (s: Screen, r: SessionReceipt, cmid?: number) =>
     r.bindingId && r.provider === provider && owns(s.key) && s.scope === scope(r) && s.until > now()
@@ -62,6 +64,35 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
       if (store.getValue<number>(since) === null) store.setValue(since, now());
       return id;
     }),
+    // An editable, silent activity frame may never have reached VK. Announce a
+    // verified wait as an ordinary send, once per scoped history position.
+    // A later observation can cancel only a send that VK has never seen.
+    observeWait(address: string, bindingId: string, wait: {
+      kind: "question" | "permission"; position: number; text: string; announce: boolean;
+    } | null): void {
+      store.atomic(() => {
+        requireActive();
+        const slot = waitSlot(bindingId);
+        const previous = store.getValue<string>(slot);
+        const key = wait && address + ":wait:" + wait.kind + ":" + wait.position;
+        const current = key && deliveryKey("session", key);
+        if (current) observedWaits.set(bindingId, current);
+        else observedWaits.delete(bindingId);
+        if (previous === current) return;
+        if (previous) {
+          const stale = pending().find(d => d.key === previous && d.bindingId === bindingId && d.kind === "send");
+          if (stale && !stale.firstView && !stale.handle) store.completed(stale);
+        }
+        const id = key && wait?.announce ? outbox.session(key, bindingId, { text: wait.text }) : null;
+        if (id || previous) store.setValue(slot, id);
+      });
+    },
+    // The delivery worker can run before the first observation after startup.
+    // Only hold an unattempted wait. Existing claims still need readback.
+    sessionSendReady(d: Delivery) {
+      return !!d.bindingId && (!!d.firstView || observedWaits.get(d.bindingId) === d.key ||
+        store.getValue<string>(waitSlot(d.bindingId)) !== d.key);
+    },
     // VK's callback address is a hint, never the target of an edit. Only the
     // current, acknowledged keyboard in this grant may supply a reusable key.
     panel: (key: string, context: SessionContext, view: View, floor = 0) => store.atomic(() => {
