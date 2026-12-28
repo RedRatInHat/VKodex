@@ -249,7 +249,11 @@ test("private OpenCode creation reserves before sending and checks a lost receip
   await dm("", confirm.action);
   assert.equal(calls.length, 1);
   assert.throws(() => next());
-  const check = (await dm("/opencode new")).buttons!.find(b => b.label === "Проверить создание")!;
+  const uncertain = await dm("/opencode new");
+  assert.match(uncertain.text, /Создание не подтверждено/u);
+  assert.doesNotMatch(uncertain.text, /Создать пустую/u);
+  assert.ok(!uncertain.buttons?.some(b => b.label === "Создать"));
+  const check = uncertain.buttons!.find(b => b.label === "Проверить создание")!;
   assert.ok(check);
   assert.match((await dm("", check.action)).text, /ses_New/u);
   await s.state.router.sync();
@@ -286,6 +290,8 @@ test("the creation preview opens only the approved child card and never creates 
   const jump = (v: View) => v.buttons?.find(button => button.label === "Открыть созданную");
   const pendingSetup = await preview();
   assert.equal(jump(pendingSetup), undefined);
+  assert.match(pendingSetup.text, /Создать пустую.*\n\nПредыдущая сессия/u);
+  assert.doesNotMatch(pendingSetup.text, /Создана сессия/u);
   assert.match(pendingSetup.text, /локальное подтверждение/u);
   const state = { revision: randomUUID(), enabled: true };
   const child: OpenCodePilot = {
@@ -303,7 +309,10 @@ test("the creation preview opens only the approved child card and never creates 
   const view = await preview();
   const button = jump(view);
   assert.ok(button);
-  assert.doesNotMatch(view.text, /локальное подтверждение/u);
+  assert.match(view.text, /Создать пустую.*\n\nПредыдущая сессия/u);
+  assert.doesNotMatch(view.text, /локальное подтверждение|Создана сессия|ses_Child/u);
+  assert.ok(!view.text.includes(creation.ticket.id));
+  assert.equal((await dm("/opencode new project " + basename(target.directory))).text, view.text);
   const cmd = view.text.match(/\/opencode [a-f0-9]{16}/u)?.[0];
   assert.ok(cmd);
   for (const card of [await dm("", button.action), await dm(cmd)]) {

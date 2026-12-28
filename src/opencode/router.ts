@@ -545,10 +545,18 @@ class SessionRoute {
     const project = "OpenCode · " + projectLabel(this.pilot) + " · #" + this.code + "\n";
     if (!confirmation || confirmation.action.kind === "new-ask") {
       const creation = this.creationState(last, true);
-      const prior = last ? this.creationReport(last, creation.createdCode) + "\n\n" : "";
-      const question = last?.result.state === "unknown" ? "" :
-        "Создать пустую сессию в этом проекте? Модель не запустится. Привязка VK не изменится.";
-      return this.manager(key, project + prior + question, { kind: "active", binding: b, creation });
+      const state = { kind: "active" as const, binding: b, creation };
+      if (last?.result.state === "unknown")
+        return this.manager(key, project + this.creationReport(last), state);
+      let text = "Создать пустую сессию в этом проекте? Модель не запустится. Привязка VK не изменится.";
+      if (last && "sessionID" in last.result) {
+        text += creation.createdCode
+          ? "\n\nПредыдущая сессия доступна по кнопке «Открыть созданную»."
+          : "\n\nПредыдущая сессия сохранена. Для её подключения нужна отдельная беседа VK и локальное подтверждение владельца.";
+      } else if (last) {
+        text += "\n\nВ прошлый раз создание было недоступно. Проверь плагин и настройку автопубликации в OpenCode.";
+      }
+      return this.manager(key, project + text, state);
     }
     const { input, action } = confirmation;
     const check = action.kind === "new-check";
