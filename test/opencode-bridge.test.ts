@@ -496,22 +496,30 @@ test("persistent owner can disconnect one session offline, and only a new privat
 });
 
 test("persistent pairing never turns offline, backfilled or pre-restart VK messages into a new turn", async t => {
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
   const s = await scenario(t, false, true, false, false, true);
+  // VK timestamps and the connection epoch must share a timeline, even on slow runners.
+  const advance = (ms: number) => { t.mock.timers.tick(ms); s.jump(ms); };
   const receive = (id: number) => s.state.store.receiveInput({
     peerId: peer, senderId: 42, eventId: "message:" + id, text: "old " + id,
   });
   receive(8);
   s.flags.offline = true;
+  advance(8_000);
   receive(9);
+  const sentWhileOffline = Date.now();
+  advance(2_000);
   s.flags.offline = false;
-  s.jump(10_000);
   s.reboot();
   s.state.manager.recoverInputs();
   await s.state.manager.idle();
-  await s.send(10, "from history", { vkSentAtMs: Date.now() - 2000 });
-  assert.equal(s.inputs.length, 0);
-  await s.send(11, "fresh");
-  assert.equal(s.inputs.length, 1);
+  assert.equal(s.inputs.length, 0, "recovery must not submit stored inputs");
+  advance(16_000);
+  await s.send(10, "from history", { vkSentAtMs: sentWhileOffline });
+  assert.equal(s.inputs.length, 0, "backfill must use the original send time");
+  await s.send(11, "fresh", { vkSentAtMs: Date.now() });
+  assert.deepEqual(s.inputs.map(input => input.parts[0]?.text), ["fresh"]);
 });
 
 test("renewing an expired OpenCode pilot fences old inputs, late replies and callbacks across a gateway restart", async t => {
