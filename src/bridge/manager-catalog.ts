@@ -47,6 +47,12 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     return this.directory.sessions.filter(s => s.allowed() && (!creating || s.offersCreation));
   }
 
+  sessionLink(code: string) {
+    const entries = this.visible().map(s => s.card(false));
+    const entry = entries.find(e => e.code === code);
+    return entry && this.directory.picker.sessionLink(entry, entries);
+  }
+
   creationCommand(code: string) {
     const entries = this.visible(true).map(s => s.card(false));
     const entry = entries.find(e => e.code === code);
@@ -64,6 +70,15 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
   }
 
   currentSession(code: string) { return !!this.codes.get(code)?.allowed(); }
+
+  currentCard(code: string, view: View) {
+    if (!this.currentSession(code)) return false;
+    // A parent's grant can outlive a child linked from a queued preview.
+    return view.buttons?.every(({ action }) => {
+      const target = this.directory.picker.selection("", action);
+      return target?.kind !== "session" || this.currentSession(target.code);
+    }) ?? true;
+  }
 
   private control(action: string) {
     const destination = this.directory.destination(action);

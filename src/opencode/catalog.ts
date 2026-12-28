@@ -60,9 +60,10 @@ type Entry = { pilot: OpenCodePilot; code: string };
 // private and provide only approved display values to the common picker.
 export function sessionEntry({ pilot, code, status }: Entry & { status?: string }): SessionEntry {
   const { directory, projectID, version, sessionID } = pilot.target;
+  const shortId = sessionID.slice(4).slice(-8);
   return {
     projectKey: JSON.stringify([directory, projectID, version]), projectLabel: projectLabel(pilot),
-    title: sessionID, shortId: sessionID.slice(4).slice(-8), code, status: status ?? "",
+    title: sessionID, shortId, ...(sessionID !== "ses_" + shortId && { compactTitle: shortId }), code, status: status ?? "",
   };
 }
 

@@ -8,7 +8,7 @@ import type { ManagerRequest } from "./manager-buttons.js";
 import { ManagerCatalog, type CatalogSession } from "./manager-catalog.js";
 import { membershipIssues, type MembershipIssue } from "./session-audience.js";
 import { taskDeliveryLine } from "./interactive-view.js";
-import type { sessionCatalog } from "./session-catalog.js";
+import type { sessionCatalog, SessionLink } from "./session-catalog.js";
 
 // Foreground requests and observations share one sequence per session.
 // A notification during a read makes another read due, not concurrent.
@@ -59,6 +59,7 @@ export interface SessionEndpoint extends CatalogSession {
 
 export interface ManagerNotices {
   notice(): string;
+  sessionLink(code: string): SessionLink | undefined;
   creationCommand(code: string): string | undefined;
   owner(code: string, key: string, view: View): void;
   deliveryStatus(bindingId: string): { detail: string; ok: boolean };
@@ -89,6 +90,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     this.privatePrefix = options.picker.controls.prefix + "-private:";
     this.notices = {
       notice: () => this.manager.notice(),
+      sessionLink: code => this.manager.sessionLink(code),
       creationCommand: code => this.manager.creationCommand(code),
       deliveryStatus: id => this.deliveryStatus(id),
       owner: (code, key, view) => store.outbox.owner(this.privatePrefix + code + ":" + key, view),
@@ -215,7 +217,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     if (suffix.startsWith("inactive:" + this.access.groupId + ":"))
       return this.options.inactive.includes(d.view.text) && Object.keys(d.view).length === 1;
     if (suffix.startsWith("list:")) return this.manager.currentList(d.key);
-    return this.manager.currentSession(suffix.split(":", 1)[0]!);
+    return this.manager.currentCard(suffix.split(":", 1)[0]!, d.view);
   }
 
   deliveryScope(d: Delivery): DeliveryScope {

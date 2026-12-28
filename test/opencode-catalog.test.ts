@@ -208,6 +208,28 @@ test("catalog labels remain unique for colliding session suffixes within VK size
   assert.deepEqual(catalogView([...items].reverse()).buttons!.map(b => b.label).reverse(), labels);
 });
 
+test("OpenCode lists and cards share a short address and keep full session ID lookup", async t => {
+  const f = fixture(t);
+  const long = endpoint("MyLongSessionAb12Cd34", 2000000043);
+  f.reboot([long, f.b]);
+  const list = await f.menu();
+  const command = "/opencode session Ab12Cd34";
+  assert.ok(list.text.includes(command));
+  assert.ok(!list.text.includes(long.target.sessionID));
+  const button = list.buttons!.find(b => b.label.includes("Ab12Cd34"));
+  assert.ok(button);
+  const card = await f.menu("", button.action);
+  assert.match(card.text, /^Сессия Ab12Cd34$/mu);
+  assert.ok(!card.text.includes(long.target.sessionID));
+  assert.equal((await f.menu(command)).text, card.text);
+  assert.equal((await f.menu("/opencode session " + long.target.sessionID)).text, card.text);
+  const clash = endpoint("OtherSessionab12cd34", 2000000044);
+  f.reboot([clash, long]);
+  assert.match((await f.menu(command)).text, /Выбор недоступен/u);
+  assert.ok((await f.menu("", button.action)).text.includes(long.target.sessionID));
+  assert.equal(long.inputs.length + clash.inputs.length, 0);
+});
+
 test("shared catalog selection on OpenCode", async t => {
   const f = fixture(t);
   const third = endpoint("Third", 2000000043);

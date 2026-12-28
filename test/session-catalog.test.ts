@@ -60,14 +60,17 @@ test("the shared session manager separates recovery, creation and connection con
   assert.deepEqual(compact.buttons!.map(button => resolve(button.action).kind), ["compact-release"]);
   const create = controls.view("confirm", { kind: "active", binding, creation: { ...creation, pending: false } }, "one", "rev");
   assert.deepEqual(create.buttons!.map(button => resolve(button.action).kind), ["new-confirm"]);
-  const approved = { ...creation, pending: false, createdCode: "0123456789abcdef" };
+  const child = { ...entry(1), shortId: "Sandbox" };
+  const approved = { ...creation, pending: false, created: picker.sessionLink(child, [child]) };
   const result = controls.view("created", { kind: "active", binding, creation: approved }, "one", "rev");
   const jump = result.buttons!.find(button => button.label === "Открыть созданную");
   assert.ok(jump);
-  assert.deepEqual(picker.selection("", jump.action), { kind: "session", code: approved.createdCode });
+  assert.deepEqual(picker.selection("", jump.action), { kind: "session", code: child.code });
   assert.equal(second.selection("", jump.action), undefined);
   assert.equal(values.has(jump.action), false);
-  assert.match(result.text, /\/one 0123456789abcdef/u);
+  assert.match(result.text, /^\/one session Sandbox$/mu);
+  assert.deepEqual(picker.selection(approved.created.command, undefined, () => [child]), picker.selection("", jump.action));
+  assert.ok(!result.text.includes(child.code));
   assert.equal(controls.view("pending", { kind: "active", binding, creation: { ...approved, pending: true } },
     "one").buttons!.length, 1);
   assert.deepEqual(controls.view("no rights", { kind: "active", binding }, "one"), { text: "no rights" });
@@ -121,6 +124,23 @@ function entry(n: number, project = 1): CatalogEntry {
   return { projectKey: "private-" + project, projectLabel: "Project", title: "Session " + n,
     shortId: "same", code: n.toString(16).padStart(16, "0"), status: "idle" };
 }
+
+test("session links abbreviate only unambiguous selections across the full catalog", () => {
+  const child = { ...entry(1), shortId: "Shared", compactTitle: "Shared" };
+  const other = { ...entry(2, 2), title: "SHARED" };
+  for (const app of [picker, second]) {
+    const { command } = app.controls;
+    const link = app.sessionLink(child, [child]);
+    assert.equal(link.command, command + " session Shared");
+    assert.equal(link.title, "Shared");
+    const entries = [child, ...Array.from({ length: 12 }, (_, i) => entry(i + 3)), other];
+    assert.equal(app.selection(link.command, undefined, () => entries), undefined);
+    const exact = app.sessionLink(child, entries);
+    assert.equal(exact.title, child.title);
+    assert.equal(exact.command, command + " " + child.code);
+    assert.deepEqual(app.selection(exact.command), { kind: "session", code: child.code });
+  }
+});
 
 test("catalog names select only exact, unambiguous public labels in the addressed application", () => {
   const a = { ...entry(1), projectLabel: "Мой проект", shortId: "QA" };

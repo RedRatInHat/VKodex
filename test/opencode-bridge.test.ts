@@ -313,14 +313,26 @@ test("the creation preview opens only the approved child card and never creates 
   assert.doesNotMatch(view.text, /локальное подтверждение|Создана сессия|ses_Child/u);
   assert.ok(!view.text.includes(creation.ticket.id));
   assert.equal((await dm("/opencode new project " + basename(target.directory))).text, view.text);
-  const cmd = view.text.match(/\/opencode [a-f0-9]{16}/u)?.[0];
-  assert.ok(cmd);
-  for (const card of [await dm("", button.action), await dm(cmd)]) {
+  const cmd = "/opencode session Child";
+  assert.ok(view.text.endsWith("\n" + cmd));
+  assert.doesNotMatch(view.text, /[0-9a-f]{16}/u);
+  const oldCommand = "/opencode " + button.action.slice("oc:pick:".length);
+  for (const card of [await dm("", button.action), await dm(cmd), await dm(oldCommand)]) {
     assert.match(card.text, /Сессия ses_Child/u);
     assert.ok(card.buttons?.some(b => b.label === "Подключить обычный текст"));
   }
+  await s.send(++pos, "/opencode new", { peerId: 42 });
+  const queued = s.state.store.pendingDeliveries().find(d => d.peerId === 42 && jump(d.view));
+  assert.ok(queued && s.state.router.accepts(queued));
   allowed = false;
-  assert.equal(jump(await preview()), undefined);
+  assert.equal(s.state.router.accepts(queued), false);
+  const sent = s.vk.length;
+  await s.state.worker.flush();
+  assert.equal(s.vk.length, sent);
+  const denied = await preview();
+  assert.equal(jump(denied), undefined);
+  assert.ok(!denied.text.includes(cmd));
+  assert.match((await dm(cmd)).text, /Выбор недоступен/u);
   assert.match((await dm("", button.action)).text, /Выбор недоступен/u);
   assert.deepEqual(openCodeJournal(s.state.store)!.bindings(), original);
   assert.equal(s.inputs.length, 0);

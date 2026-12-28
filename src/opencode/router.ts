@@ -516,14 +516,14 @@ class SessionRoute {
   private creationState(op: CreationRecord | null, preview = false) {
     const sessionID = op && "sessionID" in op.result ? op.result.sessionID : undefined;
     const child = op && sessionID ? this.created.get(op.ticket.id) : undefined;
-    const visible = child && isDeepStrictEqual(child.pilot.creation, op) &&
+    const created = child && isDeepStrictEqual(child.pilot.creation, op) &&
       isDeepStrictEqual(child.pilot.target, { ...this.pilot.target, sessionID }) &&
-      child.allowed() && !this.store.peerReserved(child.peerId);
+      !this.store.peerReserved(child.peerId) && this.notices.sessionLink(child.code);
     return { epoch: this.pilot.connection()!.epoch, previous: op?.ticket.id ?? null,
-      pending: op?.result.state === "unknown", preview, ...(visible && { createdCode: child.code }) };
+      pending: op?.result.state === "unknown", preview, ...(created && { created }) };
   }
 
-  private creationReport(op: CreationRecord, createdCode?: string) {
+  private creationReport(op: CreationRecord, available = false) {
     const { ticket, result } = op;
     if (result.state === "refused")
       return "Создание недоступно. Проверь поддержку плагина и настройку автопубликации в OpenCode. Запрос не отправлен.";
@@ -531,7 +531,7 @@ class SessionRoute {
     if (!("sessionID" in result))
       return "Создание не подтверждено. Повторного запуска не будет. Проверь в OpenCode сессию «" + name + "».";
     return (result.state === "created" ? "Создана сессия «" : "В OpenCode найдена сессия «") + name + "».\n" +
-      result.sessionID + (createdCode ? "\n" :
+      result.sessionID + (available ? "\n" :
         "\nДля подключения нужна отдельная беседа VK и локальное подтверждение владельца. После настройки открой /opencode. ") +
       "Прежняя беседа сохранена.";
   }
@@ -542,7 +542,9 @@ class SessionRoute {
       return this.manager(key, "Для этого проекта создание из VK недоступно. Открой /opencode.");
     const journal = new CreationJournal(this.store, this.access, b.target);
     const last = journal.current();
-    const project = "OpenCode · " + projectLabel(this.pilot) + " · #" + this.code + "\n";
+    const source = this.notices.sessionLink(this.code);
+    if (!source) return this.manager(key, "Выбор недоступен. Открой /opencode.");
+    const project = "OpenCode · " + projectLabel(this.pilot) + "\nИсходная сессия " + source.title + "\n";
     if (!confirmation || confirmation.action.kind === "new-ask") {
       const creation = this.creationState(last, true);
       const state = { kind: "active" as const, binding: b, creation };
@@ -550,7 +552,7 @@ class SessionRoute {
         return this.manager(key, project + this.creationReport(last), state);
       let text = "Создать пустую сессию в этом проекте? Модель не запустится. Привязка VK не изменится.";
       if (last && "sessionID" in last.result) {
-        text += creation.createdCode
+        text += creation.created
           ? "\n\nПредыдущая сессия доступна по кнопке «Открыть созданную»."
           : "\n\nПредыдущая сессия сохранена. Для её подключения нужна отдельная беседа VK и локальное подтверждение владельца.";
       } else if (last) {
@@ -575,7 +577,7 @@ class SessionRoute {
       if (!check || result.state === "found") updated = journal.finish(op, result);
     } catch { /* The durable unknown receipt remains available in /opencode. */ }
     const creation = this.creationEnabled(b) ? this.creationState(updated) : undefined;
-    return this.manager(key, project + this.creationReport(updated, creation?.createdCode),
+    return this.manager(key, project + this.creationReport(updated, !!creation?.created),
       creation ? { kind: "active", binding: b, creation } : undefined);
   }
 
@@ -586,9 +588,10 @@ class SessionRoute {
     const b = this.binding();
     if (input.kind === "create") return this.newSession(context, b);
     if (input.kind === "home") {
-      const target = this.pilot.target;
+      const session = this.notices.sessionLink(this.code);
+      if (!session) return this.manager(key, "Выбор недоступен. Открой /opencode.");
       const project = projectLabel(this.pilot);
-      const card = this.notices.notice() + ["OpenCode · " + project, "Сессия " + target.sessionID, "Беседа VK " + this.pilot.peerId, ""].join("\n");
+      const card = this.notices.notice() + ["OpenCode · " + project, "Сессия " + session.title, "Беседа VK " + this.pilot.peerId, ""].join("\n");
       if (this.pairing) return this.manager(key, card + checkingMarker);
       if (this.pilot.conflicting?.()) return this.manager(key, card + conflicting, b?.ownerText && this.active(b) && this.pilot.control
         ? { kind: "active", binding: b, disconnect: true } : undefined);
