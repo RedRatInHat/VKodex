@@ -75,6 +75,10 @@ test("pairing grants last-message edits only by explicit opt-in on dynamically b
 });
 
 test("supported client versions resolve to distinct pinned installation directories", () => {
+  const tagged = new Map([
+    ["0.177.1", "b3fe6b15e089b5e86fc465dc0740ab5949728888"],
+    ["0.180.0-alpha.5.1", "16818b6c1053588cda449950a55252e0ad42ccbc"],
+  ]);
   const resolve = (version: string) => {
     const result = spawnSync(process.execPath, [companionScript, "resolve", "--version", version], {
       encoding: "utf8", windowsHide: true, timeout: 10000,
@@ -82,7 +86,13 @@ test("supported client versions resolve to distinct pinned installation director
     assert.equal(result.status, 0, result.stderr);
     const release = JSON.parse(result.stdout);
     assert.equal(release.version, version);
-    assert.equal(release.ref, "vkodex/" + version);
+    const commit = tagged.get(version);
+    if (commit) {
+      assert.equal(release.commit, commit);
+      assert.equal(release.ref, `vkodex-c1/${version}-${commit.slice(0, 8)}`);
+    } else {
+      assert.equal(release.ref, "vkodex/" + version);
+    }
     assert.match(release.commit, /^[a-f0-9]{40}$/);
     assert.equal(path.basename(release.base), release.commit);
     assert.equal(path.dirname(release.binary), path.join(release.base, "bin"));
@@ -91,6 +101,11 @@ test("supported client versions resolve to distinct pinned installation director
   const releases = ["0.177.1", "0.177.3", "0.177.4", "0.179.0-alpha.5.1", "0.180.0-alpha.5.1"].map(resolve);
   assert.equal(new Set(releases.map(r => r.commit)).size, releases.length);
   assert.equal(new Set(releases.map(r => r.binary)).size, releases.length);
+  const nearMatch = spawnSync(process.execPath, [companionScript, "resolve", "--version", "0.180.0-alpha.5"], {
+    encoding: "utf8", windowsHide: true, timeout: 10000,
+  });
+  assert.equal(nearMatch.status, 1);
+  assert.match(nearMatch.stderr, /No unique VKodex-Codex pin/);
 });
 
 test("the owner keeps the entire CLI version and rejects ambiguous output", () => {
