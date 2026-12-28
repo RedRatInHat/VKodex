@@ -25,7 +25,24 @@ const entry = z.object({
   id: z.string(), providerID: z.string().optional(), status: z.literal("active").optional(),
   experimental: z.literal(false).optional(), attachment: z.unknown().optional(),
   modalities: z.object({ input: z.array(z.string()), output: z.array(z.string()) }).optional(),
+  // The V1 server can return the connected model's capabilities instead of
+  // the flat catalog fields declared by the generated provider.list types.
+  capabilities: z.object({
+    attachment: z.boolean().optional(),
+    input: z.object({ text: z.literal(true), image: z.boolean().optional(), pdf: z.boolean().optional() }),
+    output: z.object({ text: z.literal(true) }),
+  }).optional(),
 });
+
+function supportsPrompt({ attachment, modalities, capabilities }: z.infer<typeof entry>, required: ("image" | "pdf")[]) {
+  if (modalities && (!modalities.input.includes("text") || !modalities.output.includes("text"))) return false;
+  if (!required.length) return true;
+  // If both declarations are present, each must allow the entire request.
+  if (capabilities && (!capabilities.attachment || !required.every(mode => capabilities.input[mode]))) return false;
+  if (modalities || attachment !== undefined)
+    return attachment === true && !!modalities && required.every(mode => modalities.input.includes(mode));
+  return !!capabilities;
+}
 
 // Only the project's own V1 client knows which providers are connected.
 // No provider settings, headers, options or unapproved IDs cross the IPC.
@@ -42,9 +59,7 @@ export async function availableModels({ grant, provider }: ModelAccess, required
       if (!Object.hasOwn(models, key)) return false;
       const value = entry.safeParse(models[key]).data;
       return value && value.id === key && (!value.providerID || value.providerID === grant.providerID) &&
-        (!required.length || (value.attachment === true && value.modalities &&
-          required.every(mode => value.modalities!.input.includes(mode)))) &&
-        (!value.modalities || (value.modalities.input.includes("text") && value.modalities.output.includes("text")));
+        supportsPrompt(value, required);
     });
   } catch { return []; }
 }

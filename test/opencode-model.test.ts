@@ -675,6 +675,26 @@ test("catalog projects only the approved, connected text models of the pinned pr
   assert.deepEqual(await availableModels({ grant, provider: { list: async () => { throw Error("unavailable"); } } }), []);
 });
 
+test("V1 file support requires one consistent model declaration for the full prompt", async () => {
+  const select = (fields: object, required: ("image" | "pdf")[]) => availableModels({ grant, provider: {
+    list: async () => ({ data: { connected: [providerID], all: [{ id: providerID, models: {
+      v1: { id: "v1", providerID, status: "active", ...fields },
+    } }] } }),
+  } }, required);
+  const capabilities = { attachment: true, input: { text: true, image: true, pdf: true }, output: { text: true } };
+  const flat = { attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } };
+  for (const model of [flat, { capabilities }, { ...flat, capabilities }])
+    assert.deepEqual(await select(model, ["image", "pdf"]), ["v1"]);
+  const imageOnly = { ...capabilities, input: { text: true, image: true, pdf: false } };
+  assert.deepEqual(await select({ capabilities: imageOnly }, ["image"]), ["v1"]);
+  for (const model of [{ capabilities: imageOnly }, { ...flat, capabilities: imageOnly },
+    { attachment: false, capabilities }, { capabilities: { ...capabilities, attachment: false } },
+    { attachment: true, capabilities: { input: capabilities.input, output: capabilities.output } }])
+    assert.deepEqual(await select(model, ["image", "pdf"]), []);
+  for (const model of [{ ...capabilities, output: { text: false } }, { ...capabilities, input: { text: false, image: true } }])
+    assert.deepEqual(await select({ capabilities: model }, []), []);
+});
+
 test("insufficient history space cancels a one-shot model choice without a fallback or retry", async t => {
   const f = await scenario(t);
   await f.send("/model qa/org/v2");

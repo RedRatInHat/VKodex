@@ -151,7 +151,9 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
       creation = journal.finish(journal.reserve(null, ticket.id, ticket.at), { state: "created", sessionID });
     }
     const provider = { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa", models: {
-      small: { id: "small", attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
+      small: { id: "small", providerID: "qa", status: "active", capabilities: {
+        attachment: true, input: { text: true, image: true, pdf: true }, output: { text: true },
+      } },
       ...(models && { large: { id: "large" } }),
     } }] } }) };
     const session = new OpenCodeSession(sdk, target, witness, ownerText, compact, models && { grant: models, provider },
