@@ -2646,7 +2646,7 @@ test("owner and viewer show the same safe project identity without reading direc
 
 test("owner and viewer show no project from another history after a slow inspection", async t => {
   for (const senderId of [access.ownerId, 999]) {
-    const s = setup(t); s.attach();
+    const s = setup(t); const binding = s.attach();
     Object.assign(s.desktop, { taskLocation: () => ({ source: "profile", project: "Other project" }) });
     s.desktop.inspectTask = async () => {
       s.store.ensureBinding({ ...task, rolloutPath: "another-history" });
@@ -2655,6 +2655,33 @@ test("owner and viewer show no project from another history after a slow inspect
     await s.manager.handle({ ...s.input("/menu", peerId), senderId });
     await s.worker.flush();
     assert.doesNotMatch(JSON.stringify(s.chat.sent), /Other project|Источник: Codex/u);
+    assert.equal(s.store.getValue(`task-details:${binding.id}`), null);
+    s.desktop.inspectTask = async () => { throw new TaskNotOpenError(); };
+    await s.manager.handle({ ...s.input("/status", peerId), senderId });
+    await s.worker.flush();
+    const card = s.chat.sent.at(-1)!.view.text;
+    assert.match(card, /Модель: нет данных/u);
+    assert.doesNotMatch(card, /model-a/u);
+    assert.equal(s.desktop.submissions.length, 0);
+  }
+});
+
+test("late menu success and failure cannot replace or disconnect a reattached stream", async t => {
+  for (const senderId of [access.ownerId, 999]) for (const failed of [true, false]) {
+    const s = setup(t); const binding = s.attach();
+    const current = { ...s.desktop.details, model: "new-model" };
+    s.desktop.inspectTask = async () => {
+      s.store.stopStreaming(binding.id);
+      s.store.setAttached(binding.id, true);
+      s.manager.panels.observe(binding.id, current);
+      if (failed) throw new TaskNotOpenError();
+      return s.desktop.details;
+    };
+    await s.manager.handle({ ...s.input("/menu", peerId), senderId });
+    await s.worker.flush();
+    assert.deepEqual(s.store.getValue(`task-details:${binding.id}`), current);
+    await s.handle("/menu");
+    assert.match(s.chat.sent.at(-1)!.view.text, /Подключено к Codex: 1/u);
     assert.equal(s.desktop.submissions.length, 0);
   }
 });

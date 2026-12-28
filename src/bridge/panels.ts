@@ -1463,8 +1463,19 @@ export class TaskPanels {
   }
 
   private async refresh(binding: Binding): Promise<void> {
-    try { this.observe(binding.id, await this.desktop.inspectTask(binding)); }
-    catch (error) { this.disconnected(binding.id); throw error; }
+    if (binding.peerId === null) throw new ActionRejectedError("Привязка задачи изменилась. Открой /menu заново.");
+    const generation = this.store.streamGeneration(binding.id);
+    // A retired inspection must neither populate the offline card nor
+    // disconnect a newer stream that has already supplied its own state.
+    let details: TaskDetails;
+    try { details = await this.desktop.inspectTask(binding); }
+    catch (error) {
+      this.assertShortcutBinding(binding.peerId, binding, generation);
+      this.disconnected(binding.id);
+      throw error;
+    }
+    this.assertShortcutBinding(binding.peerId, binding, generation);
+    this.observe(binding.id, details);
   }
   private renameState(binding: Binding): RenameState | null {
     const rename = this.store.getValue<RenameState>(`rename:${binding.id}`);
