@@ -1389,19 +1389,26 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
   }
 
   private confirmEdit(binding: Binding, input: Pick<BridgeInput, "peerId" | "eventId">,
-    saved: EditableVkRequest, turnId: string, operationId: string): void {
+    saved: EditableVkRequest, turnId: string, operationId: string, superseded = false): void {
     if (!saved.turnId) throw new UncertainActionError();
     const { pendingEdit: _, ...request } = saved;
     const key = JSON.stringify([input.peerId, input.eventId]);
     this.store.recordOperation(operationId, binding, key, binding.id);
     this.store.settlePromptDispatch(operationId, "accepted");
     this.store.settleAcceptedTurn(binding.id, saved.turnId);
-    trackCodexTurn(this.store, binding, turnId, operationId);
-    this.store.confirmEditedUser(binding.id, turnId);
     this.store.deleteTurnDeliveries(binding, saved.turnId);
-    this.store.saveEditableRequest(binding.id, { ...request, operationId, turnId, mode: "start" });
+    if (superseded) {
+      // Close only this receipt. The later native turn owns the conversation.
+      this.store.clearEditableRequest(binding.id);
+    } else {
+      trackCodexTurn(this.store, binding, turnId, operationId);
+      this.store.confirmEditedUser(binding.id, turnId);
+      this.store.saveEditableRequest(binding.id, { ...request, operationId, turnId, mode: "start" });
+    }
     this.store.enqueue(`edit-confirmed:${binding.id}:${input.eventId}`, input.peerId, {
-      text: "Запрос обновлён в Codex. Исправленный ход запущен заново. Изменения файлов, уже сделанные старым ходом, автоматически не отменяются.",
+      text: superseded
+        ? "Codex подтвердил прежнюю правку. После неё начался другой ход. VKodex ничего не запускал повторно."
+        : "Запрос обновлён в Codex. Исправленный ход запущен заново. Изменения файлов, уже сделанные старым ходом, автоматически не отменяются.",
       silent: true,
     }, binding.id);
     diagnosticEvent("input.result", { stage: "edit", outcome: "accepted", turnId, operationId });
@@ -1459,7 +1466,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       if (!turnId || turnId === saved.turnId) continue;
       this.store.atomic(() => {
         if (eligible() && !this.store.operationState(proof.operationId) && !this.store.isReplacedTurn(binding, turnId))
-          this.confirmEdit(binding, pending, saved, turnId, proof.operationId);
+          this.confirmEdit(binding, pending, saved, turnId, proof.operationId, result.superseded);
       });
     }
   }

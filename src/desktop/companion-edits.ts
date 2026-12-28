@@ -10,6 +10,7 @@ import { isObject } from "./ipc-client.js";
 const id = (value: unknown): value is string =>
   validThreadId(value) && value !== "00000000-0000-0000-0000-000000000000";
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+const historyLimit = 20;
 
 type Target = Pick<LastTurnEditProof, "threadId" | "sourceId" | "bindingId" | "expectedTurnId" | "expectedOperationId">;
 
@@ -28,6 +29,41 @@ function receipt(reply: Record<string, unknown>, proof: LastTurnEditProof, writi
   if (writing && reply.turnId == null && (reply.state === "changed" || reply.state === "queued" || reply.state === "unavailable"))
     throw new ActionRejectedError("Codex отклонил правку. Проверь последний запрос, очередь и подключение.");
   throw new UncertainActionError();
+}
+
+function verifyHistory(turns: unknown, proof: LastTurnEditProof, result: EditLastUserTurnResult): EditLastUserTurnResult | null {
+  // A later native input can race a lost acknowledgement. Locate the exact
+  // receipt on the paired owner's bounded page, never by matching text alone.
+  if (!Array.isArray(turns) || turns.length > historyLimit) return null;
+  const { operationId, expectedOperationId, expectedTurnId, inputDigest } = proof;
+  const original = result.turnId === null;
+  const targetId = result.turnId ?? expectedTurnId;
+  const seen = new Set<string>();
+  let atHead = false;
+  let input: Record<string, unknown> | undefined;
+  for (const [index, turn] of turns.entries()) {
+    if (!isObject(turn) || !id(turn.id) || seen.has(turn.id) || !Array.isArray(turn.items)
+      || (!original && turn.id === expectedTurnId)) return null;
+    seen.add(turn.id);
+    for (const item of turn.items) {
+      if (!isObject(item)) return null;
+      if (item.type !== "userMessage" && item.type !== "steeringUserMessage") continue;
+      if (turn.id !== targetId) {
+        if (item.clientId === operationId || item.clientId === expectedOperationId) return null;
+        continue;
+      }
+      if (input || item.type !== "userMessage" || item.clientId !== (original ? expectedOperationId : operationId)) return null;
+      input = item;
+      atHead = index === 0;
+    }
+  }
+  if (!input || !Array.isArray(input.content) || input.content.length !== 1) return null;
+  const content: unknown = input.content[0];
+  if (!isObject(content) || content.type !== "text" || typeof content.text !== "string" || !content.text.trim()) return null;
+  const observed = digest(content.text);
+  if (original) return atHead ? { ...result, unchanged: { turnId: expectedTurnId, inputDigest: observed } } : null;
+  if (observed !== inputDigest) return null;
+  return atHead ? result : { ...result, superseded: true };
 }
 
 /** Only the paired owner can replace an input. Never fall through to turn/start, Steer or another client. */
@@ -95,23 +131,12 @@ export class CompanionEdits {
         timeoutMs: 4_000, onResponseEnvelope: () => { wire = this.rpc.currentInitializedSession?.()?.generation; },
       });
       const result = receipt(reply, proof, false);
-      const original = result.turnId === null;
       if (wire === undefined || this.rpc.currentInitializedSession?.()?.generation !== wire) return null;
       const page = await this.rpc.request("thread/turns/list", {
-        threadId, limit: 1, sortDirection: "desc", itemsView: "full",
+        threadId, limit: historyLimit, sortDirection: "desc", itemsView: "full",
       }, { expectedGeneration: wire, timeoutMs: 5_000 });
-      const turn: unknown = Array.isArray(page.data) ? page.data[0] : undefined;
-      if (!isObject(turn) || turn.id !== (original ? expectedTurnId : result.turnId) || !Array.isArray(turn.items)
-        || this.rpc.currentInitializedSession?.()?.generation !== wire) return null;
-      const users = turn.items.filter(isObject).filter(item => item.type === "userMessage" || item.type === "steeringUserMessage");
-      const input = users[0];
-      if (users.length !== 1 || input?.type !== "userMessage" || input.clientId !== (original ? expectedOperationId : operationId)
-        || !Array.isArray(input.content) || input.content.length !== 1) return null;
-      const content: unknown = input.content[0];
-      if (!isObject(content) || content.type !== "text" || typeof content.text !== "string" || !content.text.trim()) return null;
-      const observed = digest(content.text);
-      if (original) return { ...result, unchanged: { turnId: expectedTurnId, inputDigest: observed } };
-      return observed === inputDigest ? result : null;
+      if (this.rpc.currentInitializedSession?.()?.generation !== wire) return null;
+      return verifyHistory(page.data, proof, result);
     } catch { return null; }
   }
 }

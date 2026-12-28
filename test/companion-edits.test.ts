@@ -6,8 +6,12 @@ import { ActionRejectedError, UncertainActionError, type EditLastUserTurnRequest
 import { CompanionEdits } from "../src/desktop/companion-edits.js";
 import { validateProfile } from "../src/desktop/companion-profile.js";
 
+type HistoryTurn = { id: string; items: { type: string; clientId: string; content: { type: string; text: string }[] }[] };
+type History = (replacement: HistoryTurn, original: HistoryTurn, newer: HistoryTurn) => unknown[];
+
 function fixture(fault?: "wire" | "queued" | "lost" | "different" | "bad-history" | "guard"
-  | "cancelled" | "cancelled-newer" | "cancelled-steer" | "cancelled-mismatch" | "cancelled-wrong-client") {
+  | "cancelled" | "cancelled-newer" | "cancelled-steer" | "cancelled-mismatch" | "cancelled-wrong-client",
+  history?: History) {
   const cancelled = fault?.startsWith("cancelled");
   const threadId = randomUUID(), bindingId = randomUUID(), turnId = randomUUID();
   const generation = randomUUID(), rollout = randomUUID();
@@ -61,7 +65,15 @@ function fixture(fault?: "wire" | "queued" | "lost" | "different" | "bad-history
         return result;
       }
       assert.equal(method, "thread/turns/list");
+      assert.deepEqual(params, { threadId, limit: 20, sortDirection: "desc", itemsView: "full" });
       assert.equal(options!.expectedGeneration, wire);
+      if (history) {
+        const turn = (id: string, clientId: string, body: string) => ({ id, items: [
+          { type: "userMessage", clientId, content: [{ type: "text", text: body }] },
+        ] });
+        return { data: history(turn(turnId, saved[0]!.operationId, text),
+          turn(expectedTurnId, expectedOperationId, "original with footer"), turn(randomUUID(), randomUUID(), "manual")) };
+      }
       if (cancelled) return { data: [{ id: fault === "cancelled-newer" ? turnId : expectedTurnId,
         items: [{ type: "userMessage", clientId: fault === "cancelled-wrong-client" ? randomUUID() : expectedOperationId,
           content: [{ type: "text", text: "original with footer" }] },
@@ -125,4 +137,38 @@ test("a cancelled edit requires the exact original standalone turn after a lost 
     } : null);
     assert.equal(f.writes(), 1);
   }
+});
+
+test("a later manual turn does not hide the unique verified replacement or become its acknowledgement", async () => {
+  for (const newerCount of [1, 19, 20]) {
+    const f = fixture("lost", (edited, _, newer) =>
+      [...Array.from({ length: newerCount }, () => ({ ...newer, id: randomUUID() })), edited]);
+    await assert.rejects(f.run(), UncertainActionError);
+    assert.deepEqual(await f.read(), newerCount === 20 ? null
+      : { turnId: f.turnId, operationId: f.saved[0]!.operationId, superseded: true });
+    assert.equal(f.writes(), 1);
+    assert.deepEqual(f.calls, ["edit/check", "edit/replace", "edit/result", "thread/turns/list"]);
+  }
+});
+
+test("historical replacement requires unambiguous IDs, input, and history on the same page", async () => {
+  const ambiguous: History[] = [
+    (_, __, newer) => [newer],
+    (edited, _, newer) => [newer, edited, edited],
+    (edited, original) => [edited, original],
+    (edited, _, newer) => [newer, edited, { ...edited, id: randomUUID() }],
+    (edited, _, newer) => [newer, { ...edited, items: newer.items }],
+    (edited, _, newer) => [newer, { ...edited, items: [...edited.items, { type: "steeringUserMessage" }] }],
+    (edited, _, newer) => [newer, { ...edited, items: [{ ...edited.items[0], content: [{ type: "text", text: "different" }] }] }],
+    edited => [null, edited],
+  ];
+  for (const page of ambiguous) {
+    const f = fixture("lost", page);
+    await assert.rejects(f.run(), UncertainActionError);
+    assert.equal(await f.read(), null);
+    assert.equal(f.writes(), 1);
+  }
+  const cancelled = fixture("cancelled", (_, original, newer) => [newer, original]);
+  await assert.rejects(cancelled.run(), UncertainActionError);
+  assert.equal(await cancelled.read(), null);
 });

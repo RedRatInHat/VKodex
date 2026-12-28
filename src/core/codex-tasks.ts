@@ -144,6 +144,8 @@ export interface EditLastUserTurnResult {
   readonly operationId: string | null;
   /** Readback only. A terminal refusal with the original standalone turn still at the head. */
   readonly unchanged?: { readonly turnId: string; readonly inputDigest: string };
+  /** Readback only. The replacement is verified but a later turn is now at the head. */
+  readonly superseded?: true;
 }
 
 export interface DesktopModel {

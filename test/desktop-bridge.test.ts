@@ -985,7 +985,7 @@ test("VK edit without a distinct confirmed replacement keeps the old answer and 
 });
 
 test("paired VK edits reconcile after a lost response only for the unchanged binding and revision", async t => {
-  for (const scenario of ["stable", "rotated", "different operation", "different text", "newer input",
+  for (const scenario of ["stable", "later manual turn", "rotated", "different operation", "different text", "newer input",
     "cancelled", "wrong original", "old reservation", "wrong turn", "cancelled after rotation"]) {
     const s = setup(t); const binding = s.attach();
     const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Old request" };
@@ -1015,6 +1015,11 @@ test("paired VK edits reconcile after a lost response only for the unchanged bin
     await s.manager.handle(edit);
     assert.equal(s.store.inputState(key), "uncertain");
     assert.equal(s.store.isReplacedTurn(binding, origin.turnId!), false);
+    const historical = scenario === "later manual turn";
+    const manual = randomUUID();
+    if (historical) {
+      s.store.enqueue("later-manual", peerId, { text: "Manual reply" }, binding.id, false, manual);
+    }
     if (scenario === "old reservation") {
       const snapshot = s.store.editableRequest(binding.id)!;
       const { proof, generation, eventId, peerId: peer } = snapshot.pendingEdit!;
@@ -1033,7 +1038,8 @@ test("paired VK edits reconcile after a lost response only for the unchanged bin
           return { turnId: null, operationId, unchanged: { turnId: scenario === "wrong turn" ? randomUUID() : origin.turnId!,
             inputDigest: createHash("sha256").update(scenario === "wrong original" ? "other" : old).digest("hex") } };
         }
-        return { turnId, operationId: scenario === "different operation" ? randomUUID() : operationId };
+        return { turnId, operationId: scenario === "different operation" ? randomUUID() : operationId,
+          ...(historical ? { superseded: true as const } : {}) };
       },
     });
     const reopen = () => new TaskManager(access, paired, s.chat, s.store, s.gate);
@@ -1043,7 +1049,7 @@ test("paired VK edits reconcile after a lost response only for the unchanged bin
     await reopen().handle(edit);
     assert.equal(reads, scenario === "different text" ? 0 : 1);
     assert.equal(writes, 1);
-    const ok = scenario === "stable";
+    const ok = scenario === "stable" || historical;
     assert.equal(s.store.isReplacedTurn(binding, origin.turnId!), ok);
     assert.equal(s.store.inputState(key), ok || scenario === "cancelled" ? "done" : "uncertain");
     assert.equal(s.store.operationState(operationId), ok ? "accepted" : null);
@@ -1060,7 +1066,18 @@ test("paired VK edits reconcile after a lost response only for the unchanged bin
       await reopen().reconcileEdits();
       assert.equal(reads, 1);
     }
-    if (ok) {
+    if (historical) {
+      assert.equal(s.store.editableRequest(binding.id), null);
+      assert.equal(s.store.isReplacedTurn(binding, manual), false);
+      assert.deepEqual(s.store.acceptedTurns(binding.id), []);
+      await reopen().reconcileEdits();
+      await reopen().handle({ ...edit, eventId: "message-edit:41:later", text: "New correction", vkEditedAt: 14 });
+      await s.worker.flush();
+      assert.equal(reads, 1);
+      assert.equal(writes, 1);
+      assert.equal(s.chat.sent.filter(m => m.view.text === "Manual reply").length, 1);
+      assert.equal(s.chat.sent.filter(m => m.view.text.startsWith("Codex подтвердил прежнюю правку.")).length, 1);
+    } else if (ok) {
       const saved = s.store.editableRequest(binding.id)!;
       assert.equal(saved.turnId, turnId);
       assert.equal(saved.vkEditedAt, 13);
