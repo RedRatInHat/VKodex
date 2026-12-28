@@ -229,6 +229,34 @@ test("shared catalog selection on OpenCode", async t => {
   assert.equal(f.a.inputs.length + third.inputs.length + f.b.inputs.length, 0);
 });
 
+test("OpenCode manager opens projects and sessions by name with the same grants and cards as buttons", async t => {
+  const f = fixture(t);
+  const extra = endpoint("Third", 2000000043);
+  extra.target.directory = f.a.target.directory;
+  f.b.target.directory = join(process.cwd(), "Второй проект");
+  f.reboot([f.a, extra, f.b]);
+  const root = await f.menu();
+  assert.match(root.text, /\/opencode project <название проекта>/u);
+  const list = await f.menu("", root.buttons![0]!.action);
+  assert.deepEqual(await f.menu("/opencode project same"), list);
+  assert.match(list.text, /\/opencode session /u);
+  const card = await f.menu("", list.buttons![0]!.action);
+  assert.match(card.text, /ses_Alpha/u);
+  assert.equal((await f.menu("/opencode session Alpha")).text, card.text);
+  const single = await f.menu("", root.buttons![1]!.action);
+  assert.equal((await f.menu("/opencode project второй проект")).text, single.text);
+  f.reboot([f.b, extra, f.a]);
+  assert.equal((await f.menu("/opencode session ses_Alpha")).text, card.text);
+  f.a.flags.authorized = false;
+  const denied = await f.menu("/opencode session Alpha");
+  assert.match(denied.text, /недоступен/u);
+  assert.doesNotMatch(JSON.stringify(denied), /Alpha|Bravo|Third/u);
+  assert.equal(denied.buttons, undefined);
+  assert.equal(f.a.flags.reads + f.b.flags.reads + extra.flags.reads, 0);
+  assert.equal(f.a.inputs.length + f.b.inputs.length + extra.inputs.length, 0);
+  assert.equal(openCodeJournal(f.state.store)!.bindings().length, 0);
+});
+
 test("OpenCode project picker separates same-named folders, keeps shortcuts and never reads session history", async t => {
   const f = fixture(t);
   const extra = endpoint("Third", 2000000043);
@@ -239,6 +267,10 @@ test("OpenCode project picker separates same-named folders, keeps shortcuts and 
   const [project, single] = list.buttons!;
   assert.equal(project!.label, "same (2)");
   assert.equal(single!.label, "same · Bravo");
+  const ambiguous = await f.menu("/opencode project same");
+  assert.equal(ambiguous.buttons, undefined);
+  assert.match(ambiguous.text, /\/opencode.*кнопк/u);
+  assert.doesNotMatch(ambiguous.text, /Alpha|Bravo|Third/u);
   const id = /^oc:project:([0-9a-f]{16})$/u.exec(project!.action)?.[1];
   assert.ok(id);
   assert.match(single!.action, /^oc:pick:/u);

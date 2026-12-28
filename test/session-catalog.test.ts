@@ -122,6 +122,51 @@ function entry(n: number, project = 1): CatalogEntry {
     shortId: "same", code: n.toString(16).padStart(16, "0"), status: "idle" };
 }
 
+test("catalog names select only exact, unambiguous public labels in the addressed application", () => {
+  const a = { ...entry(1), projectLabel: "Мой проект", shortId: "QA" };
+  const b = { ...entry(2), projectLabel: a.projectLabel };
+  const c = entry(3, 2);
+  const pick = (text: string, entries = [a, b, c]) => picker.selection(text, undefined, () => entries);
+  const project = picker.selection("", picker.render([a, b, c]).buttons![0]!.action);
+  assert.equal(project?.kind, "project");
+  assert.deepEqual(pick("/ONE project мой Проект", [c, b, a]), project);
+  assert.deepEqual(pick("/one project Мой проект", [a, b]), { kind: "home" });
+  assert.deepEqual(pick("/one project Project"), { kind: "session", code: c.code });
+  for (const name of ["QA", "Session 1"])
+    assert.deepEqual(pick("/one session " + name), { kind: "session", code: a.code });
+  for (const text of ["/one project private-1", "/two session QA", "/one session same",
+    "/one project Мой", "/one session 1", "/one session Session\n1", "/one session QA\n/one new",
+    "/one session Session 1 more", "/one project", "/one session"]) assert.equal(pick(text), undefined);
+  assert.equal(pick("/one project Мой проект", [a, b, { ...c, projectLabel: "мой проект" }]), undefined);
+  assert.equal(pick("/one session QA", [a, { ...c, title: "qa" }]), undefined);
+  assert.equal(pick("/one session QA", [a, { ...c, shortId: "qa" }]), undefined);
+  const unexpected = () => { throw Error("Old addresses must not fall back to names"); };
+  assert.equal(picker.selection("/one session QA", "b:menu", unexpected), undefined);
+  assert.deepEqual(picker.selection("/one project " + c.code, undefined, unexpected), { kind: "project", code: c.code });
+  assert.deepEqual(picker.selection("/one " + c.code, undefined, unexpected), { kind: "session", code: c.code });
+});
+
+test("catalog shows copyable names only when they resolve to the same button across the entire catalog", () => {
+  const a = { ...entry(1), projectLabel: "Мой проект", shortId: "QA" };
+  const b = { ...entry(2), projectLabel: a.projectLabel, shortId: "Dev" };
+  const c = { ...entry(3, 2), projectLabel: "0000000000000001", shortId: "qa" };
+  const entries = [a, b, c];
+  const root = picker.render(entries);
+  const project = picker.selection("", root.buttons![0]!.action)!;
+  assert.match(root.text, /^\/one project Мой проект$/mu);
+  assert.ok(root.text.includes("/one " + c.code));
+  const list = picker.navigate(entries, project);
+  assert.match(list.text, /^\/one session Dev$/mu);
+  assert.ok(list.text.includes("/one " + a.code));
+  assert.doesNotMatch(list.text, /\/one session QA/iu);
+  for (const view of [root, list]) {
+    const commands = view.text.split("\n").filter(line => line.startsWith("/one ") && !line.includes("<"));
+    assert.equal(commands.length, 2);
+    commands.forEach((text, i) => assert.deepEqual(picker.selection(text, undefined, () => entries),
+      picker.selection("", view.buttons![i]!.action)));
+  }
+});
+
 test("creation pages stay separate from browsing, with stable preview buttons and text alternatives", () => {
   const p = sessionCatalog({ ...picker.controls, newSession: true });
   const entries = Array.from({ length: 24 }, (_, i) => entry(i, i % 2));

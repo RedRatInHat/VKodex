@@ -105,11 +105,12 @@ export function sessionCatalog(controls: CatalogControls) {
   const newJump = new RegExp("^" + prefix + ":newpage:([a-f0-9]{16}):([1-9][0-9]{0,7})$", "u");
   const choice = new RegExp("^" + prefix + ":(pick|project):([a-f0-9]{16})$", "u");
   const direct = new RegExp("^" + command + "\\s+(?:(project)\\s+)?([a-f0-9]{16})$", "iu");
+  const named = new RegExp("^" + command + " +(project|session) +([^\\p{Cc}\\p{Zl}\\p{Zp}]{1,128})$", "iu");
   const pageAction = new RegExp("^" + prefix + ":page:(root|[a-f0-9]{16}):([a-f0-9]{16}):([1-9][0-9]{0,7})$", "u");
   const pageCommand = new RegExp("^" + command + "\\s+(?:project\\s+([a-f0-9]{16})\\s+)?page\\s+([1-9][0-9]{0,7})$", "iu");
 
   /** Parsing a code does not imply that the target is still visible. */
-  function selection(text: string, action?: string): CatalogSelection | undefined {
+  function selection(text: string, action?: string, visible?: () => readonly CatalogEntry[]): CatalogSelection | undefined {
     action ??= typedButton(text);
     if (controls.newSession) {
       const nav = action === undefined ? newPage.exec(text.trim()) : newJump.exec(action);
@@ -127,7 +128,23 @@ export function sessionCatalog(controls: CatalogControls) {
     if (match) return { kind: match[1]?.toLowerCase() === "project" ? "project" : "session",
       code: match[2]!.toLowerCase() };
     if (action === home || (action === undefined && text.trim().toLowerCase() === command)) return { kind: "home" };
-    return undefined;
+
+    // Only a fresh, typed lookup can use names. Never reinterpret a stale
+    // code or callback, or search the private project key.
+    if (action !== undefined || !visible) return;
+    const lookup = named.exec(text.trim());
+    if (!lookup) return;
+    const entries = visible();
+    const label = lookup[2]!.trim().toLowerCase();
+    if (lookup[1]!.toLowerCase() === "session") {
+      const matches = entries.filter(e => e.shortId.toLowerCase() === label || e.title.toLowerCase() === label);
+      return matches.length === 1 ? { kind: "session", code: matches[0]!.code } : undefined;
+    }
+    const groups = projects(entries).filter(g => g.sessions[0]!.projectLabel.toLowerCase() === label);
+    if (groups.length !== 1) return;
+    const { code, sessions } = groups[0]!;
+    if (code) return { kind: "project", code };
+    return sessions.length === 1 ? { kind: "session", code: sessions[0]!.code } : { kind: "home" };
   }
 
   function hasProject(entries: readonly CatalogEntry[], code: string) {
@@ -159,8 +176,17 @@ export function sessionCatalog(controls: CatalogControls) {
     const go = (n: number, scope?: string) => creating ? [prefix, "newpage", revision(), n].join(":")
       : [prefix, "page", scope ?? "root", revision(scope), n].join(":");
     const offset = (page - 1) * size;
-    const { lines, buttons } = grouped ? projectList(groups, offset, size)
-      : sessionList(sessions, offset, size, project === undefined ? undefined : sessions[0]!.projectLabel, creating);
+    // A short name can also occur on a different page or in a different
+    // project. Advertise it only if typing it reaches this exact button.
+    const shortcut = (label: string, sessionCode: string, projectCode?: string) => {
+      const text = command + " " + label;
+      const target = selection(text, undefined, () => entries);
+      if (projectCode) return target?.kind === "project" && target.code === projectCode
+        ? text : command + " project " + projectCode;
+      return target?.kind === "session" && target.code === sessionCode ? text : command + " " + sessionCode;
+    };
+    const { lines, buttons } = grouped ? projectList(groups, offset, size, shortcut)
+      : sessionList(sessions, offset, size, shortcut, project === undefined ? undefined : sessions[0]!.projectLabel, creating);
     if (pages > 1) {
       const jump = command + (creating ? " new" : project ? " project " + project : "") + " page ";
       lines.push("", "Страница " + page + "/" + pages);
@@ -176,8 +202,10 @@ export function sessionCatalog(controls: CatalogControls) {
     return { text: lines.join("\n"), buttons };
   }
 
-  function projectList(groups: ReturnType<typeof projects>, offset: number, size: number) {
-    const lines = [name + " · выбери проект", "В скобках указано число сессий."];
+  type Shortcut = (label: string, sessionCode: string, projectCode?: string) => string;
+
+  function projectList(groups: ReturnType<typeof projects>, offset: number, size: number, shortcut: Shortcut) {
+    const lines = [name + " · выбери проект", "В скобках указано число сессий.", command + " project <название проекта>"];
     const rows = groups.map(({ sessions, code }) => {
       const first = sessions[0]!;
       const suffix = code ? " (" + sessions.length + ")" : " · " + shortName(first.shortId, 16);
@@ -189,15 +217,18 @@ export function sessionCatalog(controls: CatalogControls) {
       if (repeated.has(label))
         label = shortName(label, 20) + " · #" + (code ?? first.code);
       lines.push("", label + (code ? "" : " — " + shortName(first.status, 80)),
-        code ? command + " project " + code : command + " " + first.code);
+        shortcut("project " + first.projectLabel, first.code, code));
       return { label, action: code ? prefix + ":project:" + code : prefix + ":pick:" + first.code };
     });
     return { lines, buttons };
   }
 
-  function sessionList(entries: readonly CatalogEntry[], offset: number, size: number, projectName?: string, creating = false) {
+  function sessionList(entries: readonly CatalogEntry[], offset: number, size: number, shortcut: Shortcut,
+    projectName?: string, creating = false) {
     const lines = creating ? [name + " · выбери проект для новой сессии", command + " new project <название проекта>"]
-      : [projectName ? name + " · " + shortName(projectName, 50) + " · выбери сессию" : name + " · выбери проект и сессию"];
+      : [projectName ? name + " · " + shortName(projectName, 50) + " · выбери сессию" : name + " · выбери проект и сессию",
+        command + " session <обозначение с кнопки или полное имя>"];
+    if (!creating && !projectName) lines.push(command + " project <название проекта>");
     const suffixes = entries.map(entry => shortName(entry.shortId, 16));
     const repeated = duplicates(suffixes);
     const buttons: Button[] = entries.slice(offset, offset + size).map(({ projectLabel: project, code, status, title }, index) => {
@@ -205,7 +236,7 @@ export function sessionCatalog(controls: CatalogControls) {
       const ref = repeated.has(suffix) ? "#" + code : suffix;
       const label = shortName(project, 40 - ref.length - 3) + " · " + ref;
       lines.push("", shortName(project, 50) + " · " + shortName(title, 128) + " — " + shortName(status, 80),
-        command + (creating ? " new " : " ") + code);
+        creating ? command + " new " + code : shortcut("session " + suffix, code));
       return creating ? { label, action: prefix + ":new:" + code } : sessionButton(controls, code, label);
     });
     return { lines, buttons };

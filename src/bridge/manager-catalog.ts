@@ -132,7 +132,7 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     if (!standaloneManagerInput(input))
       return this.finish(input, key, { text: "Отправь " + command + " отдельным сообщением." });
     const create = picker.creation(input.text, action);
-    let target = picker.selection(input.text, action);
+    let target = picker.selection(input.text, action, () => this.visible().map(s => s.card(false)));
     if (create) {
       const label = create.label?.toLowerCase();
       const matches = this.visible(true).filter(s => create.code ? s.code === create.code
@@ -159,6 +159,6 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
       const view = picker.navigate(entries.map(s => s.card(true)), target);
       return this.finish(input, key, { ...view, text: this.notice() + view.text }, { renderedFor, creating });
     }
-    return this.finish(input, key, { text: "Выбор недоступен. Открой " + command + "." });
+    return this.finish(input, key, { text: "Выбор недоступен. Открой " + command + " и выбери нужный пункт кнопкой." });
   }
 }
