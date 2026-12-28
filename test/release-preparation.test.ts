@@ -16,6 +16,7 @@ const runnerTemp = process.env.GITHUB_ACTIONS === "true" ? process.env.RUNNER_TE
 const parent = await realpath(runnerTemp || tmpdir());
 const root = await mkdtemp(path.join(parent, "vkodex-release-preparation-fixture-"));
 const noopBuild = async () => {};
+const ownerInputs = ["scripts/prepare-owner-launcher.ps1", "scripts/build-windows-launcher.ps1", "scripts/VKodexOwnerLauncher.cs"];
 
 test("Windows supervisor tabs preserve encrypted checkpoints and never replay uncertain links",
   { skip: process.platform !== "win32" }, async () => {
@@ -103,6 +104,7 @@ async function fixture(name: string, sdkVersion = "0.177.4", externalDependencie
       version: `${sdkVersion}-${process.platform}-${process.arch}` }),
     [nativeRelative]: "fixture-native-cli",
   };
+  for (const relative of ownerInputs) content[relative] = await readFile(path.resolve(relative), "utf8");
   for (const [relative, bytes] of Object.entries(content)) {
     if (omitNative && relative.startsWith(`node_modules/${nativePackage}/`)) continue;
     if (relative.startsWith("dist/src/")) {
@@ -160,6 +162,18 @@ test("release preparation validates a pinned, secret-free release and refuses ov
   await assert.rejects(prepareRelease(options, noopBuild), /output already exists/u);
   await writeFile(path.join(options.output, "binding.json"), "tampered", { flag: "a" });
   await assert.rejects(validateDeploymentBinding(result.bindingPath!, result.bindingSha256!), /hash mismatch/u);
+});
+
+test("the pinned artifact ships the VS Code launcher build inputs and detects same-size changes", async () => {
+  const options = await fixture("owner-launcher");
+  const result = await prepareRelease(options, noopBuild);
+  const artifact = path.join(options.output, "artifact");
+  for (const relative of ownerInputs) {
+    assert.deepEqual(await readFile(path.join(artifact, relative)), await readFile(path.join(options.source, relative)));
+  }
+  const source = path.join(artifact, "scripts", "VKodexOwnerLauncher.cs");
+  await writeFile(source, Buffer.alloc((await readFile(source)).length));
+  await assert.rejects(validateDeploymentBinding(result.bindingPath!, result.bindingSha256!), /artifact hash mismatch/u);
 });
 
 test("release preparation rejects mismatched SDK before creating output", async () => {

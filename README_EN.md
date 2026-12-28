@@ -396,7 +396,7 @@ Use a non-critical task first. The internal application protocol is not a stable
 
 Tasks owned by VKodex's profile App Server do not need this adapter. When VS Code owns a task, `VKodexOwnerLauncher.exe` forwards archival requests through that client's App Server. With `-CompanionProfile` it also enables [control of selected chats](docs/desktop-companion.md) through that same server.
 
-Prepare on Windows after `npm run build`:
+On Windows, run the setup command from the verified release's `artifact` directory. When working from a checkout, run `npm run build` first. Choose a new destination directory. Upgrade the adapter as a complete package, including the profile modules. Two releases can have identical `owner-launcher.js` files and still handle permissions differently.
 
 ```powershell
 ./scripts/prepare-owner-launcher.ps1 `

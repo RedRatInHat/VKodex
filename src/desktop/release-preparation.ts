@@ -14,6 +14,7 @@ const MAX_FILES = 50_000;
 const MAX_BYTES = 20 * 1024 ** 3;
 const ARTIFACT_SCRIPTS = ["scripts/run-windows-supervisor.ps1", "scripts/watch-windows-bridge.ps1",
   "scripts/VKodexSupervisor.cs", "scripts/VKodexTabs.cs", "scripts/VKodexTabsTray.cs", "scripts/read-vk-document-token.ps1",
+  "scripts/prepare-owner-launcher.ps1", "scripts/build-windows-launcher.ps1", "scripts/VKodexOwnerLauncher.cs",
   "scripts/companion.mjs", "scripts/desktop-runtime.ps1", "scripts/desktop-profile.ps1"] as const;
 const ARTIFACT_ROOT_FILES = ["package.json", "package-lock.json", "docs/logo.ico"] as const;
 const BOOTSTRAP_LAUNCHER = "launcher/VKodexSupervisor.exe";
