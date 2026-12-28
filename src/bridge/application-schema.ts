@@ -74,13 +74,13 @@ function currentFormat(db: Database) {
 /** Check even when a binary downgrade needs no binding schema change. Older
  * releases cannot see sealed work or remember contradictory VK receipts.
  * Catalog-only migration fixtures and old stores can lack the newer tables. */
-export function assertRollbackQueuesEmpty(db: Database): void {
+export function assertRollbackQueuesEmpty(db: Database, checkPermissions = assertPriorPermissionFormat): void {
   const exists = db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?");
   if (exists.get("bridge_sealed_input_batches") && db.prepare("SELECT 1 FROM main.bridge_sealed_input_batches LIMIT 1").get())
     throw Error("Cannot roll back with sealed inputs");
   if (exists.get("bridge_input_batches") && db.prepare("SELECT 1 FROM main.bridge_input_batches LIMIT 1").get())
     throw Error("Cannot roll back with pending input batches");
-  if (exists.get("bridge_values")) assertPriorPermissionFormat(db);
+  if (exists.get("bridge_values")) checkPermissions(db);
   if (exists.get("bridge_values") && db.prepare("SELECT 1 FROM main.bridge_values WHERE key GLOB 'vk-receipt-conflict:*' LIMIT 1").get() &&
       db.prepare(`SELECT 1 FROM main.bridge_delivery d JOIN main.bridge_values v ON v.key='vk-receipt-conflict:' || d.peer_id || ':' || d.id
         WHERE d.first_view IS NOT NULL AND d.handle IS NULL AND d.revision > d.delivered_revision LIMIT 1`).get())

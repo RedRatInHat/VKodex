@@ -18,6 +18,10 @@ import { BOOTSTRAP_FILES, deploymentBindingArguments, planDeploymentAction, vali
 import { deploymentStartupEnvironment, executeDeployment } from "../src/desktop/deployment-execution.js";
 import { loadPredecessorMaintenance, predecessorMaintenanceRestorationSummary, validatePredecessorMaintenance } from "../src/desktop/predecessor-maintenance.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import { acquireRuntimeLease, prepareProviderDataDirectory } from "../src/desktop/runtime-lease.js";
+import { openCodeJournal, openCodeStorage } from "../src/opencode/journal.js";
+import { replaceInputAccess, replaceModelAccess } from "../src/opencode/model-access.js";
+import { checkpointDigest } from "../src/opencode/session.js";
 import { observeMaintenancePredecessorExits, predecessorExitObservationSummary, type PredecessorExitObservationRequest } from "../src/desktop/predecessor-exit-observation.js";
 import { readWindowsProcessIdentityAsync } from "../src/desktop/windows-process-identity.js";
 import { isCurrentWindowsProcessCaptureTicket, type SelectedProcessIdentity } from "../src/desktop/windows-process-exit-witness.js";
@@ -155,7 +159,7 @@ after(async () => {
 });
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
-async function artifactFixture(temporaryRoot = artifactFixtures) {
+async function artifactFixture(temporaryRoot = artifactFixtures, additionalFiles: Record<string, string> = {}) {
   const root = await mkdtemp(path.join(await realpath(temporaryRoot), "launch with spaces "));
   const artifactRoot = path.join(root, "versioned artifact");
   const configurationRoot = path.join(root, "original checkout");
@@ -186,6 +190,7 @@ async function artifactFixture(temporaryRoot = artifactFixtures) {
     [`node_modules/${nativePackage}/package.json`]: JSON.stringify({ name: "@openai/codex", version: `0.177.4-${process.platform}-${process.arch}` }),
     [nativeRelative]: "not-an-executable-native-fixture",
     [runtimeRelative]: "not-an-executable-runtime-fixture",
+    ...additionalFiles,
   };
   for (const [relative, text] of Object.entries(content)) {
     const file = path.join(artifactRoot, relative);
@@ -450,8 +455,8 @@ test("positive fixtures canonicalize aliased temporary roots while production st
   await assert.rejects(validateDeploymentArtifact(aliasedDescriptor, fixture.expectedSha256), /linked or aliased/u);
 });
 
-async function bindingFixture() {
-  const artifact = await artifactFixture();
+async function bindingFixture(additionalFiles?: Record<string, string>) {
+  const artifact = await artifactFixture(artifactFixtures, additionalFiles);
   const root = path.dirname(artifact.descriptorPath);
   const bootstrapRoot = path.join(root, "trusted bootstrap");
   const stableRuntimePath = path.join(root, "stable runtime", process.platform === "win32" ? "VKodex.exe" : "node");
@@ -844,6 +849,70 @@ test('real selected-exit coordination preserves both Publishing debts; changed g
       await Promise.all(exits);
     }
   });
+
+test("offline rollback checks extended permissions only for a pinned matching reader and idle journal", async () => {
+  const cli = fileURLToPath(new URL("../dist/src/desktop/check-rollback.js", import.meta.url));
+  const files = Object.fromEntries(["bridge/application-access", "opencode/access", "opencode/capabilities", "opencode/journal"]
+    .map(name => ["dist/src/" + name + ".js", readFileSync(path.resolve(path.dirname(cli), "..", name + ".js"), "utf8")]));
+  const fixture = await bindingFixture(files);
+  const dir = fixture.descriptor.dataDirectory;
+  await mkdir(path.dirname(dir), { recursive: true });
+  prepareProviderDataDirectory(dir);
+  const file = path.join(dir, "vkodex.sqlite");
+  const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
+  try {
+    const journal = openCodeJournal(store)!;
+    journal.scopeToCatalog(() => true);
+    const boundary = { ids: ["msg_q", "msg_a"], fingerprint: "1".repeat(64), observed: [] };
+    const b = journal.bind({ peerId: 2_000_000_002, owner: 1, group: 9, floor: 1, source: randomUUID(), ownerText: true,
+      target: { directory: dir, version: "1.18.21", projectID: "global", sessionID: "ses_Test" }, boundary });
+    const window = "f".repeat(64);
+    store.setValue("oc-window:" + b.id, { tag: window, floor: 3, observed: 0 });
+    store.setValue("oc-state:" + b.id, { state: "idle" });
+    const request = { expected: b, checkpoint: checkpointDigest(boundary), window, models: { providerID: "qa", ids: ["v1", "v2"] } };
+    const expected = replaceModelAccess(store["db"], request);
+    replaceInputAccess(store["db"], { ...request, expected, inputs: { compact: true } });
+  } finally { store.close(); }
+
+  const args = (target: typeof fixture) => ["--launch-binding", target.bindingPath, "--launch-binding-sha256", target.bindingSha256];
+  const run = (...extra: string[]) => promisify(execFile)(process.execPath, [cli, file, ...extra], { windowsHide: true, timeout: 20_000 });
+  const before = digest(await readFile(file));
+  await assert.rejects(run(), /extended application permissions/u);
+  const checked = await run(...args(fixture));
+  assert.match(checked.stdout, /permission readers/u);
+  assert.ok(!checked.stdout.includes("SECRET_FIXTURE"));
+  await assert.rejects(run(...args(fixture).slice(0, 3), "0".repeat(64)));
+  await assert.rejects(run(...args(await bindingFixture(files))), /different data directory/u);
+  const lease = acquireRuntimeLease(dir);
+  try { await assert.rejects(run(...args(fixture)), /Stop VKodex/u); } finally { lease.close(); }
+  assert.equal(digest(await readFile(file)), before);
+
+  const changed = await bindingFixture({ ...files, "dist/src/opencode/access.js": "throw Error('must not execute')" });
+  changed.descriptor.dataDirectory = dir;
+  changed.binding.descriptorSha256 = await changed.repin();
+  changed.bindingSha256 = await changed.repinBinding();
+  await assert.rejects(run(...args(changed)), /permission reader mismatch/u);
+  const offline = new BridgeStore(file);
+  try {
+    offline.saveInputBatch({ peerId: 11, id: "pending", state: "collecting", parts: [], startedAt: 1, updatedAt: 2 });
+    await assert.rejects(run(...args(fixture)), /pending input batches/u);
+    offline.removeInputBatch(11, "pending");
+    const db = offline["db"];
+    const grant = db.prepare("SELECT key,value FROM bridge_values WHERE key GLOB 'application-access:*'").get() as { key: string; value: string };
+    db.prepare("DELETE FROM bridge_values WHERE key=?").run(grant.key);
+    await assert.rejects(run(...args(fixture)), /unverified application permissions/u);
+    db.prepare("INSERT INTO bridge_values(key,value) VALUES (?,?)").run(grant.key, grant.value);
+    offline.setValue("application-access:orphan", { format: 2 });
+    await assert.rejects(run(...args(fixture)), /unverified application permissions/u);
+    db.prepare("DELETE FROM bridge_values WHERE key=?").run("application-access:orphan");
+    offline.enqueue("test", 2_000_000_001, { text: "answer" });
+    assert.ok(offline.sending(offline.pendingDeliveries()[0]!));
+    const pending = offline.pendingDeliveries()[0]!;
+    offline.recordReadbackConflict(pending, "duplicate");
+    await assert.rejects(run(...args(fixture)), /conflicting VK receipts/u);
+    assert.deepEqual(offline.pendingDeliveries(), [pending]);
+  } finally { offline.close(); }
+});
 
 test("versioned binding keeps stable runtime path and fixed bootstrap separate from artifact and original nested data", async () => {
   const fixture = await bindingFixture();

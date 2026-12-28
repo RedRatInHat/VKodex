@@ -2,12 +2,36 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import { z } from "zod";
+import { hasProvider } from "../bridge/application-schema.js";
 import { checkCatalog, entryCode } from "./catalog.js";
 import { creationHistory, type CreationRecord } from "./creation-journal.js";
 import { matchesModelPin, readOpenCodeAccess } from "./access.js";
 import { createdScope } from "./capabilities.js";
 import type { OwnerText } from "./pilot.js";
 import { boundarySchema, checkpointDigest, sessionHistoryLimit, type SessionTarget } from "./session.js";
+
+// Use the same decoder as the journal, but never initialize its recovery machinery.
+// Every versioned grant must be consumed through its own original destination.
+export const openCodePermissionReader = {
+  modules: ["opencode/access.js", "opencode/capabilities.js", "opencode/journal.js"],
+  inspect(db: Database.Database): number {
+    if (!hasProvider(db) || !db.prepare("SELECT 1 FROM bridge_bindings WHERE provider='opencode' LIMIT 1").get()) return 0;
+    const rows = db.prepare(`SELECT b.id,b.peer_id,b.source_id,b.thread_id,s.destination
+      FROM bridge_bindings b LEFT JOIN opencode_sessions s ON b.id=s.binding_id
+      WHERE b.provider='opencode' AND b.host_id='@opencode' AND b.attached=0`).iterate() as Iterable<{
+        id: string; peer_id: number; source_id: string; thread_id: string; destination: string;
+      }>;
+    let count = 0;
+    for (const row of rows) {
+      const { binding } = readOpenCodeAccess(db, row.id, row.destination);
+      if (binding.peerId !== row.peer_id || binding.source !== row.source_id || binding.target.sessionID !== row.thread_id ||
+          binding.revision !== 1 || !Number.isSafeInteger(binding.floor) || binding.floor < 1)
+        throw Error("Wrong OpenCode route");
+      if (binding.permissionRevision !== undefined) count++;
+    }
+    return count;
+  },
+};
 
 // Diagnostic only. A journal cannot establish that the old client stopped,
 // the actual Desktop history matches, or today's VK audience is still safe.
