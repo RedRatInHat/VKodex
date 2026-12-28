@@ -61,6 +61,10 @@ export type CatalogSelection =
 
 interface CreationRequest { alias: boolean; code?: string | undefined; label?: string }
 
+export function sameProjectLabel(entry: CatalogEntry, label: string) {
+  return entry.projectLabel.toLowerCase() === label.toLowerCase();
+}
+
 // A VK button should still identify the same session after a restart in
 // a different catalog order. Never use the parent path to disambiguate.
 function shortName(name: string, limit: number) {
@@ -140,7 +144,7 @@ export function sessionCatalog(controls: CatalogControls) {
       const matches = entries.filter(e => e.shortId.toLowerCase() === label || e.title.toLowerCase() === label);
       return matches.length === 1 ? { kind: "session", code: matches[0]!.code } : undefined;
     }
-    const groups = projects(entries).filter(g => g.sessions[0]!.projectLabel.toLowerCase() === label);
+    const groups = projects(entries).filter(g => sameProjectLabel(g.sessions[0]!, label));
     if (groups.length !== 1) return;
     const { code, sessions } = groups[0]!;
     if (code) return { kind: "project", code };
@@ -231,12 +235,13 @@ export function sessionCatalog(controls: CatalogControls) {
     if (!creating && !projectName) lines.push(command + " project <название проекта>");
     const suffixes = entries.map(entry => shortName(entry.shortId, 16));
     const repeated = duplicates(suffixes);
-    const buttons: Button[] = entries.slice(offset, offset + size).map(({ projectLabel: project, code, status, title }, index) => {
+    const buttons: Button[] = entries.slice(offset, offset + size).map((entry, index) => {
+      const { projectLabel: project, code, status, title } = entry;
       const suffix = suffixes[offset + index]!;
       const ref = repeated.has(suffix) ? "#" + code : suffix;
       const label = shortName(project, 40 - ref.length - 3) + " · " + ref;
       lines.push("", shortName(project, 50) + " · " + shortName(title, 128) + " — " + shortName(status, 80),
-        creating ? command + " new " + code : shortcut("session " + suffix, code));
+        creating ? creationCommand(entry, entries) : shortcut("session " + suffix, code));
       return creating ? { label, action: prefix + ":new:" + code } : sessionButton(controls, code, label);
     });
     return { lines, buttons };
@@ -259,6 +264,18 @@ export function sessionCatalog(controls: CatalogControls) {
     return request?.command === command ? request.create : undefined;
   }
 
+  // Use the complete creation list, including other pages. A name is a
+  // shortcut to a preview only if it resolves to the same route as the button.
+  function creationCommand(entry: CatalogEntry, visible: readonly CatalogEntry[]) {
+    const text = command + " new project " + entry.projectLabel;
+    const label = creation(text)?.label;
+    if (label && label === entry.projectLabel && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label)) {
+      const matches = visible.filter(e => sameProjectLabel(e, label));
+      if (matches.length === 1 && matches[0]!.code === entry.code) return text;
+    }
+    return command + " new " + entry.code;
+  }
+
   const verify = (text: string) => readbackCode(command, text);
-  return { render, navigate, hasProject, selection, creation, verify, home, controls };
+  return { render, navigate, hasProject, selection, creation, creationCommand, verify, home, controls };
 }

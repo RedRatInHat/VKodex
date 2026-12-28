@@ -589,15 +589,16 @@ class SessionRoute {
           { kind: "reconnect", binding: b });
       if ((!b || !this.active(b)) && !this.readyToBind()) return this.manager(key, card + offlinePilot);
       const models = b ? b.models : this.pilot.ownerText?.models;
+      const create = this.pilot.ownerText?.createSession && this.pilot.connection()?.createSession &&
+        this.notices.creationCommand(this.code);
       const mode = this.pilot.ownerText
         ? "Обычный текст владельца и уточнения пойдут в эту сессию. В беседу придут новые публичные сообщения о ходе работы и итоговые ответы." +
-          (this.pilot.ownerText.createSession ? (this.pilot.connection()?.createSession ?
-            " В личном менеджере можно создавать пустые сессии проекта через /opencode new " + this.code + "." :
-            " Сейчас плагин не подтвердил возможность создавать сессии.") : "") +
+          (this.pilot.ownerText.createSession && !create ? " Сейчас плагин не подтвердил возможность создавать сессии." : "") +
           (this.pilot.ownerText.compact ? " Разрешено также ручное сжатие контекста через /compact." : "") +
           (this.pilot.ownerText.files ? " Прямые вложения с текстом (PNG, JPEG, WebP, PDF, до 10 файлов и 1 МБ суммарно) попадут в историю OpenCode и к провайдеру модели." : "") +
           (models ? " Выбор модели через /model у провайдера " +
-            models.providerID + " — " + models.ids.join(", ") + "." : "")
+            models.providerID + " — " + models.ids.join(", ") + "." : "") +
+          (create ? "\nДля создания пустой сессии в этом проекте отправь команду\n" + create : "")
         : "В этой беседе разрешены только контрольные сообщения.";
       if (b && !this.active(b)) return this.manager(key, card + mode +
         "\nВозобновить доступ к прежней сессии? Сообщения за паузу не отправятся. До подтверждения не пиши в беседу. Возможна проверочная отметка VK.",
@@ -943,7 +944,7 @@ class SessionRoute {
       agent: agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent) ? agent : undefined,
       project: current ? project : undefined,
       history: snap ? { count: snap.count, shortId: b.target.sessionID.slice(4).slice(-8) } : undefined,
-      create: page === "help" && this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
+      create: page === "help" && this.creationEnabled(b) ? this.notices.creationCommand(this.code) : undefined,
       files: b.files ? "К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ." : undefined,
       report: () => unconfirmed ? report + "\n" + waitingForChoice : report, delivery: () => delivery,
     }, live: {
@@ -970,7 +971,7 @@ class SessionRoute {
         : this.blocking(b) ? "Прежний запрос требует сверки в /opencode. Новый запрос не отправлен и не поставлен в очередь." : undefined,
       files: b.files ? { maxFiles: fileCount, maxBytes: fileBytes,
         hint: "Допустимы PNG, JPEG, WebP и PDF, до 10 файлов и 1 МБ суммарно." } : undefined,
-      create: () => this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
+      create: () => this.creationEnabled(b) ? this.notices.creationCommand(this.code) : undefined,
       panel: page => this.taskPanel(b, page, !!r.blocked),
       reply: view => this.decline(b, context, view),
       inspectPrompt: text => this.inspectPrompt(context, b, text),

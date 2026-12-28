@@ -8,6 +8,10 @@ import { sessionModelPage } from "./session-models.js";
 const pages = ["home", "status", "session", "help"] as const;
 export type SessionPage = typeof pages[number];
 
+export function creationHint(command: string) {
+  return "Для новой сессии отправь эту команду в личный чат с ботом.\n" + command;
+}
+
 export type SessionRequest =
   | { kind: "page"; page: SessionPage }
   | { kind: "model"; argument: string; button: string | undefined }
@@ -108,7 +112,7 @@ export function sessionKeyboard(menu: SessionMenu, binding: PermissionSelection,
     const verb = input.text.trimStart().split(/\s+/u, 1)[0]!.toLowerCase();
     if (verb === "/new") {
       const command = create?.();
-      if (command) return decline("Чтобы создать сессию в этом проекте, отправь " + command + " в личном менеджере.");
+      if (command) return decline(creationHint(command));
     }
     if (result || input.action !== undefined || verb.startsWith("/")) return decline(unavailableCommand(menu.application, verb));
     return { kind: "prompt" };

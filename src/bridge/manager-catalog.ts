@@ -3,7 +3,7 @@ import type { BridgeInput, Delivery, HealthCheckResult, OwnerAccess, View } from
 import { readbackHealth, readbackNotice } from "./delivery-readback.js";
 import { typedButton } from "./contracts.js";
 import { managerControl, standaloneManagerInput, type ManagerControl, type ManagerRequest } from "./manager-buttons.js";
-import type { CatalogEntry, sessionCatalog } from "./session-catalog.js";
+import { sameProjectLabel, type CatalogEntry, type sessionCatalog } from "./session-catalog.js";
 
 export interface CatalogSession {
   readonly code: string;
@@ -45,6 +45,12 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
 
   private visible(creating = false) {
     return this.directory.sessions.filter(s => s.allowed() && (!creating || s.offersCreation));
+  }
+
+  creationCommand(code: string) {
+    const entries = this.visible(true).map(s => s.card(false));
+    const entry = entries.find(e => e.code === code);
+    return entry && this.directory.picker.creationCommand(entry, entries);
   }
 
   private listKey(entries: readonly CatalogSession[], creating = false) {
@@ -134,9 +140,8 @@ export class ManagerCatalog<Route extends CatalogSession = CatalogSession> {
     const create = picker.creation(input.text, action);
     let target = picker.selection(input.text, action, () => this.visible().map(s => s.card(false)));
     if (create) {
-      const label = create.label?.toLowerCase();
       const matches = this.visible(true).filter(s => create.code ? s.code === create.code
-        : !label || s.card(false).projectLabel.toLowerCase() === label);
+        : !create.label || sameProjectLabel(s.card(false), create.label));
       if (matches.length === 1) return this.directory.dispatch(matches[0]!, input, key, { kind: "create" });
       if (!matches.length)
         return this.finish(input, key, { text: "Создание сессии " + name + " для этого проекта недоступно." });

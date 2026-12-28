@@ -167,6 +167,21 @@ test("catalog shows copyable names only when they resolve to the same button acr
   }
 });
 
+test("creation hints use a complete public name only when it selects one preview across all pages", () => {
+  const p = sessionCatalog({ ...picker.controls, newSession: true });
+  const entries = Array.from({ length: 14 }, (_, i) => ({ ...entry(i, i), projectLabel: "Team " + i }));
+  entries[0]!.projectLabel = "Новая игра";
+  entries[1]!.projectLabel = "X".repeat(51);
+  entries[13]!.projectLabel = "TEAM 2";
+  const page = p.navigate(entries, { kind: "new-page", page: 1 });
+  const hints = page.text.split("\n").filter(line => line.startsWith("/one new ")).slice(1);
+  assert.equal(hints[0], "/one new project Новая игра");
+  assert.equal(hints[1], "/one new " + entries[1]!.code);
+  assert.equal(hints[2], "/one new " + entries[2]!.code);
+  assert.equal(p.creation("", page.buttons![0]!.action)?.code, entries[0]!.code);
+  assert.doesNotMatch(page.text, /private-/);
+});
+
 test("creation pages stay separate from browsing, with stable preview buttons and text alternatives", () => {
   const p = sessionCatalog({ ...picker.controls, newSession: true });
   const entries = Array.from({ length: 24 }, (_, i) => entry(i, i % 2));

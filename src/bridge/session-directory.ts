@@ -59,6 +59,7 @@ export interface SessionEndpoint extends CatalogSession {
 
 export interface ManagerNotices {
   notice(): string;
+  creationCommand(code: string): string | undefined;
   owner(code: string, key: string, view: View): void;
   deliveryStatus(bindingId: string): { detail: string; ok: boolean };
 }
@@ -88,6 +89,7 @@ export class SessionDirectory<Route extends SessionEndpoint> implements Applicat
     this.privatePrefix = options.picker.controls.prefix + "-private:";
     this.notices = {
       notice: () => this.manager.notice(),
+      creationCommand: code => this.manager.creationCommand(code),
       deliveryStatus: id => this.deliveryStatus(id),
       owner: (code, key, view) => store.outbox.owner(this.privatePrefix + code + ":" + key, view),
     };

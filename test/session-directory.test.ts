@@ -232,6 +232,8 @@ test("private creation offers only eligible projects and never substitutes a dif
   };
   const menu = await command("/new lab");
   assert.equal(menu.view.buttons?.length, 2);
+  assert.match(menu.view.text, /\/lab new project Lab A\n/u);
+  assert.match(menu.view.text, /\/lab new project Lab B(?:\n|$)/u);
   assert.ok(d.accepts(menu));
   assert.doesNotMatch(menu.view.text, /private\//);
   const pick = menu.view.buttons![1]!.action;
@@ -258,6 +260,8 @@ test("private creation offers only eligible projects and never substitutes a dif
   b.card = () => ({ ...card(), projectLabel: "Lab A" });
   const ambiguous = await command("/lab new project Lab A");
   assert.equal(ambiguous.view.buttons?.length, 2);
+  assert.ok(ambiguous.view.text.includes("/lab new " + a.code));
+  assert.ok(ambiguous.view.text.includes("/lab new " + b.code));
   assert.equal(opened.length, 4);
   await d.stop();
 });

@@ -1,6 +1,6 @@
 import type { View } from "./contracts.js";
 import { buttonHelp, taskCardLines, type TaskCard } from "./interactive-view.js";
-import type { Availability, SessionPage, sessionKeyboard } from "./session-keyboard.js";
+import { creationHint, type Availability, type SessionPage, type sessionKeyboard } from "./session-keyboard.js";
 
 export interface SessionPanel extends Pick<TaskCard, "status" | "model" | "project" | "agent"> {
   readonly client: string;
@@ -17,6 +17,10 @@ export interface SessionPanel extends Pick<TaskCard, "status" | "model" | "proje
 }
 
 export type SessionInputFacts = Pick<SessionPanel, "activity" | "input" | "choice">;
+
+export function answerInClient(client: string) {
+  return "На вопросы и запросы разрешений отвечай в " + client + ".";
+}
 
 /** Used both for instructions on the card and for the last read before dispatch.
  * A control message additionally needs an exact grant from the adapter. */
@@ -41,13 +45,16 @@ export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page:
   if (page === "help") {
     const commands = [application + " · Команды", ...help()];
     if (inspectable) commands.push(buttonHelp);
-    if (writable && input !== "control" && info.files) commands.push(info.files);
     if (!writable) commands.push("Ввод из VK сейчас недоступен. Проверь /status.");
     else if (input === "control") commands.push("В этой беседе принимаются только контрольные сообщения.");
-    else commands.push("Обычное сообщение продолжает сессию." +
-      (input === "steer" ? " Во время работы оно передаётся как уточнение." : ""));
+    else {
+      commands.push(info.files ?? "В этой беседе можно отправить только текст.");
+      commands.push("Обычное сообщение продолжает сессию." +
+        (input === "steer" ? " Во время работы оно передаётся как уточнение." : ""));
+    }
+    commands.push(answerInClient(client));
     commands.push("Управление подключением — " + info.manager + " в личном чате с ботом.");
-    if (info.create) commands.push("Новая сессия — " + info.create + " в личном чате с ботом.");
+    if (info.create) commands.push(creationHint(info.create));
     return render(commands.join("\n"));
   }
   const title = page === "session" ? application + " " + info.version + " · Сессия"

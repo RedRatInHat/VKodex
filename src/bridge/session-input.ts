@@ -5,7 +5,7 @@ import { sessionVerb } from "./session-controls.js";
 import { messagePosition, type InputReceipt } from "./input-route.js";
 import type { SessionFileLimits, sessionFileReader } from "./session-files.js";
 import { inputKeyboard, type Availability, type SessionMenu, type SessionPage, type SessionRequest } from "./session-keyboard.js";
-import { sessionInputMode, sessionPanel, type SessionInputFacts, type SessionPanel } from "./session-panel.js";
+import { answerInClient, sessionInputMode, sessionPanel, type SessionInputFacts, type SessionPanel } from "./session-panel.js";
 
 type FileCheck = Pick<SessionFileLimits, "deadline" | "check">;
 type FileReader = ReturnType<typeof sessionFileReader>;
@@ -126,7 +126,7 @@ export async function dispatchSessionInput(input: BridgeInput, context: SessionC
     return describePanel(input.replyToMessageId, context, task);
   if (input.replyToMessageId !== undefined ||
       (context.origin !== "button" && /^\/(?:answer|approve|reject)(?:\s|$)/iu.test(input.text.trim())))
-    return reject("На вопросы и запросы разрешений отвечай в " + task.client + ". Сообщение не отправлено.");
+    return reject(answerInClient(task.client) + " Сообщение не отправлено.");
 
   const hasFiles = !!(input.hasAttachments || input.pilotFileBatch);
   const grant = task.files;

@@ -317,6 +317,26 @@ test("the creation preview opens only the approved child card and never creates 
   assert.equal(s.inputs.length, 0);
 });
 
+test("OpenCode help and /new advertise the same readable manager preview without creating a session", async t => {
+  const s = await scenario(t, false, true, false, false, true, async () => assert.fail("preview only"));
+  const show = async (id: number, text: string, peerId = peer) => {
+    await s.send(id, text, { peerId });
+    await s.state.worker.flush();
+    return s.vk.at(-1)!.view;
+  };
+  const command = "/opencode new project " + basename(target.directory);
+  const help = await show(24, "/help");
+  assert.equal(help.text.split("\n").at(-1), command);
+  assert.match(help.text, /только текст/u);
+  assert.match(help.text, /На вопросы и запросы разрешений отвечай в OpenCode Desktop/u);
+  assert.equal((await show(25, "/new")).text.split("\n").at(-1), command);
+  assert.ok((await show(26, "/opencode", 42)).text.split("\n").includes(command));
+  const preview = await show(27, command, 42);
+  assert.ok(preview.buttons?.some(b => b.label === "Создать"));
+  assert.equal(s.inputs.length, 0);
+  assert.equal(new CreationJournal(s.state.store, access, target).current(), null);
+});
+
 test("OpenCode creation stays private, requires the current plugin and cannot consume a Codex /new command", async t => {
   const store = new BridgeStore();
   t.after(() => store.close());

@@ -64,6 +64,7 @@ test("unsupported, malformed and expired controls cannot become input or echo pr
 test("a registered task shows the same active options on its card and help, without issuing hidden actions", () => {
   const { render, commands, keyboard } = setup();
   const help = render("help");
+  assert.doesNotMatch(help.text, /только текст/u);
   assert.match(help.text, /\/models[\s\S]*\/compact[\s\S]*Разрешены файлы[\s\S]*уточнение[\s\S]*\/lab new abc/u);
   assert.deepEqual(commands, []);
   const details = render("session");
