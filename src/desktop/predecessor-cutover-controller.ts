@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { boundedArtifactBytes, deploymentValidationIO, uniqueJson } from './deployment-artifact.js';
 import { validateDeploymentBinding } from './deployment-binding.js';
 import { deploymentStartupEnvironment } from './deployment-execution.js';
+import { powerShellEnvironment } from './windows-powershell-environment.js';
 import { captureCommittedPredecessorSnapshot, type CommittedPredecessorSnapshot } from './predecessor-final-snapshot.js';
 import { predecessorCutoverWindowsScript } from './predecessor-cutover-windows.js';
 import { assertHistoricalPredecessorMaintenanceShape } from './predecessor-maintenance.js';
@@ -258,8 +259,9 @@ export async function stopPinnedPredecessor(provided: PredecessorCutoverInvocati
     const systemDirectory = path.win32.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0');
     try {
       child = spawn(path.win32.join(systemDirectory, 'powershell.exe'), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', predecessorCutoverWindowsScript], {
-        windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...deploymentStartupEnvironment(process.env),
-          PSModulePath: path.win32.join(systemDirectory, 'Modules'), VKODEX_CUTOVER_SCOPE: Buffer.from(scopeText).toString('base64') } });
+        windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: {
+          ...powerShellEnvironment(path.win32.join(systemDirectory, 'Modules'), deploymentStartupEnvironment(process.env)),
+          VKODEX_CUTOVER_SCOPE: Buffer.from(scopeText).toString('base64') } });
       timer = setTimeout(finishUnknown, Math.max(1, Math.ceil(until - performance.now())));
       child.stdout!.on('data', (bytes: Buffer) => {
         stdoutBytes += bytes.length; if (stdoutBytes > 32 * 1024 || performance.now() > until) { finishUnknown(); return; }

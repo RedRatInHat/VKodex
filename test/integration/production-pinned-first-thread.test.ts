@@ -28,6 +28,7 @@ import { prepareAndReserveNativeFirstTurn } from
 import { dispatchPreparedNativeFirstTurnCanary } from
   '../../src/desktop/native-first-turn-canary.js';
 import { readWindowsProcessIdentity } from '../../src/desktop/windows-process-identity.js';
+import { powerShellEnvironment } from '../../src/desktop/windows-powershell-environment.js';
 import { privateDirectoryAclVerificationScript, WINDOWS_PRIVATE_DIRECTORY_DIRECT_TIMEOUT_MS } from
   '../../src/desktop/windows-private-directory.js';
 
@@ -39,8 +40,7 @@ function aclPhase(directory: string): AclPhase {
   const modulePath = path.win32.join(path.dirname(executable), 'Modules');
   const command = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$p=[Console]::In.ReadToEnd().Trim();" +
     privateDirectoryAclVerificationScript;
-  const environment: NodeJS.ProcessEnv = { ...process.env };
-  environment.PSModulePath = modulePath;
+  const environment = powerShellEnvironment(modulePath);
   const encoded = Buffer.from(command, 'utf16le').toString('base64');
   const result = spawnSync(executable,
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {

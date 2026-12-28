@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { powerShellEnvironment } from "./windows-powershell-environment.js";
 import { Worker } from "node:worker_threads";
 
 const PRIVATE_DIRECTORY_UNAVAILABLE = "Private capability directory unavailable";
@@ -96,12 +97,10 @@ function helperArguments(directory: string): { executable: string; script: strin
   if (process.platform !== "win32" || !root || !path.win32.isAbsolute(root) ||
     !path.win32.isAbsolute(directory) || Buffer.byteLength(directory, "utf8") > MAX_WORKER_IO_BYTES) return null;
   const executable = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const environment: NodeJS.ProcessEnv = {};
   // Match the established protected-state PowerShell worker's environment.
   // A reduced OS-variable allowlist timed out on hosted Windows accounts.
   // Keep module search pinned and the command/static output checks fail-closed.
-  Object.assign(environment, process.env);
-  environment.PSModulePath = path.win32.join(path.dirname(executable), "Modules");
+  const environment = powerShellEnvironment(path.win32.join(path.dirname(executable), "Modules"));
   return { executable, script: checkScript,
     environment };
 }

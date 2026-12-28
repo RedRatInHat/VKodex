@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
+import { powerShellEnvironment } from "./windows-powershell-environment.js";
 
 const MAX_BYTES = 64 * 1024;
 const MAX_ENCODED_INPUT_BYTES = 4 * Math.ceil(MAX_BYTES / 3);
@@ -86,7 +87,7 @@ process.once("message", (value: unknown) => {
     result = spawnSync(executable,
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", request.command], {
         input: payload, windowsHide: true, timeout: TIMEOUT_MS, maxBuffer: MAX_BYTES,
-        env: { ...process.env, PSModulePath: path.win32.join(path.dirname(executable), "Modules") },
+        env: powerShellEnvironment(path.win32.join(path.dirname(executable), "Modules")),
       });
   } catch { send({ ok: false, phase: "spawn-throw" }); }
   finally { payload.fill(0); request.input.fill(0); }

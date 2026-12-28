@@ -4,6 +4,7 @@ import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { uniqueJson } from './deployment-artifact.js';
 import { deploymentStartupEnvironment } from './deployment-execution.js';
+import { powerShellEnvironment } from './windows-powershell-environment.js';
 
 export interface SelectedProcessIdentity {
   readonly pid: number;
@@ -321,7 +322,7 @@ export async function captureSelectedWindowsProcesses(processes: readonly Select
   try {
     child = spawn(path.win32.join(systemDirectory, 'powershell.exe'), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
       windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...deploymentStartupEnvironment(process.env), PSModulePath: path.win32.join(systemDirectory, 'Modules'),
+      env: { ...powerShellEnvironment(path.win32.join(systemDirectory, 'Modules'), deploymentStartupEnvironment(process.env)),
         VKODEX_EXIT_WITNESS_SCOPE: Buffer.from(scope).toString('base64') }
     });
   } catch { finishCapture(null); finishCompletion(Object.freeze({ kind: 'unavailable' })); return capturedSession; }

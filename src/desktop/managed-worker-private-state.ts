@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import { powerShellEnvironment } from "./windows-powershell-environment.js";
 import { existsSync, statSync } from "node:fs";
 import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -195,7 +196,7 @@ async function runPowerShell(encoded: string, input: Uint8Array, requireComplete
     helper = spawn(process.execPath, [helperPath], {
       serialization: "advanced", windowsHide: true,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
-      env: { ...process.env, PSModulePath: modulePath },
+      env: powerShellEnvironment(modulePath),
     });
   } catch {
     payload.fill(0); inputHash.fill(0); commandHash.fill(0);

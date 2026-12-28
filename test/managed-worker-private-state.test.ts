@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { powerShellEnvironment } from "../src/desktop/windows-powershell-environment.js";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { mkdir, mkdtemp, readFile, symlink } from "node:fs/promises";
@@ -25,7 +26,7 @@ function currentUserDpapiUnavailablePhase(): "protect" | "unprotect" | null {
   const executable = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const invoke = (script: string, input: string) => spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
     input, encoding: "utf8", windowsHide: true, timeout: 10_000,
-    env: { ...process.env, PSModulePath: path.win32.join(path.dirname(executable), "Modules") },
+    env: powerShellEnvironment(path.win32.join(path.dirname(executable), "Modules")),
   });
   const protect = "$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Security;$raw=[Console]::In.ReadToEnd().Trim();$data=[Convert]::FromBase64String($raw);$out=[Security.Cryptography.ProtectedData]::Protect($data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Out.Write([Convert]::ToBase64String($out))";
   const unprotect = "$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Security;$raw=[Console]::In.ReadToEnd().Trim();$data=[Convert]::FromBase64String($raw);$out=[Security.Cryptography.ProtectedData]::Unprotect($data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Out.Write([Convert]::ToBase64String($out))";
@@ -302,7 +303,7 @@ test("Windows DPAPI smoke keeps a random sentinel out of the persisted blob", { 
       const command = `$expected=${payload.byteLength};${script}`;
       const result = spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")], {
         input: payload, windowsHide: true, timeout: 10_000,
-        env: { ...process.env, PSModulePath: path.win32.join(path.dirname(executable), "Modules") },
+        env: powerShellEnvironment(path.win32.join(path.dirname(executable), "Modules")),
       });
       if (result.error || result.status !== 0) assert.fail(`Product script sync preflight failed at exit-${result.status}`);
       return Uint8Array.from(result.stdout);

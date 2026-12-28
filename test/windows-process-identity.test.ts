@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { deploymentStartupEnvironment } from '../src/desktop/deployment-execution.js';
+import { powerShellEnvironment } from '../src/desktop/windows-powershell-environment.js';
 import { readWindowsProcessIdentity, readWindowsProcessIdentityAsync } from '../src/desktop/windows-process-identity.js';
 import { observeSelectedWindowsProcessExits, captureSelectedWindowsProcesses, isCurrentWindowsProcessCaptureTicket,
   isVerifiedSelectedProcessExit, ProcessAcquisitionBudget, type SelectedProcessIdentity } from '../src/desktop/windows-process-exit-witness.js';
@@ -48,7 +49,7 @@ test('Windows Task definition pin accepts implicit Enabled default and permits n
       "[Console]::Out.WriteLine((@{missing=(Definition-Hash @{Xml=$docs.missing});enabled=(Definition-Hash @{Xml=$docs.enabled});disabled=(Definition-Hash @{Xml=$docs.disabled});changed=(Definition-Hash @{Xml=$docs.changed});dtdRefused=$dtdRefused}|ConvertTo-Json -Compress))";
     const result = await promisify(childProcess.execFile)(path.win32.join(systemDirectory, 'powershell.exe'),
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 15_000, maxBuffer: 4096,
-        env: { ...deploymentStartupEnvironment(process.env), PSModulePath: path.win32.join(systemDirectory, 'Modules'),
+        env: { ...powerShellEnvironment(path.win32.join(systemDirectory, 'Modules'), deploymentStartupEnvironment(process.env)),
           VKODEX_TASK_XML_FIXTURE: Buffer.from(JSON.stringify(docs)).toString('base64') } });
     assert.equal(result.stderr.trim(), '');
     const row = JSON.parse(result.stdout.trim());
@@ -338,8 +339,7 @@ test('real retained Windows handle refuses an expired action and leaves its orig
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', helper], {
           windowsHide: true, timeout: 40_000, maxBuffer: 4096,
           env: {
-            ...deploymentStartupEnvironment(process.env),
-            PSModulePath: path.win32.join(powershellDirectory, 'Modules'),
+            ...powerShellEnvironment(path.win32.join(powershellDirectory, 'Modules'), deploymentStartupEnvironment(process.env)),
             VKODEX_FIXTURE_PID: String(identity.pid),
             VKODEX_FIXTURE_BIRTH: identity.birthTicks,
             VKODEX_FIXTURE_IMAGE: identity.imagePath,

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { isWindowsPrivateDirectoryAclAck } from "./windows-private-directory.js";
+import { powerShellEnvironment } from "./windows-powershell-environment.js";
 
 const WINDOWS_ACL_TIMEOUT_MS = 5_000;
 const MAX_PATH_BYTES = 4_096;
@@ -70,7 +71,7 @@ function windowsAcl(directory: string, create: boolean): boolean {
   const encoded = Buffer.from(create ? windowsCreate : windowsCheck, "utf16le").toString("base64");
   const result = spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
     input: directory, encoding: "utf8", windowsHide: true, timeout: WINDOWS_ACL_TIMEOUT_MS,
-    maxBuffer: 4_096, env: { ...process.env, PSModulePath: path.win32.join(path.dirname(executable), "Modules") },
+    maxBuffer: 4_096, env: powerShellEnvironment(path.win32.join(path.dirname(executable), "Modules")),
   });
   return !result.error && result.status === 0 &&
     isWindowsPrivateDirectoryAclAck(Buffer.from(result.stdout, "utf8")) && result.stderr.length === 0;

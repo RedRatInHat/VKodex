@@ -1,5 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { powerShellEnvironment } from './windows-powershell-environment.js';
 import type { ProcessIdentity } from '../codex/managed-worker-registry.js';
 
 /** Read-only birth identity. Absence differs from an inaccessible/failed query.
@@ -35,7 +36,7 @@ export function readWindowsProcessIdentity(pid: number, timeoutMs = 10_000): Pro
   const result = spawnSync(query.executable,
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query.script], {
       encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer: 4096,
-      env: { ...process.env, PSModulePath: query.modulePath },
+      env: powerShellEnvironment(query.modulePath),
     });
   if (result.error || result.status !== 0)
     throw new Error('Windows process identity unavailable');
@@ -53,7 +54,7 @@ function runQuery(query: ReturnType<typeof processIdentityQuery>) {
   return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
     execFile(query.executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', query.script], {
       encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 4096,
-      env: { ...process.env, PSModulePath: query.modulePath },
+      env: powerShellEnvironment(query.modulePath),
     }, (error, stdout, stderr) => {
       if (error) reject(new Error('Windows process identity unavailable'));
       else resolve({ stdout, stderr });

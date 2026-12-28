@@ -6,6 +6,14 @@ import path from "node:path";
 import test from "node:test";
 import { prepareDiagnosticDirectory, prepareRunDiagnosticDirectory } from "../src/desktop/diagnostic-private-directory.js";
 import { createDiagnosticLog } from "../src/desktop/diagnostic-log.js";
+import { powerShellEnvironment } from "../src/desktop/windows-powershell-environment.js";
+
+test("the pinned Windows module directory wins over all inherited spellings", () => {
+  const base = Object.freeze({ PSMODULEPATH: "inherited", psModulePath: "other", PSModulePath: "older", SystemRoot: "kept" });
+  const expected = { PSModulePath: "system modules", SystemRoot: "kept" };
+  assert.deepEqual(powerShellEnvironment(expected.PSModulePath, base), expected);
+  assert.deepEqual(powerShellEnvironment(expected.PSModulePath, { SystemRoot: "kept" }), expected);
+});
 
 test("a full diagnostic run cannot silence the next run or overwrite its evidence", async () => {
   const parent = await mkdtemp(path.join(await realpath(os.tmpdir()), "vkodex-diagnostic-runs-"));
@@ -86,7 +94,7 @@ test("existing Windows ACL without file inheritance is refused without repair", 
     const result = spawnSync(executable,
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
         input: directory, encoding: "utf8", windowsHide: true, timeout: 5_000, maxBuffer: 4_096,
-        env: { ...process.env, PSModulePath: path.win32.join(path.dirname(executable), "Modules") },
+        env: powerShellEnvironment(path.win32.join(path.dirname(executable), "Modules")),
       });
     assert.equal(result.error, undefined);
     const detail = result.stderr.replaceAll(directory, "<diagnostics>").replaceAll(parent, "<fixture>")
