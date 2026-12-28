@@ -26,7 +26,7 @@ const providerID = "qa", sessionID = "ses_Selection", peerId = 2_000_000_090;
 const grant = { providerID, ids: ["v1", "org/v2"] };
 const initial = { agent: "build", model: { providerID, modelID: "v1" } };
 
-async function scenario(t: TestContext, approved = true) {
+async function scenario(t: TestContext, approved = true, allowed = grant) {
   const file = join(mkdtempSync(join(tmpdir(), "oc-choice-")), "bridge.sqlite");
   const source = randomUUID();
   const target = { directory: process.cwd(), version: "1.18.21", projectID: "global", sessionID };
@@ -80,13 +80,13 @@ async function scenario(t: TestContext, approved = true) {
       witness: { prompt: flags.mismatch === "witness" ? "changed" : "seed", answer: "ok", selection: initial },
       renewal: flags.mismatch === "id" ? { ...renewal, bindingId: randomUUID() } : renewal,
       ownerText: { ...access, source, peerId: flags.mismatch === "peer" ? peerId + 1 : peerId,
-        ...(flags.approved ? { models: grant } : {}) },
+        ...(flags.approved ? { models: allowed } : {}) },
     });
   }
   function boot() {
     const store = new BridgeStore(file, { applications: [openCodeStorage(true)] });
     store.recover();
-    const permission = flags.approved ? { grant, provider } : undefined;
+    const permission = flags.approved ? { grant: allowed, provider } : undefined;
     const session = new OpenCodeSession({
       get: async () => ({ data: { ...target, id: sessionID } }),
       messages: async () => ({ data: events }),
@@ -105,7 +105,7 @@ async function scenario(t: TestContext, approved = true) {
       }, close() {} };
     const pilot: OpenCodePilot = { peerId, source, target, connection: () => link,
       ...(flags.renewal && { renewal: renewalForPin(pin(flags.renewal))! }),
-      ownerText: { ...access, source, peerId, ...(permission ? { models: grant } : {}) } };
+      ownerText: { ...access, source, peerId, ...(permission ? { models: allowed } : {}) } };
     const applications = new ApplicationRegistry({ access, store, chat: chat, now: () => clock,
       applications: [openCodeApplication({ pilots: [pilot] })] });
     const router = applications.connection("opencode");
@@ -752,10 +752,22 @@ test("task help and buttons follow the same busy state and available model list"
   assert.equal(f.calls.length, 0);
 });
 
+test("an offline model cannot make its shared alias point at a different online choice", async t => {
+  const f = await scenario(t, true, { providerID, ids: ["v1", "offline/v2", "org/v2"] });
+  const menu = await f.send("/models");
+  assert.match(menu.text, /1\. v1\n\/model qa\/v1\n\/model v1\n\n2\. org\/v2\n\/model qa\/org\/v2$/u);
+  assert.doesNotMatch(menu.text, /offline|\/model v2/u);
+  assert.match((await f.send("/model v2")).text, /неоднозначно/u);
+  assert.equal(f.calls.length, 0);
+  await f.send("/model qa/org/v2");
+  await f.send("chosen by full ID");
+  assert.deepEqual(f.calls.map(c => c.model), [{ providerID, modelID: "org/v2" }]);
+});
+
 test("short model selection follows the same one-use grant and reports unsupported effort", async t => {
   const f = await scenario(t);
   const menu = await f.send("/models");
-  assert.match(menu.text, /\/model v2\b/u);
+  assert.match(menu.text, /1\. v1\n\/model qa\/v1\n\/model v1\n\n2\. org\/v2\n\/model qa\/org\/v2\n\/model v2$/u);
   assert.match(menu.text, /уровень рассуждения недоступен/iu);
   assert.match((await f.send("/model v2 max")).text, /уровень рассуждения недоступен/iu);
   assert.equal(f.calls.length, 0);

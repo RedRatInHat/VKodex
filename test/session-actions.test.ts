@@ -36,16 +36,31 @@ test("model pages issue only visible choices, keep stable IDs and reserve naviga
   const issued: string[] = [];
   const show = (requestedPage: number) => sessionModelPage("Example", {
     kind: "levels", requestedPage, models,
-    alias: id => id === "id6" ? "short" : undefined,
+    names: id => id === "id6" ? [id, "short"] : [id],
     navigate: (label, page) => button(label, "page" + page),
   }, (label, id) => { issued.push(id); return button(label, id); }, button("Отмена", "back"));
   const middle = show(1);
   assert.deepEqual(issued, ["id6", "id7", "id8", "id9", "id10", "id11"]);
   assert.deepEqual(middle.view.buttons.map(b => b.action), [...issued, "page0", "page2", "back"]);
-  assert.match(middle.view.text, /Модели Example · 2\/3\n\nTitle 6\nid6 · short\nlow, high/u);
+  assert.match(middle.view.text, /^Модели Example · 2\/3/u);
+  assert.match(middle.view.text, /1\. Title 6\nУровни — low, high\n\/model id6\n\/model short\n\n2\. Title 7/u);
   assert.doesNotMatch(JSON.stringify(middle.view), /id12|id5|hidden/u);
   assert.equal(show(-1).page, 0);
   assert.deepEqual(show(50).view.buttons.map(b => b.action), ["id12", "page1", "back"]);
+});
+
+test("model rows keep distinct buttons and intact commands for long identical prefixes", () => {
+  const prefix = "x".repeat(35);
+  const models = [1, 2].map(i => ({ id: "long-" + i, title: prefix + "🌟" + i, efforts: ["low"] }));
+  const { view } = sessionModelPage("Example", {
+    kind: "levels", models, requestedPage: 0, names: id => [id], navigate: () => assert.fail(),
+  }, button, button("Меню задачи", "back"));
+  assert.equal(new Set(view.buttons.map(b => b.label)).size, 3);
+  assert.doesNotMatch(view.text, /[\uD800-\uDFFF]/u);
+  for (const b of view.buttons.slice(0, 2)) {
+    assert.ok(b.label.length <= 40);
+    assert.ok(view.text.includes(b.label + "\nУровни — low\n/model " + b.action));
+  }
 });
 
 test("short model names must be unambiguous across the full grant", () => {
@@ -76,7 +91,7 @@ test("the one-message model list keeps exact command case and never silently dro
   assert.match(view.text, /^Модели Example · 1\/1\n\nСтандартный режим/u);
   assert.deepEqual(view.buttons, [button("1. V1", "V1"), button("2. org/V2", "org/V2"), button("Меню задачи", "back")]);
   assert.deepEqual(issued, ["V1", "org/V2"]);
-  assert.match(view.text, /\/model P\/V1\n\/model P\/org\/V2$/u);
+  assert.match(view.text, /1\. V1\n\/model P\/V1\n\n2\. org\/V2\n\/model P\/org\/V2$/u);
 });
 
 test("a fully capable application fits a VK keyboard without issuing invisible button tokens", () => {

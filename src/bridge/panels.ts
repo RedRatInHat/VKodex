@@ -16,7 +16,7 @@ import { nativeDenials, readbackNotice } from "./delivery-readback.js";
 import { formatHealthSummary } from "./health.js";
 import { boundedInteractiveView, inlineMenu, pageSize, taskCardLines, taskDeliveryLine, type MenuItem } from "./interactive-view.js";
 import { TaskTransfers, transferStatus, type TransferredGoalUsage } from "./transfers.js";
-import { commandModel, commandPage, commandProject, commandSource, modelAlias } from "./command-selectors.js";
+import { commandModel, commandPage, commandProject, commandSource, modelCommandNames } from "./command-selectors.js";
 
 interface PanelState {
   id: string;
@@ -912,7 +912,13 @@ export class TaskPanels {
         const model = models.find(model => model.id === action.model);
         if (!model) throw new ActionRejectedError("Модель больше не доступна. Обнови список.");
         const next = nextPanel("efforts"); next.model = model.id; next.modelOptions = models;
-        this.show(input.peerId, next, { text: `${model.title}\nВыбери уровень рассуждения. Настройки применятся со следующего хода; текущий ход не прерывается.\nПо умолчанию: ${model.defaultEffort}`, buttons: model.efforts.slice(0, 8).map(effort => this.button(input.peerId, next, effort, "select", { model: model.id, effort })).concat(this.button(input.peerId, next, "Модели", "models"), this.button(input.peerId, next, "Отмена", "home")) }); break;
+        const title = model.title === model.id ? model.id : model.title + " · " + model.id;
+        this.show(input.peerId, next, {
+          text: `${title}\nВыбери уровень рассуждения для следующего хода. Текущий ход продолжится.\nПо умолчанию — ${model.defaultEffort}`,
+          buttons: model.efforts.slice(0, 8).map(effort => this.button(input.peerId, next, effort, "select", { model: model.id, effort }))
+            .concat(this.button(input.peerId, next, "Модели", "models"), this.button(input.peerId, next, "Отмена", "home")),
+        });
+        break;
       }
       case "select": {
         if (!this.taskOptions(binding).selectModel || !action.model || !action.effort || state.model !== action.model) throw new ActionRejectedError("Выбор модели недоступен.");
@@ -1453,7 +1459,7 @@ export class TaskPanels {
 
   private models(binding: Binding, requestedPage: number, models: readonly DesktopModel[], next: PanelState): void {
     const { page, view } = sessionModelPage("Codex", {
-      kind: "levels", models, requestedPage, alias: modelAlias,
+      kind: "levels", models, requestedPage, names: id => modelCommandNames(models, id),
       navigate: (label, target) => this.button(binding.peerId!, next, label, "models", { page: target }),
     }, (label, model) => this.button(binding.peerId!, next, label, "efforts", { model }),
     this.button(binding.peerId!, next, TASK_MENU_LABEL, "home"));
@@ -1596,7 +1602,6 @@ export class TaskPanels {
     const options = this.taskOptions(binding);
     const commands = this.taskControls(binding, "home", options);
     const lines = [...commands.help(), "/status — карточка задачи"];
-    if (commands.permitted("select", false)) lines.push("Пример выбора модели — /model sol6.1 high");
     if (commands.permitted("limits", false) && this.desktop.capabilities.usageReset && this.desktop.consumeUsageReset)
       lines.push("/limits reset [каталог] — открыть подтверждение сброса");
     if (commands.permitted("goal", false))

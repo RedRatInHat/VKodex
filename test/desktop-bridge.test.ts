@@ -882,6 +882,7 @@ test("task help follows live grants, the route and the real command syntax witho
   const initial = await ask();
   assert.match(initial, /\/models \[страница\]/u);
   assert.match(initial, /\/model <модель> \[уровень\]/u);
+  assert.doesNotMatch(initial, /sol6\.1/u);
   assert.match(initial, /\/move project/u);
   assert.match(initial, /\/queue /u);
   assert.match(initial, /\/stop /u);
@@ -2373,7 +2374,7 @@ for (const sourceId of ["", "work"]) test("shared model controls on Codex " + (s
   s.store.setChat(s.store.ensureBinding(current).id, peerId, 17);
   const selections = s.desktop.selections;
   await exerciseModelControls({
-    open: "Модель / рассуждение", path: ["Model B", "high"], primary: "model-a low", alternate: "model-b high",
+    open: "Модель / рассуждение", path: ["2. Model B", "high"], primary: "model-a low", alternate: "model-b high",
     async dispatch(input) {
       const { sent, edits } = s.chat;
       const start = sent.length, updated = edits.length;
@@ -2453,7 +2454,7 @@ test("bare /model and /models open the same Codex picker without changing the ne
   await s.handle("/models", peerId);
   assert.equal(count(), previous + 1);
   const list = panelView(s);
-  assert.ok(list.buttons!.some(b => b.label === "Model B"));
+  assert.ok(list.buttons!.some(b => b.label === "2. Model B"));
   assert.match(list.text, /^Модели Codex · 1\//u);
   assert.equal(list.buttons!.at(-1)?.label, "Меню задачи");
   for (const text of ["/model", "/MODEL"]) {
@@ -2466,7 +2467,7 @@ test("bare /model and /models open the same Codex picker without changing the ne
     assert.notEqual(picker.buttons![0]!.action, list.buttons![0]!.action);
   }
   const current = s.chat.sent.at(-1)!.handle;
-  await clickPanel(s, "Model B");
+  await clickPanel(s, "2. Model B");
   assert.equal(s.chat.edits.at(-1)!.handle.conversationMessageId, current.conversationMessageId);
   await clickPanel(s, "Модели");
   assert.equal(s.chat.edits.at(-1)!.handle.conversationMessageId, current.conversationMessageId);
@@ -2474,6 +2475,31 @@ test("bare /model and /models open the same Codex picker without changing the ne
   await s.handle("", peerId, list.buttons![0]!.action);
   assert.match(s.chat.sent.at(-1)!.view.text, /устарел/iu);
   assert.equal(s.desktop.selections.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("model hints round-trip through the whole catalog even when names collide on later pages", async t => {
+  const s = setup(t); s.attach();
+  s.desktop.models = ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-terra", "Foo", "foo", "two words", "astra6.3", "end"]
+    .map((id, i) => ({ id, title: i === 7 ? "Sol6.1" : "Same", efforts: ["low", "high"], defaultEffort: "low" }));
+  await s.handle("/models", peerId);
+  const list = panelView(s);
+  assert.deepEqual(list.buttons!.slice(0, 6).map(b => b.label), [1, 2, 3, 4, 5, 6].map(n => n + ". Same"));
+  assert.deepEqual(list.text.match(/^\/model \S+$/gmu), [
+    "/model gpt-6.3-astra", "/model gpt-6.1-sol", "/model gpt-6-terra", "/model terra6",
+  ]);
+  assert.doesNotMatch(list.text, /\/model two|astra6\.3|sol6\.1/iu);
+  await clickPanel(s, "1. Same");
+  assert.match(panelView(s).text, /gpt-6\.3-astra/u);
+  await clickPanel(s, "high");
+  await s.handle("/model gpt-6.3-astra high", peerId);
+  await s.handle("/model astra6.3 high", peerId);
+  await s.handle("/model sol6.1 high", peerId);
+  assert.match(s.chat.sent.at(-1)!.view.text, /несколько вариантов/u);
+  await s.handle("/model terra6", peerId);
+  assert.deepEqual(s.desktop.selections.map(({ model, effort }) => [model, effort]), [
+    ["gpt-6.3-astra", "high"], ["gpt-6.3-astra", "high"], ["astra6.3", "high"], ["gpt-6-terra", "low"],
+  ]);
   assert.equal(s.desktop.submissions.length, 0);
 });
 
@@ -2788,7 +2814,7 @@ test("project move option persists the selected project without creating a task"
 
 test("model selection stays in the same task, preserves the running model and is one-shot", async t => {
   const s = setup(t); s.attach(); s.desktop.details = { ...s.desktop.details, status: "running" };
-  await s.handle("/menu", peerId); await clickPanel(s, "Модель / рассуждение"); await clickPanel(s, "Model B");
+  await s.handle("/menu", peerId); await clickPanel(s, "Модель / рассуждение"); await clickPanel(s, "2. Model B");
   assert.equal(s.desktop.modelSources.length, 1);
   const action = panelView(s).buttons!.find(button => button.label === "high")!.action;
   await clickPanel(s, "high");
@@ -2918,7 +2944,7 @@ test("manager shortcuts open a catalog page and create a task from a single para
 test("model buttons cannot cross conversations or be replayed after cancellation", async t => {
   const s = setup(t); s.attach();
   const other = s.store.ensureBinding({ ...task, threadId: "other" }); s.store.setChat(other.id, peerId + 1, 18);
-  await s.handle("/menu", peerId); await clickPanel(s, "Модель / рассуждение"); await clickPanel(s, "Model B");
+  await s.handle("/menu", peerId); await clickPanel(s, "Модель / рассуждение"); await clickPanel(s, "2. Model B");
   const action = panelView(s).buttons!.find(button => button.label === "high")!.action;
   await s.handle("", peerId + 1, action); await s.handle("", access.ownerId, action);
   assert.equal(s.desktop.selections.length, 0);
@@ -2931,7 +2957,7 @@ test("model buttons cannot cross conversations or be replayed after cancellation
 test("model dispatch retires sibling options on uncertain writes but preserves unrelated panels and validation retries", async t => {
   const s = setup(t); s.attach();
   await s.handle("/models", peerId);
-  await clickPanel(s, "Model A");
+  await clickPanel(s, "1. Model A");
   const button = (level: string) => panelView(s).buttons!.find(b => b.label === level)!.action;
   const low = button("low"), high = button("high");
   await s.handle("/model model-b unsupported", peerId);
@@ -2953,7 +2979,7 @@ test("model dispatch retires sibling options on uncertain writes but preserves u
 
 test("a lost model acknowledgment cannot repeat a mutation after recovery", async t => {
   const s = setup(t); s.attach(); s.desktop.selectError = new UncertainActionError();
-  await s.handle("/menu", peerId); await clickPanel(s, "Модель / рассуждение"); await clickPanel(s, "Model B");
+  await s.handle("/menu", peerId); await clickPanel(s, "Модель / рассуждение"); await clickPanel(s, "2. Model B");
   const action = panelView(s).buttons!.find(button => button.label === "high")!.action;
   await clickPanel(s, "high"); s.store.recover(); await s.handle("", peerId, action);
   assert.equal(s.desktop.selections.length, 1);

@@ -4,6 +4,10 @@ import type { Button } from "./contracts.js";
 // selection: all its visible buttons belong to the same delivery receipt.
 const MODELS_PER_PAGE = 6;
 
+function oneLine(value: string) {
+  return value.replace(/\s+/gu, " ").trim();
+}
+
 interface LevelModel {
   readonly id: string;
   readonly title: string;
@@ -14,7 +18,7 @@ type ModelOffer = {
   readonly kind: "levels";
   readonly models: readonly LevelModel[];
   readonly requestedPage: number;
-  alias(id: string): string | undefined;
+  names(id: string): readonly string[];
   navigate(label: string, page: number): Button;
 } | {
   readonly kind: "nextMessage";
@@ -34,31 +38,38 @@ export function sessionModelPage(application: string, offer: ModelOffer,
   const page = offer.kind === "levels" ? Math.max(0, Math.min(Math.floor(offer.requestedPage), count - 1)) : 0;
   const offset = page * MODELS_PER_PAGE;
   const entries = offer.kind === "levels"
-    ? offer.models.slice(offset, offset + MODELS_PER_PAGE).map(model => {
-      const alias = offer.alias(model.id);
-      const details = model.id + (alias ? " · " + alias : "") + "\n" + model.efforts.join(", ");
-      return { id: model.id, label: model.title, line: model.title + "\n" + details };
-    })
-    : offer.models.map((id, index) => ({
-      id, label: (index + 1) + ". " + id.slice(0, 32), line: "/model " + offer.provider + "/" + id,
-    }));
-  const lines = entries.map(entry => entry.line);
-  const buttons = entries.map(entry => select(entry.label, entry.id));
+    ? offer.models.slice(offset, offset + MODELS_PER_PAGE).map(({ id, title, efforts }) =>
+      ({ id, title, efforts, names: offer.names(id) }))
+    : offer.models.map(id => {
+      const alias = offer.alias?.(id);
+      const full = offer.provider + "/" + id;
+      return { id, title: id, efforts: [], names: alias ? [full, alias] : [full] };
+    });
+  // Use the same numbered row for the button and all its commands. Display
+  // numbers are never selectors, even when two titles truncate identically.
+  const lines: string[] = [];
+  const buttons = entries.map(({ id, title, efforts, names }, index) => {
+    const clean = oneLine(title) || oneLine(id);
+    const caption = clean.length > 37 ? clean.slice(0, 36).replace(/[\uD800-\uDBFF]$/u, "") + "…" : clean;
+    const label = (index + 1) + ". " + caption;
+    const row = [label];
+    if (efforts.length) row.push("Уровни — " + efforts.map(oneLine).join(", "));
+    if (names.length) row.push(...names.map(name => "/model " + name));
+    else row.push(oneLine(id) + " · Выбери кнопкой.");
+    lines.push(row.join("\n"));
+    return select(label, id);
+  });
   if (offer.kind === "levels") {
     if (page > 0) buttons.push(offer.navigate("Предыдущие", page - 1));
     if (page + 1 < count) buttons.push(offer.navigate("Следующие", page + 1));
   }
   buttons.push(back);
-  const short = offer.kind === "nextMessage"
-    ? offer.models.map(id => offer.alias?.(id)).filter(Boolean).map(alias => "/model " + alias) : [];
   const heading = "Модели " + application + " · " + (page + 1) + "/" + count;
-  const body = offer.kind === "levels"
-    ? lines.join("\n\n") +
-      "\n\n/model <модель> [уровень] — выбрать настройки следующего хода одной командой."
+  const instructions = offer.kind === "levels"
+    ? "/model <модель> [уровень] — выбрать настройки следующего хода одной командой."
     : "Стандартный режим\n" +
       (offer.current === null ? "В этой сессии ещё нет запросов." :
         "Модель последнего запроса — " + offer.provider + "/" + offer.current) +
-      "\nВыбери модель для следующего сообщения из VK. Уровень рассуждения недоступен в этом подключении.\n" +
-      (short.length ? short.join("\n") + "\n\n" : "") + lines.join("\n");
-  return { page, view: { text: heading + "\n\n" + body, buttons } };
+      "\nВыбери модель для следующего сообщения из VK. Уровень рассуждения недоступен в этом подключении.";
+  return { page, view: { text: [heading, instructions, ...lines].join("\n\n"), buttons } };
 }
