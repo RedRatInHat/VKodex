@@ -27,7 +27,7 @@ import { encodeFile, fileBytes, fileCount } from "./attachments.js";
 import type { PilotClient } from "./pilot-client.js";
 import type { OwnerText } from "./pilot.js";
 import type { ConnectionControl } from "./connection-control.js";
-import { protectedText } from "./text.js";
+import { protectedText } from "../lib/text.js";
 import { modelGrant } from "./models.js";
 
 const dispatchExpired = "Срок отправки истёк. Запрос не отправлен.";
@@ -930,7 +930,7 @@ class SessionRoute {
       client: "OpenCode Desktop", version: b.target.version, manager: picker.controls.command,
       status, ...facts, model: name,
       agent: agent && /^[\p{L}\p{N}_.-]{1,64}$/u.test(agent) && !protectedText(agent) ? agent : undefined,
-      catalog: current && !protectedText(project) ? project : undefined,
+      project: current ? project : undefined,
       history: snap ? { count: snap.count, shortId: b.target.sessionID.slice(4).slice(-8) } : undefined,
       create: page === "help" && this.creationEnabled(b) ? picker.controls.command + " new " + this.code : undefined,
       files: b.files ? "К тексту можно приложить до 10 файлов PNG, JPEG, WebP или PDF, всего до 1 МБ." : undefined,

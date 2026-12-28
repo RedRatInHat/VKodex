@@ -6,7 +6,7 @@ import { TaskSuggestions } from "./suggestions.js";
 import type { GoalResumeProof } from "../core/codex-tasks.js";
 import { goalUuid, isGoalResumeProof, sameGoalProof } from "../core/goal-resume.js";
 import path from "node:path";
-import { ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, taskKey, type AccountUsage, type CodexTasks, type DesktopCapabilities, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
+import { TASK_CATALOG_REFRESH_MS, ActionRejectedError, DesktopUnavailableError, NativeGoalReceiptUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, taskKey, type AccountUsage, type CodexTasks, type DesktopCapabilities, type DesktopModel, type DesktopProject, type GoalContinuationReceipt, type TaskDetails, type TaskGoal, type TaskGoalStatus } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, ManagerAction, OwnerAccess, PanelAction, TaskTransferRecord, View } from "./contracts.js";
 import { MENU_BUTTON, taskChatTitle, typedButton } from "./contracts.js";
@@ -276,7 +276,7 @@ export class TaskPanels {
       await this.reconcileGoalResumes();
       if (this.applications.codexDisconnected) return;
     }
-    if (Date.now() - this.lastCatalogAt > 30_000) {
+    if (Date.now() - this.lastCatalogAt > TASK_CATALOG_REFRESH_MS) {
       this.lastCatalogAt = Date.now();
       try {
         const tasks = await this.desktop.listTasks();
@@ -309,13 +309,12 @@ export class TaskPanels {
   /** Shared snapshot, independent of the owner's pending rename/goal/model screen. */
   async sharedMenu(input: BridgeInput): Promise<void> {
     const binding = this.bound(input.peerId, this.store.byPeer(input.peerId)?.id ?? null);
+    const generation = this.store.streamGeneration(binding.id);
     let note = "";
     try { await this.refresh(binding); }
     catch { note = "Не удалось обновить состояние Codex. Показаны последние известные данные."; }
     // An asynchronous inspect must not publish a different task after a rebind.
-    const current = this.bound(input.peerId, binding.id);
-    if (!sameTask(current, binding) || current.rolloutPath !== binding.rolloutPath)
-      throw new ActionRejectedError("Привязка задачи изменилась. Открой /menu заново.");
+    const current = this.assertShortcutBinding(input.peerId, binding, generation);
     const suggestion = this.suggestions.menuButton(current);
     this.store.enqueue(`shared-menu:${input.peerId}:${input.eventId}`, input.peerId,
       boundedInteractiveView({
@@ -565,12 +564,13 @@ export class TaskPanels {
       throw new ActionRejectedError("Привязка задачи изменилась. Открой /menu заново.");
   }
 
-  private assertShortcutBinding(peerId: number, binding: Binding, generation: number): void {
+  private assertShortcutBinding(peerId: number, binding: Binding, generation: number): Binding {
     this.applications.requireCodex();
     const current = this.bound(peerId, binding.id);
-    if (!sameTask(current, binding) || this.store.streamGeneration(current.id) !== generation) {
+    if (!sameTask(current, binding) || current.rolloutPath !== binding.rolloutPath || this.store.streamGeneration(current.id) !== generation) {
       throw new ActionRejectedError("Привязка задачи изменилась. Обнови /menu и повтори команду.");
     }
+    return current;
   }
 
   // A command may start before a screen exists. Capture the prior screen
@@ -1628,6 +1628,7 @@ export class TaskPanels {
 
   private cardText(binding: Binding, role: "owner" | "viewer"): string {
     const details = this.details(binding.id);
+    const location = this.desktop.taskLocation?.(binding);
     const delivery = taskDeliveryLine(this.store.taskDeliveryState(binding.id));
     const connected = details.status !== "unavailable";
     const model = !connected && details.model ? details.model + " (по последним данным)" : details.model;
@@ -1635,7 +1636,8 @@ export class TaskPanels {
     const next = connected && details.nextModel && (details.nextModel !== details.model || details.nextEffort !== details.effort)
       ? { model: details.nextModel, detail: details.nextEffort ?? "по умолчанию" } : undefined;
     const lines = taskCardLines({
-      title: short(binding.title), status: statuses[details.status], model, catalog: binding.sourceLabel,
+      title: short(binding.title), status: statuses[details.status], model,
+      source: "Codex", catalog: location?.source ?? binding.sourceLabel, project: location?.project,
       effort: connected ? details.effort ?? "нет данных" : undefined, failure: details.status === "failed" ? taskFailureText(details.failure) : undefined,
       next, context: { value: context, source: "Контекст — по последним данным Codex, не суммарный расход за задачу." },
     });
@@ -1793,7 +1795,7 @@ export class TaskPanels {
           : this.taskOptions(binding).openDesktop ? "Проверь подключение в выбранном каталоге. /open — открыть задачу в приложении Codex."
           : "Проверь подключение в выбранном каталоге Codex.";
       }
-      this.renderTask(this.store.getBinding(binding.id)!, state);
+      this.renderTask(this.assertShortcutBinding(peerId, binding, state.generation!), state);
     }
     else { this.lastCatalogAt = 0; await this.tick(); this.renderManager(state); }
   }

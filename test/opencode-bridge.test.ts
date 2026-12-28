@@ -1841,7 +1841,8 @@ test("owner text OpenCode menu navigates the bound task without submitting to ei
     return s.vk[n]!.view;
   };
   const menu = await show("/menu");
-  assert.match(menu.text, /OpenCode.*\nКаталог: .*\nСтатус: агент свободен\nМодель: qa\/small/u);
+  assert.match(menu.text, /OpenCode.*\nИсточник: OpenCode Desktop\nПроект: .+\nСтатус: агент свободен\nМодель: qa\/small/u);
+  assert.ok(menu.text.includes("\nПроект: " + [...basename(target.directory)].slice(0, 50).join("") + "\n"));
   assert.match(menu.text, /OpenCode Desktop подключён.*\nК отправке в VK — 0/u);
   assert.match(menu.text, /смена модели.*не включена/iu);
   assert.doesNotMatch(menu.text, /Последнее подтверждение|Доступны \/menu/);
@@ -1851,7 +1852,7 @@ test("owner text OpenCode menu navigates the bound task without submitting to ei
   for (const action of ["menu", refresh!.action]) assert.deepEqual(await show("", action), menu);
   assert.deepEqual(await show("Меню"), menu);
   const detail = await show("", status!.action);
-  assert.match(detail.text, /^OpenCode · Статус\nКаталог: .+\nСтатус: агент свободен\nМодель: qa\/small\nАгент: plan\nOpenCode Desktop подключён\.\nК отправке в VK — 0\.\nПоследнее подтверждение/u);
+  assert.match(detail.text, /^OpenCode · Статус\nИсточник: OpenCode Desktop\nПроект: .+\nСтатус: агент свободен\nМодель: qa\/small\nАгент: plan\nOpenCode Desktop подключён\.\nК отправке в VK — 0\.\nПоследнее подтверждение/u);
   assert.match(detail.text, /Последнее подтверждение/);
   assert.deepEqual(detail.buttons?.map(b => b.label), ["Обновить", "Меню задачи"]);
   assert.deepEqual(detail, await show("/status"));
@@ -1918,6 +1919,7 @@ test("OpenCode menu hides actions without a fresh session and never reveals unsa
   await s.state.worker.flush();
   const offline = s.vk.at(-1)!.view;
   assert.match(offline.text, /связь.*потеряна/iu);
+  assert.match(offline.text, /Источник: OpenCode Desktop\nПроект: нет данных\nСтатус:/u);
   assert.match(offline.text, /Статус: состояние агента неизвестно\nМодель: нет данных[\s\S]*\nСвязь с OpenCode Desktop потеряна.*\nК отправке в VK — 0\./u);
   assert.doesNotMatch(offline.text, /Desktop подключён/);
   assert.doesNotMatch(JSON.stringify(offline), /Сжать контекст|oc:models|private|qa\/small/);

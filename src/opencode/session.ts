@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
-import { protectedText } from "./text.js";
+import { protectedText } from "../lib/text.js";
 import { DesktopRequests, desktopWait, liveTool, type LiveTool, type SubmitResult } from "./interaction.js";
 import { availableModels, modelIds, permittedModel, type ModelAccess, type ModelProvider } from "./models.js";
 import { fileCount, inlineFile, partID, validInlineFiles, type encodeFile } from "./attachments.js";

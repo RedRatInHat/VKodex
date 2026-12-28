@@ -2,7 +2,7 @@ import type { View } from "./contracts.js";
 import { buttonHelp, taskCardLines, type TaskCard } from "./interactive-view.js";
 import type { Availability, SessionPage, sessionKeyboard } from "./session-keyboard.js";
 
-export interface SessionPanel extends Pick<TaskCard, "status" | "model" | "catalog" | "agent"> {
+export interface SessionPanel extends Pick<TaskCard, "status" | "model" | "project" | "agent"> {
   readonly client: string;
   readonly version: string;
   readonly manager: string;
@@ -53,7 +53,7 @@ export function sessionPanel(keyboard: ReturnType<typeof sessionKeyboard>, page:
   const title = page === "session" ? application + " " + info.version + " · Сессия"
     : application + (page === "status" ? " · Статус" : " · Меню задачи");
   const lines = taskCardLines({
-    title, status: info.status, model: info.model, agent: info.agent, catalog: info.catalog,
+    title, status: info.status, model: info.model, agent: info.agent, source: info.client, project: info.project,
     next: page === "home" && selectable && choice && choice !== "stale"
       ? { model: choice.model, detail: "только для одного сообщения из VK" } : undefined,
   });

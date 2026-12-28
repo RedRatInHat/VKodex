@@ -100,6 +100,7 @@ export class RoutedCodexTasks implements CodexTasks {
       editLastUserTurn: false, ...owner.controlRestrictions };
   }
   listTasks(): Promise<readonly DesktopTask[]> { return this.base.listTasks(); }
+  taskLocation(task: TaskRef) { return this.base.taskLocation?.(task); }
   listSources(): readonly DesktopSource[] { return this.base.listSources?.() ?? []; }
   listProjects(sourceId?: string): Promise<readonly DesktopProject[]> { return this.base.listProjects(sourceId); }
   async transferProjectId(task: TaskRef): Promise<string | null> {

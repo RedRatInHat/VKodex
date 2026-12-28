@@ -9,7 +9,7 @@ function setup() {
   const commands: string[] = [];
   const status: SessionPanel = {
     activity: "idle", status: "свободен", input: "steer", version: "1", client: "Lab Desktop", manager: "/lab",
-    catalog: "Project", agent: "assistant", model: "p/b", history: { count: 3, shortId: "1234" },
+    project: "Project", agent: "assistant", model: "p/b", history: { count: 3, shortId: "1234" },
     files: "Разрешены файлы", create: "/lab new abc", report: () => "Report", delivery: () => "Pending",
   };
   const render = (page: SessionPage, changes: Partial<SessionPanel> = {}) =>
@@ -84,7 +84,7 @@ test("the status card keeps task identity, current activity and delivery on sepa
   for (const [activity, status] of [["idle", "свободен"], ["busy", "работает"]] as const) {
     const view = render("status", { activity, status, report: () => "Link\nPending\nLast receipt" });
     assert.deepEqual(view.text.split("\n"), [
-      "Lab · Статус", "Каталог: Project", "Статус: " + status, "Модель: p/b", "Агент: assistant",
+      "Lab · Статус", "Источник: Lab Desktop", "Проект: Project", "Статус: " + status, "Модель: p/b", "Агент: assistant",
       "Link", "Pending", "Last receipt",
     ]);
     assert.equal(view.buttons!.some(b => b.label === "Модель"), activity === "idle");

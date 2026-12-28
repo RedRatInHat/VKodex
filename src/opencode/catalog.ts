@@ -5,7 +5,7 @@ import { sessionCatalog, type CatalogEntry as SessionEntry } from "../bridge/ses
 import type { OwnerAccess, View } from "../bridge/contracts.js";
 import type { OpenCodePilot } from "./router.js";
 import type { OpenCodeBinding } from "./journal.js";
-import { protectedText } from "./text.js";
+import { protectedText } from "../lib/text.js";
 
 // An operator pin is the only discovery source. No listing of unapproved
 // projects, and no fallback to a similarly named project after a restart.

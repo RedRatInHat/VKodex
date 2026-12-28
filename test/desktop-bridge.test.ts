@@ -2620,6 +2620,45 @@ test("session dispatch checks rename access on confirmation and its direct comma
   assert.equal(s.desktop.submissions.length, 0);
 });
 
+test("owner and viewer show the same safe project identity without reading directories or stale metadata", async t => {
+  const s = setup(t); s.attach();
+  let project: string | null | undefined = "Client A";
+  Object.assign(s.desktop, {
+    taskLocation: () => ({ source: ".codex-work", project }),
+    listProjects: async () => { throw Error("no separate project lookup"); },
+  });
+  await s.handle("/menu", peerId);
+  assert.match(panelView(s).text, /Источник: Codex · \.codex-work\nПроект: Client A\nСтатус:/u);
+  project = "Client B";
+  await s.manager.handle({ ...s.input("/status", peerId), senderId: 999 });
+  await s.worker.flush();
+  assert.match(s.chat.sent.at(-1)!.view.text, /Проект: Client B\nСтатус:[\s\S]*Режим просмотра/u);
+  project = null;
+  await s.handle("/status", peerId);
+  assert.match(panelView(s).text, /Проект: без проекта/u);
+  for (project of [undefined, "C:\\private\\client", "/private/path", "key\nСтатус: private", "password=private"]) {
+    await s.handle("/menu", peerId);
+    assert.match(panelView(s).text, /Проект: нет данных/u);
+    assert.doesNotMatch(panelView(s).text, /private|Client [AB]|без проекта/u);
+  }
+  assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("owner and viewer show no project from another history after a slow inspection", async t => {
+  for (const senderId of [access.ownerId, 999]) {
+    const s = setup(t); s.attach();
+    Object.assign(s.desktop, { taskLocation: () => ({ source: "profile", project: "Other project" }) });
+    s.desktop.inspectTask = async () => {
+      s.store.ensureBinding({ ...task, rolloutPath: "another-history" });
+      return s.desktop.details;
+    };
+    await s.manager.handle({ ...s.input("/menu", peerId), senderId });
+    await s.worker.flush();
+    assert.doesNotMatch(JSON.stringify(s.chat.sent), /Other project|Источник: Codex/u);
+    assert.equal(s.desktop.submissions.length, 0);
+  }
+});
+
 test("Codex cards separate the observed turn, connection and this chat's pending VK results", async t => {
   const s = setup(t);
   const binding = s.store.ensureBinding({ ...task, sourceId: "work", sourceLabel: ".codex-work" });
@@ -2640,7 +2679,7 @@ test("Codex cards separate the observed turn, connection and this chat's pending
     return panel.view.text;
   };
   const menu = await read("/menu");
-  assert.match(menu, /Каталог: \.codex-work\nСтатус: Выполняется/u);
+  assert.match(menu, /Источник: Codex · \.codex-work\nПроект: нет данных\nСтатус: Выполняется/u);
   assert.match(menu, /Codex на связи\.\nК отправке в VK — 2\./u);
   const progress = s.store.pendingDeliveries().find(d => d.key === "progress")!;
   assert.ok(s.store.sending(progress));

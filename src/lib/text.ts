@@ -1,3 +1,9 @@
+// Check the entire text before splitting it into VK fragments. The Desktop
+// plugin applies the same input policy when a private command reaches the SDK.
+export function protectedText(text: string): boolean {
+  return /-----BEGIN [\w ]*PRIVATE KEY-----|(?:password|authorization|cookie|api[_ -]?key|access[_ -]?token|пароль)\s*[:=]|(?:Bearer\s+|sk-|vk1\.a\.|gh[pousr]_)[a-zA-Z0-9_.\/+-]{8,}/iu.test(text);
+}
+
 export function chunkText(text: string, maxLength: number, mode: "readable" | "exact" = "readable"): string[] {
   if (!Number.isSafeInteger(maxLength) || maxLength < 1) throw new RangeError("Invalid chunk size");
   const result: string[] = [];

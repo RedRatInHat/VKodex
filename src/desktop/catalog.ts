@@ -58,6 +58,8 @@ export type ProjectCatalogMode = "legacy-file" | "no-live-legacy";
 export interface LocalCatalogSnapshot {
   readonly tasks: PromiseSettledResult<readonly DesktopTask[]>;
   readonly projects: PromiseSettledResult<readonly DesktopProject[]>;
+  /** The local picker can group by folder even when no assignment is known. */
+  readonly inferredThreadIds?: ReadonlySet<string>;
 }
 
 export class LocalDesktopCatalog {
@@ -138,16 +140,17 @@ export class LocalDesktopCatalog {
         projects = { status: "fulfilled", value: desktopProjects(state) };
       } catch (error) { projects = { status: "rejected", reason: error }; }
       let tasks: LocalCatalogSnapshot["tasks"];
+      const inferredThreadIds = new Set<string>();
       try {
         if (titlesError) throw titlesError;
         const raw = readTaskCatalog(database, null, titles);
-        try { tasks = { status: "fulfilled", value: assignTaskProjects(raw, state) }; }
+        try { tasks = { status: "fulfilled", value: assignTaskProjects(raw, state, inferredThreadIds) }; }
         catch { tasks = { status: "fulfilled", value: assignTaskProjects(raw, null) }; }
       } catch (error) {
         tasks = { status: "rejected", reason: error instanceof DesktopUnavailableError
           ? error : new DesktopUnavailableError("Не удалось прочитать локальный каталог Codex.") };
       }
-      return { tasks, projects };
+      return { tasks, projects, inferredThreadIds };
     } catch {
       return {
         tasks: { status: "rejected", reason: new DesktopUnavailableError("Не удалось прочитать локальный каталог Codex.") },

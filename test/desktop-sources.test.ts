@@ -6,9 +6,11 @@ import { realpathSync } from "node:fs";
 import Database from "better-sqlite3";
 import { configuredCodexHomes, configuredCodexSources, configuredProjectCatalogMode } from "../src/bridge/config.js";
 import { BridgeStore, migrateBindingSources } from "../src/bridge/store.js";
+import { RoutedCodexTasks } from "../src/core/codex-task-router.js";
 import { DesktopUnavailableError, taskKey, type AccountUsage, type DesktopMetadata, type DesktopProject, type DesktopTask } from "../src/desktop/contracts.js";
 import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
 import { MultiDesktopCatalog } from "../src/desktop/multi-catalog.js";
+import { assignTaskProjects } from "../src/desktop/projects.js";
 import { ProfileAccountUsage, ProfileDesktopMetadata } from "../src/desktop/metadata.js";
 import { comparablePath } from "../src/desktop/paths.js";
 
@@ -19,6 +21,93 @@ const catalog = (home: string) => ({
   listTasks: async () => [{ ...task, title: home === primary ? "Primary task" : "Extra task", rolloutPath: path.join(home, "sessions", "fixture.jsonl") }],
   listModels: async () => [{ id: home === primary ? "primary-model" : "extra-model", title: "Fixture model", efforts: ["high"], defaultEffort: "high" }],
   listProjects: async () => [{ id: "same-project-id", title: "Fixture project", workspace: "/project" }],
+});
+
+test("card location uses the same catalog observation, exact profile and rollout without a second read", async () => {
+  let reads = 0;
+  let available = true;
+  const combined = new MultiDesktopCatalog([primary, extra], home => ({
+    ...catalog(home),
+    listProjects: async () => {
+      reads++;
+      if (!available && home === extra) throw new Error("unavailable");
+      return [{ id: task.projectId!, title: home === primary ? "Client" : "Work", workspace: task.workspace }];
+    },
+  }));
+  const routed = new RoutedCodexTasks(new ConnectedDesktopTasks(combined), []);
+  assert.equal(routed.taskLocation(task), undefined);
+  const [a, b] = await routed.listTasks();
+  assert.deepEqual(routed.taskLocation(a!), { source: "fixture-primary", project: "Client" });
+  assert.deepEqual(routed.taskLocation(b!), { source: "fixture-extra", project: "Work" });
+  assert.equal(routed.taskLocation({ ...b!, rolloutPath: a!.rolloutPath! }), undefined);
+  assert.equal(routed.taskLocation({ ...a!, hostId: "other" }), undefined);
+  assert.equal(reads, 2);
+  available = false;
+  await combined.findTask(b!);
+  assert.equal(routed.taskLocation(b!)?.project, undefined);
+  assert.equal(routed.taskLocation(a!)?.project, "Client");
+  assert.equal(reads, 4);
+});
+
+test("card location distinguishes an absent project from unknown, ambiguous and inferred membership", async () => {
+  const combined = new MultiDesktopCatalog([primary, extra], home => ({
+    ...catalog(home),
+    listTasks: async () => home === extra ? [{ ...task, projectId: null }] : [
+      { ...task, projectId: null },
+      { ...task, threadId: "unknown", projectId: "missing" },
+      { ...task, threadId: "duplicate" }, { ...task, threadId: "duplicate", projectId: null },
+    ],
+    listProjects: async () => home === extra ? [] : catalog(home).listProjects(),
+  }));
+  const tasks = await combined.listTasks();
+  assert.equal(combined.taskLocation(task)?.project, null);
+  assert.equal(combined.taskLocation({ ...task, threadId: "unknown" })?.project, undefined);
+  assert.equal(combined.taskLocation({ ...task, threadId: "duplicate" }), undefined);
+  const work = tasks.find(t => t.sourceId)!;
+  assert.equal(work.projectId, task.projectId);
+  assert.equal(combined.taskLocation(work)?.project, undefined, "no project label from another profile by workspace");
+});
+
+test("card location never rolls back to an older read or outlives a catalog poll", async t => {
+  let now = 1;
+  t.mock.method(performance, "now", () => now);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let first = true;
+  const combined = new MultiDesktopCatalog([primary], home => ({
+    ...catalog(home),
+    listProjects: async () => {
+      const slow = first;
+      first = false;
+      if (slow) await gate;
+      return [{ id: task.projectId!, title: slow ? "Old" : "Current", workspace: task.workspace }];
+    },
+  }));
+  const before = combined.listTasks();
+  const [current] = await combined.listTasks();
+  assert.equal(combined.taskLocation(current!)?.project, "Current");
+  release();
+  await before;
+  assert.equal(combined.taskLocation(current!)?.project, "Current");
+  now += 30_001;
+  assert.equal(combined.taskLocation(current!), undefined);
+});
+
+test("card location keeps local workspace inference in the picker only", async () => {
+  const combined = new MultiDesktopCatalog([primary], home => ({
+    ...catalog(home),
+    listSnapshot: async () => {
+      const inferredThreadIds = new Set<string>();
+      const tasks = assignTaskProjects([{ ...task, projectId: null }], {
+        "local-projects": [{ id: "guessed", name: "Guessed", rootPaths: [task.workspace] }],
+      }, inferredThreadIds);
+      return { inferredThreadIds, tasks: { status: "fulfilled", value: tasks },
+        projects: { status: "fulfilled", value: [{ id: "guessed", title: "Guessed", workspace: task.workspace }] } };
+    },
+  }));
+  const [selected] = await combined.listTasks();
+  assert.equal(selected!.projectId, "guessed");
+  assert.equal(combined.taskLocation(selected!)?.project, undefined);
 });
 
 test("configured sources keep the primary, expand home paths, and deduplicate extra paths", () => {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { protectedText } from "./text.js";
+import { protectedText } from "../lib/text.js";
 
 // A separate local approval, never a list of arbitrary provider endpoints.
 // IDs may include a namespaced model such as "org/model".

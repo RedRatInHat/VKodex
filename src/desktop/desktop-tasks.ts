@@ -76,6 +76,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
       findTask?: (task: TaskRef) => Promise<import("./contracts.js").DesktopTask | null>;
       listProjects: (sourceId?: string) => Promise<readonly import("./contracts.js").DesktopProject[]>;
       catalogWarnings?: () => readonly string[];
+      taskLocation?: DesktopTasks["taskLocation"];
       listSources?: () => readonly { readonly id: string; readonly label: string }[];
       resolveProject?: (id: string) => Promise<{ readonly rawProjectId: string; readonly sourceId?: string; readonly project?: { readonly id: string } }>;
     },
@@ -141,6 +142,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     return visible;
   }
   catalogWarnings() { return this.catalog.catalogWarnings?.() ?? []; }
+  taskLocation(task: TaskRef) { return this.catalog.taskLocation?.(task); }
   async accountUsage(task?: TaskRef) {
     if (!this.usage) throw new ActionRejectedError("Данные о лимитах недоступны в этом подключении.");
     return this.usage.read(task);

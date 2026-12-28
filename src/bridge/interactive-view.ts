@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { protectedText } from "../lib/text.js";
 import { VK_MAX_INLINE_BUTTONS, type Button, type View } from "./contracts.js";
 
 export const buttonHelp = "Ответь /buttons на сообщение с кнопками, чтобы получить их текстовые команды.";
@@ -71,6 +72,8 @@ export function pageSize(count: number, nested: boolean) {
 /** Only presentation is shared. Each provider supplies its own verified data and actions. */
 export interface TaskCard {
   readonly title: string;
+  readonly source: string;
+  readonly project?: string | null | undefined;
   readonly status: string;
   readonly model?: string | null | undefined;
   readonly catalog?: string | undefined;
@@ -85,9 +88,16 @@ export function taskDeliveryLine(state: { count: number; unconfirmed: boolean })
   return state.unconfirmed ? "Доставка в VK требует сверки." : "К отправке в VK — " + state.count + ".";
 }
 
+function cardLabel(value: string | undefined) {
+  if (!value?.trim() || /[\\/\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value) || protectedText(value)) return;
+  return [...value.trim()].slice(0, 80).join("");
+}
+
 export function taskCardLines(card: TaskCard): string[] {
-  const lines = [card.title];
-  if (card.catalog) lines.push("Каталог: " + card.catalog);
+  const source = cardLabel(card.source) ?? "нет данных";
+  const catalog = cardLabel(card.catalog);
+  const project = card.project === null ? "без проекта" : cardLabel(card.project) ?? "нет данных";
+  const lines = [card.title, "Источник: " + source + (catalog ? " · " + catalog : ""), "Проект: " + project];
   lines.push("Статус: " + card.status, "Модель: " + (card.model ?? "нет данных"));
   if (card.agent) lines.push("Агент: " + card.agent);
   if (card.effort) lines.push("Рассуждение: " + card.effort);

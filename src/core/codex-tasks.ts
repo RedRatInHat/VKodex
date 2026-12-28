@@ -28,6 +28,14 @@ export interface DesktopTask extends TaskRef {
   readonly updatedAt: number;
 }
 
+/** Display only, refreshed by the existing catalog poll. Never authorizes a write. */
+export const TASK_CATALOG_REFRESH_MS = 30_000;
+export interface TaskLocation {
+  readonly source: string;
+  /** null is a known projectless task; undefined is an unverified association. */
+  readonly project: string | null | undefined;
+}
+
 export interface DesktopProject {
   readonly id: string;
   /** Previous IDs imported by Codex; accepted only through its persisted mapping. */
@@ -396,6 +404,7 @@ export interface CodexTasks {
   readonly capabilities: DesktopCapabilities;
   controlRestrictions?(task: TaskRef): TaskControlRestrictions | undefined;
   listTasks(): Promise<readonly DesktopTask[]>;
+  taskLocation?(task: TaskRef): TaskLocation | undefined;
   listSources?(): readonly DesktopSource[];
   listProjects(sourceId?: string): Promise<readonly DesktopProject[]>;
   /** Explicit persisted assignment, not a catalog's workspace-based display

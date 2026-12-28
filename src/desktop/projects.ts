@@ -122,7 +122,7 @@ export function desktopProjects(state: IpcObject): DesktopProject[] {
 }
 
 /** Desktop assignments override workspace inference, including explicit projectless tasks. */
-export function assignTaskProjects(tasks: readonly DesktopTask[], state: IpcObject | null): DesktopTask[] {
+export function assignTaskProjects(tasks: readonly DesktopTask[], state: IpcObject | null, inferredThreadIds?: Set<string>): DesktopTask[] {
   if (state === null) return tasks.map(({ projectId: _projectId, ...task }) => task);
   if (state["project-assignment-provenance"] === "unknown") return tasks.map(({ projectId: _projectId, ...task }) => task);
   const projects = desktopProjects(state);
@@ -146,6 +146,7 @@ export function assignTaskProjects(tasks: readonly DesktopTask[], state: IpcObje
     }
     if (unassigned.has(task.threadId)) return null;
     if (task.projectId) return task.projectId;
+    inferredThreadIds?.add(task.threadId);
     const hint = hints[task.threadId];
     const workspace = comparablePath(typeof hint === "string" && hint ? hint : task.workspace).replaceAll("\\", "/");
     const matches = projects.flatMap(project => {

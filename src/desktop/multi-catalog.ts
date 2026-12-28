@@ -1,17 +1,41 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { DesktopUnavailableError, sameTask, type DesktopModel, type DesktopProject, type DesktopSource, type DesktopTask, type TaskRef } from "./contracts.js";
-import { LocalDesktopCatalog } from "./catalog.js";
+import { DesktopUnavailableError, sameTask, TASK_CATALOG_REFRESH_MS, taskKey, type DesktopModel, type DesktopProject, type DesktopSource, type DesktopTask, type TaskLocation, type TaskRef } from "./contracts.js";
+import { LocalDesktopCatalog, type LocalCatalogSnapshot } from "./catalog.js";
 import { comparablePath } from "./paths.js";
 import { diagnosticEvent, diagnosticError } from "../bridge/diagnostics.js";
 
 type Catalog = Pick<LocalDesktopCatalog, "listTasks" | "listProjects" | "listModels"> &
   Partial<Pick<LocalDesktopCatalog, "listSnapshot">>;
 interface Source { readonly id: string; readonly label: string; readonly home: string; readonly catalog: Catalog }
-interface SourceSnapshot {
+interface SourceSnapshot extends LocalCatalogSnapshot {
   readonly source: Source;
-  readonly tasks: PromiseSettledResult<readonly DesktopTask[]>;
-  readonly projects: PromiseSettledResult<readonly DesktopProject[]>;
+}
+
+/** Index only the display evidence. Do not retain task text, directories or
+ * error objects from the full snapshot. A duplicate key is ambiguous. */
+function cardLocations(entries: readonly SourceSnapshot[]) {
+  const locations = new Map<string, { rolloutPath: string | undefined; location: TaskLocation } | null>();
+  for (const entry of entries) {
+    if (entry.tasks.status !== "fulfilled") continue;
+    const titles = new Map<string, string | undefined>();
+    if (entry.projects.status === "fulfilled") {
+      for (const p of entry.projects.value) titles.set(p.id, titles.has(p.id) ? undefined : p.title);
+    }
+    for (const { hostId, threadId, rolloutPath, projectId } of entry.tasks.value) {
+      const key = taskKey({ sourceId: entry.source.id, hostId, threadId });
+      if (locations.has(key)) { locations.set(key, null); continue; }
+      let project: TaskLocation["project"];
+      if (entry.projects.status === "fulfilled" && !entry.inferredThreadIds?.has(threadId)) {
+        if (projectId) project = titles.get(projectId);
+        // A secondary catalog without projects or provenance can still be
+        // grouped under another profile in the picker. Its null is inconclusive.
+        else if (projectId === null && (entry.inferredThreadIds !== undefined || entries.length === 1 || titles.size > 0)) project = null;
+      }
+      locations.set(key, { rolloutPath, location: { source: entry.source.label, project } });
+    }
+  }
+  return locations;
 }
 
 export interface ResolvedDesktopProject {
@@ -46,6 +70,8 @@ function inferredProject(task: DesktopTask, projects: readonly DesktopProject[])
 export class MultiDesktopCatalog {
   private readonly sources: readonly Source[];
   private warnings: string[] = [];
+  private readSequence = 0;
+  private observed?: { at: number; locations: ReturnType<typeof cardLocations> };
 
   constructor(homes: readonly string[], createCatalog: (home: string) => Catalog = home => new LocalDesktopCatalog(home)) {
     if (!homes.length) throw new Error("At least one Codex directory is required");
@@ -70,8 +96,20 @@ export class MultiDesktopCatalog {
 
   catalogWarnings(): readonly string[] { return this.warnings; }
 
+  /** Project labels come only from the same profile observation as the task.
+   * A workspace match in a neighbouring catalog is useful in the picker but
+   * cannot establish an assignment to disclose in a shared conversation. */
+  taskLocation(task: TaskRef): TaskLocation | undefined {
+    const read = this.observed;
+    if (!read || performance.now() - read.at > TASK_CATALOG_REFRESH_MS) return;
+    const found = read.locations.get(taskKey(task));
+    if (found && found.rolloutPath === task.rolloutPath) return found.location;
+  }
+
   private async snapshot(): Promise<readonly SourceSnapshot[]> {
-    return Promise.all(this.sources.map(async source => {
+    const sequence = ++this.readSequence;
+    const at = performance.now();
+    const entries = await Promise.all(this.sources.map(async (source): Promise<SourceSnapshot> => {
       if (source.catalog.listSnapshot) {
         try { return { source, ...await source.catalog.listSnapshot() }; }
         catch (reason) {
@@ -81,6 +119,8 @@ export class MultiDesktopCatalog {
       const [tasks, projects] = await Promise.allSettled([source.catalog.listTasks(), source.catalog.listProjects()]);
       return { source, tasks, projects };
     }));
+    if (sequence === this.readSequence) this.observed = { at, locations: cardLocations(entries) };
+    return entries;
   }
 
   private updateWarnings(snapshot: readonly SourceSnapshot[]): number {

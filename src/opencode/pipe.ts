@@ -11,7 +11,7 @@ import { PilotClient } from "./pilot-client.js";
 import { readControl, type ConnectionControl } from "./connection-control.js";
 import { inputTransition, MAX_PILOT_CONNECTIONS, permitsInput, pilotHello, pilotPin, pinCurrent, pinHash, renewalForPin } from "./pilot.js";
 import { hasInputCapabilities } from "./capabilities.js";
-import { protectedText } from "./text.js";
+import { protectedText } from "../lib/text.js";
 import type { OpenCodePilot } from "./router.js";
 import { catalogConflicts } from "./catalog.js";
 import { approvedChildren } from "./created-links.js";
