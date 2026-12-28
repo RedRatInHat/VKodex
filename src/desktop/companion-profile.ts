@@ -8,16 +8,26 @@ export interface CompanionBindingSource {
   readonly sourceId: string;
   readonly identity: string;
   readonly primaryHome: string;
+  /** Optional local restriction for goal and edit operations, including readback. */
+  readonly control?: { readonly threadId: string; readonly bindingId: string; readonly peerId: number };
 }
 
-function validBindingSource(source: CompanionBindingSource, home: string): boolean {
-  if (!source || typeof source !== "object" || Object.keys(source).length !== 4
+function validBindingSource(
+  source: CompanionBindingSource, home: string, threads: readonly string[], controlsEnabled: boolean,
+): boolean {
+  if (!source || typeof source !== "object"
     || typeof source.database !== "string" || !path.isAbsolute(source.database)
     || path.basename(source.database) !== "vkodex.sqlite" || typeof source.sourceId !== "string"
     || typeof source.primaryHome !== "string" || !/^[a-f0-9]{64}$/u.test(source.primaryHome)
     || typeof source.identity !== "string" || !/^[a-f0-9]{64}$/u.test(source.identity)) return false;
   const digest = createHash("sha256").update(comparablePath(home)).digest("hex");
-  return source.sourceId === (digest === source.primaryHome ? "" : digest.slice(0, 24));
+  if (source.sourceId !== (digest === source.primaryHome ? "" : digest.slice(0, 24))) return false;
+  if (!Object.hasOwn(source, "control")) return Object.keys(source).length === 4 && threads.length === 0;
+  const target = source.control;
+  return controlsEnabled && Object.keys(source).length === 5 && !!target && typeof target === "object"
+    && Object.keys(target).length === 3 && validThreadId(target.threadId) && validThreadId(target.bindingId)
+    && Number.isSafeInteger(target.peerId) && target.peerId > 2_000_000_000 && target.peerId <= 2_147_483_647
+    && (!threads.length || threads.includes(target.threadId));
 }
 
 export interface CompanionProfile {
@@ -60,7 +70,7 @@ export function validateProfile(value: unknown): CompanionProfile {
     (p.allowLastTextEdit === true && !p.bindingSource) ||
     !Array.isArray(p.threads) ||
     (p.bindingSource === undefined ? p.threads.length < 1
-      : p.threads.length !== 0 || !validBindingSource(p.bindingSource, p.home)) ||
+      : !validBindingSource(p.bindingSource, p.home, p.threads, p.allowGoalResume === true || p.allowLastTextEdit === true)) ||
     p.threads.length > 64 ||
     p.threads.some((id) => !validThreadId(id)) ||
     new Set(p.threads).size !== p.threads.length

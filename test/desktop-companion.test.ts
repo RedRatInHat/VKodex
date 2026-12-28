@@ -17,7 +17,7 @@ import { TaskPanels } from "../src/bridge/panels.js";
 import { createDesktopRouting } from "../src/desktop/desktop-routing.js";
 import { ProfileDesktopGoals } from "../src/desktop/metadata.js";
 import { OwnerTransportError } from "../src/desktop/owner-transport.js";
-import { bindingSource } from "../src/desktop/companion-bindings.js";
+import { bindingSource, controlBindingSource } from "../src/desktop/companion-bindings.js";
 import { companionSpec } from "../src/desktop/companion-profile.js";
 import {
   CompanionRoutes,
@@ -49,6 +49,8 @@ test("pairing grants last-message edits only by explicit opt-in on dynamically b
   try {
     store.assertPrimaryHome(dir);
     store.assertOwner(3, 4);
+    const binding = store.ensureBinding({ ...task, title: "Local", workspace: dir, updatedAt: 1 });
+    store.setChat(binding.id, 2_000_000_047, 47);
   } finally { store.close(); }
   const env = { ...process.env, HOME: dir, USERPROFILE: dir };
   const launch = (args: string[]) => spawnSync(process.execPath, args, {
@@ -59,6 +61,22 @@ test("pairing grants last-message edits only by explicit opt-in on dynamically b
   const option = "--allow-last-text-edit";
   assert.equal(pair(option, threadId).status, 1);
   assert.equal(pair(option, option, "--bound-chats", file).status, 1);
+  const scoped = ["--control-chat", threadId, "2000000047", "--bound-chats", file];
+  for (const args of [
+    scoped, [option, "--control-chat", threadId, "2000000048", "--bound-chats", file],
+    [option, ...scoped, "--fixed-threads"], [option, ...scoped, "--fixed-threads", randomUUID()],
+    [option, "--bound-chats", file, "--fixed-threads", threadId],
+  ]) assert.equal(pair(...args).status, 1);
+  for (const fixed of [[], [threadId, randomUUID()]]) {
+    const result = pair(option, ...scoped, ...(fixed.length ? ["--fixed-threads", ...fixed] : []));
+    assert.equal(result.status, 0, result.stderr);
+    const scopedProfile = readCompanionProfile(result.stdout.trim());
+    assert.deepEqual(scopedProfile.threads, fixed);
+    assert.deepEqual(JSON.parse(companionSpec(scopedProfile)).bindingSource,
+      controlBindingSource(file, dir, threadId, 2_000_000_047));
+    assert.equal(scopedProfile.allowGoalResume, undefined);
+    assert.equal(scopedProfile.allowLastTextEdit, true);
+  }
   for (const enabled of [true, false]) {
     const result = pair("--allow-goal-resume", ...(enabled ? [option] : []), "--allow-model-selection", "--bound-chats", file);
     assert.equal(result.status, 0, result.stderr);
@@ -168,10 +186,110 @@ const noNetwork = (): AppServerRpc => ({
   async close() {},
 });
 
-test("the goal opt-in is absent on legacy specs and cannot be used on fixed threads", () => {
+test("the goal opt-in is absent on legacy specs and requires a live binding source", () => {
   assert.ok(!("allowGoalResume" in JSON.parse(companionSpec(profile))));
   assert.throws(() => validateProfile({ ...profile, allowGoalResume: true }));
 });
+
+for (const client of [profile, ide]) {
+  test(`one control binding with ordinary routes preserved in ${client.client}`, async t => {
+    const dir = mkdtempSync(path.join(home, "vkodex-bound-control-"));
+    const file = path.join(dir, "vkodex.sqlite");
+    const store = new BridgeStore(file);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    store.assertOwner(5, 7);
+    store.assertPrimaryHome(client === ide ? dir : home);
+    const { sourceId } = bindingSource(file, home);
+    const bind = (id: string, chatId: number) => {
+      const ref = { ...task, threadId: id, sourceId };
+      const binding = store.ensureBinding({ ...ref, title: "Task", workspace: dir, updatedAt: 1 });
+      store.setChat(binding.id, 2_000_000_000 + chatId, chatId);
+      return { ref, id: binding.id };
+    };
+    const peer = 2_000_000_047;
+    const selected = bind(threadId, 47);
+    const sibling = bind(randomUUID(), 48);
+    const source = controlBindingSource(file, home, threadId, peer);
+    const target = { threadId, bindingId: selected.id, peerId: peer };
+    assert.deepEqual(source.control, target);
+    const threads = client === ide ? [threadId, sibling.ref.threadId] : [];
+    const paired = { ...client, threads, bindingSource: source, allowGoalResume: true, allowLastTextEdit: true };
+    assert.deepEqual(JSON.parse(companionSpec(paired)).bindingSource.control, target);
+    for (const control of [null, undefined, {}, { ...target, peerId: 2_000_000_000 }, { ...target, peerId: 2_147_483_648 },
+      { ...target, peerId: String(peer) }, { ...target, bindingId: "bad" }, { ...target, threadId: "bad" },
+      { ...target, any: true }]) {
+      assert.throws(() => validateProfile({ ...paired, bindingSource: { ...source, control } }));
+    }
+    assert.throws(() => validateProfile({ ...paired, allowGoalResume: false, allowLastTextEdit: false }));
+    assert.throws(() => validateProfile({ ...paired, threads: [sibling.ref.threadId] }));
+    const calls: string[] = [];
+    let writes = 0, reservations = 0;
+    const proof = { sourceId, threadId, bindingId: selected.id, generation: randomUUID(), goalId: randomUUID(), revision: "a".repeat(32) };
+    const routes = new CompanionRoutes([paired], [{ id: sourceId, home }], () => ({
+      ...noNetwork(),
+      currentInitializedSession: () => ({ generation: 1, initializeResult: {} }),
+      async request(method, params, options) {
+        calls.push(method);
+        if (method === "goal/snapshot") {
+          const reply = { ...proof, state: "ready", goal: { threadId, objective: "Local", status: "paused",
+            tokenBudget: 100, tokensUsed: 10, timeUsedSeconds: 4, createdAt: 1, updatedAt: 2 } };
+          options!.onResponseEnvelope!({ result: reply });
+          return reply;
+        }
+        if (method === "edit/check") {
+          const reply = { ...params, generation: randomUUID(), rollout: randomUUID(), state: "idle" };
+          options!.onResponseEnvelope!({ result: reply });
+          return reply;
+        }
+        assert.ok(method === "goal/resume" || method === "edit/replace");
+        store.setChat(selected.id, peer + 3, 50);
+        options!.assertBeforeWrite!();
+        writes++;
+        return {};
+      },
+    }), file);
+    try {
+      const link = routes.forTask(selected.ref)!;
+      assert.ok(link.goals.enabled && link.edits);
+      const ordinary = routes.forTask(sibling.ref)!;
+      assert.equal(ordinary.goals.enabled, false);
+      assert.equal(ordinary.edits, undefined);
+      const future = bind(randomUUID(), 49);
+      assert.equal(!!routes.forTask(future.ref), client !== ide);
+      assert.ok(!routes.forTask(future.ref)?.goals.enabled);
+      await assert.rejects(link.goals.snapshot(selected.ref, sibling.id), ActionRejectedError);
+      await assert.rejects(link.goals.snapshot(sibling.ref, selected.id), ActionRejectedError);
+      await assert.rejects(ordinary.goals.snapshot(sibling.ref, sibling.id), ActionRejectedError);
+      assert.equal(calls.length, 0);
+      assert.deepEqual((await link.goals.snapshot(selected.ref, selected.id))?.resumeProof, proof);
+      await assert.rejects(link.goals.activate(selected.ref, randomUUID(), {
+        proof, assertCurrent: () => { reservations++; },
+      }), ActionRejectedError);
+      assert.equal(routes.forTask(selected.ref), link);
+      await assert.rejects(link.goals.snapshot(selected.ref, selected.id), ActionRejectedError);
+      await assert.rejects(link.goals.read(selected.ref, randomUUID(), proof), ActionRejectedError);
+      const operationId = randomUUID();
+      const edit = () => link.edits!.replace({ task: selected.ref, expectedOperationId: operationId, operationId,
+        expectedTurnId: randomUUID(), text: "Edit", nativeEdit: { bindingId: selected.id, reserve: () => { reservations++; } },
+      }, "Edit", () => {});
+      await assert.rejects(edit(), ActionRejectedError);
+      assert.deepEqual(calls, ["goal/snapshot", "goal/resume"]);
+      store.setChat(selected.id, peer, 47);
+      await assert.rejects(edit(), ActionRejectedError);
+      assert.deepEqual(calls, ["goal/snapshot", "goal/resume", "edit/check", "edit/replace"]);
+      assert.equal(writes, 0);
+      assert.equal(reservations, 0);
+      store.setChat(selected.id, peer, 47);
+      store.setPaused(selected.id, true);
+      assert.throws(() => controlBindingSource(file, home, threadId, peer));
+      assert.equal(routes.forTask(selected.ref), undefined);
+      store.setPaused(selected.id, false);
+      assert.notEqual(routes.forTask(selected.ref), link);
+      await assert.rejects(link.goals.snapshot(selected.ref, selected.id), ActionRejectedError);
+      assert.equal(calls.length, 4);
+    } finally { await routes.close(); }
+  });
+}
 
 for (const [entry, client] of [["button", profile], ["command", ide]] as const) {
   for (const scenario of ["paused", "blocked", "lost", "stale", "budget", "busy", "changed", "wrong-turn", "pending",

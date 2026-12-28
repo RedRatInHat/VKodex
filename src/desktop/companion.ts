@@ -18,7 +18,7 @@ import { AppServerTaskExecutor } from "../codex/app-server-task-executor.js";
 import { activeAppServerTurn, AppServerStartGate, AppServerTaskStateTransport } from "../codex/app-server-task-state.js";
 
 import { readCompanionProfile, validateProfile, validThreadId, type CompanionProfile } from "./companion-profile.js";
-import { openBindingReader } from "./companion-bindings.js";
+import { openBindingReader, type CheckControl } from "./companion-bindings.js";
 import { CompanionGoals } from "./companion-goals.js";
 import { CompanionEdits } from "./companion-edits.js";
 export { readCompanionProfile, validateProfile, type CompanionProfile } from "./companion-profile.js";
@@ -66,9 +66,10 @@ class Link {
     private readonly allowModelSelection: boolean,
     allowGoalResume: boolean,
     allowLastTextEdit: boolean,
+    checkControl?: CheckControl,
   ) {
-    this.goals = new CompanionGoals(rpc, allowGoalResume);
-    this.edits = allowLastTextEdit ? new CompanionEdits(rpc) : undefined;
+    this.goals = new CompanionGoals(rpc, allowGoalResume, checkControl);
+    this.edits = allowLastTextEdit ? new CompanionEdits(rpc, checkControl) : undefined;
     // Companion v1 accepts exactly one text item. The primary runs on the
     // same machine and can open the files already staged in the VK inbox.
     this.executor = new AppServerTaskExecutor(rpc, "paths");
@@ -249,8 +250,8 @@ type DynamicRoute = {
   add: (id: string) => Link;
 };
 
-// Each paired client selects either fixed IDs or the committed bindings in
-// one bridge database. No discovery by title, workspace or thread ID alone.
+// A fixed list on a live binding source only narrows the eligible tasks.
+// No discovery by title, workspace or thread ID alone.
 export class CompanionRoutes {
   private readonly routes = new Map<string, Link>();
   private readonly probes: Probe[][] = [];
@@ -302,14 +303,23 @@ export class CompanionRoutes {
         const add = (threadId: string) => {
           const task = { hostId: "local", threadId, ...(source.id ? { sourceId: source.id } : {}) };
           if (this.routes.has(taskKey(task))) throw new Error("Multiple VKodex-Codex clients for the same task");
+          const control = profile.bindingSource?.control;
+          const selected = !control || control.threadId === threadId;
+          // Re-check even cached links. A chat may move without losing ordinary message delivery.
+          const checkControl: CheckControl | undefined = control && (target => {
+            if (this.closed || this.routes.get(taskKey(task)) !== link || target.sourceId !== source.id
+              || target.threadId !== threadId || !this.dynamic.get(source.id)?.reader.controls(threadId, target.bindingId))
+              throw new ActionRejectedError("Привязка беседы изменилась. Проверь подключение VKodex.");
+          });
           const link = new Link(profile.client, connect(profile, threadId), startGate,
-            profile.allowModelSelection === true, profile.allowGoalResume === true, profile.allowLastTextEdit === true);
+            profile.allowModelSelection === true, selected && profile.allowGoalResume === true,
+            selected && profile.allowLastTextEdit === true, checkControl);
           this.routes.set(taskKey(task), link);
           entries.push({ task, link });
           return link;
         };
         if (profile.bindingSource && database) {
-          const reader = openBindingReader(profile.bindingSource, profile.home, database);
+          const reader = openBindingReader(profile.bindingSource, profile.home, database, profile.threads);
           const route = { reader, entries, add };
           this.dynamic.set(source.id, route);
           this.refresh(route);

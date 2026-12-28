@@ -5,6 +5,7 @@ import {
   type LastTurnEditProof, type TaskRef,
 } from "../core/codex-tasks.js";
 import { validThreadId } from "./companion-profile.js";
+import type { CheckControl } from "./companion-bindings.js";
 import { isObject } from "./ipc-client.js";
 
 const id = (value: unknown): value is string =>
@@ -68,7 +69,7 @@ function verifyHistory(turns: unknown, proof: LastTurnEditProof, result: EditLas
 
 /** Only the paired owner can replace an input. Never fall through to turn/start, Steer or another client. */
 export class CompanionEdits {
-  constructor(private readonly rpc: AppServerRpc) {}
+  constructor(private readonly rpc: AppServerRpc, private readonly checkControl?: CheckControl) {}
 
   async replace(request: EditLastUserTurnRequest, text: string, current: () => void): Promise<EditLastUserTurnResult> {
     const { task, expectedOperationId, expectedTurnId, nativeEdit } = request;
@@ -81,6 +82,7 @@ export class CompanionEdits {
     let wire: number | undefined;
     let snapshot;
     try {
+      this.checkControl?.(target);
       snapshot = await this.rpc.request("edit/check", target, {
         onResponseEnvelope: () => { wire = this.rpc.currentInitializedSession?.()?.generation; },
       });
@@ -106,6 +108,7 @@ export class CompanionEdits {
         assertBeforeWrite: () => {
           current();
           check?.();
+          this.checkControl?.(target);
           nativeEdit.reserve(proof);
           reserved = true;
         },
@@ -127,6 +130,7 @@ export class CompanionEdits {
     const target = { threadId, bindingId, sourceId, expectedTurnId, expectedOperationId };
     let wire: number | undefined;
     try {
+      this.checkControl?.(target);
       const reply = await this.rpc.request("edit/result", { target, generation, rollout, operationId, inputDigest }, {
         timeoutMs: 4_000, onResponseEnvelope: () => { wire = this.rpc.currentInitializedSession?.()?.generation; },
       });
@@ -136,6 +140,7 @@ export class CompanionEdits {
         threadId, limit: historyLimit, sortDirection: "desc", itemsView: "full",
       }, { expectedGeneration: wire, timeoutMs: 5_000 });
       if (this.rpc.currentInitializedSession?.()?.generation !== wire) return null;
+      this.checkControl?.(target);
       return verifyHistory(page.data, proof, result);
     } catch { return null; }
   }

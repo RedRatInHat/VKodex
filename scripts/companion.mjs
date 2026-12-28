@@ -112,15 +112,27 @@ async function pair([home, client, ...threads]) {
   const allowLastTextEdit = options.has("--allow-last-text-edit");
   const { prepareCompanionDirectory } = await import("../dist/src/desktop/diagnostic-private-directory.js");
   if (!home || !path.isAbsolute(home) || !threads.length)
-    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...] or [--allow-goal-resume] [--allow-last-text-edit] --bound-chats <absolute-vkodex.sqlite>");
+    throw new Error("pair <absolute-home> <client> [--allow-model-selection] <thread-id> [...] or [--allow-goal-resume] [--allow-last-text-edit] [--control-chat <thread-id> <peer-id>] --bound-chats <absolute-vkodex.sqlite> [--fixed-threads <thread-id> ...]");
+  let control;
+  if (threads[0] === "--control-chat") {
+    if (!(allowLastTextEdit || allowGoalResume) || !/^[1-9][0-9]{9}$/u.test(threads[2] ?? ""))
+      throw new Error("Expected an explicit control permission, thread ID and VK peer ID");
+    control = { threadId: threads[1], peerId: Number(threads[2]) };
+    threads = threads.slice(3);
+  }
   if ((allowLastTextEdit || allowGoalResume) && threads[0] !== "--bound-chats")
     throw new Error("Last-message edits and goal resumption require --bound-chats");
   let bindingSource;
   if (threads[0] === "--bound-chats") {
-    if (threads.length !== 2 || !path.isAbsolute(threads[1])) throw new Error("Expected the absolute path of the bridge database");
+    const fixed = control && threads[2] === "--fixed-threads" && threads.length > 3;
+    if ((!fixed && threads.length !== 2) || !threads[1] || !path.isAbsolute(threads[1]))
+      throw new Error("Expected the absolute path of the bridge database and optional fixed threads for a control chat");
     const bindings = await import("../dist/src/desktop/companion-bindings.js");
-    bindingSource = bindings.bindingSource(threads[1], realpathSync.native(home));
-    threads = [];
+    const root = realpathSync.native(home);
+    bindingSource = control
+      ? bindings.controlBindingSource(threads[1], root, control.threadId, control.peerId)
+      : bindings.bindingSource(threads[1], root);
+    threads = fixed ? threads.slice(3) : [];
   }
   const server = createServer((socket) => socket.destroy());
   server.listen(0, "127.0.0.1");

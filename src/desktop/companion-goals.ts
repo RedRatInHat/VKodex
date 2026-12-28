@@ -5,6 +5,7 @@ import {
 } from "../core/codex-tasks.js";
 import { goalUuid, isGoalResumeProof, sameGoalProof } from "../core/goal-resume.js";
 import { parseTaskGoal } from "../core/task-goals.js";
+import type { CheckControl } from "./companion-bindings.js";
 
 const refusals = new Map([
   ["declined", "Codex отклонил запуск. Обнови /goal."],
@@ -45,16 +46,18 @@ function result(reply: Record<string, unknown>, operationId: string, proof: Goal
 export class CompanionGoals {
   private session?: { generation: string; wire: number };
 
-  constructor(private readonly rpc: AppServerRpc, readonly enabled: boolean) {}
+  constructor(private readonly rpc: AppServerRpc, readonly enabled: boolean, private readonly checkControl?: CheckControl) {}
 
   async snapshot(task: TaskRef, bindingId: string): Promise<TaskGoal | null> {
     if (!this.enabled || task.hostId !== "local") throw new ActionRejectedError("Возобновление через Companion выключено.");
     const scope = { sourceId: task.sourceId ?? "", threadId: task.threadId, bindingId };
     let wire: number | undefined;
     try {
+      this.checkControl?.(scope);
       const reply = await this.rpc.request("goal/snapshot", scope, {
         onResponseEnvelope: () => { wire = this.rpc.currentInitializedSession?.()?.generation; },
       });
+      this.checkControl?.(scope);
       if (wire === undefined || this.rpc.currentInitializedSession?.()?.generation !== wire ||
         reply.bindingId !== bindingId || reply.threadId !== task.threadId || reply.sourceId !== scope.sourceId ||
         !goalUuid(reply.generation) || reply.operationId != null || reply.turnId != null) throw new Error();
@@ -77,9 +80,13 @@ export class CompanionGoals {
       || session.wire !== this.rpc.currentInitializedSession?.()?.generation)
       throw new ActionRejectedError("Подключение задачи изменилось. Обнови /goal.");
     let reply;
+    this.checkControl?.(proof);
     try {
       reply = await this.rpc.request("goal/resume", { ...proof, operationId }, {
-        mutating: true, expectedGeneration: session.wire, assertBeforeWrite: guard.assertCurrent,
+        mutating: true, expectedGeneration: session.wire, assertBeforeWrite: () => {
+          this.checkControl?.(proof);
+          guard.assertCurrent();
+        },
       });
     } catch (error) {
       // The transport only raises Unavailable for a mutation before dispatch.
@@ -98,7 +105,9 @@ export class CompanionGoals {
   async read(task: TaskRef, operationId: string, proof: GoalResumeProof): Promise<GoalResumeResult> {
     // Reconnect is permitted for readback, retaining the ORIGINAL generation.
     if (!goalUuid(operationId) || !isGoalResumeProof(proof) || !matches(task, proof)) return { state: "unknown" };
+    this.checkControl?.(proof);
     const reply = await this.rpc.request("goal/result", { ...proof, operationId }, { timeoutMs: 3_000 });
+    this.checkControl?.(proof);
     return result(reply, operationId, proof, false);
   }
 }

@@ -18,6 +18,8 @@ const repo = fileURLToPath(new URL("../", import.meta.url));
 const [exe, historyMode = "paginated", client = "primary-local-test"] = process.argv.slice(2);
 const goalTest = process.argv.slice(5).includes("--goal-resume");
 const editTest = process.argv.slice(5).includes("--last-text-edit");
+const controlTest = process.argv.slice(5).includes("--control-chat");
+const fixedControl = process.argv.slice(5).includes("--fixed-threads");
 const crashDuringEdit = process.argv.slice(5).includes("--crash-before-admission");
 const afterAnswer = process.argv.slice(5).includes("--after-answer");
 const standalone = process.argv.slice(5).includes("--standalone");
@@ -25,9 +27,11 @@ assert(isAbsolute(exe) && isAbsolute(repo));
 assert(["paginated", "legacy"].includes(historyMode));
 assert(!editTest || (!goalTest && historyMode === "paginated"), "Edits require a separate paginated test");
 assert(editTest || !(crashDuringEdit || afterAnswer), "Edit options require --last-text-edit");
+assert(!controlTest || editTest || goalTest, "A control chat test needs an operation");
+assert(!fixedControl || controlTest, "The fixed list requires a control chat");
 import { companionRpc, CompanionRoutes } from "../dist/src/desktop/companion.js";
 import { companionSpec } from "../dist/src/desktop/companion-profile.js";
-import { bindingSource } from "../dist/src/desktop/companion-bindings.js";
+import { bindingSource, controlBindingSource } from "../dist/src/desktop/companion-bindings.js";
 import { BridgeStore } from "../dist/src/bridge/store.js";
 import { TaskPanels } from "../dist/src/bridge/panels.js";
 import { AccessGate, DeliveryWorker } from "../dist/src/bridge/delivery.js";
@@ -291,6 +295,72 @@ async function interruptPreparation(operation) {
   } finally { db.close(); }
 }
 
+// The owner creates a durable test thread before pairing. Test both layers
+// independently by issuing reads on the authenticated native connection.
+async function restrictControls(profile, store, ref, bindingId) {
+  if (!controlTest) return;
+  await A.close();
+  await exited;
+  const file = profile.bindingSource.database;
+  const selected = { threadId: ref.threadId, bindingId, sourceId: "" };
+  profile.bindingSource = controlBindingSource(file, home, ref.threadId, 2_000_000_002);
+  profile.threads = fixedControl ? [ref.threadId] : [];
+  profile.allowLastTextEdit = true;
+  profile.allowGoalResume = true;
+  A = await openPrimary(JSON.parse(companionSpec(profile)));
+  await A.request("thread/resume", { threadId: ref.threadId, excludeTurns: true });
+  const fresh = await A.request("thread/start", { model: "mock-model", modelProvider: "mock_provider", historyMode, cwd: wd });
+  const other = { ...ref, threadId: fresh.thread.id, title: "Other" };
+  const row = store.ensureBinding(other);
+  store.setChat(row.id, 2_000_000_003, 3);
+  const wire = companionRpc(profile);
+  const rejects = promise => assert.rejects(promise, { name: "AppServerRejectedError", code: -32600 });
+  const edit = target => wire.request("edit/check", { ...target, expectedOperationId: randomUUID(), expectedTurnId: randomUUID() });
+  const goal = target => wire.request("goal/snapshot", target);
+  const denied = async target => {
+    await rejects(goal(target));
+    await rejects(edit(target));
+  };
+  try {
+    await wire.start();
+    check("selected thread has both native control checks",
+      (await goal(selected)).bindingId === bindingId && (await edit(selected)).bindingId === bindingId);
+    const read = threadId => wire.request("thread/read", { threadId });
+    if (fixedControl) await rejects(read(other.threadId));
+    else assert.equal((await read(other.threadId)).thread.id, other.threadId);
+    await denied({ sourceId: "", bindingId: row.id, threadId: other.threadId });
+    await denied({ ...selected, bindingId: row.id });
+    check("other binding cannot inherit controls", true);
+    store.setChat(bindingId, 2_000_000_004, 4);
+    assert.equal((await read(ref.threadId)).thread.id, ref.threadId);
+    await denied(selected);
+    store.setPaused(bindingId, true);
+    await rejects(read(ref.threadId));
+    store.setChat(bindingId, 2_000_000_002, 2);
+    await denied(selected);
+    store.setPaused(bindingId, false);
+    check("movement, pause and restoration checked on one native connection",
+      (await goal(selected)).bindingId === bindingId && (await edit(selected)).bindingId === bindingId);
+  } finally { await wire.close(); }
+  return other.threadId;
+}
+
+async function checkIsolatedRecovery(profile, otherId, operationId) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const bindingSource = controlBindingSource(profile.bindingSource.database, home, otherId, 2_000_000_003);
+  const other = { ...profile, bindingSource, threads: fixedControl ? [otherId] : [] };
+  A = await openPrimary(JSON.parse(companionSpec(other)));
+  await A.close();
+  await exited;
+  const files = readdirSync(home).filter(name => /^state_\d+\.sqlite$/u.test(name));
+  assert.equal(files.length, 1);
+  const db = new DatabaseSync(join(home, files[0]), { readOnly: true });
+  try {
+    check("another control binding does not consume a prepared edit",
+      !!db.prepare("SELECT 1 FROM vkodex_prepared_edits_v1 WHERE operation=?").get(operationId));
+  } finally { db.close(); }
+}
+
 async function testLastTextEdit() {
   const file = join(root, "vkodex.sqlite"), peerId = 2_000_000_002;
   const access = { ownerId: 111, groupId: 222 };
@@ -315,7 +385,7 @@ async function testLastTextEdit() {
     },
     send: forbidden, edit: forbidden, delete: forbidden, findSent: forbidden,
   };
-  let cutting = false, crashed = false;
+  let cutting = false, crashed = false, interrupted;
   const connect = async ref => {
     routes = new CompanionRoutes([profile], [{ id: "", home }], (scope, id) => {
       const wire = companionRpc(scope, id);
@@ -324,7 +394,8 @@ async function testLastTextEdit() {
         if (method !== "edit/replace" || !crashDuringEdit || crashed) return wire.request(method, params, opts);
         cutting = true;
         const pending = wire.request(method, params, opts).then(() => false, () => true);
-        await interruptPreparation(params.operationId);
+        interrupted = params.operationId;
+        await interruptPreparation(interrupted);
         crashed = await pending;
         throw new AppServerUncertainError();
       } };
@@ -350,6 +421,7 @@ async function testLastTextEdit() {
     await complete(seed);
     const { id } = store.ensureBinding(ref);
     store.setChat(id, peerId, 2);
+    const otherId = await restrictControls(profile, store, ref, id);
     let manager = await connect(ref);
     const original = { peerId, senderId: access.ownerId, eventId: "message:41", text: "alpha-origin" };
     instant = afterAnswer;
@@ -370,6 +442,7 @@ async function testLastTextEdit() {
       store.close();
       store = openStore();
       cutting = false;
+      if (controlTest) await checkIsolatedRecovery(profile, otherId, interrupted);
       A = await primary();
       const resumed = await A.request("thread/resume", { threadId, excludeTurns: true });
       assert.equal(resumed.thread.id, threadId);
@@ -446,7 +519,6 @@ async function testGoalResume() {
     const key = "goal-continuation:" + row.id;
     const input = text => ({ peerId, senderId: access.ownerId, eventId: randomUUID(), text });
     const objective = "Complete the isolated test";
-    const { panels, tasks } = openBridge(profile);
     const readProof = async () => {
       const snapshot = await tasks.goalForPanel(ref, row.id);
       assert.ok(snapshot?.resumeProof);
@@ -463,6 +535,8 @@ async function testGoalResume() {
     const seed = (await A.request("turn/start", { threadId, input: txt("history-seed") })).turn.id;
     await until("saved thread", () => seen(seenA, "turn/completed", seed, "completed"));
     instant = false;
+    await restrictControls(profile, store, ref, row.id);
+    const { panels, tasks } = openBridge(profile);
     const updates = [];
     const observer = routes.forTask(ref).states.subscribe(ref, state => updates.push(state), assert.fail);
     await observer.start();
