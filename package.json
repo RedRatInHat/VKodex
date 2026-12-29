@@ -13,8 +13,8 @@
     "version": "0.177.4",
     "additionalReleases": [
       {
-        "ref": "vkodex-c1/0.180.0-alpha.5.1-16818b6c",
-        "commit": "16818b6c1053588cda449950a55252e0ad42ccbc",
+        "ref": "vkodex-c1/0.180.0-alpha.5.1-6074aa9d",
+        "commit": "6074aa9d3bd58266ab1ad3a68088d3ba5ce29a3a",
         "version": "0.180.0-alpha.5.1"
       },
       {
@@ -28,8 +28,8 @@
         "version": "0.177.3"
       },
       {
-        "ref": "vkodex-c1/0.177.1-b3fe6b15",
-        "commit": "b3fe6b15e089b5e86fc465dc0740ab5949728888",
+        "ref": "vkodex-c1/0.177.1-e7d36e58",
+        "commit": "e7d36e588cd68958c3bae68e21bce8b443ff7299",
         "version": "0.177.1"
       }
     ],
