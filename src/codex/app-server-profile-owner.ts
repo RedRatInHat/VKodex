@@ -111,7 +111,9 @@ export class AppServerProfileOwner {
     this.assertOwner(request.task);
     return this.command(request.task, () => this.executor.submitWithReceipt(request));
   }
-  interrupt(task: TaskRef): Promise<void> { return this.command(task, () => this.executor.interrupt(task), true); }
+  interrupt(task: TaskRef, assertBeforeWrite?: () => void): Promise<void> {
+    return this.command(task, () => this.executor.interrupt(task, assertBeforeWrite), true);
+  }
   queue(request: SubmitTaskRequest): Promise<string> { return this.command(request.task, () => this.executor.queue(request)); }
   selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
     return this.command(task, () => this.executor.selectModel(task, model, effort));

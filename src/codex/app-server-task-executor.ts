@@ -258,16 +258,27 @@ export class AppServerTaskExecutor {
       loaded.activeTurnId ? "добавление сообщения в текущий ход" : "запуск нового хода"); }
   }
 
-  async interrupt(task: TaskRef): Promise<void> {
+  async interrupt(task: TaskRef, assertDestination?: () => void): Promise<void> {
     this.assertWritable(task.threadId);
     const loaded = await this.resume(task);
     if (!loaded.activeTurnId) throw new ActionRejectedError("У задачи нет активного хода.");
     const expectedTurnId = loaded.activeTurnId;
-    this.assertWritable(task.threadId);
-    const send = () => this.rpc.request("turn/interrupt", { threadId: task.threadId, turnId: expectedTurnId }, { mutating: true });
+    const generation = this.rpc.currentInitializedSession?.()?.generation;
+    const assertBeforeWrite = () => {
+      assertDestination?.();
+      this.assertWritable(task.threadId);
+      if (this.rpc.currentInitializedSession && (generation === undefined || this.rpc.currentInitializedSession()?.generation !== generation))
+        throw new ActionRejectedError("Подключение Codex изменилось. Остановка отменена. Проверь /menu.");
+    };
+    const send = () => {
+      assertBeforeWrite();
+      return this.rpc.request("turn/interrupt", { threadId: task.threadId, turnId: expectedTurnId },
+        { mutating: true, assertBeforeWrite, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
+    };
     try {
       await send();
     } catch (error) {
+      if (error instanceof ActionRejectedError) throw error;
       const state = await this.interruptState(task.threadId, expectedTurnId);
       if (state === "stopped") return;
       // A lost reply is never replayed. The immutable turn ID makes one retry
@@ -277,6 +288,7 @@ export class AppServerTaskExecutor {
       if (!(error instanceof AppServerRejectedError) || state !== "running") throw operationError(error);
       try { await send(); return; }
       catch (retryError) {
+        if (retryError instanceof ActionRejectedError) throw retryError;
         const retryState = await this.interruptState(task.threadId, expectedTurnId);
         if (retryState === "stopped") return;
         if (retryError instanceof AppServerUncertainError) throw new UncertainActionError();

@@ -26,7 +26,7 @@ export interface CodexTaskOwner {
   /** Ensure this owner's route is ready without starting a turn. */
   ensureOpen?(task: TaskRef): Promise<void>;
   submitWithReceipt(request: SubmitTaskRequest): Promise<SubmitTaskReceipt>;
-  interrupt(task: TaskRef): Promise<void>;
+  interrupt(task: TaskRef, assertBeforeWrite?: () => void): Promise<void>;
   queue(request: SubmitTaskRequest): Promise<string>;
   selectModel(task: TaskRef, model: string, effort: string): Promise<void>;
   renameTask(task: TaskRef, title: string): Promise<TaskRenameResult>;
@@ -196,10 +196,14 @@ export class RoutedCodexTasks implements CodexTasks {
     // Companion or existing UI connection. An inspect cannot acquire a writer.
     return this.base.editLastUserTurn(request);
   }
-  async interrupt(task: TaskRef): Promise<void> {
-    const owner = this.owner(task); if (!owner) return this.base.interrupt(task);
-    try { return await owner.interrupt(task); }
-    catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.interrupt(task); }
+  async interrupt(task: TaskRef, assertBeforeWrite?: () => void): Promise<void> {
+    const owner = this.owner(task);
+    if (!owner) return this.base.interrupt(task, assertBeforeWrite);
+    try { return await owner.interrupt(task, assertBeforeWrite); }
+    catch (error) {
+      if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error;
+      return this.base.interrupt(task, assertBeforeWrite);
+    }
   }
   canQueueWithoutLiveConnection(task: TaskRef): boolean {
     return this.configuredOwner(task)?.routingPolicy !== "exclusive"

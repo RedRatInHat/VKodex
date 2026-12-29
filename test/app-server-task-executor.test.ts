@@ -677,6 +677,50 @@ test("App Server interrupt retries only an explicitly rejected immutable running
   } finally { executor.close(); }
 });
 
+test("App Server interrupt checks the destination at RPC write and on an explicit retry", async () => {
+  for (const loseOnWrite of [1, 2]) {
+    const rpc = new FakeRpc(); rpc.activeTurnId = "started-turn"; rpc.interruptPlan = ["reject-running", "success"];
+    const original = rpc.request.bind(rpc);
+    let attempts = 0, current = true;
+    rpc.request = async (method, params, options) => {
+      if (method === "turn/interrupt") {
+        if (++attempts === loseOnWrite) current = false;
+        options?.assertBeforeWrite?.();
+      }
+      return original(method, params, options);
+    };
+    const executor = new AppServerTaskExecutor(rpc);
+    try {
+      await assert.rejects(executor.interrupt(task, () => {
+        if (!current) throw new ActionRejectedError("stale stop");
+      }), /stale stop/u);
+      assert.equal(rpc.requests.filter(item => item.method === "turn/interrupt").length, loseOnWrite - 1);
+      assert.equal(rpc.activeTurnId, "started-turn");
+    } finally { executor.close(); }
+  }
+});
+
+test("App Server interrupt refuses to write through a replaced transport", async () => {
+  const rpc = new FakeRpc(); rpc.activeTurnId = "started-turn";
+  let generation = 4;
+  Object.assign(rpc, { currentInitializedSession: () => ({ generation, initializeResult: {} }) });
+  const original = rpc.request.bind(rpc);
+  rpc.request = async (method, params, options) => {
+    if (method === "turn/interrupt") {
+      assert.equal(options?.expectedGeneration, 4);
+      generation++;
+      options?.assertBeforeWrite?.();
+    }
+    return original(method, params, options);
+  };
+  const executor = new AppServerTaskExecutor(rpc);
+  try {
+    await assert.rejects(executor.interrupt(task), /Подключение Codex изменилось/u);
+    assert.equal(generation, 5);
+    assert.equal(rpc.requests.some(item => item.method === "turn/interrupt"), false);
+  } finally { executor.close(); }
+});
+
 test("App Server interrupt never retries an uncertain running turn", async () => {
   const rpc = new FakeRpc(); rpc.activeTurnId = "started-turn"; rpc.interruptPlan = ["uncertain-running"];
   const executor = new AppServerTaskExecutor(rpc);

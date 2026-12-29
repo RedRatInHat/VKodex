@@ -4833,6 +4833,20 @@ test("model settings fall back to v1 only after explicit pre-dispatch version re
   }
 });
 
+test("a pending /stop cannot cross a detach and reattach during owner discovery", async t => {
+  const s = runtimeSetup(t);
+  let rotated = false;
+  s.server.onDiscovery = () => {
+    if (rotated) return;
+    rotated = true;
+    s.store.stopStreaming(s.binding.id);
+    s.store.setAttached(s.binding.id, true);
+  };
+  await s.runtime.handle({ eventId: "stale-stop", peerId: s.peerId, senderId: s.access.ownerId, text: "/stop" });
+  assert.equal(rotated, true);
+  assert.equal(s.server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, 0);
+});
+
 test("interrupt reaches a unique task when owner discovery works but snapshots are silent", async () => {
   const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
   const servers: Server[] = [];
@@ -4845,6 +4859,24 @@ test("interrupt reaches a unique task when owner discovery works but snapshots a
   assert.equal(requests.length, 1);
   assert.equal(requests[0]!.version, 3);
   assert.deepEqual(requests[0]!.params, { conversationId: ref.threadId, mode: "user-stop" });
+});
+
+test("snapshot-free interrupt checks the original route after owner discovery", async () => {
+  const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+  const servers: Server[] = [];
+  let detached = false;
+  const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] }, () => {
+    const server = new Server();
+    server.onFollow = () => server.destroy();
+    if (servers.length) server.onDiscovery = () => { detached = true; };
+    servers.push(server);
+    return new DesktopIpcClient(() => server, 30);
+  });
+  await assert.rejects(adapter.interrupt(ref, () => {
+    if (detached) throw new ActionRejectedError("stale destination");
+  }), /stale destination/u);
+  assert.equal(detached, true);
+  assert.equal(servers.flatMap(server => server.received).some(message => message.method === "thread-follower-interrupt-turn"), false);
 });
 
 test("snapshot-free interrupt refuses an ambiguous thread copied across catalogs", async () => {
@@ -4878,18 +4910,17 @@ test("interrupt confirms a stopped turn after losing the operation result", asyn
   assert.equal(s.requests().length, 1);
 });
 
-test("interrupt safely retries the same immutable turn after a rejected reply", async () => {
+test("an internal IPC error on interrupt is not proof of rejection even if the same turn is still visible", async () => {
   const s = interruptSetup(["error", "success"]);
-  await s.adapter.interrupt(ref);
+  await assert.rejects(s.adapter.interrupt(ref), UncertainActionError);
   const requests = s.requests();
-  assert.equal(requests.length, 2);
-  assert.deepEqual(requests.map(message => (message.params as IpcObject).expectedTurnId), ["fixture-turn", "fixture-turn"]);
+  assert.deepEqual(requests.map(message => (message.params as IpcObject).expectedTurnId), ["fixture-turn"]);
 });
 
 test("interrupt reports an actionable error when the same turn remains active", async () => {
   const s = interruptSetup(["error", "error"]);
-  await assert.rejects(s.adapter.interrupt(ref), error => error instanceof ActionRejectedError && /всё ещё выполняется/u.test(error.message));
-  assert.equal(s.requests().length, 2);
+  await assert.rejects(s.adapter.interrupt(ref), error => error instanceof UncertainActionError && /всё ещё выполняется/u.test(error.message));
+  assert.equal(s.requests().length, 1);
 });
 
 test("project move writes Codex metadata and confirms the catalog without starting a turn", async () => {

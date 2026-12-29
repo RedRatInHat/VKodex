@@ -56,6 +56,24 @@ function fixture() {
   return { calls, base, owner, routed: new RoutedCodexTasks(base, [owner]) };
 }
 
+test("interrupt preserves the same stop guard across direct, managed and owner-busy fallback routes", async () => {
+  const f = fixture();
+  const guard = () => {};
+  const seen: unknown[] = [];
+  const base: CodexTasks = { ...f.base, interrupt: async (_task, check) => { seen.push(check); } };
+  let busy = false;
+  const owner: CodexTaskOwner = { ...f.owner, interrupt: async (_task, check) => {
+    seen.push(check);
+    if (busy) throw new TaskOwnedByClientError();
+  } };
+  const routed = new RoutedCodexTasks(base, [owner]);
+  await routed.interrupt(primary, guard);
+  await routed.interrupt(work, guard);
+  busy = true;
+  await routed.interrupt(work, guard);
+  assert.deepEqual(seen, [guard, guard, guard, guard]);
+});
+
 test("a native handoff routes fresh commands to the connected client while preserving original receipts", async () => {
   const s = fixture();
   let fences = 0;

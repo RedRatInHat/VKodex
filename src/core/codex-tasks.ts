@@ -428,7 +428,8 @@ export interface CodexTasks {
   editLastUserTurn?(request: EditLastUserTurnRequest): Promise<EditLastUserTurnResult>;
   /** Read-only reconciliation. Never start a turn to fill a missing result. */
   lastTurnEditResult?(task: TaskRef, proof: LastTurnEditProof): Promise<EditLastUserTurnResult | null>;
-  interrupt(task: TaskRef): Promise<void>;
+  /** Revalidate the original VK route synchronously at each interrupt write. */
+  interrupt(task: TaskRef, assertBeforeWrite?: () => void): Promise<void>;
   moveTask(task: TaskRef, projectId: string | null): Promise<void>;
   transferTask?(request: TransferTaskRequest): Promise<DesktopTask>;
   transferCheckpoint?(task: TaskRef): Promise<TransferCheckpoint>;
@@ -614,8 +615,8 @@ export class ArchiveOwnerRequiredError extends TransferConflictError {
 }
 
 export class UncertainActionError extends Error {
-  constructor() {
-    super("Результат операции неизвестен. Автоматический повтор отключён, чтобы не создать дубликат.");
+  constructor(message = "Результат операции неизвестен. Автоматический повтор отключён, чтобы не создать дубликат.") {
+    super(message);
     this.name = "UncertainActionError";
   }
 }

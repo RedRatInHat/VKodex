@@ -1082,8 +1082,13 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     }
     if (command?.key === "stop" && !command.argument) {
       if (command.status !== "ready") throw new ActionRejectedError("Остановка через текущий адаптер ещё не подтверждена. Останови ход в десктопе.");
-      await this.desktop.interrupt(binding);
-      this.reply(input, { text: "Запрос остановки передан в Codex." });
+      const generation = this.store.streamGeneration(binding.id);
+      const current = () => currentCodexStream(this.store, binding, generation) && this.store.currentInput(input);
+      await this.desktop.interrupt(binding, () => {
+        assertReady();
+        if (!current()) throw new ChangedInputRoute("Привязка изменилась. Остановка отменена. Проверь /menu.");
+      });
+      if (current()) this.reply(input, { text: "Запрос остановки передан в Codex." });
       return;
     }
     if (!queued && ownerCommand && text === "/files") {

@@ -594,13 +594,6 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     }
   }
 
-  private async interruptLive(task: TaskRef, expectedTurnId: string | undefined): Promise<void> {
-    await this.follow(task, async (subscription, client) => {
-      if (expectedTurnId && !activeTurnsFromState(subscription.current!).some(turn => turn.turnId === expectedTurnId)) return;
-      await this.interruptOwner(task, client, subscription.owner!, expectedTurnId);
-    });
-  }
-
   private async interruptOwner(task: TaskRef, client: DesktopIpcClient, owner: string, expectedTurnId?: string): Promise<void> {
     const reply = await client.request("thread-follower-interrupt-turn", expectedTurnId ? 4 : 3, {
       conversationId: task.threadId, mode: "user-stop", ...(expectedTurnId ? { expectedTurnId } : {}),
@@ -616,7 +609,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
    * interrupt write was attempted and only when the thread ID is unambiguous
    * across configured CODEX_HOME catalogs.
    */
-  private async interruptWithoutSnapshot(task: TaskRef): Promise<void> {
+  private async interruptWithoutSnapshot(task: TaskRef, assertBeforeWrite: () => void): Promise<void> {
     const tasks = await this.listTasks();
     const resolved = tasks.find(candidate => sameTask(candidate, task));
     if (!resolved) throw new ActionRejectedError("Задача не найдена в настроенных каталогах Codex.");
@@ -637,6 +630,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         throw error;
       }
       if (typeof discovery.handledByClientId !== "string" || !discovery.handledByClientId) throw new TaskNotOpenError();
+      assertBeforeWrite();
       const reply = await client.request("thread-follower-interrupt-turn", 3, {
         conversationId: resolved.threadId, mode: "user-stop",
       }, { targetClientId: discovery.handledByClientId, timeoutMs: 30_000, mutating: true });
@@ -645,10 +639,16 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     } finally { client.close(); }
   }
 
-  async interrupt(task: TaskRef): Promise<void> {
+  async interrupt(task: TaskRef, assertDestination?: () => void): Promise<void> {
     const link = this.live?.companions?.forTask(task);
-    if (link) return link.executor.interrupt(task);
+    const assertBeforeWrite = () => {
+      assertDestination?.();
+      if (this.live?.companions?.forTask(task) !== link)
+        throw new ActionRejectedError("Подключение задачи изменилось. Остановка отменена. Проверь /menu.");
+    };
+    if (link) return link.executor.interrupt(task, assertBeforeWrite);
     if (this.compatibilityState.state === "failed") throw new ActionRejectedError(this.compatibilityState.message);
+    assertBeforeWrite();
     if (await this.live?.creator?.interrupt(task)) return;
     let expectedTurnId: string | undefined;
     let interruptAttempted = false;
@@ -657,16 +657,14 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         const running = activeTurnsFromState(subscription.current!).at(-1);
         expectedTurnId = typeof running?.turnId === "string" && running.turnId ? running.turnId : undefined;
         if (!running && taskDetails(subscription.current!).status !== "running") throw new ActionRejectedError("В задаче нет выполняющегося хода.");
+        assertBeforeWrite();
         interruptAttempted = true;
-        const reply = await client.request("thread-follower-interrupt-turn", expectedTurnId ? 4 : 3, {
-          conversationId: task.threadId, mode: "user-stop", ...(expectedTurnId ? { expectedTurnId } : {}),
-        }, { targetClientId: subscription.owner!, timeoutMs: 30_000, mutating: true });
-        const result = isObject(reply.result) && isObject(reply.result.result) ? reply.result.result : null;
-        if (!isObject(result) || result.ok !== true || typeof result.interruptedTurnId !== "string" || !result.interruptedTurnId || (expectedTurnId && result.interruptedTurnId !== expectedTurnId)) throw new UncertainActionError();
+        await this.interruptOwner(task, client, subscription.owner!, expectedTurnId);
       });
       return;
     }
     catch (error) {
+      if (interruptAttempted && error instanceof DesktopRequestRejectedError) throw error;
       if (!(error instanceof UncertainActionError || error instanceof DesktopUnavailableError)) throw error;
     }
 
@@ -674,24 +672,16 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     // make /stop depend on that read-only stream when owner discovery can still
     // route the explicit user command to the correct unique task.
     if (!interruptAttempted) {
-      await this.interruptWithoutSnapshot(task);
+      await this.interruptWithoutSnapshot(task, assertBeforeWrite);
       return;
     }
 
-    let state = await this.interruptState(task, expectedTurnId);
+    // Internal IPC errors cannot prove rejection. A read may confirm that the
+    // turn stopped, but a still-running snapshot cannot authorize a replay.
+    const state = await this.interruptState(task, expectedTurnId);
     if (state === "stopped") return;
-    // Protocol v4 scopes interruption to one immutable turn id. Repeating that
-    // request cannot interrupt a later turn, even when the first reply was lost.
-    if (expectedTurnId) {
-      try { await this.interruptLive(task, expectedTurnId); return; }
-      catch (error) {
-        if (!(error instanceof UncertainActionError || error instanceof DesktopUnavailableError)) throw error;
-      }
-      state = await this.interruptState(task, expectedTurnId);
-      if (state === "stopped") return;
-    }
-    if (state === "running") throw new ActionRejectedError("Codex не подтвердил остановку: этот ход всё ещё выполняется. Повтори /stop.");
-    throw new ActionRejectedError("Не удалось проверить состояние после запроса остановки. Посмотри на ход в Codex и повтори /stop, если он всё ещё выполняется.");
+    if (state === "running") throw new UncertainActionError("Codex не подтвердил остановку. По последним данным ход всё ещё выполняется. Проверь /status.");
+    throw new UncertainActionError("Не удалось проверить состояние после запроса остановки. Проверь ход в Codex. Автоматического повтора не будет.");
   }
 
   async moveTask(task: TaskRef, projectId: string | null): Promise<void> {
