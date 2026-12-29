@@ -52,8 +52,8 @@ npm run companion:install
 На Windows `companion:resolve` определяет версию CLI установленного пакета Desktop
 и показывает коммит и путь к будущей сборке. Приложение запускать не нужно.
 Для каждой поддерживаемой версии CLI раздел `vkodexCodex` в package.json задаёт
-полный хеш коммита. Сборки для [0.177.1](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex-c1/0.177.1-6d306d9f)
-и [0.180.0-alpha.5.1](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex-c1/0.180.0-alpha.5.1-d50db14e)
+полный хеш коммита. Сборки для [0.177.1](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex-c1/0.177.1-ef483e68)
+и [0.180.0-alpha.5.1](https://github.com/RedRatInHat/VKodex-Codex/tree/vkodex-c1/0.180.0-alpha.5.1-a0913c37)
 позволяют ограничить возобновление цели и правку последнего запроса
 одной беседой через `--control-chat`.
 Эти действия требуют отдельных разрешений в профиле. При неизвестной версии
