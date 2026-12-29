@@ -276,7 +276,7 @@ export interface DesktopMetadata {
   assertProjectAssignmentAvailable?(): void;
   /** Returns the raw native project ID; callers with multi-catalog views must rebind it to a source-qualified catalog ID. */
   createProject?(sourceId: string, name: string, roots: readonly string[], idempotencyKey: string): Promise<DesktopProject>;
-  queue?(request: SubmitTaskRequest, input: readonly Record<string, unknown>[]): Promise<string>;
+  queue?(request: SubmitTaskRequest, input: readonly Record<string, unknown>[], assertBeforeWrite?: () => void): Promise<string>;
   findAcceptedInput?(task: TaskRef, operationId: string): Promise<string | null>;
   /** Bounded read-only native history scan; only done with a turn ID is terminal proof. */
   scanTerminalQueuedInput?(task: TaskRef, clientId: string,

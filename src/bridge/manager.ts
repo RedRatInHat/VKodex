@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import type { LastTurnEditProof } from "../core/codex-tasks.js";
+import { taskKey, type LastTurnEditProof } from "../core/codex-tasks.js";
 import { acceptsSender, BridgeInbox, replyToManager } from "./inbox.js";
 import { ApplicationRegistry, type ApplicationInput, type InputScheduling } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
@@ -215,6 +215,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       if (!this.store.inputSettled(inboxKey)) this.store.finishInputs([inboxKey, ...mergedKeys], uncertain);
     };
     let panelScreen: string | undefined;
+    let answering = false, answered = false;
+    const acknowledgeAnswer = () => { finish(); answered = true; };
     let taskInputScope: TaskInputScope | undefined;
     let preparedTask: { binding: Binding; generation: number } | undefined;
     let preparationRefused = false;
@@ -356,7 +358,11 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         await this.panels.sharedMenu(input);
         finish(); return;
       }
-      if (!managerPeer && !input.action && queuedText === undefined && await this.questions.text(input)) { finish(); return; }
+      if (!managerPeer && !input.action && queuedText === undefined) {
+        answering = true;
+        if (await this.questions.text(input, acknowledgeAnswer)) { finish(); return; }
+        answering = false;
+      }
       if (!managerPeer) this.assertInputRoute(input);
       if (input.attachments?.length) {
         if (managerPeer) throw new ActionRejectedError("Менеджер VKodex не принимает вложения. Если у задачи нет VK-беседы, сначала подключи её через список задач.");
@@ -373,7 +379,10 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         const action = this.store.scopedAction(input.action, input.peerId, managerPeer);
         if (!action) throw new ActionRejectedError("Кнопка устарела или относится к другой беседе. Открой /menu заново.");
         if (action.type !== "panel") this.applications.requireCodex();
-        if (action.type === "question") await this.questions.action(input, action);
+        if (action.type === "question") {
+          answering = true;
+          await this.questions.action(input, action, acknowledgeAnswer);
+        }
         else if (action.type === "panel") { panelScreen = action.screenId; await this.panels.action(input, action); }
         else if (managerPeer) await this.handleAction(input, action);
         else throw new ActionRejectedError("Эта кнопка доступна только в менеджере.");
@@ -385,6 +394,11 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       }
       finish();
     } catch (error) {
+      if (answered && this.store.inputState(inboxKey) === "done") {
+        diagnosticEvent("input.result", { stage: "question-render", outcome: "accepted", ...diagnosticError(error) });
+        return;
+      }
+      const routeChanged = answering && !managerPeer && !this.store.currentInput(input);
       if (!diagnosticHasOperation()) diagnosticEvent("input.result", { outcome: preparationRefused ? "not-dispatched"
         : error instanceof ActionRejectedError ? "rejected" : "unknown",
         ...(preparationRefused ? { dispatched: false } : {}), ...diagnosticError(error) });
@@ -399,7 +413,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         ? error.message : "Операция не завершена. Проверь подключение к Codex; автоматического повтора команды не будет.",
         ...(error instanceof TaskNotOpenError ? { buttons: [MENU_BUTTON] } : {}) };
       if (managerPeer || error instanceof ChangedInputRoute) this.reply(input, view);
-      else {
+      else if (!routeChanged) {
         const binding = this.store.byPeer(input.peerId);
         if (binding?.attached) this.store.enqueue(`reply:${input.peerId}:${input.eventId}`, input.peerId, view, binding.id);
       }
@@ -1339,8 +1353,9 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
             || this.store.operationState(proof.operationId) || this.store.editableRequest(binding.id)?.pendingEdit
             || proof.inputDigest !== createHash("sha256").update(preparedText).digest("hex"))
             throw new ActionRejectedError("Не удалось подтвердить исходный запрос. Правка не отправлена.");
-          this.store.saveEditableRequest(binding.id, { ...previous, mode: "unconfirmed", text,
-            pendingEdit: { proof, generation, eventId: input.eventId, peerId: input.peerId, originalText: previous.text } });
+          const pendingEdit = { proof, generation, eventId: input.eventId, peerId: input.peerId, originalText: previous.text };
+          this.store.reserveEditReceipt(binding, pendingEdit, createHash("sha256").update(taskInput(previous).text).digest("hex"));
+          this.store.saveEditableRequest(binding.id, { ...previous, mode: "unconfirmed", text, pendingEdit });
         }),
       },
       beforeSend: async () => {
@@ -1363,8 +1378,12 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     catch (error) {
       if (matches("unconfirmed")) {
         if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError) {
-          this.store.clearExpectedEditedUser(binding.id);
-          this.store.saveEditableRequest(binding.id, previous);
+          this.store.atomic(() => {
+            const pending = this.store.editableRequest(binding.id)?.pendingEdit;
+            if (pending?.eventId === input.eventId) this.store.clearEditReceipt(pending.proof.operationId);
+            this.store.clearExpectedEditedUser(binding.id);
+            this.store.saveEditableRequest(binding.id, previous);
+          });
         } else if (!this.store.editableRequest(binding.id)?.pendingEdit) this.store.clearExpectedEditedUser(binding.id);
       }
       throw error;
@@ -1383,7 +1402,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         }, binding.id);
         return false;
       }
-      this.confirmEdit(binding, input, { ...previous, text }, turnId, operationId);
+      this.confirmEdit(binding, input, { ...previous, text, ...(pending ? { pendingEdit: pending } : {}) }, turnId, operationId);
       return true;
     });
   }
@@ -1395,6 +1414,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     const key = JSON.stringify([input.peerId, input.eventId]);
     this.store.recordOperation(operationId, binding, key, binding.id);
     this.store.settlePromptDispatch(operationId, "accepted");
+    if (saved.pendingEdit) this.store.clearEditReceipt(operationId);
     this.store.settleAcceptedTurn(binding.id, saved.turnId);
     this.store.deleteTurnDeliveries(binding, saved.turnId);
     if (superseded) {
@@ -1414,11 +1434,50 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     diagnosticEvent("input.result", { stage: "edit", outcome: "accepted", turnId, operationId });
   }
 
+  // A retired stream can settle its own inbox, never restore controls, publish
+  // the old answer or take ownership of a turn in a subsequent conversation.
+  private async reconcileRetiredEdits(read: NonNullable<CodexTasks["lastTurnEditResult"]>): Promise<void> {
+    for (const receipt of this.store.pendingEditReceipts()) {
+      const { peerId, eventId, proof, generation, originalDigest } = receipt;
+      const binding = this.store.getBinding(proof.bindingId);
+      if (!binding || !Number.isSafeInteger(generation) || generation < 0 || !eventId || peerId !== binding.peerId
+        || proof.sourceId !== (binding.sourceId ?? "") || proof.threadId !== binding.threadId || taskKey(binding) !== receipt.task
+        || createHash("sha256").update(binding.rolloutPath ?? "").digest("hex") !== receipt.rolloutDigest
+        || !this.store.isOwnOperation(proof.expectedOperationId, binding)
+        || this.store.operationState(proof.expectedOperationId) !== "accepted") continue;
+      const active = this.store.streamGeneration(binding.id);
+      if (active <= generation) continue;
+      const key = JSON.stringify([peerId, eventId]);
+      const eligible = () => {
+        const current = this.store.byPeer(peerId);
+        return !this.applications.codexDisconnected && current?.attached && !current.paused && current.id === binding.id
+          && sameTask(current, binding) && current.rolloutPath === binding.rolloutPath
+          && this.store.streamGeneration(binding.id) === active && !this.store.transferBlocksInput(binding.id)
+          && !this.store.bindingRepeaterRoute(binding.id) && this.store.inputState(key) === "uncertain"
+          && !this.store.operationState(proof.operationId) && this.store.hasEditReceipt(receipt);
+      };
+      if (!eligible() || !await this.gate.check(peerId, true) || !eligible()) continue;
+      const result = await read.call(this.desktop, binding, proof).catch(() => null);
+      if (result?.operationId !== proof.operationId || !eligible()) continue;
+      const { turnId, unchanged } = result;
+      if (unchanged ? turnId !== null || unchanged.turnId !== proof.expectedTurnId || unchanged.inputDigest !== originalDigest
+        : !turnId || turnId === proof.expectedTurnId) continue;
+      this.store.atomic(() => {
+        if (!eligible() || this.store.isReplacedTurn(binding, turnId ?? proof.expectedTurnId)) return;
+        this.store.recordOperation(proof.operationId, binding, key, binding.id);
+        this.store.settlePromptDispatch(proof.operationId, unchanged ? "rejected" : "accepted");
+        if (turnId) this.store.rememberRetiredTurn(binding, turnId);
+        this.store.clearEditReceipt(proof.operationId);
+      });
+    }
+  }
+
   private lastEditReadback = 0;
   async reconcileEdits(): Promise<void> {
     const read = this.desktop.lastTurnEditResult;
     if (!read || this.applications.codexDisconnected || Date.now() - this.lastEditReadback < 15_000) return;
     this.lastEditReadback = Date.now();
+    await this.reconcileRetiredEdits(read);
     for (const binding of this.store.bindings()) {
       if (!binding.attached || binding.paused || binding.peerId === null) continue;
       const saved = this.store.editableRequest(binding.id);
@@ -1456,6 +1515,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
           this.store.clearExpectedEditedUser(binding.id);
           this.store.saveEditableRequest(binding.id, { ...original, text: originalText, mode: "start" });
           this.store.finishInputs([key]);
+          this.store.clearEditReceipt(proof.operationId);
           this.store.enqueue(`edit-cancelled:${binding.id}:${eventId}`, peerId, {
             text: "В Codex сохранился исходный запрос. Исправленный текст не запускался. Можно снова отредактировать сообщение в VK.",
           }, binding.id);

@@ -177,15 +177,24 @@ class Link {
       throw new ActionRejectedError("Нужен непустой ответ на каждый вопрос (до 16000 символов).");
     const text = asyncQuestionReply(current.questions.map(q => ({ questionItemId: q.id, question: q.title, answer: answers[q.id]! })));
     if (text.length > 64_000) throw new ActionRejectedError("Ответ слишком длинный. Сократи его или ответь в Codex.");
+    // Core errors after possible admission can use the same invalid-request
+    // code as the native pre-admission duplicate guard. Never guess from code.
+    let duplicate = false;
     try {
       const reply = await this.rpc.request("turn/steer", {
         threadId: task.threadId, expectedTurnId: current.turnId, clientUserMessageId: operationId,
         input: [{ type: "text", text, text_elements: [] }],
-      }, { mutating: true, assertBeforeWrite: guard, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
+      }, { mutating: true, assertBeforeWrite: guard, ...(generation !== undefined ? { expectedGeneration: generation } : {}),
+        onResponseEnvelope: envelope => {
+          duplicate = "error" in envelope && envelope.error.code === -32600
+            && envelope.error.message === "Question already answered or pending in another client" && envelope.error.data == null;
+        },
+      });
       if (reply.turnId !== current.turnId) throw new UncertainActionError();
     } catch (error) {
       if (error instanceof ActionRejectedError) throw error;
-      if (error instanceof AppServerRejectedError) throw new ActionRejectedError("Codex отклонил ответ. Обнови /questions.");
+      if (duplicate && error instanceof AppServerRejectedError && error.code === -32600)
+        throw new ActionRejectedError("На вопрос уже ответили или ответ передаётся. Обнови /questions.");
       throw new UncertainActionError();
     }
   }

@@ -23,7 +23,7 @@ import { TaskActivity } from "../src/bridge/activity.js";
 import { TaskFiles, captureStageIdentity, sameStageIdentity, downloadVkFileToPath } from "../src/bridge/files.js";
 import { STAGED_FILE_PILOT_DISABLED } from "../src/bridge/config.js";
 import type { ProcessIdentity } from "../src/codex/managed-worker-registry.js";
-import { link, lstat, mkdir, mkdtemp, readFile, rename, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1055,6 +1055,7 @@ test("paired VK edits reconcile after a lost response only for the unchanged bin
     assert.equal(reads, scenario === "different text" ? 0 : 1);
     assert.equal(writes, 1);
     const ok = scenario === "stable" || historical;
+    assert.equal(s.store.pendingEditReceipts().length, ok || scenario === "cancelled" ? 0 : 1, scenario);
     assert.equal(s.store.isReplacedTurn(binding, origin.turnId!), ok);
     assert.equal(s.store.inputState(key), ok || scenario === "cancelled" ? "done" : "uncertain");
     assert.equal(s.store.operationState(operationId), ok ? "accepted" : null);
@@ -1092,6 +1093,73 @@ test("paired VK edits reconcile after a lost response only for the unchanged bin
       await reopen().reconcileEdits();
       assert.equal(reads, 1);
     }
+  }
+});
+
+test("a disconnected edit retains a read-only receipt and settles only its original inbox", async t => {
+  for (const outcome of ["accepted", "unchanged", "lost again", "wrong proof", "rotate during read", "next peer", "wrong digest", "paused"]) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "vkodex-edit-receipt-"));
+    const filename = path.join(dir, "bridge.sqlite");
+    const s = { store: new BridgeStore(filename), desktop: new Desktop(), chat: new Chat() };
+    t.after(async () => { s.store.close(); await rm(dir, { recursive: true }); });
+    const binding = s.store.ensureBinding(task);
+    s.store.setChat(binding.id, peerId, 17);
+    const manager = new TaskManager(access, s.desktop, s.chat, s.store, new AccessGate(access, s.store));
+    const input = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Earlier request" };
+    await manager.handle(input);
+    const old = s.store.editableRequest(binding.id)!;
+    const operationId = randomUUID(), replacedBy = randomUUID();
+    const edit = { ...input, text: "Private correction", editOfMessageId: 41, eventId: "message-edit:41:updated", vkEditedAt: 18 };
+    const key = JSON.stringify([peerId, edit.eventId]);
+    let writes = 0, reads = 0;
+    s.desktop.editLastUserTurn = async request => {
+      const guard = await request.beforeSend!();
+      guard?.();
+      request.nativeEdit!.reserve({ operationId, threadId: binding.threadId, bindingId: binding.id, sourceId: binding.sourceId ?? "",
+        expectedOperationId: old.operationId, expectedTurnId: old.turnId!, generation: randomUUID(), rollout: randomUUID(),
+        inputDigest: createHash("sha256").update(desktopTaskInput(request).text).digest("hex") });
+      writes++;
+      throw new UncertainActionError();
+    };
+    await manager.handle(edit);
+    const pending = s.store.editableRequest(binding.id)!.pendingEdit!;
+    const rotate = () => { s.store.stopStreaming(binding.id); s.store.setAttached(binding.id, true); };
+    s.store.stopStreaming(binding.id);
+    s.store.close();
+    s.store = new BridgeStore(filename);
+    assert.equal(s.store.editableRequest(binding.id), null);
+    assert.equal(s.store.pendingEditReceipts().length, 1);
+    assert.doesNotMatch(JSON.stringify(s.store.pendingEditReceipts()), /Earlier request|Private correction/);
+    const next = { ...old, text: "Unrelated new input", messageId: 42, operationId: randomUUID(), turnId: randomUUID() };
+    const restart = () => new TaskManager(access, Object.assign(s.desktop, {
+      async lastTurnEditResult(_task: TaskRef, proof: typeof pending.proof) {
+        reads++;
+        assert.deepEqual(proof, pending.proof);
+        if (outcome === "rotate during read") { rotate(); s.store.saveEditableRequest(binding.id, next); }
+        if (outcome === "lost again") throw new Error("disconnected");
+        if (outcome === "unchanged" || outcome === "wrong digest") return { operationId, turnId: null, unchanged: { turnId: old.turnId!,
+          inputDigest: createHash("sha256").update(outcome === "unchanged" ? desktopTaskInput(old).text : "unrelated").digest("hex") } };
+        return { operationId: outcome === "wrong proof" ? randomUUID() : operationId, turnId: replacedBy };
+      },
+    }), s.chat, s.store, new AccessGate(access, s.store));
+    await restart().reconcileEdits();
+    assert.equal(reads, 0);
+    if (outcome === "next peer") s.store.setChat(binding.id, peerId + 1, 18);
+    s.store.setAttached(binding.id, true);
+    if (outcome === "paused") s.store.setPaused(binding.id, true);
+    s.store.saveEditableRequest(binding.id, next);
+    await restart().reconcileEdits();
+    const settled = outcome === "accepted" || outcome === "unchanged";
+    assert.equal(s.store.pendingEditReceipts().length, settled ? 0 : 1, outcome);
+    assert.equal(s.store.inputState(key), settled ? "done" : "uncertain", outcome);
+    assert.equal(s.store.operationState(operationId), settled ? outcome === "accepted" ? "accepted" : "rejected" : null);
+    assert.deepEqual(s.store.editableRequest(binding.id), next);
+    assert.equal(s.store.pendingDeliveries().length, 0);
+    assert.equal(s.store.acceptedTurns(binding.id).some(x => x.turnId === replacedBy), false);
+    assert.equal(s.store.isRetiredTurn(binding, replacedBy), outcome === "accepted");
+    if (settled) await restart().reconcileEdits();
+    assert.equal(reads, outcome === "next peer" || outcome === "paused" ? 0 : 1);
+    assert.equal(writes, 1);
   }
 });
 
@@ -9736,6 +9804,72 @@ test("the last native read cannot carry an answer over to a newly attached conve
   assert.equal(s.store.getBinding(binding.id)?.peerId, peerId + 1);
   assert.equal(s.desktop.questionAnswers.length, 0);
   assert.equal(s.desktop.submissions.length, 0);
+});
+
+test("a late question receipt cannot redraw a retired card or clear a new reply selection", async t => {
+  for (const outcome of ["accepted", "rejected", "uncertain", "peer changed", "turn retired", "closed"]) {
+    const s = setup(t); const binding = s.attach();
+    s.desktop.questions = pendingCodexQuestions(questionState());
+    s.manager.questions.observeQuestions(binding, s.desktop.questions);
+    await s.worker.flush();
+    const replyToMessageId = s.chat.sent[0]!.handle.conversationMessageId;
+    const selection = { id: randomUUID(), index: 0, senderId: access.ownerId };
+    const answerKey = "question-answer:" + binding.id;
+    let operation = "", writes = 0;
+    s.desktop.answerQuestions = async (_task, question, _answers, id, beforeSend) => {
+      const guard = await beforeSend(); guard?.(); operation = id; writes++;
+      if (outcome === "closed") s.manager.questions.observeQuestions(binding, []);
+      else if (outcome === "turn retired") s.store.rememberRetiredTurn(binding, question.turnId);
+      else {
+        s.store.stopStreaming(binding.id);
+        if (outcome === "peer changed") s.store.setChat(binding.id, peerId + 1, 18);
+        s.store.setAttached(binding.id, true);
+      }
+      s.store.setValue(answerKey, selection);
+      await s.worker.flush();
+      if (outcome === "rejected") throw new ActionRejectedError("Refused");
+      if (outcome === "uncertain") throw new UncertainActionError();
+    };
+    const call = s.manager.questions.text({ ...s.input("Alpha", peerId), replyToMessageId });
+    if (outcome === "rejected" || outcome === "uncertain") await assert.rejects(call);
+    else await call;
+    assert.equal(writes, 1);
+    assert.equal(s.store.operationState(operation), outcome === "rejected" || outcome === "uncertain" ? outcome : "accepted");
+    assert.equal(s.store.pendingDeliveries().filter(x => x.key.startsWith("question:")).length, 0, outcome);
+    assert.deepEqual(s.store.getValue(answerKey), selection);
+    if (outcome === "accepted") {
+      s.manager.questions.observeQuestions(s.store.getBinding(binding.id)!, asyncCard("new-turn"));
+      await s.worker.flush();
+      assert.ok(s.chat.sent.at(-1)!.view.buttons?.length);
+    }
+  }
+});
+
+test("a rendering failure after the question ACK never downgrades an accepted operation", async t => {
+  const s = setup(t); const binding = s.attach();
+  s.desktop.questions = pendingCodexQuestions(questionState());
+  s.manager.questions.observeQuestions(binding, s.desktop.questions);
+  await s.worker.flush();
+  const replyToMessageId = s.chat.sent[0]!.handle.conversationMessageId;
+  let operation = "";
+  const respond = s.desktop.answerQuestions.bind(s.desktop);
+  s.desktop.answerQuestions = async (...args) => { operation = args[3]; await respond(...args); };
+  const enqueue = s.store.enqueue.bind(s.store);
+  s.store.enqueue = (...args) => {
+    if (args[2].text.includes("Ответ передан в Codex")) throw Error("renderer failed");
+    return enqueue(...args);
+  };
+  const input = { ...s.input("Alpha", peerId), replyToMessageId };
+  await s.manager.handle(input);
+  assert.equal(s.store.inputState(JSON.stringify([peerId, input.eventId])), "done");
+  assert.equal(s.store.operationState(operation), "accepted");
+  s.store.enqueue = enqueue;
+  await s.manager.handle(input);
+  s.manager.questions.observeQuestions(binding, pendingCodexQuestions(questionState()));
+  assert.equal(s.desktop.questionAnswers.length, 1);
+  const updates = s.store.pendingDeliveries();
+  assert.equal(updates.length, 1);
+  assert.match(updates[0]!.view.text, /Ответ передан в Codex/);
 });
 
 test("two simultaneous replies to one question cannot both pass the asynchronous owner check", async t => {

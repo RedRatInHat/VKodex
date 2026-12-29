@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -9,7 +11,12 @@ import { AppServerRequestInbox } from "../src/codex/app-server-request-inbox.js"
 import { LegacyExecutionLifecycle } from "../src/codex/legacy-execution-lifecycle.js";
 import { AppServerTaskStateTransport } from "../src/codex/app-server-task-state.js";
 import { AppServerProfileOwner } from "../src/codex/app-server-profile-owner.js";
-import { ActionRejectedError } from "../src/core/codex-tasks.js";
+import { ActionRejectedError, UncertainActionError } from "../src/core/codex-tasks.js";
+import { CompanionRoutes } from "../src/desktop/companion.js";
+import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
+import { TaskQuestions } from "../src/bridge/questions.js";
+import { BridgeStore } from "../src/bridge/store.js";
+import { AccessGate } from "../src/bridge/delivery.js";
 import { diagnosticScope, withDiagnosticSink } from "../src/bridge/diagnostics.js";
 import type { DiagnosticRecord } from "../src/bridge/diagnostics.js";
 
@@ -52,6 +59,50 @@ class AppServerChild extends EventEmitter {
   kill(): boolean { this.disconnect(); return true; }
   asChild(): ChildProcessWithoutNullStreams { return this as unknown as ChildProcessWithoutNullStreams; }
 }
+
+test("a paired answer stays uncertain through a generic RPC error, including invalid request from Core", async t => {
+  const conflict = "Question already answered or pending in another client";
+  for (const error of [{ code: -32603, message: "failed to steer turn" }, { code: -32600, message: "core error" },
+    { code: -32600 }, { code: -32600, message: conflict + "?" }, { code: -32600, message: conflict }]) {
+    const child = new AppServerChild();
+    const rpc = new AppServerConnection(() => child.asChild(), undefined, 1_000);
+    const home = tmpdir(), threadId = randomUUID(), peerId = 2_000_000_017;
+    const turn = { id: randomUUID(), status: "inProgress", items: [{ type: "agentMessage", delivery: "async",
+      id: "call_1", text: "", questions: [{ title: "Choice?", options: ["Yes", "No"] }] }] };
+    const sent: string[] = [];
+    child.respond = ({ id, method, params }) => {
+      if (method === "initialize") return { id, result: { serverInfo: { name: "fixture" } } };
+      if (method === "vkodex/v1/thread/read") return { id, result: { thread: { id: threadId, status: { type: "active" } } } };
+      if (method === "vkodex/v1/thread/turns/list") return { id, result: { data: [turn] } };
+      assert.equal(method, "vkodex/v1/turn/steer");
+      sent.push((params as { clientUserMessageId: string }).clientUserMessageId);
+      return { id, error };
+    };
+    const request = rpc.request.bind(rpc);
+    rpc.request = (method, params, options) => request("vkodex/v1/" + method, params, options);
+    const companions = new CompanionRoutes([{ protocol: 1, client: "Codex Desktop", home, port: 18889,
+      token: randomBytes(32).toString("base64url"), threads: [threadId] }], [{ id: "", home }], () => rpc);
+    const store = new BridgeStore();
+    t.after(async () => { await companions.close(); store.close(); });
+    const desktop = new ConnectedDesktopTasks({ listTasks: async () => [], listProjects: async () => [] },
+      () => assert.fail("no IPC fallback"), undefined, undefined, undefined, { companions });
+    const binding = store.ensureBinding({ hostId: "local", threadId, title: "test", workspace: home, projectId: null, updatedAt: 1 });
+    store.setChat(binding.id, peerId, 17);
+    const card = new TaskQuestions(desktop, store, new AccessGate({ ownerId: 1, groupId: 2 }, store), 1, () => {});
+    const current = store.getBinding(binding.id)!;
+    card.observeQuestions(current, await desktop.pendingQuestions(current));
+    const action = store.pendingDeliveries()[0]!.view.buttons![0]!.action;
+    const button = store.getAction(action);
+    assert.ok(button?.type === "question");
+    const answer = () => card.action({ peerId, action, senderId: 1, text: "", eventId: randomUUID() }, button);
+    const duplicate = error.message === conflict;
+    await assert.rejects(answer(), duplicate ? ActionRejectedError : UncertainActionError);
+    assert.equal(store.operationState(sent[0]!), duplicate ? "rejected" : "uncertain");
+    card.observeQuestions(current, await desktop.pendingQuestions(current));
+    await assert.rejects(answer(), ActionRejectedError);
+    assert.equal(sent.length, 1);
+  }
+});
 
 test("late exact resume ACK permits orphan cleanup after the original stream timed out", async () => {
   const child = new AppServerChild();

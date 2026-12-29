@@ -56,7 +56,7 @@ export class MetadataRpc {
     private readonly timeoutMs = 30_000,
   ) {}
 
-  async call(method: LocalAppServerMethod, params: IpcObject, maxWaitMs = this.timeoutMs): Promise<IpcObject> {
+  async call(method: LocalAppServerMethod, params: IpcObject, maxWaitMs = this.timeoutMs, assertBeforeWrite?: () => void): Promise<IpcObject> {
     if (!methods.has(method)) throw new ActionRejectedError("Операция не относится к метаданным Codex.");
     const child = this.launch();
     const mutating = !["model/list", "thread/read", "thread/turns/list", "thread/queue/list", "thread/goal/get", "account/read", "account/rateLimits/read"].includes(method);
@@ -103,7 +103,15 @@ export class MetadataRpc {
           }
           if (!isObject(message.result)) { failed(); return; }
           if (message.id === 1 && !submitted) {
-            send({ method: "initialized" }); submitted = true;
+            send({ method: "initialized" });
+            // The app server starts asynchronously. The VK stream may have
+            // changed since beforeSend authorized this request.
+            try { assertBeforeWrite?.(); }
+            catch (error) {
+              close(error instanceof ActionRejectedError ? error : new ActionRejectedError("Не удалось подтвердить адрес очереди. Запрос не отправлен."));
+              return;
+            }
+            submitted = true;
             send({ id: 2, method, params });
           } else if (message.id === 2 && submitted) close(undefined, message.result);
         }
@@ -290,11 +298,11 @@ export class NativeDesktopMetadata implements DesktopMetadata {
       }
     }
   }
-  async queue(request: SubmitTaskRequest, input: readonly IpcObject[]): Promise<string> {
+  async queue(request: SubmitTaskRequest, input: readonly IpcObject[], assertBeforeWrite?: () => void): Promise<string> {
     this.local(request.task);
     const result = await this.rpc.call("thread/queue/add", {
       threadId: request.task.threadId, clientUserMessageId: request.operationId, input,
-    });
+    }, undefined, assertBeforeWrite);
     const queued = result.queuedSubmission;
     if (!isObject(queued) || typeof queued.id !== "string" || !queued.id
       || queued.clientUserMessageId !== request.operationId) throw new UncertainActionError();
@@ -409,10 +417,10 @@ export class ProfileDesktopMetadata implements DesktopMetadata {
       || !(page.nextCursor === null || typeof page.nextCursor === "string")) return null;
     return page.data.length ? false : page.nextCursor === null ? true : null;
   }
-  async queue(request: SubmitTaskRequest, input: readonly IpcObject[]): Promise<string> {
+  async queue(request: SubmitTaskRequest, input: readonly IpcObject[], assertBeforeWrite?: () => void): Promise<string> {
     const metadata = this.createMetadata(this.sourceHome(request.task));
     if (!metadata.queue) throw new ActionRejectedError("Штатная очередь недоступна в выбранном каталоге Codex.");
-    return metadata.queue(request, input);
+    return metadata.queue(request, input, assertBeforeWrite);
   }
 
   async archive(task: TaskRef): Promise<void> {

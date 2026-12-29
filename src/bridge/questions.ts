@@ -19,6 +19,8 @@ interface QuestionCard {
   readonly revision?: number;
 }
 
+interface AnswerSelection { id: string; index: number; senderId: number; revision?: number }
+
 /** Durable UI state only. Codex owns question lifetime and execution. */
 export class TaskQuestions {
   private readonly inFlight = new Set<string>();
@@ -111,7 +113,8 @@ export class TaskQuestions {
         this.save(binding, this.withButtons(binding, { ...card, status: "open", awaitingRecheck: false,
           revision: (card.revision ?? 0) + 1 }));
       } else if (card.status === "sending" && (!card.operationId || !this.inFlight.has(card.operationId))) {
-        this.save(binding, { ...card, status: "uncertain", buttons: [] });
+        const accepted = card.operationId && this.store.operationState(card.operationId) === "accepted";
+        this.store.atomic(() => this.save(binding, { ...card, status: accepted ? "answered" : "uncertain", buttons: [] }));
       } else if (card.status === "open") {
         if (refresh) this.save(binding, this.withButtons(binding, card));
         else this.render(binding, card);
@@ -135,7 +138,14 @@ export class TaskQuestions {
     return pending.filter(q => !this.store.isRetiredTurn(current, q.turnId));
   }
 
-  async text(input: BridgeInput): Promise<boolean> {
+  private clearSelection(binding: Binding, card: QuestionCard, senderId: number): void {
+    const key = this.answerKey(binding, senderId);
+    const selected = this.store.getValue<AnswerSelection>(key);
+    if (selected?.id === card.id && selected.senderId === senderId && selected.index === this.index(card)
+      && selected.revision === card.revision && this.scope(binding) === card.scope) this.store.setValue(key, null);
+  }
+
+  async text(input: BridgeInput, accepted?: () => void): Promise<boolean> {
     const binding = this.store.byPeer(input.peerId);
     if (!binding?.attached || input.senderId <= 0) return false;
     const answerKey = this.answerKey(binding, input.senderId);
@@ -171,7 +181,7 @@ export class TaskQuestions {
         card = candidate; break;
       }
     } else if (!input.text.trimStart().startsWith("/") && input.editOfMessageId === undefined) {
-      const selected = this.store.getValue<{ id: string; index: number; senderId: number; revision?: number }>(answerKey);
+      const selected = this.store.getValue<AnswerSelection>(answerKey);
       if (selected?.senderId === input.senderId) {
         card = this.cards(binding).find(c => c.id === selected.id);
         if (!card || this.index(card) !== selected.index || selected.revision !== card.revision) {
@@ -183,12 +193,12 @@ export class TaskQuestions {
     if (!card) return false;
     if (input.editOfMessageId !== undefined) throw new ActionRejectedError("Редактирование уже отправленного ответа не поддерживается. Ответь на актуальный вопрос заново.");
     if (input.attachments?.length || input.hasAttachments) throw new ActionRejectedError("Ответ на вопрос должен быть текстом без вложений.");
-    await this.answer(binding, card, input.text.trim());
-    this.store.setValue(answerKey, null);
+    await this.answer(binding, card, input.text.trim(), accepted);
+    this.clearSelection(binding, card, input.senderId);
     return true;
   }
 
-  async action(input: BridgeInput, action: Extract<ManagerAction, { type: "question" }>): Promise<void> {
+  async action(input: BridgeInput, action: Extract<ManagerAction, { type: "question" }>, accepted?: () => void): Promise<void> {
     if (input.senderId <= 0) throw new ActionRejectedError("На вопрос может ответить участник беседы.");
     const binding = this.store.byPeer(input.peerId);
     if (!binding || binding.id !== action.bindingId) throw new ActionRejectedError("Вопрос относится к другой беседе.");
@@ -205,8 +215,8 @@ export class TaskQuestions {
     }
     const option = card.question.questions[action.index]?.options[action.option];
     if (!option) throw new ActionRejectedError("Вариант ответа не найден.");
-    await this.answer(binding, card, option.label);
-    this.store.setValue(answerKey, null);
+    await this.answer(binding, card, option.label, accepted);
+    this.clearSelection(binding, card, input.senderId);
   }
 
   private async check(binding: Binding, card: QuestionCard): Promise<void> {
@@ -223,7 +233,7 @@ export class TaskQuestions {
       throw new ActionRejectedError("Вопрос уже закрыт или изменился. Ответ не отправлен. Обнови /questions.");
   }
 
-  private async answer(binding: Binding, card: QuestionCard, answer: string): Promise<void> {
+  private async answer(binding: Binding, card: QuestionCard, answer: string, accepted?: () => void): Promise<void> {
     if (!answer || answer.length > 16_000) throw new ActionRejectedError("Напиши ответ длиной от 1 до 16000 символов.");
     await this.check(binding, card);
     this.requireConnection();
@@ -238,16 +248,21 @@ export class TaskQuestions {
     const next = { ...card, answers: { ...card.answers, [q.id]: answer } };
     if (this.index(next) >= 0) { this.save(binding, this.withButtons(binding, next)); return; }
     const operationId = randomUUID();
+    this.store.atomic(() => {
+      this.save(binding, { ...next, status: "sending", operationId });
+      this.store.recordOperation(operationId, binding);
+    });
+    const sending = (current: Binding | null) => current?.attached && current.peerId === binding.peerId
+      && !this.store.transferBlocksInput(binding.id) && this.current(current, card, this.scope(current))
+      && this.cards(current).some(c => c.id === card.id && c.operationId === operationId && c.status === "sending"
+        && c.scope === card.scope && c.revision === card.revision && c.question.fingerprint === card.question.fingerprint);
     this.inFlight.add(operationId);
-    this.save(binding, { ...next, status: "sending", operationId });
-    this.store.recordOperation(operationId, binding);
     let attempted = false;
     try {
       const assertDestination = () => {
         const current = this.store.getBinding(binding.id);
         if (!current?.attached || current.peerId !== binding.peerId || this.scope(current) !== card.scope || this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Беседа отключена или задача переносится. Ответ не отправлен.");
-        if (this.store.isRetiredTurn(current, card.question.turnId) ||
-          !this.cards(binding).some(c => c.id === card.id && c.operationId === operationId && c.status === "sending"))
+        if (!sending(current))
           throw new ActionRejectedError("Вопрос уже закрыт или изменился. Обнови /questions.");
         this.requireConnection();
       };
@@ -257,15 +272,22 @@ export class TaskQuestions {
         attempted = true;
         return assertDestination;
       });
-      this.store.finishOperation(operationId, "accepted");
-      this.save(binding, { ...next, status: "answered", operationId });
     } catch (error) {
       // Never replay an ambiguous answer after restart or another button click.
       const safe = error instanceof ActionRejectedError || !attempted && !(error instanceof UncertainActionError);
       this.store.finishOperation(operationId, safe ? "rejected" : "uncertain");
-      if (this.cards(binding).some(c => c.id === card.id && c.status === "sending" && c.operationId === operationId))
+      if (sending(this.store.getBinding(binding.id)))
         this.save(binding, safe ? this.withButtons(binding, { ...card, status: "open" }) : { ...next, status: "uncertain", operationId });
       throw error;
     } finally { this.inFlight.delete(operationId); }
+    // A reply acknowledges its own write even if that VK stream has gone away.
+    // Rendering is a separate effect and cannot change the native outcome.
+    this.store.atomic(() => {
+      this.store.finishOperation(operationId, "accepted");
+      accepted?.();
+    });
+    this.store.atomic(() => {
+      if (sending(this.store.getBinding(binding.id))) this.save(binding, { ...next, status: "answered", operationId });
+    });
   }
 }

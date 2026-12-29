@@ -134,6 +134,17 @@ export interface DeliveryHealthStats {
   readonly lastSuccessAt: number | null;
 }
 
+/** A native mutation outlives its VK controls. No prompt, author or local path is retained here. */
+interface EditReceipt {
+  readonly proof: LastTurnEditProof;
+  readonly peerId: number;
+  readonly eventId: string;
+  readonly generation: number;
+  readonly task: string;
+  readonly rolloutDigest: string;
+  readonly originalDigest: string;
+}
+
 export interface EditableVkRequest {
   /** Present only across a paired write and its read-only reconciliation. */
   readonly pendingEdit?: {
@@ -2073,6 +2084,31 @@ export class BridgeStore {
   }
   settleQueuedInput(bindingId: string, operationId: string): void {
     this.setValue(`queued-inputs:${bindingId}`, this.queuedInputs(bindingId).filter(item => item.operationId !== operationId));
+  }
+  reserveEditReceipt(binding: Binding, pending: NonNullable<EditableVkRequest["pendingEdit"]>, originalDigest: string): void {
+    const { peerId, eventId, generation } = pending;
+    const { threadId, sourceId, bindingId, expectedTurnId, expectedOperationId, generation: nativeGeneration,
+      rollout, operationId, inputDigest } = pending.proof;
+    const receipt: EditReceipt = { peerId, eventId, generation, originalDigest, task: taskKey(binding),
+      rolloutDigest: createHash("sha256").update(binding.rolloutPath ?? "").digest("hex"),
+      proof: { threadId, sourceId, bindingId, expectedTurnId, expectedOperationId, generation: nativeGeneration,
+        rollout, operationId, inputDigest } };
+    this.db.prepare("INSERT INTO bridge_values(key,value) VALUES (?,?)")
+      .run(`pending-paired-edit:${operationId}`, JSON.stringify(receipt));
+  }
+  pendingEditReceipts(): readonly EditReceipt[] {
+    const rows = this.db.prepare("SELECT key,value FROM bridge_values WHERE key GLOB 'pending-paired-edit:*'").all() as
+      { key: string; value: string }[];
+    return rows.flatMap(({ key, value }) => {
+      const receipt = JSON.parse(value) as EditReceipt | null;
+      return receipt?.proof?.operationId && key === `pending-paired-edit:${receipt.proof.operationId}` ? [receipt] : [];
+    });
+  }
+  hasEditReceipt(receipt: EditReceipt): boolean {
+    return isDeepStrictEqual(this.getValue(`pending-paired-edit:${receipt.proof.operationId}`), receipt);
+  }
+  clearEditReceipt(operationId: string): void {
+    this.db.prepare("DELETE FROM bridge_values WHERE key=?").run(`pending-paired-edit:${operationId}`);
   }
   saveEditableRequest(bindingId: string, request: EditableVkRequest): void { this.setValue(`editable-request:${bindingId}`, request); }
   clearEditableRequest(bindingId: string): void {

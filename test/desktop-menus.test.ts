@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
 import test from "node:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -551,6 +552,34 @@ test("an unchanged native project assignment is accepted only after exact readba
   await assert.rejects(mismatch.assignProject(task, "project-a"), /rejected/u);
 });
 
+
+test("native queue verifies the VK destination after metadata startup and before the actual write", async () => {
+  for (const rotate of [true, false]) {
+    const child = new MetadataChild();
+    let generation = 1, checks = 0;
+    child.respond = message => {
+      if (message.method === "initialize") {
+        if (rotate) generation++;
+        return { id: message.id, result: {} };
+      }
+      return { id: message.id, result: { queuedSubmission: { id: "queued", clientUserMessageId: "op" } } };
+    };
+    const profile = new ProfileDesktopMetadata(() => "home",
+      home => new NativeDesktopMetadata(new MetadataRpc(home, () => child.asChild(), 500)));
+    const task = { hostId: "local", threadId: "task", title: "Task", workspace: "/project", projectId: null, updatedAt: 1 };
+    const desktop = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+      () => assert.fail("no fallback"), profile);
+    const queued = desktop.queue({ operationId: "op", task, text: "test", beforeSend: async () => {
+      checks++;
+      const before = generation;
+      return () => { if (generation !== before) throw new ActionRejectedError("destination changed"); };
+    } });
+    if (rotate) await assert.rejects(queued, /destination changed/);
+    else assert.equal(await queued, "queued");
+    assert.equal(checks, 1);
+    assert.equal(child.messages.filter(m => m.method === "thread/queue/add").length, rotate ? 0 : 1);
+  }
+});
 
 test("native queue appends by operation ID without reading or replacing existing queue", async () => {
   const calls: { method: string; params: IpcObject }[] = [];

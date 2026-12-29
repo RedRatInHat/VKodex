@@ -767,13 +767,13 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     if ((!request.text.trim() && !request.inputFiles?.length) || request.text.length > 64_000) throw new ActionRejectedError("Пришли /queue и текст запроса (до 64000 символов) или вложение.");
     const prepared = taskInput(request);
     if (!this.canQueueWithoutLiveConnection(request.task)) return this.follow(request.task, async () => {
-      await request.beforeSend?.();
-      return queue(request, prepared.input);
+      const guard = await request.beforeSend?.();
+      return queue(request, prepared.input, guard || undefined);
     });
     const task = await this.catalogTask(request.task);
     if (!task || !sameTask(task, request.task)) throw new ActionRejectedError("Задача не найдена в выбранном каталоге Codex.");
-    await request.beforeSend?.();
-    return queue({ ...request, task }, prepared.input);
+    const guard = await request.beforeSend?.();
+    return queue({ ...request, task }, prepared.input, guard || undefined);
   }
 
   async submitWithReceipt(request: SubmitTaskRequest): Promise<SubmitTaskReceipt> {
