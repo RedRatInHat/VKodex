@@ -16,6 +16,7 @@ import { AccessGate, DeliveryWorker } from "../src/bridge/delivery.js";
 import { TaskManager } from "../src/bridge/manager.js";
 import { TaskTransfers, transferStatus } from "../src/bridge/transfers.js";
 import { ArchiveOwnerRequiredError, DesktopUnavailableError, TransferConflictError } from "../src/desktop/contracts.js";
+import { ConnectedDesktopTasks } from "../src/desktop/desktop-tasks.js";
 import { TaskNotOpenError } from "../src/desktop/contracts.js";
 import { TaskMirror } from "../src/bridge/mirror.js";
 import { TaskSuggestions, type SuggestionSampling } from "../src/bridge/suggestions.js";
@@ -961,6 +962,30 @@ test("VK edit reaches its own turn even during rename and never runs a command",
   assert.equal(s.desktop.messageEdits.length, 1);
   assert.equal(s.desktop.submissions.length, 1);
   assert.equal(s.desktop.renames.length, 0);
+});
+
+test("VK edit rejected during Desktop discovery settles the event and leaves the original editable", async t => {
+  const s = setup(t); const binding = s.attach();
+  const original = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Old request" };
+  await s.manager.handle(original);
+  let connections = 0;
+  const adapter = new ConnectedDesktopTasks(s.desktop, () => { connections++; throw new DesktopUnavailableError(); });
+  const edit = { ...original, eventId: "message-edit:41:one", text: "First correction", editOfMessageId: 41, vkEditedAt: 100 };
+  const restore = s.desktop.editLastUserTurn;
+  s.desktop.editLastUserTurn = request => adapter.editLastUserTurn(request);
+  await s.manager.handle(edit); await s.worker.flush();
+  assert.equal(s.store.inputState(JSON.stringify([peerId, edit.eventId])), "done");
+  assert.match(s.chat.sent.at(-1)!.view.text, /только в VK/u);
+  assert.equal(s.store.editableRequest(binding.id)?.mode, "start");
+  assert.equal(s.store.editableRequest(binding.id)?.text, original.text);
+  assert.equal(s.store.editableRequest(binding.id)?.turnId, "submitted-turn");
+  await s.manager.handle(edit);
+  assert.equal(connections, 1);
+  s.desktop.editLastUserTurn = restore;
+  await s.manager.handle({ ...edit, eventId: "message-edit:41:two", text: "New correction", vkEditedAt: 101 });
+  assert.equal(s.desktop.messageEdits.length, 1);
+  assert.equal(s.desktop.messageEdits[0]!.text, "New correction");
+  assert.equal(s.desktop.submissions.length, 1);
 });
 
 test("VK edit without a distinct confirmed replacement keeps the old answer and blocks a second write", async t => {

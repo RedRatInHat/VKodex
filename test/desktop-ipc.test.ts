@@ -62,7 +62,8 @@ test("unavailable selected task source fails closed even when another source has
   const request = { operationId: "selected-source-submit", task: selected, text: "Continue" };
   await assert.rejects(desktop.submitWithReceipt(request), DesktopUnavailableError);
   await assert.rejects(desktop.submitConnectedWithReceipt({ ...request, operationId: "selected-source-connected" }), DesktopUnavailableError);
-  await assert.rejects(desktop.editLastUserTurn({ task: selected, operationId: "selected-source-edit", expectedOperationId: "old-operation", expectedTurnId: "old-turn", text: "Corrected" }), DesktopUnavailableError);
+  await assert.rejects(desktop.editLastUserTurn({ task: selected, operationId: "selected-source-edit", expectedOperationId: "old-operation", expectedTurnId: "old-turn", text: "Corrected" }),
+    error => error instanceof ActionRejectedError && /только в VK/u.test(error.message));
   assert.equal(clients, 0);
 });
 
@@ -6847,6 +6848,30 @@ for (const stage of ["before-stop", "after-stop", "completed", "after-edit", "in
     assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, sent ? 1 : 0);
   });
 }
+
+test("editing never classifies a transport failure at either write as a preflight refusal", async () => {
+  for (const active of [true, false]) {
+    const server = new Server();
+    const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: active ? "inProgress" : "completed",
+      params: { clientUserMessageId: "vk-operation" }, items: [] };
+    server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed",
+      threadRuntimeStatus: { type: active ? "active" : "idle" }, turns: [target] };
+    const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+    const client = new DesktopIpcClient(() => server, 100);
+    const request = client.request.bind(client);
+    const writes: string[] = [];
+    const failure = new DesktopUnavailableError();
+    client.request = async (method, version, params, options) => {
+      if (!options?.mutating) return request(method, version, params, options);
+      writes.push(method);
+      throw failure;
+    };
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] }, () => client);
+    await assert.rejects(adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
+      expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" }), error => error === failure);
+    assert.deepEqual(writes, [active ? "thread-follower-interrupt-turn" : "thread-follower-edit-last-user-turn"]);
+  }
+});
 
 test("editing reports explicit stop and edit version refusals without falling back or replaying writes", async () => {
   for (const stage of ["stop", "edit", "edit-after-stop"]) {

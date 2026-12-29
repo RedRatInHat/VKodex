@@ -13,6 +13,13 @@ import { diagnosticEvent } from "../bridge/diagnostics.js";
 
 class TransientSubmissionStateError extends ActionRejectedError {}
 
+function rejectUnavailableEditRead(error: unknown): never {
+  // TaskNotOpenError already has a specific, terminal VK response.
+  if (error instanceof DesktopUnavailableError && !(error instanceof TaskNotOpenError))
+    throw new ActionRejectedError("Не удалось проверить исходный ход в Codex. Правка осталась только в VK.");
+  throw error;
+}
+
 function standaloneInput(turn: IpcObject, operationId: string, text?: string): boolean {
   if (!isObject(turn.params) || turn.params.clientUserMessageId !== operationId || !Array.isArray(turn.items)) return false;
   const items = turn.items.filter(isObject);
@@ -870,7 +877,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     if (request.inputFiles?.length || !request.expectedOperationId || !request.expectedTurnId)
       throw new ActionRejectedError("Можно заменить только подтверждённый текстовый запрос без вложений.");
     const prepared = taskInput(request);
-    const task = await this.pairedCatalogTask(request.task);
+    const task = await this.pairedCatalogTask(request.task).catch(rejectUnavailableEditRead);
     const link = this.live?.companions?.forTask(task);
     if (link?.edits) {
       return link.edits.replace(request, prepared.text, () => {
@@ -878,6 +885,9 @@ export class ConnectedDesktopTasks implements DesktopTasks {
           throw new ActionRejectedError("Подключение к задаче изменилось. Замена не отправлена.");
       });
     }
+    // Discovery can fail even when ordinary messages work via Companion.
+    // Only a failure before BOTH native writes can safely release the VK edit.
+    let writeAttempted = false;
     return this.follow(task, async (subscription, client) => {
       const owner = subscription.owner!;
       if (task.rolloutPath && (!subscription.task.rolloutPath || !sameRolloutSource(task.rolloutPath, subscription.task.rolloutPath)))
@@ -925,6 +935,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
           throw new ActionRejectedError("Не удалось подтвердить единственный активный ход. Замена не отправлена.");
         // Keep the original subscription for both writes. A successful stop
         // acknowledgement alone does not mean the owner has settled the turn.
+        writeAttempted = true;
         try { await this.interruptOwner(task, client, owner, request.expectedTurnId); }
         catch (error) {
           if (error instanceof DesktopRequestRejectedError && error.reason === "request-version-mismatch")
@@ -944,6 +955,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         throw new ActionRejectedError("Остановка исходного хода не подтверждена. Замена не отправлена.");
       let reply: IpcObject;
       try {
+        writeAttempted = true;
         reply = await client.request("thread-follower-edit-last-user-turn", 1, {
           conversationId: task.threadId,
           turnId: request.expectedTurnId,
@@ -991,6 +1003,9 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         await new Promise(resolve => setTimeout(resolve, 50));
       } while (Date.now() < deadline);
       return { turnId: null, operationId: null };
+    }).catch(error => {
+      if (writeAttempted) throw error;
+      return rejectUnavailableEditRead(error);
     });
   }
 
