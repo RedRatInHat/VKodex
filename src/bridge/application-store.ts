@@ -68,7 +68,7 @@ export function applicationStore(store: BridgeStore, provider: string, access: O
     // verified wait as an ordinary send, once per scoped history position.
     // A later observation can cancel only a send that VK has never seen.
     observeWait(address: string, bindingId: string, wait: {
-      kind: "question" | "permission"; position: number; text: string; announce: boolean;
+      kind: "question" | "permission" | "unverified"; position: number; text: string; announce: boolean;
     } | null): void {
       store.atomic(() => {
         requireActive();

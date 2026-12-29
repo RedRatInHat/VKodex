@@ -106,7 +106,7 @@ async function priorApproval(directory, peer) {
   const read = async name => Buffer.from(await fs.readProtectedFile(path.join(root, name))).toString("utf8");
   // Read historical receipts only. Old plugins lack the wait guard or
   // attachment proof, so activate() still requires the current protocol.
-  const stage = z.union([header, header.extend({
+  const stage = z.union([header, header.extend({ protocol: z.literal("vkodex.opencode/12") }), header.extend({
     protocol: z.enum(["vkodex.opencode/8", "vkodex.opencode/9", "vkodex.opencode/10", "vkodex.opencode/11"]),
     expires: z.number().int().positive(),
   })])

@@ -238,7 +238,8 @@ test("only the same live project loader remembers pending permissions across bri
     t.after(() => replacement.dispose());
     const fresh = await connect();
     await fresh.link.attach(saved);
-    assert.equal((await fresh.link.read()).status, "busy");
+    assert.equal((await fresh.link.read()).status, "unverified");
+    assert.equal(await fresh.link.submit(prepareText("do not steer", selection)), "unverified");
   });
 
 test("operator builds a separate project, waits for the exact control, pairs once and can stop without a turn",

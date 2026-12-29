@@ -243,14 +243,19 @@ export class TaskQuestions {
     this.store.recordOperation(operationId, binding);
     let attempted = false;
     try {
-      await this.desktop.answerQuestions!(binding, card.question, next.answers, operationId, async () => {
-        if (!await this.gate.check(binding.peerId!, true)) throw new ActionRejectedError("Доступ к беседе не подтверждён. Ответ не отправлен.");
+      const assertDestination = () => {
         const current = this.store.getBinding(binding.id);
         if (!current?.attached || current.peerId !== binding.peerId || this.scope(current) !== card.scope || this.store.transferBlocksInput(binding.id)) throw new ActionRejectedError("Беседа отключена или задача переносится. Ответ не отправлен.");
-        if (!this.cards(binding).some(c => c.id === card.id && c.operationId === operationId && c.status === "sending"))
+        if (this.store.isRetiredTurn(current, card.question.turnId) ||
+          !this.cards(binding).some(c => c.id === card.id && c.operationId === operationId && c.status === "sending"))
           throw new ActionRejectedError("Вопрос уже закрыт или изменился. Обнови /questions.");
         this.requireConnection();
+      };
+      await this.desktop.answerQuestions!(binding, card.question, next.answers, operationId, async () => {
+        if (!await this.gate.check(binding.peerId!, true)) throw new ActionRejectedError("Доступ к беседе не подтверждён. Ответ не отправлен.");
+        assertDestination();
         attempted = true;
+        return assertDestination;
       });
       this.store.finishOperation(operationId, "accepted");
       this.save(binding, { ...next, status: "answered", operationId });

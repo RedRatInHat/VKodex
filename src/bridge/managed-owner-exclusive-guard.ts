@@ -1,6 +1,6 @@
 import type { CodexQuestions } from '../core/codex-questions.js';
 import { ActionRejectedError, type QueuedSubmissionOutcome, type SubmitTaskReceipt,
-  type SubmitTaskRequest, type TaskDetails, type TaskGoal, type TaskGoalUpdate,
+  type SubmitTaskRequest, type TaskSendGate, type TaskDetails, type TaskGoal, type TaskGoalUpdate,
   type TaskRef, type TaskRenameResult } from '../core/codex-tasks.js';
 import type { QueuedInputHistoryCursor, QueuedInputHistoryScan } from '../core/codex-tasks.js';
 import type { CodexTaskOwner } from '../core/codex-task-router.js';
@@ -92,7 +92,7 @@ export class ManagedOwnerExclusiveRouteGuard implements CodexTaskOwner, TaskStat
   async pendingQuestions(_task: TaskRef): Promise<readonly CodexQuestions[]> { return refuse(); }
   async answerQuestions(_task: TaskRef, _question: CodexQuestions,
     _answers: Readonly<Record<string, string>>, _operationId: string,
-    _beforeSend: () => Promise<void>): Promise<void> { refuse(); }
+    _beforeSend: TaskSendGate): Promise<void> { refuse(); }
   async findAcceptedInput(task: TaskRef, operationId: string): Promise<string | null> {
     return this.ownsOperation(task, operationId) ? null : refuse();
   }

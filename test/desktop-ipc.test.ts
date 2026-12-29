@@ -13,6 +13,7 @@ import { MultiDesktopCatalog } from "../src/desktop/multi-catalog.js";
 import { ActionRejectedError, DesktopRequestRejectedError, DesktopUnavailableError, TransferPageTooLargeError, TaskNotOpenError, UncertainActionError, TransferConflictError, ProjectAssignmentUnconfirmedError, type DesktopTask, type DesktopTaskCreator, type TransferTaskRequest } from "../src/desktop/contracts.js";
 import { ConnectedDesktopTasks, submissionMode } from "../src/desktop/desktop-tasks.js";
 import { CompanionRoutes } from "../src/desktop/companion.js";
+import { controlBindingSource, openBindingReader } from "../src/desktop/companion-bindings.js";
 
 test("transfer project assignment uses the native source namespace, not display inference", async () => {
   const sourceTask = { hostId: "local", threadId: "scoped-project-task", sourceId: "work" };
@@ -4416,6 +4417,44 @@ test("runtime clears a legacy privacy pause without checking membership", async 
   await s.runtime.tick();
   assert.equal(s.store.getBinding(s.binding.id)!.paused, false);
   assert.deepEqual(s.follows(), [true]);
+});
+
+test("a runtime restart clears legacy pause but does not reauthorize a detached control binding", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "vkodex-control-runtime-"));
+  const file = path.join(home, "bindings.sqlite");
+  const store = new BridgeStore(file);
+  const access = { ownerId: 101, groupId: 202 };
+  try {
+    store.assertOwner(access.ownerId, access.groupId);
+    store.assertPrimaryHome(home);
+    const readers = [17, 18].map(n => {
+      const threadId = randomUUID(), peerId = 2_000_000_000 + n;
+      const { id } = store.ensureBinding({ hostId: "local", threadId, title: "Test", workspace: home, updatedAt: 1 });
+      store.setChat(id, peerId, n);
+      const source = controlBindingSource(file, home, threadId, peerId);
+      const reader = openBindingReader(source, home, file, [threadId]);
+      return { id, reader, allowed: () => reader.controls(threadId, id) };
+    });
+    const fixture = runtimeSetup(t);
+    const client = new DesktopIpcClient(() => new Server(), 100);
+    const runtime = new DesktopBridgeRuntime(access, fixture.desktop, fixture.chat, store,
+      runtimeAdapters(new DesktopTaskStateTransport(client)));
+    try {
+      assert.deepEqual(readers.map(r => r.allowed()), [true, true]);
+      store.setPaused(readers[0]!.id, true);
+      store.stopStreaming(readers[1]!.id);
+      assert.deepEqual(readers.map(r => r.allowed()), [false, false]);
+      runtime.start();
+      await runtime.tick();
+      assert.deepEqual(readers.map(r => r.allowed()), [true, false]);
+    } finally {
+      await runtime.stop();
+      for (const { reader } of readers) reader.close();
+    }
+  } finally {
+    store.close();
+    await rm(home, { recursive: true });
+  }
 });
 
 test("Desktop v13 snapshots and patches preserve the existing task subscription", async t => {

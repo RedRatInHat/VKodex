@@ -2,7 +2,7 @@ import type { CodexQuestions } from "./codex-questions.js";
 import { diagnosticEvent } from "../bridge/diagnostics.js";
 import { ActionRejectedError, DesktopUnavailableError, LegacyExecutionFencedError, NativeGoalReceiptUnavailableError, TaskOwnedByClientError, sameTask, type AccountUsage, type CodexTasks, type CreateTaskRequest, type DesktopCompatibility, type TaskControlRestrictions,
   type DesktopModel, type DesktopProject, type DesktopSource, type DesktopTask, type EditLastUserTurnRequest,
-  type EditLastUserTurnResult, type QueuedSubmissionOutcome, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskCreationUpdate,
+  type EditLastUserTurnResult, type QueuedSubmissionOutcome, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskSendGate, type TaskCreationUpdate,
   type TaskDetails, type TaskGoal, type TaskGoalUpdate, type TaskRef, type TaskRenameResult,
   type TransferCheckpoint, type TransferTaskRequest, type UsageResetOutcome, type GoalContinuationReceipt,
   type GoalResumeGuard, type GoalResumeProof, type GoalResumeResult, type LastTurnEditProof,
@@ -40,7 +40,7 @@ export interface CodexTaskOwner {
   continueGoal?(task: TaskRef, operationId: string): Promise<GoalContinuationReceipt>;
   pendingQuestions(task: TaskRef): Promise<readonly CodexQuestions[]>;
   answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>,
-    operationId: string, beforeSend: () => Promise<void>): Promise<void>;
+    operationId: string, beforeSend: TaskSendGate): Promise<void>;
   findAcceptedInput(task: TaskRef, operationId: string): Promise<string | null>;
   scanTerminalQueuedInput?(task: TaskRef, clientId: string,
     cursor: import("./codex-tasks.js").QueuedInputHistoryCursor | null):
@@ -239,7 +239,7 @@ export class RoutedCodexTasks implements CodexTasks {
     return this.base.pendingQuestions?.(task) ?? Promise.resolve([]);
   }
   async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>,
-    operationId: string, beforeSend: () => Promise<void>): Promise<void> {
+    operationId: string, beforeSend: TaskSendGate): Promise<void> {
     const owner = this.owner(task);
     if (owner) {
       try { await owner.inspectTask(task); return owner.answerQuestions(task, question, answers, operationId, beforeSend); }

@@ -413,6 +413,13 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
       assert.equal(report.operations.recorded, 2);
       assert.equal(report.operations.inconsistent, 0);
       assert.equal(report.operations.unresolved, 0);
+      if (mode === "renewal") {
+        const staged = path.join(root, "stage.json");
+        const header = JSON.parse(await readFile(staged, "utf8"));
+        assert.equal(header.expires, null);
+        await writeFile(staged, JSON.stringify({ ...header, protocol: "vkodex.opencode/12" }));
+        assert.deepEqual(await invoke("inspect", file, root, String(peerId)), report);
+      }
     }
     assert.equal(pipe.pilot.authorized!(), false);
   });

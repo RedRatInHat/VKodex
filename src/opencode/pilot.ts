@@ -115,7 +115,7 @@ export function renewalForPin(pin: PilotPin, originalProcess?: TextOrigin) {
 
 // The Desktop module cache can survive a project reload. Negotiate the
 // checkpoint contract in both directions before reading a session.
-export const pilotProtocol = "vkodex.opencode/12";
+export const pilotProtocol = "vkodex.opencode/13";
 export const MAX_PILOT_CONNECTIONS = 64;
 const identity = { protocol: z.literal(pilotProtocol), epoch: z.string().uuid() };
 export const pilotHello = z.object({ ...identity, kind: z.literal("connected"), pid: z.number().int().positive(),

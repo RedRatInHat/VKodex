@@ -948,10 +948,12 @@ test("OpenCode pilot: a cached pre-checkpoint plugin and an old client cannot ex
   const old = { kind: "connected", pid: process.ppid, epoch: peer.epoch };
   assert.throws(() => new PilotClient(old, () => {}, () => {}));
   assert.throws(() => new PilotClient({ ...old, protocol: 999 }, () => {}, () => {}));
-  const prior = "vkodex.opencode/8";
+  const prior = "vkodex.opencode/12";
   assert.throws(() => new PilotClient({ ...old, protocol: prior }, () => {}, () => {}));
+  assert.throws(() => new PilotClient({ ...old, protocol: "vkodex.opencode/8" }, () => {}, () => {}));
   assert.throws(() => new PilotClient({ ...old, protocol: "vkodex.opencode/9" }, () => {}, () => {}));
   assert.throws(() => new PilotClient({ ...old, protocol: "vkodex.opencode/10" }, () => {}, () => {}));
+  assert.throws(() => new PilotClient({ ...old, protocol: "vkodex.opencode/11" }, () => {}, () => {}));
   const cached = pilot();
   cached.client.get = f.client.get;
   const next = connectPilot(cached.host, cached.pin, cached.link);
@@ -1150,6 +1152,35 @@ test("an existing chat cannot be accepted with a stale shorter checkpoint or an 
     await assert.rejects(new OpenCodeSession(f.client, target, witness).attach());
   }
   assert.equal(f.sent(), 0);
+});
+
+test("a fresh loader holds an inherited running tool without assuming approval or trusting an unrelated reply", async () => {
+  const f = fixture();
+  const saved = await f.session.attach();
+  const sessionID = target.sessionID, messageID = "msg_previous", callID = "private-call";
+  const part = { type: "tool", sessionID, messageID, id: "prt_tool", tool: "shell", callID,
+    state: { status: "running", input: {}, time: { start: 20 } } };
+  f.messages.push(user("msg_manual", "manual", "prt_manual"), {
+    info: { id: messageID, sessionID, role: "assistant", parentID: "msg_manual" }, parts: [part] });
+  f.client.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  const fresh = new OpenCodeSession(f.client, target, undefined, true);
+  await fresh.attach(saved);
+  const read = async () => snapshotSchema.parse(await fresh.read()).status;
+  assert.equal(await read(), "unverified");
+  fresh.notice({ event: { type: "permission.replied", properties: { sessionID, requestID: "unknown" } } });
+  assert.equal(await fresh.submit(input, () => true), "unverified");
+  fresh.notice({ event: { type: "permission.asked", properties: { sessionID, id: "fresh", tool: { messageID, callID } } } });
+  assert.equal(await read(), "permission");
+  assert.equal(await fresh.submit(input, () => true), "permission");
+  f.client.status = async () => ({ data: {} });
+  assert.equal(await read(), "unverified");
+  assert.equal(await fresh.submit(input, () => true), "unverified");
+  assert.equal(f.sent(), 0);
+  f.client.status = async () => ({ data: { [sessionID]: { type: "busy" } } });
+  part.state.status = "completed";
+  assert.equal(await read(), "busy");
+  await fresh.submit(input, () => true);
+  assert.equal(f.sent(), 1);
 });
 
 test("Desktop waits require a live matching tool and cannot turn a VK response into a prompt", async t => {

@@ -994,6 +994,33 @@ test("OpenCode wait alerts recheck the audience and never reuse a silent activit
   assert.deepEqual(s.inputs, []);
 });
 
+test("OpenCode does not steer an inherited tool after losing its permission event on a loader restart", async t => {
+  const s = await scenario(t, false, true);
+  const finish = desktopWait(s, "permission");
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  s.reboot();
+  const start = s.vk.length;
+  await s.state.router.sync();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  await s.send(9, "private-reply");
+  await s.state.worker.flush();
+  assert.deepEqual(s.inputs, []);
+  assert.equal(s.vk.length, start + 2);
+  assert.match(s.vk[start]!.view.text, /неизвестно.*OpenCode Desktop/isu);
+  assert.match(s.vk.at(-1)!.view.text, /неизвестно.*не отправлен/isu);
+  await s.send(10, "/status");
+  await s.state.worker.flush();
+  assert.match(s.vk.at(-1)!.view.text, /неизвестно.*OpenCode Desktop/isu);
+  assert.doesNotMatch(JSON.stringify(s.vk.slice(start)), /private-|агент работает|запросил разрешение/iu);
+  finish();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  await s.send(11, "continue after completion");
+  assert.equal(s.inputs.length, 1);
+});
+
 test("OpenCode holds an unsent wait across a cold start until the session has been read", async t => {
   for (const resolved of [false, true]) {
     const s = await scenario(t, false, true);

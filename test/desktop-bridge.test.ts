@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { BridgeStore, migrateInboxJournal } from "../src/bridge/store.js";
 import { InputBatcher } from "../src/bridge/input-batcher.js";
 import { loadDesktopBridgeConfig } from "../src/bridge/config.js";
-import { ActionRejectedError, UncertainActionError, type AccountUsage, type CreateTaskRequest, type DesktopProject, type DesktopTask, type DesktopTasks, type EditLastUserTurnRequest, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskEvent, type TaskRef, type TaskDetails, type DesktopModel, type TaskGoal, type TaskGoalUpdate, type TaskRenameResult, type TransferTaskRequest, type UsageResetOutcome } from "../src/desktop/contracts.js";
+import { ActionRejectedError, UncertainActionError, type AccountUsage, type CreateTaskRequest, type DesktopProject, type DesktopTask, type DesktopTasks, type EditLastUserTurnRequest, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskSendGate, type TaskEvent, type TaskRef, type TaskDetails, type DesktopModel, type TaskGoal, type TaskGoalUpdate, type TaskRenameResult, type TransferTaskRequest, type UsageResetOutcome } from "../src/desktop/contracts.js";
 import { ModelUnavailableForAccountError, taskKey } from "../src/core/codex-tasks.js";
 import { collectVkFiles, DesktopVkGateway, hasVkAttachments, vkKeyboard, vkSendParams } from "../src/platforms/vk/desktop-gateway.js";
 import { projectSnapshot } from "../src/desktop/projector.js";
@@ -341,9 +341,13 @@ class Desktop implements DesktopTasks {
   questions: readonly CodexQuestions[] = [];
   readonly questionAnswers: { task: TaskRef; question: CodexQuestions; answers: Readonly<Record<string, string>> }[] = [];
   questionError: Error | null = null;
+  beforeQuestionWrite?: () => void;
   async pendingQuestions() { return this.questions; }
-  async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, _operationId: string, beforeSend: () => Promise<void>): Promise<void> {
-    await beforeSend(); this.questionAnswers.push({ task, question, answers });
+  async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, _operationId: string, beforeSend: TaskSendGate): Promise<void> {
+    const assertDestination = await beforeSend();
+    this.beforeQuestionWrite?.();
+    assertDestination?.();
+    this.questionAnswers.push({ task, question, answers });
     if (this.questionError) throw this.questionError;
     this.questions = this.questions.filter(q => q.key !== question.key);
   }
@@ -9719,6 +9723,19 @@ test("questions recover without duplicate cards, stay conversation scoped and cl
   assert.equal(s.desktop.questionAnswers.length, 0);
   assert.equal(s.desktop.submissions.length, 0);
   assert.ok(s.chat.edits.some(m => m.view.buttons?.length === 0));
+});
+
+test("the last native read cannot carry an answer over to a newly attached conversation", async t => {
+  const s = setup(t); const binding = s.attach();
+  s.desktop.questions = pendingCodexQuestions(questionState());
+  s.manager.questions.observeQuestions(binding, s.desktop.questions);
+  await s.worker.flush();
+  const card = s.chat.sent[0]!;
+  s.desktop.beforeQuestionWrite = () => s.store.setChat(binding.id, peerId + 1, 2);
+  await s.handle("", peerId, card.view.buttons![0]!.action);
+  assert.equal(s.store.getBinding(binding.id)?.peerId, peerId + 1);
+  assert.equal(s.desktop.questionAnswers.length, 0);
+  assert.equal(s.desktop.submissions.length, 0);
 });
 
 test("two simultaneous replies to one question cannot both pass the asynchronous owner check", async t => {

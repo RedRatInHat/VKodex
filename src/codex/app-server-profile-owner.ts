@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { buildCodexEnvironment } from "../agents/codex/codex-environment.js";
-import { ActionRejectedError, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskDetails, type TaskGoal,
+import { ActionRejectedError, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskSendGate, type TaskDetails, type TaskGoal,
   type TaskGoalUpdate, type TaskRef, type TaskRenameResult, type ExecutionDrainResult } from "../core/codex-tasks.js";
 import type { CodexQuestions } from "../core/codex-questions.js";
 import type { TaskState, TaskStateStream, TaskStateTransport } from "../core/task-state.js";
@@ -173,7 +173,7 @@ export class AppServerProfileOwner {
     return this.executor.inspectTask(task);
   }
   answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>,
-    operationId: string, beforeSend: () => Promise<void>): Promise<void> {
+    operationId: string, beforeSend: TaskSendGate): Promise<void> {
     return this.command(task, () => this.executor.answerQuestions(task, question, answers, operationId, beforeSend), true);
   }
 

@@ -1,4 +1,4 @@
-import { ActionRejectedError, DesktopRequestRejectedError, DesktopUnavailableError, TaskConnectionLostError, TaskNotOpenError, UncertainActionError, ProjectAssignmentUnconfirmedError, sameTask, type AccountUsageProvider, type CreateTaskRequest, type DesktopCompatibility, type DesktopGoals, type DesktopMetadata, type DesktopTaskCreator, type DesktopTaskLauncher, type DesktopTasks, type DesktopTaskTransfer, type EditLastUserTurnRequest, type EditLastUserTurnResult, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskGoalUpdate, type TaskRef, type TransferTaskRequest } from "./contracts.js";
+import { ActionRejectedError, DesktopRequestRejectedError, DesktopUnavailableError, TaskConnectionLostError, TaskNotOpenError, UncertainActionError, ProjectAssignmentUnconfirmedError, sameTask, type AccountUsageProvider, type CreateTaskRequest, type DesktopCompatibility, type DesktopGoals, type DesktopMetadata, type DesktopTaskCreator, type DesktopTaskLauncher, type DesktopTasks, type DesktopTaskTransfer, type EditLastUserTurnRequest, type EditLastUserTurnResult, type GoalContinuationReceipt, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskSendGate, type TaskGoalUpdate, type TaskRef, type TransferTaskRequest } from "./contracts.js";
 import { LocalDesktopCatalog } from "./catalog.js";
 import { NativeGoalReceiptUnavailableError, type GoalResumeGuard, type GoalResumeProof, type LastTurnEditProof,
   type GoalResumeResult, type NativeGoalActivation } from "./contracts.js";
@@ -296,14 +296,15 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     return this.follow(task, async subscription => pendingCodexQuestions(subscription.current!));
   }
 
-  async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: () => Promise<void>): Promise<void> {
+  async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: TaskSendGate): Promise<void> {
     const link = this.live?.companions?.forTask(task);
     if (link) return link.answerQuestions(task, question, answers, operationId, beforeSend, () => {
       if (this.live?.companions?.forTask(task) !== link) throw new ActionRejectedError("Подключение задачи изменилось. Обнови /questions.");
     });
     await this.follow(task, async (subscription, client) => {
       await subscription.verifyOwner();
-      await beforeSend();
+      const assertDestination = await beforeSend();
+      assertDestination?.();
       const current = subscription.current && pendingCodexQuestions(subscription.current).find(q => q.key === question.key && q.fingerprint === question.fingerprint);
       if (!current || !subscription.owner) throw new ActionRejectedError("Вопрос уже закрыт или изменился в Codex. Обнови /questions.");
       if (current.questions.some(q => q.secret)) throw new ActionRejectedError("Секретные ответы нельзя передавать через VK. Ответь в Codex.");

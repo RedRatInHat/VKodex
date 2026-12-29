@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { protectedText } from "../lib/text.js";
-import { DesktopRequests, desktopWait, liveTool, type LiveTool, type SubmitResult } from "./interaction.js";
+import { DesktopRequests, desktopWait, isDesktopWait, liveTool, type LiveTool, type SubmitResult } from "./interaction.js";
 import { availableModels, modelIds, permittedModel, type ModelAccess, type ModelProvider } from "./models.js";
 import { fileCount, inlineFile, partID, validInlineFiles, type encodeFile } from "./attachments.js";
 
@@ -533,7 +533,7 @@ export class OpenCodeSession {
       states[sessionID] === undefined ? "idle" as const :
       z.object({ type: z.enum(["busy", "idle", "retry"]) }).parse(states[sessionID]).type;
     let status: SessionSnapshot["status"] = state;
-    if (this.shareProgress && this.boundary && state === "busy" && running.length) {
+    if (this.shareProgress && this.boundary && running.length && state !== "compacting") {
       const fresh = messages.slice(this.boundary.ids.length);
       const open = new Map<string, number>();
       const order = new Map<string, number>();
@@ -542,8 +542,10 @@ export class OpenCodeSession {
         if (info.role === "user") open.set(info.id, i);
         else if (info.parentID && (info.error || (info.finish === "stop" && info.time?.completed))) open.delete(info.parentID);
       }
-      status = this.requests.waiting(running.filter(t =>
-        (open.get(t.parentID) ?? Infinity) < (order.get(t.messageID) ?? -1))) ?? state;
+      const wait = this.requests.waiting(running.filter(t =>
+        (open.get(t.parentID) ?? Infinity) < (order.get(t.messageID) ?? -1)));
+      // A contradictory idle/retry status cannot clear an outstanding wait.
+      if (wait) status = state === "busy" ? wait : "unverified";
     }
     const latest = messages.findLast(m => m.info.role === "user");
     if (!latest && (!this.creation || messages.length)) throw new HistoryGap("history gap");
@@ -574,7 +576,7 @@ export class OpenCodeSession {
     // Unlike a final message ID, an empty history is not a unique position.
     // Include the creation witness and the SDK revision when available.
     const modelPosition = messages.at(-1)?.info.id ?? "empty-" + digest([this.fingerprint([]), after?.updated]);
-    return { messages, bytes, silent, selection, status, changed, modelPosition };
+    return { messages, bytes, silent, selection, status, changed, modelPosition, running };
   }
 
   async attach(saved?: SessionBoundary, uncertain?: InputProof, legacyTextCount?: number): Promise<SessionBoundary> {
@@ -601,6 +603,7 @@ export class OpenCodeSession {
       if (expected !== undefined && base.ids.length !== expected) throw new HistoryGap("witness boundary mismatch");
       const history = await this.history();
       this.validate(history, base);
+      if (this.shareProgress && history.changed) throw new HistoryGap("unstable recovery snapshot");
       if (uncertain) {
         const input = inputProofSchema.parse(uncertain);
         if (conflicts(history.messages.slice(0, base.ids.length), input)) throw new HistoryGap("pre-existing input conflict");
@@ -608,6 +611,7 @@ export class OpenCodeSession {
         this.attempted.add(input.messageID);
       }
       this.boundary = base;
+      if (this.shareProgress) this.requests.attach(history.running);
     } else {
       if (uncertain) throw Error("missing boundary");
       const a = await this.history();
@@ -617,6 +621,7 @@ export class OpenCodeSession {
         b.messages.some(m => m.info.role === "assistant" && !m.info.time?.completed)) throw Error("unstable baseline");
       this.boundary = { ids: b.messages.map(m => m.info.id), fingerprint: this.fingerprint(b.messages), observed: [],
         ...(this.creation && { created: true as const }) };
+      if (this.shareProgress) this.requests.attach([]);
     }
     return structuredClone(this.boundary);
   }
@@ -836,7 +841,7 @@ export class OpenCodeSession {
       const current = await this.history();
       this.validate(current);
       if (this.creation && !this.boundary.observed.length && (current.messages.length || current.status !== "idle")) return false;
-      if (current.status === "question" || current.status === "permission") return current.status;
+      if (isDesktopWait(current.status)) return current.status;
       // Neither a just-finished turn nor a new Desktop turn may inherit
       // an input that the bridge admitted for a different operation.
       if (this.observedTurn && (this.observedTurn.status !== current.status ||

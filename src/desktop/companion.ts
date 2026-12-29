@@ -5,7 +5,7 @@ import {
   TaskNotOpenError,
   UncertainActionError,
   taskKey,
-  type SubmitTaskRequest,
+  type SubmitTaskRequest, type TaskSendGate,
   type TaskRef,
 } from "../core/codex-tasks.js";
 import { comparablePath } from "../core/paths.js";
@@ -125,46 +125,58 @@ class Link {
   }
 
   /** Read the owner's live turn only. Never open a cold thread to answer a card. */
-  private async questionState(task: TaskRef) {
+  private async questionOwner(task: TaskRef) {
     const owner = await this.loaded(task, 5_000);
     if (!owner) throw new TaskNotOpenError("Открой задачу в Codex, чтобы проверить вопросы.");
-    const { generation } = owner;
-    if (!owner.active) return { generation, questions: [] };
-    if (this.rpc.currentInitializedSession && generation === undefined)
+    if (owner.active && this.rpc.currentInitializedSession && owner.generation === undefined)
       throw new ActionRejectedError("Потеряно подключение к Codex. Обнови /questions.");
+    return owner;
+  }
+
+  private async readQuestions(task: TaskRef, generation: number | undefined) {
     const result = await this.rpc.request("thread/turns/list", {
       threadId: task.threadId, limit: 1, sortDirection: "desc", itemsView: "full",
     }, { timeoutMs: 45_000, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
     const turn: unknown = Array.isArray(result.data) ? result.data[0] : undefined;
     if (!isObject(turn) || typeof turn.id !== "string" || !turn.id || !Array.isArray(turn.items))
       throw new ActionRejectedError("Не удалось сверить текущий ход Codex. Обнови /questions.");
-    const questions = turn.status === "inProgress" ? pendingAsyncQuestions(turn.id, turn.items.filter(isObject)) : [];
-    return { generation, questions };
+    return turn.status === "inProgress" ? pendingAsyncQuestions(turn.id, turn.items.filter(isObject)) : [];
   }
 
   async pendingQuestions(task: TaskRef): Promise<readonly CodexQuestions[]> {
-    return (await this.questionState(task)).questions;
+    const owner = await this.questionOwner(task);
+    return owner.active ? this.readQuestions(task, owner.generation) : [];
   }
 
   async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>,
-    operationId: string, beforeSend: () => Promise<void>, assertCurrent: () => void): Promise<void> {
+    operationId: string, beforeSend: TaskSendGate, assertCurrent: () => void): Promise<void> {
     if (question.kind !== "async") throw new ActionRejectedError("Подтверди действие в приложении Codex.");
-    const { generation, questions } = await this.questionState(task);
-    const current = questions.find(q => q.key === question.key && q.turnId === question.turnId && q.fingerprint === question.fingerprint);
-    if (!current) throw new ActionRejectedError("Вопрос уже закрыт или изменился в Codex. Обнови /questions.");
+    const { active, generation } = await this.questionOwner(task);
+    if (!active) throw new ActionRejectedError("Ход уже завершён. Обнови /questions.");
+    assertCurrent();
+    const assertDestination = await beforeSend();
+    const guard = () => {
+      assertCurrent();
+      assertDestination?.();
+      if (generation !== undefined && this.rpc.currentInitializedSession?.()?.generation !== generation)
+        throw new ActionRejectedError("Подключение к Codex изменилось. Обнови /questions.");
+    };
+    // Desktop may answer while VK checks membership. Read the live question
+    // after that round trip. expectedTurnId alone cannot detect a closed card.
+    guard();
+    const questions = await this.readQuestions(task, generation).catch(() => {
+      throw new ActionRejectedError("Не удалось сверить вопрос в Codex. Ответ не отправлен. Обнови /questions.");
+    });
+    guard();
+    const matching = questions.filter(q => q.key === question.key);
+    const current = matching.length === 1 ? matching[0] : undefined;
+    if (!current || current.turnId !== question.turnId || current.fingerprint !== question.fingerprint)
+      throw new ActionRejectedError("Вопрос уже закрыт или изменился в Codex. Обнови /questions.");
     if (Object.keys(answers).length !== current.questions.length || current.questions.some(q =>
       q.secret || typeof answers[q.id] !== "string" || !answers[q.id]!.trim() || answers[q.id]!.length > 16_000))
       throw new ActionRejectedError("Нужен непустой ответ на каждый вопрос (до 16000 символов).");
     const text = asyncQuestionReply(current.questions.map(q => ({ questionItemId: q.id, question: q.title, answer: answers[q.id]! })));
     if (text.length > 64_000) throw new ActionRejectedError("Ответ слишком длинный. Сократи его или ответь в Codex.");
-    const guard = () => {
-      assertCurrent();
-      if (generation !== undefined && this.rpc.currentInitializedSession?.()?.generation !== generation)
-        throw new ActionRejectedError("Подключение к Codex изменилось. Обнови /questions.");
-    };
-    guard();
-    await beforeSend();
-    guard();
     try {
       const reply = await this.rpc.request("turn/steer", {
         threadId: task.threadId, expectedTurnId: current.turnId, clientUserMessageId: operationId,

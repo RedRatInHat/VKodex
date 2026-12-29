@@ -102,6 +102,10 @@ export interface TransferCheckpoint {
   readonly effort?: string;
 }
 
+/** Authorize once, then recheck the local destination synchronously at the
+ * write boundary if the adapter needs to await native state in between. */
+export type TaskSendGate = () => Promise<void | (() => void)>;
+
 export interface SubmitTaskRequest {
   readonly operationId: string;
   readonly task: TaskRef;
@@ -112,9 +116,7 @@ export interface SubmitTaskRequest {
   readonly inputFiles?: readonly LocalInputFile[];
   readonly outboxDir?: string;
   readonly queueWithoutLiveConnection?: true;
-  /** A caller that must await native state after authorization can recheck
-   * the local destination synchronously at the wire, without another VK call. */
-  readonly beforeSend?: () => Promise<void | (() => void)>;
+  readonly beforeSend?: TaskSendGate;
 }
 
 export type SubmitTaskReceipt =
@@ -397,7 +399,7 @@ export type NativeGoalActivation = {
 /** Transport-neutral Codex task port consumed by the VK bridge core. */
 export interface CodexTasks {
   pendingQuestions?(task: TaskRef): Promise<readonly import("./codex-questions.js").CodexQuestions[]>;
-  answerQuestions?(task: TaskRef, question: import("./codex-questions.js").CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: () => Promise<void>): Promise<void>;
+  answerQuestions?(task: TaskRef, question: import("./codex-questions.js").CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: TaskSendGate): Promise<void>;
   queue?(request: SubmitTaskRequest): Promise<string>;
   /** Explicit queue writes can use a local durable queue without attaching to a turn owner. */
   canQueueWithoutLiveConnection?(task: TaskRef): boolean;

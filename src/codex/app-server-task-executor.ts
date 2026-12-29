@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { CodexQuestion, CodexQuestions } from "../core/codex-questions.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, ProjectAssignmentUnconfirmedError, TaskNotOpenError, TaskOwnedByClientError, UncertainActionError, taskKey,
-  type PromptRejectionContext, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskDetails, type TaskGoal, type TaskGoalUpdate, type TaskRef, type TaskRenameResult } from "../core/codex-tasks.js";
+  type PromptRejectionContext, type SubmitTaskReceipt, type SubmitTaskRequest, type TaskSendGate, type TaskDetails, type TaskGoal, type TaskGoalUpdate, type TaskRef, type TaskRenameResult } from "../core/codex-tasks.js";
 import { goalMatchesUpdate, normalizeTaskGoalUpdate, parseTaskGoal } from "../core/task-goals.js";
 import { taskInput, type TaskFileMode } from "../core/task-input.js";
 import { AppServerRejectedError, AppServerUnavailableError, AppServerUncertainError,
@@ -425,7 +425,7 @@ export class AppServerTaskExecutor {
   }
 
   async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>,
-    _operationId: string, beforeSend: () => Promise<void>): Promise<void> {
+    _operationId: string, beforeSend: TaskSendGate): Promise<void> {
     this.assertWritable(task.threadId);
     const key = task.threadId; const pending = this.questions.get(key);
     if (!pending || pending.question.fingerprint !== question.fingerprint) throw new ActionRejectedError("Вопрос уже закрыт или изменился.");
@@ -435,7 +435,8 @@ export class AppServerTaskExecutor {
       if (!answer) throw new ActionRejectedError("Ответь на все вопросы Codex.");
       result[item.id] = { answers: [answer] };
     }
-    await beforeSend();
+    const assertDestination = await beforeSend();
+    assertDestination?.();
     this.assertWritable(task.threadId);
     if (this.questions.get(key) !== pending) throw new ActionRejectedError("Вопрос уже закрыт или изменился. Ответ не отправлен.");
     this.questions.delete(key);

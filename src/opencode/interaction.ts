@@ -1,7 +1,10 @@
 import { z } from "zod";
 
-export const desktopWait = z.enum(["question", "permission"]);
+export const desktopWait = z.enum(["question", "permission", "unverified"]);
 export type DesktopWait = z.infer<typeof desktopWait>;
+export function isDesktopWait(value: unknown): value is DesktopWait {
+  return typeof value === "string" && Object.hasOwn(desktopWait.enum, value);
+}
 export type SubmitResult = void | false | DesktopWait;
 
 const id = z.string().min(1).max(256);
@@ -13,6 +16,7 @@ const questionInput = z.object({ questions: z.array(z.object({
 })).min(1) });
 
 export type LiveTool = { messageID: string; parentID: string; callID: string; question: boolean };
+const toolKey = (t: LiveTool) => JSON.stringify([t.parentID, t.messageID, t.callID]);
 
 // The V1 plugin has no question reply API. Recognize the shape of the
 // running call, without retaining the prompt, options or any tool input.
@@ -38,7 +42,14 @@ const notice = z.object({ event: permission });
 // updates, including when the bridge is disconnected.
 export class DesktopRequests {
   private readonly requests = new Map<string, z.infer<typeof call> | null>();
+  private inherited?: ReadonlySet<string>;
   constructor(readonly sessionID: string) {}
+
+  // A new loader cannot reconstruct permission events preceding its first
+  // snapshot. A new relay on this same loader must not reset that boundary.
+  attach(running: readonly LiveTool[]): void {
+    this.inherited ??= new Set(running.map(toolKey));
+  }
 
   event(raw: unknown): boolean {
     const parsed = notice.safeParse(raw);
@@ -57,12 +68,14 @@ export class DesktopRequests {
 
   waiting(tools: LiveTool[]): DesktopWait | undefined {
     let question = false;
+    let unverified = false;
     for (const tool of tools) {
       for (const request of this.requests.values()) {
         if (request?.messageID === tool.messageID && request.callID === tool.callID) return "permission";
       }
       question ||= tool.question;
+      unverified ||= this.inherited?.has(toolKey(tool)) === true;
     }
-    return question ? "question" : undefined;
+    return question ? "question" : unverified ? "unverified" : undefined;
   }
 }

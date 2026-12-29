@@ -10,7 +10,7 @@ import { publishSessionEvents } from "../bridge/session-events.js";
 import type { SessionPage } from "../bridge/session-keyboard.js";
 import { nextMessageModels, type ModelChoice } from "../bridge/session-next-model.js";
 import { dispatchOperation } from "../bridge/session-operation.js";
-import type { DesktopWait } from "./interaction.js";
+import { isDesktopWait, type DesktopWait } from "./interaction.js";
 import { taskMenu } from "./task-controls.js";
 import { checkCatalog, entryCode, ownerFeatures, picker, projectLabel, sessionEntry } from "./catalog.js";
 import { creationTitle } from "./creation.js";
@@ -67,6 +67,7 @@ function reservationNotice(reserved: "codex" | "application") {
 const desktopAction = {
   question: "агент задал вопрос. Ответь в OpenCode Desktop",
   permission: "инструмент запросил разрешение. Проверь запрос в OpenCode Desktop",
+  unverified: "после переподключения неизвестно, ждёт ли инструмент разрешения. Проверь его в OpenCode Desktop",
 };
 function waitingNotice(kind: keyof typeof desktopAction) {
   return "OpenCode — " + desktopAction[kind] + ". Запрос из VK не отправлен и не поставлен в очередь.";
@@ -218,7 +219,7 @@ class SessionRoute {
     const at = this.now();
     const previous = this.store.getValue<Status>(key);
     const verified = state === "idle" || state === "busy" || state === "retry" || state === "compacting" ||
-      state === "question" || state === "permission";
+      isDesktopWait(state);
     const confirmed = verified ? at : previous?.confirmed;
     // Only a successful observation of the original checkpoint clears a gap.
     const current = verified ? issue : issue ?? previous?.issue;
@@ -232,7 +233,7 @@ class SessionRoute {
       // A menu/preflight read may be immediately superseded by an action
       // refusal. Start the animation only on a poll or a post-submit read.
       if (state === "busy" || state === "compacting") return;
-      const status = state === "question" || state === "permission" ? "waiting"
+      const status = isDesktopWait(state) ? "waiting"
         : state === "offline" || state === "permissions" ? "unavailable"
         : state === "idle" && !current && !awaiting ? "idle" : "checking";
       this.store.outbox.activity(this.activityAddress(b), b.id, status);
@@ -325,7 +326,7 @@ class SessionRoute {
       ? "состояние агента неизвестно" : text[state];
     if (state === "permissions") notes.unshift(text[state]);
     return { health, status, report: [connection, ...notes].join("\n"), delivery: delivery.detail,
-      held: !!(unknown || compact || last?.issue) };
+      held: !!(unknown || compact || last?.issue || state === "unverified") };
   }
 
   private blocking(b: OpenCodeBinding) {
@@ -781,7 +782,7 @@ class SessionRoute {
     if (b.ownerText) {
       const { status, checkpoint } = snap;
       const position = checkpoint.observed.length;
-      const waiting = status === "question" || status === "permission";
+      const waiting = isDesktopWait(status);
       this.store.outbox.observeWait(this.activityAddress(b), b.id, waiting && position > (window?.observed ?? 0) ? {
         kind: status, position, announce: stream,
         text: "OpenCode — " + desktopAction[status] + ". Текущее состояние — /status.",
@@ -917,7 +918,7 @@ class SessionRoute {
   private inputFacts(b: OpenCodeBinding, current: { client: Link; snap: SessionSnapshot } | undefined,
     held: boolean, choice: ModelChoice | null | undefined): SessionInputFacts {
     const snap = current?.snap;
-    const activity = snap?.status === "question" || snap?.status === "permission" ? "waiting"
+    const activity = isDesktopWait(snap?.status) ? "waiting"
       : !snap || held || snap.unresolved || (snap.status === "idle" && this.awaiting(b, snap, this.now())) ? "held"
       : snap.status === "idle" || snap.status === "busy" ? snap.status : "other";
     const canSend = snap && snap.count + 2 <= sessionHistoryLimit && !snap.selection.model.variant;
@@ -1018,7 +1019,7 @@ class SessionRoute {
       return refuse("Сообщение пришло из истории до выбора модели. Запрос не отправлен.");
     const choice = models?.choice() ?? null;
     const { client, snap } = await this.observe(b, !!choice);
-    if (snap.status === "question" || snap.status === "permission") return refuse(waitingNotice(snap.status));
+    if (isDesktopWait(snap.status)) return refuse(waitingNotice(snap.status));
     if (choice && !this.currentChoice(b, client, snap, choice)) return refuse(choiceChanged);
     if (snap.status === "compacting") return refuse("OpenCode сжимает контекст. Запрос не отправлен и не поставлен в очередь.");
     const capacity = "Достигнут предел проверяемой истории OpenCode. Запрос не отправлен. Продолжи в приложении.";

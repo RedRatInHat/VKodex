@@ -22,7 +22,7 @@ function fixture(t: TestContext, client = "Codex Desktop") {
     { ...prompt, id: "notice", questions: [], text: "Progress" },
   ] as Record<string, unknown>[] };
   const thread = { id: threadId, status: { type: "active" } };
-  const state = { generation: 1, ack: turn.id, thread, turn };
+  const state = { generation: 1, ack: turn.id, thread, turn, onList: () => {}, beforeWrite: () => {} };
   const writes: Record<string, unknown>[] = [];
   const listeners = new Set<(event: AppServerEnvelope) => void>();
   const rpc: AppServerRpc = {
@@ -33,6 +33,7 @@ function fixture(t: TestContext, client = "Codex Desktop") {
         case "thread/resume": return { thread, initialTurnsPage: { data: [turn, { ...turn, id: "old" }] } };
         case "thread/read": return { thread };
         case "thread/turns/list":
+          state.onList();
           assert.equal(params.threadId, threadId);
           assert.equal(params.itemsView, "full");
           assert.equal(params.sortDirection, "desc");
@@ -40,6 +41,7 @@ function fixture(t: TestContext, client = "Codex Desktop") {
         case "turn/steer":
           assert.equal(options?.mutating, true);
           assert.equal(options?.expectedGeneration, 1);
+          state.beforeWrite();
           options?.assertBeforeWrite?.();
           writes.push(params);
           return { turnId: state.ack };
@@ -63,6 +65,22 @@ function fixture(t: TestContext, client = "Codex Desktop") {
 }
 
 for (const client of ["Codex Desktop", "VS Code"]) {
+  for (const change of ["answered", "changed", "completed", "ambiguous"]) {
+    test(client + " Companion skips a question " + change + " during the VK membership check", async t => {
+      const { task, state, desktop, writes } = fixture(t, client);
+      const [q] = await desktop.pendingQuestions(task);
+      assert.ok(q);
+      await assert.rejects(desktop.answerQuestions(task, q, { [id(1)]: "Yes" }, randomUUID(), async () => {
+        if (change === "answered") state.turn.items.push({ type: "steeringUserMessage", status: "accepted", id: "native",
+          input: [{ type: "text", text: asyncQuestionReply([{ questionItemId: id(1), question: "Second?", answer: "No" }]) }] });
+        if (change === "changed") state.turn.items[0] = { ...prompt, questions: [{ title: "First?" }, { title: "Other?" }] };
+        if (change === "completed") state.turn.status = "completed";
+        if (change === "ambiguous") state.turn.items.push({ ...prompt });
+      }), ActionRejectedError);
+      assert.equal(writes.length, 0);
+    });
+  }
+
   test(client + " Companion surfaces live unanswered questions from the current turn only", async t => {
     const { task, state, desktop, observe, notify } = fixture(t, client);
     let last = observeAppServerTaskState({ kind: "app-server", turns: [] }, null);
@@ -100,6 +118,28 @@ test("a Companion answer steers the exact live turn once, in the native format",
   assert.deepEqual(await desktop.pendingQuestions(task), []);
   await assert.rejects(desktop.answerQuestions(task, q, { [id(1)]: "No" }, randomUUID(), async () => {}), ActionRejectedError);
   assert.equal(writes.length, 1);
+});
+
+test("Companion authorizes once, rejects failed final reads and rechecks the local destination up to the write", async t => {
+  const { task, state, desktop, writes } = fixture(t);
+  const [q] = await desktop.pendingQuestions(task);
+  assert.ok(q);
+  for (const during of ["read", "disconnect", "write"]) {
+    let current = true;
+    let authorized = 0;
+    state.onList = () => {
+      assert.equal(authorized, 1);
+      if (during === "disconnect") throw new Error("no reply from owner");
+      if (during === "read") current = false;
+    };
+    state.beforeWrite = () => { if (during === "write") current = false; };
+    await assert.rejects(desktop.answerQuestions(task, q, { [id(1)]: "Yes" }, randomUUID(), async () => {
+      authorized++;
+      return () => { if (!current) throw new ActionRejectedError("destination changed"); };
+    }), during === "disconnect" ? /Ответ не отправлен/ : /destination changed/);
+    assert.equal(authorized, 1);
+    assert.equal(writes.length, 0);
+  }
 });
 
 test("ignore stale, disconnected and incomplete answers, never replay a mismatched receipt", async t => {
