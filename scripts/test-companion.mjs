@@ -17,6 +17,10 @@ import { gunzipSync, zstdDecompressSync } from "node:zlib";
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const [exe, historyMode = "paginated", client = "primary-local-test"] = process.argv.slice(2);
 const goalTest = process.argv.slice(5).includes("--goal-resume");
+const questionTest = process.argv.slice(5).includes("--question-race");
+// Both pinned clients have the async question tool in this local catalog entry.
+// All completions still come from the loopback fixture.
+const questionModel = "gpt-6.2-sol";
 const editTest = process.argv.slice(5).includes("--last-text-edit");
 const controlTest = process.argv.slice(5).includes("--control-chat");
 const fixedControl = process.argv.slice(5).includes("--fixed-threads");
@@ -25,6 +29,7 @@ const afterAnswer = process.argv.slice(5).includes("--after-answer");
 const standalone = process.argv.slice(5).includes("--standalone");
 assert(isAbsolute(exe) && isAbsolute(repo));
 assert(["paginated", "legacy"].includes(historyMode));
+assert(!questionTest || (!goalTest && !editTest && historyMode === "paginated"), "Questions require a separate paginated test");
 assert(!editTest || (!goalTest && historyMode === "paginated"), "Edits require a separate paginated test");
 assert(editTest || !(crashDuringEdit || afterAnswer), "Edit options require --last-text-edit");
 assert(!controlTest || editTest || goalTest, "A control chat test needs an operation");
@@ -41,6 +46,7 @@ import { DesktopTaskStateTransport } from "../dist/src/desktop/state-transport.j
 import { createDesktopRouting } from "../dist/src/desktop/desktop-routing.js";
 import { observeAppServerTaskState } from "../dist/src/codex/app-server-task-state.js";
 import { AppServerUncertainError } from "../dist/src/codex/app-server-connection.js";
+import { asyncQuestionReply, parseAsyncQuestionReply } from "../dist/src/core/codex-questions.js";
 const checks = [];
 function check(name, condition, details = undefined) {
   if (!condition) throw Error("FAILED: " + name + " " + JSON.stringify(details ?? ""));
@@ -100,18 +106,26 @@ Object.assign(env, {
 const version = execFileSync(exe, ["--version"], { env, cwd: wd, windowsHide: true }).toString().trim();
 console.log("Testing", version, "history", historyMode, "Node", process.version);
 const calls = [];
+let nextQuestion;
 const lateCallId = "call_" + randomUUID();
 let serial = 0,
   instant = false;
 function reply(res, id) {
   if (res.destroyed || res.writableEnded) return;
-  const item = {
+  const item = nextQuestion ? {
+    type: "function_call",
+    namespace: "functions",
+    name: "request_user_input_async",
+    call_id: "call_test_" + nextQuestion,
+    arguments: JSON.stringify({ questions: [{ title: "Check card?", options: ["One", "Two"] }] }),
+  } : {
     type: "message",
     role: "assistant",
     id: "msg_" + id,
     status: "completed",
     content: [{ type: "output_text", text: "test-ack", annotations: [] }],
   };
+  nextQuestion = undefined;
   res.write("data: " + JSON.stringify({ type: "response.output_item.done", output_index: 0, item }) + "\n\n");
   res.end(
     "data: " +
@@ -152,13 +166,13 @@ const mock = createServer(async (req, res) => {
       }) +
       "\n\n",
   );
-  if (instant) reply(res, n);
+  if (instant || nextQuestion) reply(res, n);
 });
 const mockUrl = "http://127.0.0.1:" + (await bind(mock));
 writeFileSync(
   join(home, "config.toml"),
   [
-    'model = "mock-model"',
+    questionTest ? 'model = "' + questionModel + '"' : 'model = "mock-model"',
     'approval_policy = "on-request"',
     'sandbox_mode = "read-only"',
     'chatgpt_base_url = "' + mockUrl + '/backend-api"',
@@ -645,6 +659,85 @@ async function testGoalResume() {
   }
 }
 
+// A and the restricted companion share one native owner. Inject an answer
+// between the last history read and the write, then reverse the client order.
+async function testQuestionRace() {
+  A = await openPrimary();
+  const { thread } = await A.request("thread/start", { model: questionModel, modelProvider: "mock_provider", historyMode, cwd: wd });
+  const threadId = thread.id;
+  const task = { hostId: "local", threadId };
+  instant = true;
+  const seed = await A.request("turn/start", { threadId, input: txt("history-seed") });
+  await until("seed", () => seen(seenA, "turn/completed", seed.turn.id, "completed"));
+  await A.close();
+  await exited;
+  instant = false;
+  const profile = { protocol: 1, client, home, port, token, threads: [threadId] };
+  A = await openPrimary({ protocol: 1, client, home, port, tokenSha256: sha, threads: [threadId] });
+  await A.request("thread/resume", { threadId, model: questionModel, modelProvider: "mock_provider" });
+  B = companionRpc(profile);
+  await B.start();
+  let beforeSteer;
+  const send = B.request.bind(B);
+  B.request = async (method, ...args) => {
+    if (method === "turn/steer" && beforeSteer) {
+      const respond = beforeSteer;
+      beforeSteer = undefined;
+      await respond();
+    }
+    return send(method, ...args);
+  };
+  routes = new CompanionRoutes([profile], [{ home, id: "", owner: "client" }], () => B);
+  const desktop = new ConnectedDesktopTasks(
+    { listTasks: async () => [task], listProjects: async () => [] },
+    () => assert.fail("unexpected IPC fallback"), undefined, undefined, undefined, { companions: routes },
+  );
+  for (const first of ["primary", "companion", "concurrent"]) {
+    const start = calls.length;
+    nextQuestion = first;
+    const { turn } = await A.request("turn/start", { threadId, input: txt("ask-" + first) });
+    await until("waiting after question", () => calls.length >= start + 2 || seen(seenA, "turn/completed", turn.id));
+    const pending = await desktop.pendingQuestions(task);
+    assert.equal(pending.length, 1);
+    const card = pending[0];
+    assert.equal(card.turnId, turn.id);
+    assert.equal(card.questions.length, 1);
+    const q = card.questions[0];
+    const steer = (rpc, answer) => rpc.request("turn/steer", {
+      threadId, expectedTurnId: turn.id, clientUserMessageId: randomUUID(),
+      input: txt(asyncQuestionReply([{ questionItemId: q.id, question: q.title, answer }])),
+    });
+    const answer = () => desktop.answerQuestions(task, card, { [q.id]: "from-companion" }, randomUUID(), async () => {});
+    const conflict = /Question already answered or pending/;
+    let expected;
+    if (first === "primary") {
+      beforeSteer = () => steer(A, "from-primary");
+      await assert.rejects(answer(), { name: "ActionRejectedError" });
+      assert.equal(beforeSteer, undefined);
+      expected = "from-primary";
+    } else if (first === "companion") {
+      await answer();
+      await assert.rejects(steer(A, "from-primary"), conflict);
+      expected = "from-companion";
+    } else {
+      const results = await Promise.allSettled([steer(A, "from-primary"), steer(B, "from-companion")]);
+      assert.equal(results.filter(x => x.status === "fulfilled").length, 1);
+      if (results[0].status === "rejected") assert.match(results[0].reason.message, conflict);
+      else assert.equal(results[1].reason.name, "AppServerRejectedError");
+      expected = results[0].status === "fulfilled" ? "from-primary" : "from-companion";
+    }
+    instant = true;
+    for (const call of calls.slice(start + 1)) call.reply();
+    await until("turn complete", () => seen(seenA, "turn/completed", turn.id, "completed"));
+    instant = false;
+    const { data } = await A.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "full" });
+    assert.equal(data[0].id, turn.id);
+    const rows = data[0].items.flatMap(item => item.type === "userMessage" ? parseAsyncQuestionReply(item.content) : []);
+    assert.deepEqual(rows, [{ questionItemId: q.id, question: q.title, answer: expected }]);
+    check(first + " leaves exactly one accepted answer", true);
+  }
+}
+
 async function testCompanion() {
   A = await openPrimary();
   check("first client initialized", !!A);
@@ -954,6 +1047,7 @@ async function testCompanion() {
 
 try {
   if (goalTest) await testGoalResume();
+  else if (questionTest) await testQuestionRace();
   else if (editTest) await testLastTextEdit();
   else await testCompanion();
   console.log("ALL PASSED", checks.length);
