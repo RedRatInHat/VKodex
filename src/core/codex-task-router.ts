@@ -28,7 +28,7 @@ export interface CodexTaskOwner {
   submitWithReceipt(request: SubmitTaskRequest): Promise<SubmitTaskReceipt>;
   interrupt(task: TaskRef, assertBeforeWrite?: () => void): Promise<void>;
   queue(request: SubmitTaskRequest): Promise<string>;
-  selectModel(task: TaskRef, model: string, effort: string): Promise<void>;
+  selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void>;
   renameTask(task: TaskRef, title: string): Promise<TaskRenameResult>;
   moveTask(task: TaskRef, projectId: string | null): Promise<void>;
   getGoal(task: TaskRef): Promise<TaskGoal | null>;
@@ -275,7 +275,8 @@ export class RoutedCodexTasks implements CodexTasks {
       if (this.owner(task) !== owner) throw new ActionRejectedError("Исполнитель задачи изменился. Модель не менялась.");
     };
     if (owner) {
-      try { return await owner.selectModel(task, model, effort); }
+      guard();
+      try { return await owner.selectModel(task, model, effort, guard); }
       catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; }
     }
     guard();

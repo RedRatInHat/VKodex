@@ -339,13 +339,32 @@ export class AppServerTaskExecutor {
     } catch (error) { throw promptOperationError(error, request, "thread/queue/add", "добавление сообщения в очередь"); }
   }
 
-  async selectModel(task: TaskRef, model: string, effort: string): Promise<void> {
+  async selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void> {
     if (!model || !effort) throw new ActionRejectedError("Модель и уровень рассуждения обязательны.");
-    this.assertWritable(task.threadId);
-    await this.resume(task);
-    this.assertWritable(task.threadId);
+    // A cold owner may start during resume. Once a session exists, even
+    // the single retry of a rejected write belongs to that same session.
+    let generation: number | undefined;
+    const checkRoute = () => {
+      assertCurrent?.();
+      this.assertWritable(task.threadId);
+      const current = this.rpc.currentInitializedSession?.()?.generation;
+      generation ??= current;
+      if (current !== generation)
+        throw new ActionRejectedError("Подключение Codex изменилось. Выбери модель заново через /menu.");
+    };
+    checkRoute();
+    await this.resume(task, checkRoute);
+    const assertBeforeWrite = () => {
+      checkRoute();
+      if (this.rpc.currentInitializedSession && generation === undefined)
+        throw new ActionRejectedError("Подключение Codex изменилось. Выбери модель заново через /menu.");
+    };
     try {
-      const update = () => this.rpc.request("thread/settings/update", { threadId: task.threadId, model, effort }, { mutating: true });
+      const update = () => {
+        assertBeforeWrite();
+        return this.rpc.request("thread/settings/update", { threadId: task.threadId, model, effort },
+          { mutating: true, assertBeforeWrite, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
+      };
       try { await update(); }
       catch (error) {
         // Settings are an idempotent assignment. A confirmed transient rejection
@@ -354,11 +373,11 @@ export class AppServerTaskExecutor {
         if (!(error instanceof AppServerRejectedError) || error.reason !== null
           || error.code === -32601 || error.code === -32602) throw error;
         await new Promise(resolve => setTimeout(resolve, 300));
-        this.assertWritable(task.threadId);
         await update();
       }
       const loaded = this.loaded.get(taskKey(task));
-      if (loaded) this.remember(taskKey(task), { ...loaded, model, effort });
+      if (loaded && generation === this.rpc.currentInitializedSession?.()?.generation)
+        this.remember(taskKey(task), { ...loaded, model, effort });
     } catch (error) { throw operationError(error); }
   }
 
@@ -597,14 +616,14 @@ export class AppServerTaskExecutor {
     throw new ActionRejectedError("Состояние задачи изменилось. Обнови /menu и повтори команду.");
   }
 
-  private async resume(task: TaskRef): Promise<LoadedTask> {
+  private async resume(task: TaskRef, assertBeforeWrite?: () => void): Promise<LoadedTask> {
     try {
       const verified = await this.waitForRelease(task);
       const key = taskKey(task);
       const cached = this.loaded.get(key);
       if (cached) {
         if (cached.awaitingTurnId) {
-          const snapshot = await this.resumeForStream(task);
+          const snapshot = await this.resumeForStream(task, assertBeforeWrite);
           const current = this.newerTurn(key, cached);
           if (current) return current;
           const thread = isObject(snapshot.thread) ? snapshot.thread : null;
@@ -635,7 +654,7 @@ export class AppServerTaskExecutor {
         this.forget(task);
         this.retireQuestion(task.threadId, new Error("Task unloaded"));
       }
-      await this.resumeNative(task);
+      await this.resumeNative(task, assertBeforeWrite);
       const current = this.loaded.get(key);
       if (!current) throw new AppServerUnavailableError();
       return current;
@@ -644,16 +663,17 @@ export class AppServerTaskExecutor {
 
   /** A stream and a VK command must never resume the same task twice. A
    * second resume may abort a turn that the first request just started. */
-  private async resumeNative(task: TaskRef): Promise<JsonObject> {
+  private async resumeNative(task: TaskRef, assertBeforeWrite?: () => void): Promise<JsonObject> {
     const key = taskKey(task);
     const pending = this.resuming.get(key);
     if (pending) return pending.work;
     const work: Promise<JsonObject> = Promise.resolve().then(async () => {
       if (this.resuming.get(key) !== entry) throw new AppServerUnavailableError();
+      assertBeforeWrite?.();
       const result = await this.rpc.request("thread/resume", {
         threadId: task.threadId, excludeTurns: true,
         initialTurnsPage: { limit: 20, sortDirection: "desc", itemsView: "full" },
-      }, { timeoutMs: 180_000 });
+      }, { timeoutMs: 180_000, ...(assertBeforeWrite ? { assertBeforeWrite } : {}) });
       if (this.resuming.get(key) !== entry) throw new AppServerUnavailableError();
       const loaded = this.acceptResumedTask(task, result);
       // A manual turn can arrive while there is no loaded cache entry.
@@ -674,13 +694,13 @@ export class AppServerTaskExecutor {
 
   /** A stream starting after a VK command already loaded the task uses reads
    * on that writer instead of resuming again and interrupting its new turn. */
-  async resumeForStream(task: TaskRef): Promise<JsonObject> {
+  async resumeForStream(task: TaskRef, assertBeforeWrite?: () => void): Promise<JsonObject> {
     await this.waitForRelease(task);
     const key = taskKey(task);
     const pending = this.resuming.get(key);
     if (pending) return pending.work;
     const loaded = this.loaded.get(key);
-    if (!loaded) return this.resumeNative(task);
+    if (!loaded) return this.resumeNative(task, assertBeforeWrite);
     const [read, turns] = await Promise.all([
       this.rpc.request("thread/read", { threadId: task.threadId, includeTurns: false }, { timeoutMs: 120_000 }),
       this.rpc.request("thread/turns/list", { threadId: task.threadId, limit: 20, sortDirection: "desc", itemsView: "full" }, { timeoutMs: 120_000 }),

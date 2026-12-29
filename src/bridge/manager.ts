@@ -12,7 +12,7 @@ import { readbackCode, resumeNativeReadback } from "./delivery-readback.js";
 import { AccessGate } from "./delivery.js";
 import { BridgeStore, type EditableVkRequest } from "./store.js";
 import { currentCodexStream, settleCodexPrompt, submitCodexPrompt, trackCodexTurn } from "./codex-receipt.js";
-import { queuedPrompt, sessionControls, sessionVerb } from "./session-controls.js";
+import { queuedPrompt, sessionCommands, sessionControls, sessionVerb } from "./session-controls.js";
 import { TaskPanels } from "./panels.js";
 import { buttonCommands, buttonHelp, noButtons, replyForButtons, VK_INTERACTIVE_TEXT_BUDGET } from "./interactive-view.js";
 import { TaskFiles } from "./files.js";
@@ -35,6 +35,7 @@ const NEW_WORKSPACE_PAGE_SIZE = 5;
 interface WorkspaceChoice { readonly workspace: string; readonly label: string; readonly updatedAt: number }
 
 const sourcesHelp = "/sources, /projects [страница] — каталоги и ID проектов";
+const taskCommandVerbs = new Set([...sessionCommands, "/files", "/sources", "/projects", "/cancel", "/rename-vk"]);
 const unknownCommand = (help: string): string => `Команда не найдена.\n\n${help}`;
 
 function shortTitle(title: string, maxLength: number): string {
@@ -205,6 +206,11 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     const text = input.text.trim();
     const queuedText = !input.action && !managerPeer ? queuedPrompt(text) : undefined;
     if (!acceptsSender(input, this.access)) return;
+    // Shared menu, question and suggestion handlers get first refusal. A
+    // reserved verb left over after those handlers is never a member prompt.
+    const memberCommand = !managerPeer && input.senderId !== this.access.ownerId && !input.action
+      && input.conversationTitle === undefined && input.editOfMessageId === undefined && queuedText === undefined
+      && text.startsWith("/") && taskCommandVerbs.has(text.split(/\s+/u, 1)[0]!);
     const inboxKey = JSON.stringify([input.peerId, input.eventId]);
     if (!this.store.claimInput(inboxKey)) return;
     const mergedKeys = (input.mergedEventIds ?? []).map(id => JSON.stringify([input.peerId, id]));
@@ -280,7 +286,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         // Local/help/recovery commands must remain usable when the owner is
         // unavailable. Only prompt-bearing input requires an observed writer.
         const confirmSuggestion = !!suggestionInput && suggestion?.kind === "send";
-        const needsTaskInput = confirmSuggestion || !isTaskMenuRequest(input) && text !== sessionVerb("questions") && !input.action && input.conversationTitle === undefined
+        const needsTaskInput = confirmSuggestion || !memberCommand && !isTaskMenuRequest(input) && text !== sessionVerb("questions") && !input.action && input.conversationTitle === undefined
           && (input.editOfMessageId !== undefined || !!input.attachments?.length
             || input.senderId !== this.access.ownerId || !text.startsWith("/") || queuedText !== undefined);
         if (needsTaskInput && this.beforeTaskInput) {
@@ -387,6 +393,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         else if (managerPeer) await this.handleAction(input, action);
         else throw new ActionRejectedError("Эта кнопка доступна только в менеджере.");
       } else if (!managerPeer && input.senderId !== this.access.ownerId) {
+        if (memberCommand) throw new ActionRejectedError("Эта команда доступна только владельцу VKodex. Запрос агенту не отправлен. Открой /menu для просмотра.");
         await handleTask();
       } else if (input.attachments?.length || !await this.panels.text(input)) {
         if (managerPeer) await this.handleManager(input);

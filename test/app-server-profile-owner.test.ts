@@ -3,7 +3,7 @@ import test from "node:test";
 import { AppServerRejectedError, AppServerUnavailableError, AppServerUncertainError, type AppServerEnvelope, type AppServerInitializedSession,
   type AppServerRequestOptions, type AppServerRpc, type AppServerServerRequestHandler } from "../src/codex/app-server-connection.js";
 import { AppServerProfileOwner, AppServerOwnerStateRouter } from "../src/codex/app-server-profile-owner.js";
-import { ActionRejectedError, LegacyExecutionFencedError, TaskOwnedByClientError } from "../src/core/codex-tasks.js";
+import { ActionRejectedError, LegacyExecutionFencedError, TaskNotOpenError, TaskOwnedByClientError } from "../src/core/codex-tasks.js";
 import { RoutedCodexTasks } from "../src/core/codex-task-router.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
 import { LegacyExecutionLifecycle } from "../src/codex/legacy-execution-lifecycle.js";
@@ -90,6 +90,7 @@ class Rpc implements AppServerRpc {
       return structuredClone(cursor ? this.turnsListPages.get(cursor) ?? { data: [], nextCursor: null } : this.turnsListResponse);
     }
     if (method === "thread/archive") return {};
+    if (method === "thread/settings/update") return {};
     throw new Error(method);
   }
   notify(notification: AppServerEnvelope): void { for (const listener of this.notifications) listener(notification); }
@@ -105,6 +106,65 @@ type DrainableOwner = AppServerProfileOwner & {
   drainIdleExecution?: (task: { hostId: string; threadId: string; sourceId: string }, beforeRelease: () => void) => Promise<DrainStatus>;
 };
 const taskRef = { hostId: "local", threadId: "task", sourceId: "work" };
+test("profile model selection rechecks the VK binding at admission, resume, settings write and retry", async () => {
+  for (const stage of ["admission", "resume", "resumed", "settings", "retry", "generation", "reconnect", "beforeResume", "reroute"] as const) {
+    const rpc = new Rpc();
+    const owner = new AppServerProfileOwner("work", rpc);
+    const base = { selectModel: async () => assert.fail("unexpected fallback") } as unknown as CodexTasks;
+    const routed = new RoutedCodexTasks(base, [owner]);
+    let current = stage !== "admission";
+    let writes = 0;
+    rpc.beforeGuard = method => {
+      if (stage === "resume" && method === "thread/resume") current = false;
+      if (stage === "beforeResume" && method === "thread/resume") rpc.generation++;
+      if (method !== "thread/settings/update") return;
+      if (stage === "settings") current = false;
+      if (stage === "reroute") routed.requireNativeExecution(taskRef);
+      if (stage === "generation") rpc.generation++;
+    };
+    rpc.onRequest = method => {
+      if (stage === "resumed" && method === "thread/resume") current = false;
+      if (stage === "reconnect" && method === "thread/resume") rpc.generation++;
+      if (method !== "thread/settings/update") return;
+      writes++;
+      if (stage === "retry" && writes === 1) {
+        current = false;
+        throw new AppServerRejectedError(-32000);
+      }
+      assert.fail("settings write after a route change");
+    };
+    try {
+      await assert.rejects(routed.selectModel(taskRef, "model", "high", () => {
+        if (!current) throw new ActionRejectedError("binding changed");
+      }), stage === "reconnect" ? TaskNotOpenError : ActionRejectedError, stage);
+      assert.equal(writes, stage === "retry" ? 1 : 0, stage);
+      if (stage === "admission" || stage === "resume" || stage === "beforeResume") assert.deepEqual(rpc.calls, [], stage);
+      if (stage === "resume" || stage === "beforeResume") assert.equal(owner.legacyAcquisitionState(taskRef), null);
+    } finally { await owner.close(); }
+  }
+});
+
+test("profile model selection pins the session on cold start and across a confirmed rejection", async () => {
+  const rpc = new Rpc();
+  rpc.sessionAvailable = false;
+  const owner = new AppServerProfileOwner("work", rpc);
+  const routed = new RoutedCodexTasks({} as CodexTasks, [owner]);
+  let attempts = 0;
+  rpc.start = async () => { rpc.starts++; rpc.sessionAvailable = true; };
+  rpc.onRequest = method => {
+    if (method === "thread/settings/update" && ++attempts === 1) throw new AppServerRejectedError(-32000);
+  };
+  try {
+    await routed.selectModel(taskRef, "model", "high", () => {});
+    assert.equal(rpc.starts, 1);
+    assert.equal(attempts, 2);
+    assert.deepEqual(rpc.calls, ["thread/resume", "thread/settings/update"]);
+    const write = rpc.requests.at(-1)!;
+    assert.equal(write.options?.expectedGeneration, rpc.generation);
+    assert.deepEqual(write.params, { threadId: taskRef.threadId, model: "model", effort: "high" });
+  } finally { await owner.close(); }
+});
+
 test("predecessor source quarantine refuses cold reads and unlisted tasks without starting a backend", async () => {
   const rpc = new Rpc();
   const owner = Reflect.construct(AppServerProfileOwner,

@@ -4779,6 +4779,40 @@ test("a solo task chat omits attribution until a second author writes", async t 
   assert.deepEqual(s.desktop.submissions[2]!.author, { id: access.ownerId, name: "Owner User" });
 });
 
+test("restricted task commands from members never prepare a writer or become prompts", async t => {
+  const s = setup(t); const binding = s.attach();
+  let prepared = 0;
+  const manager = new TaskManager(access, s.desktop, s.chat, s.store, s.gate,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => { prepared++; throw new TaskNotOpenError(); });
+  const commands = ["/stop", "/model model-b high", " /goal\nresume", "/models 2", "/detach", "/files verify private", "/open", "/rename-vk"];
+  for (const text of commands) {
+    const input = { ...s.input(text, peerId), senderId: 999 };
+    await manager.handle(input);
+    await manager.handle(input);
+    await s.worker.flush();
+    const reply = s.chat.sent.at(-1)!.view.text;
+    assert.match(reply, /владельцу VKodex/u);
+    assert.doesNotMatch(reply, /private|model-b/u);
+    assert.equal(s.store.inputState(JSON.stringify([peerId, input.eventId])), "done");
+  }
+  assert.equal(s.chat.sent.length, commands.length);
+  assert.equal(prepared, 0);
+  assert.equal(s.desktop.submissions.length + s.desktop.queued.length + s.desktop.stops.length + s.desktop.selections.length, 0);
+  assert.equal(s.store.byPeer(peerId)?.id, binding.id);
+  assert.ok(s.store.byPeer(peerId)?.attached);
+});
+
+test("a known member command cannot steer an active task, but a path is still ordinary text", async t => {
+  const s = setup(t); s.attach();
+  s.desktop.details = { ...s.desktop.details, status: "running" };
+  for (const text of ["/stop", "/model model-b high", "/models/report.txt"]) {
+    await s.manager.handle({ ...s.input(text, peerId), senderId: 999 });
+  }
+  assert.deepEqual(s.desktop.submissions.map(entry => entry.text), ["/models/report.txt"]);
+  assert.equal(s.desktop.stops.length + s.desktop.selections.length, 0);
+});
+
 test("linked non-owner messages are attributed prompts while the manager stays private", async t => {
   const s = setup(t); s.attach();
   await s.manager.handle({ ...s.input("/list"), senderId: 999 });
