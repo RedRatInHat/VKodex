@@ -9928,6 +9928,45 @@ test("VK async question keeps a partial answer private without replay when the s
   assert.ok([...s.chat.sent, ...s.chat.edits].every(m => !m.view.text.includes("private draft")));
 });
 
+test("a member command quoted against a VK question cannot fill a partial or final answer", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.questions = pendingCodexQuestions(questionState(2));
+  s.manager.questions.observeQuestions(binding, s.desktop.questions);
+  await s.worker.flush();
+  const reply = (text: string, step: number) => ({ ...s.input(text, peerId), senderId: 999,
+    replyToMessageId: s.chat.sent.find(m => m.view.text.includes(`Question ${step}?`))!.handle.conversationMessageId });
+  for (const step of [1, 2]) {
+    const before = s.store.getValue(`questions:${binding.id}`);
+    const command = reply(step === 1 ? "/stop" : "/model model-b high", step);
+    await s.manager.handle(command);
+    await s.manager.handle(command);
+    await s.worker.flush();
+    assert.deepEqual(s.store.getValue(`questions:${binding.id}`), before);
+    assert.equal(s.store.inputState(JSON.stringify([peerId, command.eventId])), "done");
+    assert.equal(s.chat.sent.filter(m => m.view.text.includes("команда доступна только владельцу")).length, step);
+    assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length + s.desktop.stops.length + s.desktop.selections.length, 0);
+    await s.manager.handle(reply(step === 1 ? "First answer" : "/models/report.txt", step));
+    await s.worker.flush();
+  }
+  assert.deepEqual(s.desktop.questionAnswers.map(item => item.answers), [{ q0: "First answer", q1: "/models/report.txt" }]);
+});
+
+test("a member can refresh a quoted VK question or explicitly queue a slash prompt", async t => {
+  const s = setup(t), binding = s.attach();
+  s.desktop.details = { ...s.desktop.details, status: "running" };
+  s.desktop.questions = pendingCodexQuestions(questionState());
+  s.manager.questions.observeQuestions(binding, s.desktop.questions);
+  await s.worker.flush();
+  const replyToMessageId = s.chat.sent[0]!.handle.conversationMessageId;
+  for (const text of ["/questions", "/queue /model example"]) {
+    await s.manager.handle({ ...s.input(text, peerId), senderId: 999, replyToMessageId });
+    await s.worker.flush();
+  }
+  assert.ok(s.chat.sent.some(m => m.view.text.includes("Вопросов с кнопками")));
+  assert.deepEqual(s.desktop.queued.map(item => item.text), ["/model example"]);
+  assert.equal(s.desktop.questionAnswers.length + s.desktop.submissions.length, 0);
+});
+
 test("VK question buttons and quoted free text produce one complete native response", async t => {
   const s = setup(t); const binding = s.attach();
   const state = questionState(2); s.desktop.questions = pendingCodexQuestions(state);

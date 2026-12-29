@@ -206,8 +206,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     const text = input.text.trim();
     const queuedText = !input.action && !managerPeer ? queuedPrompt(text) : undefined;
     if (!acceptsSender(input, this.access)) return;
-    // Shared menu, question and suggestion handlers get first refusal. A
-    // reserved verb left over after those handlers is never a member prompt.
+    // A reserved verb is never a member prompt, even in a quoted reply.
     const memberCommand = !managerPeer && input.senderId !== this.access.ownerId && !input.action
       && input.conversationTitle === undefined && input.editOfMessageId === undefined && queuedText === undefined
       && text.startsWith("/") && taskCommandVerbs.has(text.split(/\s+/u, 1)[0]!);
@@ -364,6 +363,10 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         await this.panels.sharedMenu(input);
         finish(); return;
       }
+      // A quoted reply can persist a partial answer or send it to the agent.
+      // Only the shared refresh command may reach that handler as a command.
+      if (memberCommand && text !== sessionVerb("questions"))
+        throw new ActionRejectedError("Эта команда доступна только владельцу VKodex. Запрос агенту не отправлен. Открой /menu для просмотра.");
       if (!managerPeer && !input.action && queuedText === undefined) {
         answering = true;
         if (await this.questions.text(input, acknowledgeAnswer)) { finish(); return; }
@@ -393,7 +396,6 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         else if (managerPeer) await this.handleAction(input, action);
         else throw new ActionRejectedError("Эта кнопка доступна только в менеджере.");
       } else if (!managerPeer && input.senderId !== this.access.ownerId) {
-        if (memberCommand) throw new ActionRejectedError("Эта команда доступна только владельцу VKodex. Запрос агенту не отправлен. Открой /menu для просмотра.");
         await handleTask();
       } else if (input.attachments?.length || !await this.panels.text(input)) {
         if (managerPeer) await this.handleManager(input);

@@ -60,6 +60,48 @@ class AppServerChild extends EventEmitter {
   asChild(): ChildProcessWithoutNullStreams { return this as unknown as ChildProcessWithoutNullStreams; }
 }
 
+for (const mode of ["written", "write failure", "resolved before answer", "resolved during gate", "replacement"] as const) {
+  test(`profile question waits for its own transport receipt: ${mode}`, async t => {
+    const child = new AppServerChild();
+    const rpc = new AppServerConnection(() => child.asChild(), undefined, 1_000);
+    const owner = new AppServerProfileOwner("work", rpc);
+    t.after(() => owner.close());
+    const task = { sourceId: "work", hostId: "local", threadId: "own" };
+    const ask = (id: number | string) => child.send({ id, method: "item/tool/requestUserInput", params: {
+      threadId: task.threadId, turnId: "turn", itemId: "item-" + typeof id,
+      questions: [{ id: "choice", question: "Which one?" }],
+    } });
+    const resolve = (requestId: number | string) => child.send({ method: "serverRequest/resolved",
+      params: { threadId: task.threadId, requestId } });
+    await rpc.start();
+    ask(71);
+    const [first] = await owner.pendingQuestions(task);
+    assert.ok(first);
+    resolve("71");
+    assert.deepEqual(await owner.pendingQuestions(task), [first], "a string ID cannot withdraw a numeric request");
+    if (mode === "resolved before answer") resolve(71);
+    if (mode === "replacement") {
+      ask("71");
+      resolve(71);
+    }
+    if (mode === "write failure") child.stdin.end();
+    const answer = () => owner.answerQuestions(task, first, { choice: "Yes" }, "answer-1", async () => {
+      if (mode === "resolved during gate") resolve(71);
+    });
+    if (mode === "written") await answer();
+    else await assert.rejects(answer(), mode === "write failure" ? UncertainActionError : ActionRejectedError);
+    if (mode === "replacement") {
+      const [second] = await owner.pendingQuestions(task);
+      assert.ok(second);
+      assert.notEqual(second.fingerprint, first.fingerprint);
+      await owner.answerQuestions(task, second, { choice: "No" }, "answer-2", async () => {});
+    }
+    assert.deepEqual(await owner.pendingQuestions(task), []);
+    assert.deepEqual(child.messages.filter(m => m.result && (m.id === 71 || m.id === "71")).map(m => m.id),
+      mode === "written" ? [71] : mode === "replacement" ? ["71"] : []);
+  });
+}
+
 test("a paired answer stays uncertain through a generic RPC error, including invalid request from Core", async t => {
   const conflict = "Question already answered or pending in another client";
   for (const error of [{ code: -32603, message: "failed to steer turn" }, { code: -32600, message: "core error" },

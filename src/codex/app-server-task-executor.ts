@@ -5,7 +5,7 @@ import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailabl
 import { goalMatchesUpdate, normalizeTaskGoalUpdate, parseTaskGoal } from "../core/task-goals.js";
 import { taskInput, type TaskFileMode } from "../core/task-input.js";
 import { AppServerRejectedError, AppServerUnavailableError, AppServerUncertainError,
-  type AppServerEnvelope, type AppServerRpc } from "./app-server-connection.js";
+  type AppServerEnvelope, type AppServerRpc, type AppServerServerRequestContext } from "./app-server-connection.js";
 
 type JsonObject = Record<string, unknown>;
 const isObject = (value: unknown): value is JsonObject => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -25,6 +25,7 @@ interface PendingResume {
 
 interface PendingQuestion {
   readonly question: CodexQuestions;
+  readonly context: AppServerServerRequestContext;
   resolve(result: JsonObject): void;
   reject(error: Error): void;
 }
@@ -76,7 +77,7 @@ export class AppServerTaskExecutor {
   constructor(private readonly rpc: AppServerRpc, private readonly fileMode: TaskFileMode = "native") {
     this.unsubscribe = rpc.onNotification(notification => this.observe(notification));
     this.unsubscribeDisconnect = rpc.onDisconnect?.(error => this.connectionLost(error)) ?? (() => {});
-    rpc.onServerRequest(request => this.serverRequest(request));
+    rpc.onServerRequest((request, context) => this.serverRequest(request, context));
   }
 
   /** Invalidate the command subscription cache after observation is released.
@@ -482,6 +483,10 @@ export class AppServerTaskExecutor {
     this.questions.delete(key);
     this.notifyQuestions(key);
     pending.resolve({ answers: result });
+    // Resolving the handler only hands the reply to the connection. A failed
+    // write can be partial, so it must never lead to an automatic resubmission.
+    try { await pending.context.responseWritten; }
+    catch { throw new UncertainActionError(); }
   }
 
   async archiveRetryReady(task: TaskRef): Promise<boolean> {
@@ -761,8 +766,9 @@ export class AppServerTaskExecutor {
     }
   }
 
-  private serverRequest(request: AppServerEnvelope): Promise<JsonObject> {
+  private serverRequest(request: AppServerEnvelope, context: AppServerServerRequestContext): Promise<JsonObject> {
     if (request.method !== "item/tool/requestUserInput") return Promise.reject(new Error("Unsupported server request"));
+    if (context.signal.aborted) return Promise.reject(new Error("Question withdrawn"));
     const threadId = idOf(request.params.threadId); const turnId = idOf(request.params.turnId); const itemId = idOf(request.params.itemId);
     if (!threadId || !turnId || !itemId || !Array.isArray(request.params.questions) || !request.params.questions.length) {
       return Promise.reject(new Error("Malformed question"));
@@ -780,9 +786,14 @@ export class AppServerTaskExecutor {
     const key = threadId;
     const previous = this.questions.get(key);
     previous?.reject(new Error("Question replaced"));
-    return new Promise((resolve, reject) => {
-      this.questions.set(key, { question, resolve, reject }); this.notifyQuestions(key);
-    });
+    const withdraw = () => {
+      if (this.questions.get(key)?.context === context) this.retireQuestion(key, new Error("Question withdrawn"));
+    };
+    return new Promise<JsonObject>((resolve, reject) => {
+      this.questions.set(key, { question, context, resolve, reject });
+      context.signal.addEventListener("abort", withdraw, { once: true });
+      this.notifyQuestions(key);
+    }).finally(() => context.signal.removeEventListener("abort", withdraw));
   }
 
   private notifyQuestions(threadId: string): void {
