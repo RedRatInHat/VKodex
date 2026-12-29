@@ -6658,6 +6658,21 @@ test("submission waits for a transient active snapshot to settle before starting
   assert.equal(server.received.some(message => message.method === "thread-follower-steer-turn"), false);
 });
 
+test("a legacy submission honors the returned gate on the final access check", async () => {
+  const server = new Server();
+  server.dataState = state([], "completed");
+  const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+  const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+    () => new DesktopIpcClient(() => server, 100));
+  let checks = 0;
+  await assert.rejects(adapter.submitWithReceipt({ task, operationId: "stale", text: "test", beforeSend: async () => {
+    const attempt = ++checks;
+    return () => { if (attempt === 2) throw new ActionRejectedError("stale at dispatch"); };
+  } }), /stale at dispatch/u);
+  assert.equal(checks, 2);
+  assert.equal(server.received.some(m => m.method === "thread-follower-start-turn" || m.method === "thread-follower-steer-turn"), false);
+});
+
 test("submission waits for resynchronization between access checks and sends only from the fresh state", async () => {
   const server = new Server(); server.dataState = state([], "completed");
   let follows = 0; let checks = 0;
@@ -6861,7 +6876,7 @@ test("editing reports explicit stop and edit version refusals without falling ba
 });
 
 test("editing an active turn requires observed termination and renewed authority before replacing it", async () => {
-  for (const shape of ["still-running", "revoked", "stopped"]) {
+  for (const shape of ["still-running", "revoked", "before-stop", "before-edit", "stopped"]) {
     const server = new Server();
     const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: "inProgress",
       params: { clientUserMessageId: "vk-operation", input: [{ type: "text", text: "Old" }] }, items: [] };
@@ -6881,10 +6896,15 @@ test("editing an active turn requires observed termination and renewed authority
       () => new DesktopIpcClient(() => server, 100));
     const result = adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
       expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected",
-      beforeSend: async () => { if (interrupted && shape === "revoked") throw new ActionRejectedError("Revoked"); } });
+      beforeSend: async () => {
+        if (interrupted && shape === "revoked") throw new ActionRejectedError("Revoked");
+        return () => {
+          if (shape === (interrupted ? "before-edit" : "before-stop")) throw new ActionRejectedError("Route changed");
+        };
+      } });
     if (shape === "stopped") assert.equal((await result).turnId, "replacement-turn");
     else await assert.rejects(result, ActionRejectedError);
-    assert.equal(server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, 1);
+    assert.equal(server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, shape === "before-stop" ? 0 : 1);
     assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, shape === "stopped" ? 1 : 0);
   }
 });

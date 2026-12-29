@@ -101,7 +101,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
       let mode: "start" | "steer";
       try {
         currentMode();
-        await beforeSend?.();
+        const assertDestination = await beforeSend?.();
+        assertDestination?.();
         // Access checks can yield to a disconnect, resync, or a new desktop
         // turn. Revalidate after the last await, immediately before writing.
         mode = currentMode();
@@ -811,13 +812,15 @@ export class ConnectedDesktopTasks implements DesktopTasks {
           // Recover missing ownership only for new input, at most once per
           // request. A generic IPC error never justifies opening a window.
           if (!allowLaunch || !(error instanceof TaskNotOpenError) || !this.live?.launcher || opened) throw error;
-          await request.beforeSend?.();
+          const assertOpen = await request.beforeSend?.();
+          assertOpen?.();
           opened = true;
           await this.live.launcher.open(task);
           connection = await this.connectAfterLaunch(task);
         }
         const { client, subscription } = connection;
-        await request.beforeSend?.();
+        const assertConnected = await request.beforeSend?.();
+        assertConnected?.();
         return await this.withReadySubmission(subscription, allowEmpty, request.beforeSend, async (mode, owner) => {
           inputSent = true;
           if (mode === "start") {
@@ -912,7 +915,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         }
       };
       await verifyEditOwner(false);
-      await request.beforeSend?.();
+      let assertDestination = await request.beforeSend?.();
+      assertDestination?.();
       const latest = currentTarget();
       const needsStop = latest.status === "inProgress";
       if (needsStop) {
@@ -931,7 +935,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         while (currentTarget().status === "inProgress" && Date.now() < stopDeadline)
           await new Promise(resolve => setTimeout(resolve, 50));
         await verifyEditOwner(true);
-        await request.beforeSend?.();
+        assertDestination = await request.beforeSend?.();
+        assertDestination?.();
       }
       const settled = currentTarget();
       if (settled.status === "inProgress" || summarizeTurnState(subscription.current!).progress !== "none"

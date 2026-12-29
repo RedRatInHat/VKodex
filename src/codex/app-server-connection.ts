@@ -329,9 +329,12 @@ export class AppServerConnection implements AppServerRpc {
         // Without an explicit scoped receipt callback, the late response is ignored.
       }, options.timeoutMs ?? this.defaultTimeoutMs);
       timer.unref();
+      // Preserve the wire method. Both owner transports describe the same
+      // failed operation to the bridge.
+      const operation = method.replace(/^vkodex\/v1\/(?=turn\/(?:start|steer)$|thread\/settings\/update$)/u, "");
       this.pending.set(id, { mutating: options.mutating === true, generation, resolve, reject, timer,
-        rejectionMethod: ["initialize", "turn/start", "turn/steer", "thread/queue/add", "thread/settings/update"].includes(method)
-          ? method as NonNullable<AppServerRejectedError["requestMethod"]> : null,
+        rejectionMethod: ["initialize", "turn/start", "turn/steer", "thread/queue/add", "thread/settings/update"].includes(operation)
+          ? operation as NonNullable<AppServerRejectedError["requestMethod"]> : null,
         onResponseEnvelope: options.onResponseEnvelope, trace });
       if (options.withWriteGuard !== undefined) {
         let enteredWrite = false, wireFailed = false, callbackInvoked = false, invalid = false, active = true;

@@ -1344,6 +1344,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         throw new ActionRejectedError("Привязка задачи изменилась. Замена запроса остановлена.");
       assertReady();
     };
+    let reserved: ReturnType<BridgeStore["reserveEditReceipt"]> | undefined;
     const request = {
       task: binding, operationId: previous.operationId, expectedOperationId: previous.operationId,
       expectedTurnId: previous.turnId, text, ...(previous.author ? { author: previous.author } : {}),
@@ -1359,7 +1360,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
             || proof.inputDigest !== createHash("sha256").update(preparedText).digest("hex"))
             throw new ActionRejectedError("Не удалось подтвердить исходный запрос. Правка не отправлена.");
           const pendingEdit = { proof, generation, eventId: input.eventId, peerId: input.peerId, originalText: previous.text };
-          this.store.reserveEditReceipt(binding, pendingEdit, createHash("sha256").update(taskInput(previous).text).digest("hex"));
+          reserved = this.store.reserveEditReceipt(binding, pendingEdit, createHash("sha256").update(taskInput(previous).text).digest("hex"));
           this.store.saveEditableRequest(binding.id, { ...previous, mode: "unconfirmed", text, pendingEdit });
         }),
       },
@@ -1381,15 +1382,17 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     let result;
     try { result = await this.desktop.editLastUserTurn!(request); }
     catch (error) {
-      if (matches("unconfirmed")) {
-        if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError) {
-          this.store.atomic(() => {
-            const pending = this.store.editableRequest(binding.id)?.pendingEdit;
-            if (pending?.eventId === input.eventId) this.store.clearEditReceipt(pending.proof.operationId);
-            this.store.clearExpectedEditedUser(binding.id);
-            this.store.saveEditableRequest(binding.id, previous);
-          });
-        } else if (!this.store.editableRequest(binding.id)?.pendingEdit) this.store.clearExpectedEditedUser(binding.id);
+      if (error instanceof ActionRejectedError || error instanceof TaskNotOpenError) {
+        this.store.atomic(() => {
+          // A terminal refusal retires only this reservation even if the
+          // conversation moved on. Never restore controls on another stream.
+          if (reserved && this.store.hasEditReceipt(reserved)) this.store.clearEditReceipt(reserved.proof.operationId);
+          if (!matches("unconfirmed")) return;
+          this.store.clearExpectedEditedUser(binding.id);
+          this.store.saveEditableRequest(binding.id, previous);
+        });
+      } else if (matches("unconfirmed") && !this.store.editableRequest(binding.id)?.pendingEdit) {
+        this.store.clearExpectedEditedUser(binding.id);
       }
       throw error;
     }

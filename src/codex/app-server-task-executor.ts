@@ -281,17 +281,19 @@ export class AppServerTaskExecutor {
       if (error instanceof ActionRejectedError) throw error;
       const state = await this.interruptState(task.threadId, expectedTurnId);
       if (state === "stopped") return;
-      // A lost reply is never replayed. The immutable turn ID makes one retry
-      // safe only after an explicit rejection proves that the first request was
-      // not accepted and a read confirms that same turn is still running.
-      if (error instanceof AppServerUncertainError) throw new UncertainActionError();
-      if (!(error instanceof AppServerRejectedError) || state !== "running") throw operationError(error);
+      // The native listener can report an internal error after Core accepted
+      // the stop. Only an invalid request before admission allows one retry.
+      const uncertain = (cause: unknown) => cause instanceof AppServerUncertainError
+        || (cause instanceof AppServerRejectedError && cause.code !== -32600 && cause.code !== -32601 && cause.code !== -32602);
+      if (uncertain(error)) throw new UncertainActionError();
+      if (!(error instanceof AppServerRejectedError) || error.code !== -32600 || error.reason || state !== "running")
+        throw operationError(error);
       try { await send(); return; }
       catch (retryError) {
         if (retryError instanceof ActionRejectedError) throw retryError;
         const retryState = await this.interruptState(task.threadId, expectedTurnId);
         if (retryState === "stopped") return;
-        if (retryError instanceof AppServerUncertainError) throw new UncertainActionError();
+        if (uncertain(retryError)) throw new UncertainActionError();
         if (retryError instanceof AppServerRejectedError && retryState === "running") {
           throw new ActionRejectedError("Codex отклонил остановку; этот ход всё ещё выполняется.");
         }
@@ -317,12 +319,19 @@ export class AppServerTaskExecutor {
     this.assertWritable(request.task.threadId);
     const prepared = taskInput(request, this.fileMode);
     await this.resume(request.task);
-    await request.beforeSend?.();
-    this.assertWritable(request.task.threadId);
+    const generation = this.rpc.currentInitializedSession?.()?.generation;
+    const assertDestination = await request.beforeSend?.();
+    const assertBeforeWrite = () => {
+      assertDestination?.();
+      this.assertWritable(request.task.threadId);
+      if (this.rpc.currentInitializedSession && (generation === undefined || this.rpc.currentInitializedSession()?.generation !== generation))
+        throw new ActionRejectedError("Подключение Codex изменилось. Запрос в очередь не отправлен.");
+    };
+    assertBeforeWrite();
     try {
       const result = await this.rpc.request("thread/queue/add", {
         threadId: request.task.threadId, clientUserMessageId: request.operationId, input: [...prepared.input],
-      }, { mutating: true });
+      }, { mutating: true, assertBeforeWrite, ...(generation !== undefined ? { expectedGeneration: generation } : {}) });
       const queued = result.queuedSubmission;
       const id = isObject(queued) ? idOf(queued.id) : null;
       if (!id || !isObject(queued) || queued.clientUserMessageId !== request.operationId) throw new UncertainActionError();

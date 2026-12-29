@@ -2085,7 +2085,7 @@ export class BridgeStore {
   settleQueuedInput(bindingId: string, operationId: string): void {
     this.setValue(`queued-inputs:${bindingId}`, this.queuedInputs(bindingId).filter(item => item.operationId !== operationId));
   }
-  reserveEditReceipt(binding: Binding, pending: NonNullable<EditableVkRequest["pendingEdit"]>, originalDigest: string): void {
+  reserveEditReceipt(binding: Binding, pending: NonNullable<EditableVkRequest["pendingEdit"]>, originalDigest: string): EditReceipt {
     const { peerId, eventId, generation } = pending;
     const { threadId, sourceId, bindingId, expectedTurnId, expectedOperationId, generation: nativeGeneration,
       rollout, operationId, inputDigest } = pending.proof;
@@ -2095,6 +2095,7 @@ export class BridgeStore {
         rollout, operationId, inputDigest } };
     this.db.prepare("INSERT INTO bridge_values(key,value) VALUES (?,?)")
       .run(`pending-paired-edit:${operationId}`, JSON.stringify(receipt));
+    return receipt;
   }
   pendingEditReceipts(): readonly EditReceipt[] {
     const rows = this.db.prepare("SELECT key,value FROM bridge_values WHERE key GLOB 'pending-paired-edit:*'").all() as

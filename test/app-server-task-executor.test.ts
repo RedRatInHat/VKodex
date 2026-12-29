@@ -44,7 +44,7 @@ class FakeRpc implements AppServerRpc {
     if (method === "turn/interrupt") {
       const action = this.interruptPlan.shift() ?? "success";
       if (action.endsWith("stopped") || action === "success") this.activeTurnId = null;
-      if (action.startsWith("reject")) throw new AppServerRejectedError();
+      if (action.startsWith("reject")) throw new AppServerRejectedError(-32600);
       if (action.startsWith("uncertain")) throw new AppServerUncertainError();
       return {};
     }
@@ -719,6 +719,48 @@ test("App Server interrupt refuses to write through a replaced transport", async
     assert.equal(generation, 5);
     assert.equal(rpc.requests.some(item => item.method === "turn/interrupt"), false);
   } finally { executor.close(); }
+});
+
+test("App Server queue rechecks access and the resumed transport immediately before writing", async () => {
+  for (const loss of ["route", "generation", "none"]) {
+    const rpc = new FakeRpc();
+    let current = true, generation = 2;
+    Object.assign(rpc, { currentInitializedSession: () => ({ generation, initializeResult: {} }) });
+    const original = rpc.request.bind(rpc);
+    rpc.request = async (method, params, options) => {
+      if (method === "thread/queue/add") {
+        if (loss === "route") current = false;
+        if (loss === "generation") generation++;
+        options?.assertBeforeWrite?.();
+      }
+      return original(method, params, options);
+    };
+    const executor = new AppServerTaskExecutor(rpc);
+    try {
+      const queued = executor.queue({ ...request(), beforeSend: async () => () => {
+        if (!current) throw new ActionRejectedError("stale route");
+      } });
+      if (loss === "none") assert.equal(await queued, "queue-1");
+      else await assert.rejects(queued, loss === "route" ? /stale route/u : /Подключение Codex изменилось/u);
+      const writes = rpc.requests.filter(item => item.method === "thread/queue/add");
+      assert.equal(writes.length, loss === "none" ? 1 : 0);
+      if (writes.length) assert.equal(writes[0]?.options.expectedGeneration, 2);
+    } finally { executor.close(); }
+  }
+});
+
+test("App Server interrupt never repeats a possible post-submit error", async () => {
+  for (const code of [-32603, null, "unknown", "-32600"]) {
+    const rpc = new FakeRpc(); rpc.activeTurnId = "started-turn";
+    rpc.failMethod = "turn/interrupt";
+    rpc.fail = new AppServerRejectedError(code);
+    const executor = new AppServerTaskExecutor(rpc);
+    try {
+      await assert.rejects(executor.interrupt(task), UncertainActionError);
+      assert.equal(rpc.requests.filter(item => item.method === "turn/interrupt").length, 1);
+      assert.equal(rpc.activeTurnId, "started-turn");
+    } finally { executor.close(); }
+  }
 });
 
 test("App Server interrupt never retries an uncertain running turn", async () => {

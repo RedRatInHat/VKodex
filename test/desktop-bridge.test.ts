@@ -1096,6 +1096,39 @@ test("paired VK edits reconcile after a lost response only for the unchanged bin
   }
 });
 
+test("a late edit refusal cleans only its own receipt after reattachment", async t => {
+  for (const refusal of [true, false]) {
+    const store = new BridgeStore();
+    t.after(() => store.close());
+    const desktop = new Desktop();
+    const binding = store.ensureBinding(task);
+    store.setChat(binding.id, peerId, 17);
+    const manager = new TaskManager(access, desktop, new Chat(), store, new AccessGate(access, store));
+    const input = { eventId: "message:41", peerId, senderId: access.ownerId, text: "Earlier request" };
+    await manager.handle(input);
+    const old = store.editableRequest(binding.id)!;
+    const next = { ...old, text: "Other request", messageId: 42, operationId: randomUUID(), turnId: randomUUID() };
+    const edit = { ...input, text: "Updated", editOfMessageId: 41, eventId: "message-edit:41:late", vkEditedAt: 8 };
+    const operationId = randomUUID();
+    desktop.editLastUserTurn = async request => {
+      const guard = await request.beforeSend!();
+      guard?.();
+      request.nativeEdit!.reserve({ operationId, threadId: binding.threadId, bindingId: binding.id, sourceId: binding.sourceId ?? "",
+        expectedOperationId: old.operationId, expectedTurnId: old.turnId!, generation: randomUUID(), rollout: randomUUID(),
+        inputDigest: createHash("sha256").update(desktopTaskInput(request).text).digest("hex") });
+      store.stopStreaming(binding.id);
+      store.setAttached(binding.id, true);
+      store.saveEditableRequest(binding.id, next);
+      if (refusal) throw new ActionRejectedError("confirmed refusal");
+      throw new UncertainActionError();
+    };
+    await manager.handle(edit);
+    assert.equal(store.inputState(JSON.stringify([peerId, edit.eventId])), refusal ? "done" : "uncertain");
+    assert.deepEqual(store.editableRequest(binding.id), next);
+    assert.deepEqual(store.pendingEditReceipts().map(r => r.proof.operationId), refusal ? [] : [operationId]);
+  }
+});
+
 test("a disconnected edit retains a read-only receipt and settles only its original inbox", async t => {
   for (const outcome of ["accepted", "unchanged", "lost again", "wrong proof", "rotate during read", "next peer", "wrong digest", "paused"]) {
     const dir = await mkdtemp(path.join(os.tmpdir(), "vkodex-edit-receipt-"));

@@ -736,6 +736,26 @@ test("account model rejection retains only a fixed reason and actual backend gen
   }
 });
 
+test("Companion preserves wire names and classifies the same model error as direct RPC", async () => {
+  const child = new AppServerChild();
+  const connection = new AppServerConnection(() => child.asChild());
+  const message = "The 'sample' model is not supported when using Codex with a ChatGPT account.";
+  child.respond = input => input.method === "initialize" ? { id: input.id, result: {} } : { id: input.id, error: { code: -32600, message } };
+  try {
+    for (const method of ["turn/start", "turn/steer", "thread/settings/update"]) {
+      for (const prefix of ["", "vkodex/v1/", "other/v1/", "vkodex/v1/vkodex/v1/"]) {
+        await assert.rejects(connection.request(prefix + method, {}, { mutating: true }), error => {
+          assert.ok(error instanceof AppServerRejectedError);
+          assert.equal(error.reason, "model-not-supported-for-account");
+          assert.equal(error.requestMethod, !prefix || prefix === "vkodex/v1/" ? method : null);
+          return true;
+        });
+        assert.equal(child.messages.at(-1)?.method, prefix + method);
+      }
+    }
+  } finally { await connection.close(); }
+});
+
 test("throwing raw response callback cannot lose the worker, response, or next notification", async () => {
   const child = new AppServerChild();
   child.respond = message => message.method === "thread/read" ? null
