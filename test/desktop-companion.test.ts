@@ -94,8 +94,8 @@ test("pairing grants last-message edits only by explicit opt-in on dynamically b
 
 test("supported client versions resolve to distinct pinned installation directories", () => {
   const tagged = new Map([
-    ["0.177.1", "d319c7c39967cb35dccefa785dbbe1c1d49444bd"],
-    ["0.180.0-alpha.5.1", "5b3220d0b07d63bc0b52466a946a368e992829fc"],
+    ["0.177.1", "6d306d9fdc08d29abda301ae1e5bee520006ea17"],
+    ["0.180.0-alpha.5.1", "d50db14eb8ead901da4e8e7eaeb462f500868f9c"],
   ]);
   const resolve = (version: string) => {
     const result = spawnSync(process.execPath, [companionScript, "resolve", "--version", version], {

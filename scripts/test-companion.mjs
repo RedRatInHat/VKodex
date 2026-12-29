@@ -702,6 +702,16 @@ async function testQuestionRace() {
     const card = pending[0];
     assert.equal(card.turnId, turn.id);
     assert.equal(card.questions.length, 1);
+    // Simulate a delayed request after the primary won the idle-to-running
+    // race. A secondary start must not silently steer this live turn.
+    if (first === "primary") {
+      const refused = { name: "AppServerRejectedError", code: -32600 };
+      await assert.rejects(B.request("turn/start", {
+        threadId, clientUserMessageId: randomUUID(), input: txt("delayed-vk-start"),
+      }), refused);
+      await assert.rejects(B.request("turn/interrupt", { threadId, turnId: seed.turn.id }), refused);
+      assert.equal(seen(seenA, "turn/completed", turn.id), false);
+    }
     const q = card.questions[0];
     const steer = (rpc, answer) => rpc.request("turn/steer", {
       threadId, expectedTurnId: turn.id, clientUserMessageId: randomUUID(),
@@ -732,6 +742,10 @@ async function testQuestionRace() {
     instant = false;
     const { data } = await A.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "full" });
     assert.equal(data[0].id, turn.id);
+    if (first === "primary") {
+      assert.equal(data[0].status, "completed");
+      check("the manual turn survived a stale start and interrupt", !JSON.stringify(data[0]).includes("delayed-vk-start"));
+    }
     const rows = data[0].items.flatMap(item => item.type === "userMessage" ? parseAsyncQuestionReply(item.content) : []);
     assert.deepEqual(rows, [{ questionItemId: q.id, question: q.title, answer: expected }]);
     check(first + " leaves exactly one accepted answer", true);
