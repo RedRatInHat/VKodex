@@ -6042,6 +6042,61 @@ test("old thinking deletion retries safely without duplicating an ambiguous indi
   assert.equal(s.store.pendingDeliveries().filter(item => item.kind === "delete").length, 0);
 });
 
+test("two missed VK lookups do not spend the indicator delete budget after a database restart", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vk-activity-receipt-"));
+  const file = path.join(root, "delivery.sqlite");
+  const chat = new Chat();
+  let time = 200_000;
+  const now = () => time;
+  const first = new BridgeStore(file);
+  const binding = first.ensureBinding(task);
+  first.setChat(binding.id, peerId, 17);
+  try {
+    chat.lostSendResponse = true;
+    new TaskActivity(first, now).observe(binding.id, "running", "turn");
+    await new DeliveryWorker(chat, first, new AccessGate(access, first), 0, now).flush();
+    for (let i = 0; i < 10; i++) first.enqueue("health-alert:" + i + ":failed", access.ownerId, { text: "Old" });
+    for (const d of first.pendingDeliveries()) if (d.peerId === access.ownerId) assert.ok(first.sending(d));
+    first.enqueue("progress", peerId, { text: "Progress" }, binding.id);
+    new TaskActivity(first, now).observe(binding.id, "running", "turn");
+  } finally { first.close(); }
+  const store = new BridgeStore(file);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, maxRetries: 3 }); });
+  store.recover();
+  // Recovery intentionally retires unverified frames until a live observation.
+  new TaskActivity(store, now).observe(binding.id, "running", "turn");
+  const worker = new DeliveryWorker(chat, store, new AccessGate(access, store), 0, now);
+  const prior = chat.sent[0]!;
+  const lookup = chat.findSent.bind(chat);
+  let reads = 0, healthReads = 0;
+  chat.findSent = async (...args) => {
+    if (args[0] === access.ownerId) { healthReads++; return null; }
+    assert.equal(chat.sent.at(-1)!.view.text, "Progress");
+    return ++reads <= 2 ? null : lookup(...args);
+  };
+  chat.failDeletes = true;
+  for (let flush = 0; flush < 4; flush++) {
+    time += 70_000;
+    await worker.flush();
+    if (!flush) assert.deepEqual([reads, healthReads], [1, 3]);
+    assert.equal(chat.sent.filter(item => item.view.activityStatus === "running").length, 1);
+    assert.equal(store.pendingDeliveries().filter(d => d.kind === "delete").length, 1);
+  }
+  assert.equal(reads, 3);
+  assert.ok(chat.sent.some(item => item.view.text === "Progress"));
+  assert.equal(chat.sendAttempts.filter(attempt => attempt.randomId === prior.randomId).length, 1);
+  chat.failDeletes = false;
+  time += 70_000;
+  await worker.flush();
+  assert.deepEqual(chat.deletes, [prior.handle]);
+  await worker.flush();
+  await worker.flush();
+  assert.equal(chat.sent.filter(item => item.view.activityStatus === "running").length, 2);
+  assert.equal(store.pendingDeliveries().length, 10);
+  assert.equal(store.pendingDeliveries("unconfirmed").length, 10);
+  assert.ok(chat.sendAttempts.every(item => item.peerId === peerId));
+});
+
 test("unsupported indicator deletion is abandoned without blocking the delivery queue", async t => {
   const s = setup(t); const binding = s.attach(); const activity = new TaskActivity(s.store, s.now, 6_000);
   activity.observe(binding.id, "running", "turn"); await s.worker.flush();

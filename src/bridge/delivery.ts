@@ -27,7 +27,7 @@ class SupersededDelivery extends Error {}
 export class DeliveryWorker {
   private flushing: Promise<void> | null = null;
   private readonly lastCommentaryEdit = new Map<string, number>();
-  private readonly retries = new Map<number, { attempts: number; after: number }>();
+  private readonly retries = new Map<number, { attempts: number; after: number; deleting?: boolean }>();
 
   constructor(
     private readonly chat: BridgeChat,
@@ -197,11 +197,14 @@ export class DeliveryWorker {
     const pending = this.store.pendingDeliveries();
     // Moving a running indicator is a delete followed by a new send. Old
     // health lookups and frames can otherwise consume every slot before the
-    // delete. Promote one known message per batch, behind interactive replies.
+    // delete. Prefer a known message, otherwise let one lost receipt be
+    // reconciled. Both stay behind interactive replies.
     const retiring = pending.filter(d => d.kind === "delete" && d.bindingId && (d.handle || d.firstView)
       && d.key.startsWith(`activity:${d.bindingId}:`) && d.view.activityStatus === "running");
-    const cleanup = retiring.find(d => d.handle && this.now() >= (this.retries.get(d.id)?.after ?? 0)
-      && this.active(d));
+    const ready = (d: Delivery) => this.now() >= (this.retries.get(d.id)?.after ?? 0) && this.active(d);
+    const cleanup = retiring.find(d => d.handle && ready(d)) ??
+      retiring.find(d => !d.handle && ready(d) && !this.store.readbackConflict(d) &&
+        !this.store.readbackDenial(d, this.gate.access));
     const priority = (d: Delivery) => {
       if (d === cleanup) return 1;
       if (d.kind !== "send" && d.kind !== "panel") return 3;
@@ -307,14 +310,18 @@ export class DeliveryWorker {
           return;
         }
         this.store.recordDeliveryFailure(delivery, "transient", undefined, this.now());
-        // Reconcile the old send or retry the edit. Never emit another message.
-        const attempts = (this.retries.get(delivery.id)?.attempts ?? 0) + 1;
+        // A moved frame keeps its delivery ID. An earlier send, edit or
+        // history lookup failure must not spend the delete retry budget.
+        // present() may have found and saved the handle in this very attempt.
+        const deleting = delivery.kind === "delete" && !!this.store.deliveryHandle(delivery.key);
+        const prior = this.retries.get(delivery.id);
+        const attempts = (prior?.deleting === deleting ? prior.attempts : 0) + 1;
         // Cleanup is best-effort. A community that cannot delete for everyone
         // must not accumulate an immortal queue or block normal VK delivery.
-        if (delivery.kind === "delete" && attempts >= 3 && this.store.deliveryHandle(delivery.key)) {
+        if (deleting && attempts >= 3) {
           this.store.completed(delivery); this.retries.delete(delivery.id); continue;
         }
-        this.retries.set(delivery.id, { attempts, after: this.now() + Math.min(60_000, 1_000 * 2 ** Math.min(attempts - 1, 6)) });
+        this.retries.set(delivery.id, { attempts, deleting, after: this.now() + Math.min(60_000, 1_000 * 2 ** Math.min(attempts - 1, 6)) });
       } finally {
         releaseFrame?.();
       }
