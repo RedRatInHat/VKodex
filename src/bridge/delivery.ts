@@ -194,15 +194,22 @@ export class DeliveryWorker {
   // background updates, admit new replies behind the original foreground
   // batch. Keep the same attempt budget and blocked lanes across both.
   private *batch(attempts: () => number) {
-    // Reconciling earlier manager alerts can consume an entire batch after a
-    // restart. Keep first sends and the store's order within each lane intact.
+    const pending = this.store.pendingDeliveries();
+    // Moving a running indicator is a delete followed by a new send. Old
+    // health lookups and frames can otherwise consume every slot before the
+    // delete. Promote one known message per batch, behind interactive replies.
+    const retiring = pending.filter(d => d.kind === "delete" && d.bindingId && (d.handle || d.firstView)
+      && d.key.startsWith(`activity:${d.bindingId}:`) && d.view.activityStatus === "running");
+    const cleanup = retiring.find(d => d.handle && this.now() >= (this.retries.get(d.id)?.after ?? 0)
+      && this.active(d));
     const priority = (d: Delivery) => {
-      if (d.kind !== "send" && d.kind !== "panel") return 2;
+      if (d === cleanup) return 1;
+      if (d.kind !== "send" && d.kind !== "panel") return 3;
       if (d.kind === "send" && d.firstView && !d.handle && d.bindingId === null &&
-          d.peerId === this.gate.access.ownerId && d.key.startsWith("health-alert:")) return 1;
+          d.peerId === this.gate.access.ownerId && d.key.startsWith("health-alert:")) return 2;
       return 0;
     };
-    const pending = this.store.pendingDeliveries().sort((a, b) => priority(a) - priority(b));
+    pending.sort((a, b) => priority(a) - priority(b));
     let cursor = pending.reduce((id, entry) => Math.max(id, entry.id), 0);
     let checked = 0;
     for (const delivery of pending) {
@@ -215,6 +222,11 @@ export class DeliveryWorker {
         }
         checked = attempts();
       }
+      // The delete may still be backing off, awaiting a receipt, or have
+      // failed earlier in this batch. Never hold answers or unrelated chats.
+      if (delivery.kind === "activity" && !delivery.handle && !delivery.firstView
+        && delivery.view.activityStatus === "running" && retiring.some(old =>
+          old.bindingId === delivery.bindingId && old.peerId === delivery.peerId && this.store.isPending(old))) continue;
       yield delivery;
     }
   }
