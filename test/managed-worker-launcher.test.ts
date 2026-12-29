@@ -518,8 +518,10 @@ test('ready guard rejects async write before entry and classifies write failure 
   } finally { f.store.close(); }
 });
 
-test('ready guard close ambiguity is unknown after callback, not-dispatched before callback', () => {
+test('ready guard close ambiguity is unknown after callback, not-dispatched before callback', t => {
   const f = readyClaimFixture(); let writes = 0;
+  // Keep scheduler stalls from expiring the claim before the close fault is exercised.
+  t.mock.method(performance, 'now', () => 0);
   const prototype = DatabaseConstructor.prototype;
   const close = prototype.close;
   prototype.close = function () { close.call(this); throw new Error('close ambiguous'); };
@@ -532,6 +534,30 @@ test('ready guard close ambiguity is unknown after callback, not-dispatched befo
     error => error instanceof claimReadback.ManagedWorkerClaimDispatchError && error.outcome === 'not-dispatched');
     assert.equal(writes, 1);
   } finally { prototype.close = close; f.store.close(); }
+});
+
+test('ready guard deadline prevents a late write and preserves ambiguity after entry', t => {
+  const f = readyClaimFixture();
+  let writes = 0;
+  let now = 0;
+  let step = 100;
+  t.mock.method(performance, 'now', () => {
+    const at = now;
+    now += step;
+    return at;
+  });
+  try {
+    assert.throws(() => claimReadback.withReadyManagedWorkerClaimDispatch(f.reference, f.ready,
+      'own-task', 'source', f.claim.revision, () => { writes++; }),
+    error => error instanceof claimReadback.ManagedWorkerClaimDispatchError && error.outcome === 'not-dispatched');
+    assert.equal(writes, 0);
+
+    step = 0;
+    assert.throws(() => claimReadback.withReadyManagedWorkerClaimDispatch(f.reference, f.ready,
+      'own-task', 'source', f.claim.revision, () => { writes++; now += 100; }),
+    error => error instanceof claimReadback.ManagedWorkerClaimDispatchError && error.outcome === 'unknown');
+    assert.equal(writes, 1);
+  } finally { f.store.close(); }
 });
 
 test('ready operation guard refuses stale original stream generation with unchanged claim revision', () => {
