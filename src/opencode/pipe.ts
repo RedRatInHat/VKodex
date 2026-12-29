@@ -199,6 +199,12 @@ export async function verifyInputUpgrade(directory: string, approval: string, ac
   return { pin, history, revision, recheck };
 }
 
+// A protocol-only update cannot add a grant or substitute a different root.
+export async function verifyProtocolSource(directory: string, approval: string, activation: string, hostPid: number) {
+  const { pin, revision, recheck } = await verifySource(directory, approval, activation, hostPid, "protocol");
+  return { pin, revision, recheck };
+}
+
 // Operator rotations must account for every prior approval. A partial
 // directory read is safe for startup discovery but never for a transfer.
 export async function verifiedChildren(root: string, parent: Pair["pin"], hostPid: number) {
@@ -218,12 +224,13 @@ export async function verifiedChildren(root: string, parent: Pair["pin"], hostPi
 }
 
 async function verifySource(directory: string, approval: string, activation: string, hostPid: number,
-  use: "model" | "creation" | "add-creation" | "change-inputs" | "child") {
+  use: "model" | "creation" | "add-creation" | "change-inputs" | "child" | "protocol") {
   const pair = await readPair(directory);
   try {
     const { settings, approved, ready } = pair;
     const { renewal, ownerText } = settings.pin;
-    const granted = use === "child" ? "receipt" in settings.pin.witness && settings.source === activation :
+    const granted = use === "protocol" ? ownerText && !("receipt" in settings.pin.witness) :
+      use === "child" ? "receipt" in settings.pin.witness && settings.source === activation :
       use === "change-inputs" ? renewal && ownerText?.models :
       use === "model" ? renewal && !ownerText?.models :
       use === "add-creation" ? renewal && ownerText?.models && !ownerText.createSession : ownerText?.createSession;

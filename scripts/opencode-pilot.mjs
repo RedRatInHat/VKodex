@@ -12,7 +12,7 @@ import { DefaultFilesystem } from "../dist/src/desktop/managed-worker-private-st
 import { prepareProviderDataDirectory } from "../dist/src/desktop/runtime-lease.js";
 import { readWindowsProcessIdentityAsync } from "../dist/src/desktop/windows-process-identity.js";
 import { commission, directoryId, inspectPilotHost, verifiedChildren, verifyCreationSource, verifyCreationUpgrade,
-  verifyInputUpgrade, verifyModelSource } from "../dist/src/opencode/pipe.js";
+  verifyInputUpgrade, verifyModelSource, verifyProtocolSource } from "../dist/src/opencode/pipe.js";
 import { checkpointDigest } from "../dist/src/opencode/session.js";
 import { relayDigest } from "../dist/src/opencode/desktop-plugin.js";
 import { desktopWitness, existingProjectID, pilotPin, pilotProtocol, pinHash, renewalScope } from "../dist/src/opencode/pilot.js";
@@ -77,6 +77,18 @@ async function bundle(input) {
   return result.outputFiles[0].contents;
 }
 
+async function publishPlugin(root, stage, nextStart) {
+  const entry = nextStart ? "nextStartPlugin" : "projectPlugin";
+  const data = await bundle({
+    stdin: { resolveDir: base, contents: 'import { ' + entry + ' } from "./dist/src/opencode/project-plugin.js";' +
+      "export const VKodexPilot = " + entry + "(" + JSON.stringify(stage) + ");" },
+  });
+  const pluginSha256 = sha(data);
+  const module = path.join(root, entryName(pluginSha256));
+  await fs.writeExclusive(module, data);
+  return { module, pluginSha256 };
+}
+
 async function stageRelay(root) {
   const directory = path.join(root, "runtime");
   await mkdir(directory);
@@ -123,7 +135,19 @@ async function priorApproval(directory, peer) {
     target.projectID === (stage.existing?.projectID ?? "global"));
   if (stage.existing) check(target.sessionID === stage.existing.sessionID &&
     JSON.stringify(witness.prefixIds ?? []) === JSON.stringify(stage.existing.prefixIds));
-  return { pin, root, stage, token };
+  const record = { pin, root, stage, token };
+  // The original registration remains the sole authority. Only the new
+  // executable paths and checksums can come from the transition receipt.
+  const update = path.join(root, "protocol-13");
+  const receipt = path.join(update, "prepared.json");
+  if (stage.protocol !== "vkodex.opencode/12" || !await exists(receipt)) return record;
+  check(await external(update) === update);
+  const proof = header.pick({ pluginSha256: true, relaySha256: true }).extend({
+    origin: z.string(), checkpoint: z.string(), protocol: z.literal(pilotProtocol),
+  }).strict().parse(JSON.parse(Buffer.from(await fs.readProtectedFile(receipt)).toString("utf8")));
+  check(proof.origin === stageIdentity(record));
+  return { ...record, stage: { ...stage, protocol: proof.protocol, pluginSha256: proof.pluginSha256,
+    relaySha256: proof.relaySha256, previousPlugin: stage.pluginSha256 }, checkpoint: proof.checkpoint };
 }
 
 async function inspect(file, directory, peer) {
@@ -132,7 +156,12 @@ async function inspect(file, directory, peer) {
   return inspectOpenCodeJournal(file, target, ownerText, witness.prefixIds);
 }
 
+function stageIdentity({ stage, token, pin }) {
+  return sha(JSON.stringify([stage, token, pinHash(pin)]));
+}
+
 async function verifyStageFiles(root, stage) {
+  if (stage.previousPlugin) root = await external(path.join(root, "protocol-13"));
   const entry = path.join(root, entryName(stage.pluginSha256));
   const stat = await lstat(entry);
   check(stat.isFile() && stat.nlink === 1 &&
@@ -148,16 +177,80 @@ async function verifyProjectEntry(root, stage, replaced) {
   check(stat.isFile() && stat.nlink === 1 && stat.size <= 1_048_576);
   const { plugin } = JSON.parse(await readFile(config, "utf8"));
   check(Array.isArray(plugin) && plugin.filter(item => item === expected).length === 1);
+  const excluded = [];
+  if (stage.previousPlugin) excluded.push(path.join(root, entryName(stage.previousPlugin)));
   if (replaced) {
-    const old = path.join(replaced.root, entryName(replaced.stage.pluginSha256));
+    excluded.push(fileURLToPath(await verifyStageFiles(replaced.root, replaced.stage)));
+    if (replaced.stage.previousPlugin) excluded.push(path.join(replaced.root, entryName(replaced.stage.previousPlugin)));
+  }
+  if (excluded.length) {
+    excluded.push(fileURLToPath(expected));
     for (const item of plugin) {
+      if (item === expected) continue;
       const ref = Array.isArray(item) ? item[0] : item;
       check(typeof ref === "string");
-      if (ref === expected) continue;
-      const entry = /^file:/i.test(ref) ? fileURLToPath(ref) : path.resolve(stage.existing.directory, ref);
-      check(path.relative(old, entry) && path.relative(fileURLToPath(expected), entry));
+      const entry = /^file:/i.test(ref) ? fileURLToPath(ref) : path.resolve(path.dirname(config), ref);
+      check(excluded.every(old => path.relative(old, entry)));
     }
   }
+  return expected;
+}
+
+// Prepare an immutable plugin beside a permanent protocol-12 registration.
+// Nothing here replaces opencode.json, rotates private state or writes to SQLite.
+// Recheck all sessions before cutover, including children with their own controls.
+async function protocolUpdate(prepare, file, directory, peer, hostId) {
+  check(pilotProtocol === "vkodex.opencode/13" && path.isAbsolute(file) && /^[1-9]\d{0,8}$/u.test(hostId));
+  const record = await priorApproval(directory, peer);
+  const { pin, root, stage, token } = record;
+  check(pin.expires === null && !await exists(path.join(root, "stopped")));
+  const prepared = !!stage.previousPlugin;
+  check(prepared || stage.protocol === "vkodex.opencode/12");
+  check(prepare || prepared);
+  const priorPath = path.join(root, entryName(stage.previousPlugin ?? stage.pluginSha256));
+  if (prepare && prepared) {
+    await verifyStageFiles(root, stage);
+    await verifyProjectEntry(root, header.extend({ protocol: z.literal("vkodex.opencode/12") })
+      .parse(JSON.parse(Buffer.from(await fs.readProtectedFile(path.join(root, "stage.json"))).toString("utf8"))));
+  } else await verifyProjectEntry(root, stage);
+  const approved = await verifyProtocolSource(path.join(root, "private"), pinHash(pin), token, Number(hostId));
+  const children = await verifiedChildren(root, pin, Number(hostId));
+  const all = [approved, ...children];
+  const { inspectBinding, requireIdle } = await import("../dist/src/opencode/inspection.js");
+  const { default: Database } = await import("better-sqlite3");
+  const snapshot = () => {
+    const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
+    try {
+      return db.transaction(() => sha(JSON.stringify(all.map(({ pin: member, revision, recheck }) => {
+        recheck();
+        const { target, ownerText, witness } = member;
+        const { summary, binding } = inspectBinding(db, target, ownerText, witness.prefixIds, witness.receipt);
+        requireIdle(summary);
+        check(!summary.checkpoint.unsettled);
+        return [pinHash(member), revision, binding, summary.checkpoint.digest, summary.operations];
+      }))))();
+    } finally { db.close(); }
+  };
+  const checkpoint = snapshot();
+  const output = path.join(root, "protocol-13");
+  if (!prepared) {
+    check(!await exists(output));
+    await fs.ensureProtectedDirectory(output);
+    const loader = { root, project: pin.target.directory, existing: stage.existing, pid: pin.pid, ppid: pin.ppid,
+      expires: null, pairing: path.join(root, "private"), executable: process.execPath, ...await stageRelay(output) };
+    const { pluginSha256 } = await publishPlugin(output, loader, false);
+    check(stageIdentity(await priorApproval(directory, peer)) === stageIdentity(record));
+    await verifyProjectEntry(root, stage);
+    check(snapshot() === checkpoint);
+    await json(path.join(output, "prepared.json"), { origin: stageIdentity(record), checkpoint,
+      protocol: pilotProtocol, pluginSha256, relaySha256: loader.relaySha256 });
+  }
+  const current = await priorApproval(directory, peer);
+  check(current.stage.previousPlugin && current.checkpoint === checkpoint && pinHash(current.pin) === pinHash(pin));
+  const plugin = await verifyStageFiles(root, current.stage);
+  if (!prepare) await verifyProjectEntry(root, current.stage);
+  check(snapshot() === checkpoint);
+  return { previous: pathToFileURL(priorPath).href, plugin, registrations: all.length, selected: !prepare };
 }
 
 // An optional host ID adds a protected registration check. Neither mode starts
@@ -326,14 +419,7 @@ async function prepare(parent, hostId, appId, { previous, nextStart } = {}, exis
   if (!existing) await mkdir(project);
   const stage = { root, project, existing, pid: host.pid, ppid: app.pid, expires: null,
     pairing: path.join(root, "private"), executable: process.execPath, ...await stageRelay(root) };
-  const entry = nextStart ? "nextStartPlugin" : "projectPlugin";
-  const data = await bundle({
-    stdin: { resolveDir: base, contents: 'import { ' + entry + ' } from "./dist/src/opencode/project-plugin.js";' +
-      "export const VKodexPilot = " + entry + "(" + JSON.stringify(stage) + ");" },
-  });
-  const pluginSha256 = sha(data);
-  const module = path.join(root, entryName(pluginSha256));
-  await fs.writeExclusive(module, data);
+  const { module, pluginSha256 } = await publishPlugin(root, stage, nextStart);
   const record = header.parse({ existing, source, host, app, expires: stage.expires, createdLinks: true, createdCapabilities: true,
     ...(previous ? { renewalOf: pinHash(previous) } : {}),
     protocol: pilotProtocol, relaySha256: stage.relaySha256, pluginSha256 });
@@ -501,7 +587,8 @@ async function installChild(root, parent, candidate, host, app, verify) {
 
 try {
   const [command, ...args] = process.argv.slice(2);
-  check((command === "prepare-project" && args.length === 7) || (command === "pair-created" && [6, 7].includes(args.length)) ||
+  check((["prepare-protocol", "check-protocol"].includes(command) && args.length === 4) ||
+    (command === "prepare-project" && args.length === 7) || (command === "pair-created" && [6, 7].includes(args.length)) ||
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (command === "inspect-models" && [5, 6].includes(args.length)) ||
     (command === "prepare-models" && args.length === 8) ||
@@ -524,6 +611,7 @@ try {
   const result = command === "prepare-data" ? await prepareData(args[0]) : command === "trace"
     ? (await import("../dist/src/opencode/journal.js")).traceOpenCode(args[0], Number(args[1]), Number(args[2]))
     : command === "inspect" ? await inspect(...args)
+    : ["prepare-protocol", "check-protocol"].includes(command) ? await protocolUpdate(command === "prepare-protocol", ...args)
     : command === "pair-created" ? await pairCreated(...args)
     : request && command.startsWith("inspect-") ? await inspectAccess(request, ...args)
     : request && command.startsWith("prepare-") ? await prepareAccess(request, ...args)
