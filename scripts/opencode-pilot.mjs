@@ -196,6 +196,20 @@ async function verifyProjectEntry(root, stage, replaced) {
   return expected;
 }
 
+// Old Desktop prompts may have proof only in the sealed renewal. A protocol
+// switch cannot manufacture that proof or extend it past the original window.
+// On attach, verifyPreviousWindow also checks the actual text, part and reply.
+function checkProtocolHistory(member, { binding, checkpoint, window }) {
+  const unpinned = checkpoint.observed.filter(row => !row.settled);
+  if (!unpinned.length) return;
+  const evidence = member.renewal;
+  check(evidence && evidence.bindingId === binding.id && window?.observed === evidence.observed);
+  const observed = checkpoint.observed.slice(0, evidence.observed);
+  check(observed.length === evidence.observed && checkpointDigest({ ...checkpoint, observed }) === evidence.checkpoint);
+  check(checkpoint.observed.slice(evidence.observed).every(row => row.settled));
+  check(unpinned.length === evidence.legacy.length && unpinned.every((row, i) => row.id === evidence.legacy[i].id));
+}
+
 // Prepare an immutable plugin beside a permanent protocol-12 registration.
 // Nothing here replaces opencode.json, rotates private state or writes to SQLite.
 // Recheck all sessions before cutover, including children with their own controls.
@@ -222,9 +236,10 @@ async function protocolUpdate(prepare, file, directory, peer, hostId) {
       return db.transaction(() => sha(JSON.stringify(registrations.map(({ pin: member, revision, recheck }) => {
         recheck();
         const { target, ownerText, witness } = member;
-        const { summary, binding } = inspectBinding(db, target, ownerText, witness.prefixIds, witness.receipt);
+        const inspected = inspectBinding(db, target, ownerText, witness.prefixIds, witness.receipt);
+        const { summary, binding } = inspected;
         requireIdle(summary);
-        check(!summary.checkpoint.unsettled);
+        checkProtocolHistory(member, inspected);
         return [pinHash(member), revision, binding, summary.checkpoint.digest, summary.operations];
       }))))();
     } finally { db.close(); }

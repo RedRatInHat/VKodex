@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { realpathSync } from "node:fs";
 import { execFile, fork, spawn, type ForkOptions } from "node:child_process";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -171,6 +172,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
         parts: [{ id: "prt_hidden", messageID: "msg_old_answer", sessionID, type: "text", text: "not public", time: { end: 1 } }] });
     const picked: string[] = [];
     const received: string[] = [];
+    let finished = false;
     const host: PluginHost = { directory: project, project: { id: projectID }, client: {
       provider: { list: async () => ({ data: { connected: ["qa"], all: [{ id: "qa",
         models: { v1: { id: "v1", attachment: true, modalities: { input: ["text", "pdf"], output: ["text"] } },
@@ -178,7 +180,7 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
           hidden: { id: "hidden" } } }] } }) },
       session: {
       get: async () => ({ data: { id: sessionID, projectID, version: "1.18.21", directory: project } }),
-      status: async () => ({ data: calls.length ? { [sessionID]: { type: "busy" } } : {} }),
+      status: async () => ({ data: calls.length && !finished ? { [sessionID]: { type: "busy" } } : {} }),
       messages: async () => { reads++; return { data: messages }; },
       summarize: async ({ path, body }) => {
         commands.push({ path, body });
@@ -257,11 +259,15 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
               { ...part("step-finish"), reason: "tool-calls" }] },
           { info: { id: "msg_done", sessionID, role: "assistant", parentID, finish: "stop", time: { completed: 7 } },
             parts: [{ id: "prt_done", sessionID, messageID: "msg_done", type: "text", text: "not public", time: { end: 6 } }] });
-        openCodeJournal(b)!.advance(old.id, (await original.read()).checkpoint);
+        const saved = (await original.read()).checkpoint;
+        // Early Desktop releases recorded the answer without its manual parent.
+        if (mode === "renewal") saved.observed[0] = { id: parentID };
+        openCodeJournal(b)!.advance(old.id, saved);
         b.setValue("oc-state:" + old.id, { state: "idle" });
         reads = 0;
       } finally { b.close(); }
-      await writeFile(path.join(first.root, "proof.json"), "[]", { flag: "wx" });
+      const manual = { id: "msg_prev", partId: "prt_prev", sha256: createHash("sha256").update("not public").digest("hex") };
+      await writeFile(path.join(first.root, "proof.json"), JSON.stringify(mode === "renewal" ? [manual] : []), { flag: "wx" });
       if (existing) {
         // A changed Desktop witness can have the same source and database route.
         const token = await readFile(path.join(first.root, "detected"), "utf8");
@@ -384,6 +390,35 @@ for (const mode of ["owner-text", "compact", "existing-project", "model", "files
     await send(" /cmd unsafe");
     await send("password: test-fixture");
     await send("Лишний файл", { hasAttachments: true });
+    if (mode === "renewal") {
+      const staged = path.join(root, "stage.json");
+      const header = JSON.parse(await readFile(staged, "utf8"));
+      await writeFile(staged, JSON.stringify({ ...header, protocol: "vkodex.opencode/12" }));
+      await writeFile(path.join(project, "opencode.json"), JSON.stringify(config));
+      const journal = openCodeJournal(store)!;
+      const { id } = journal.byPeer(peerId)!;
+      const prepare = () => invoke("prepare-protocol", file, root, String(peerId), String(process.pid));
+      await assert.rejects(prepare());
+      finished = true;
+      await router.sync();
+      await worker.flush();
+      assert.equal((await invoke("inspect", file, root, String(peerId))).lastObservedIdle, true);
+      const saved = journal.boundary(id);
+      assert.deepEqual(saved.observed.filter(m => !m.settled), [{ id: "msg_prev" }]);
+      const rewrite = (state: typeof saved) => store["db"].prepare(
+        "UPDATE opencode_sessions SET boundary=? WHERE binding_id=?").run(JSON.stringify(state), id);
+      // A new gap and a changed prefix must both stop the upgrade before writing.
+      rewrite({ ...saved, observed: [...saved.observed, { id: "msg_pending" }] });
+      await assert.rejects(prepare());
+      rewrite({ ...saved, fingerprint: "a".repeat(64) });
+      await assert.rejects(prepare());
+      assert.ok(!(await readdir(root)).includes("protocol-13"));
+      rewrite(saved);
+      const prepared = await prepare();
+      assert.equal(prepared.registrations, 1);
+      assert.equal(prepared.selected, false);
+      assert.deepEqual(journal.boundary(id), saved);
+    }
     alone = false;
     await send("Нельзя");
     assert.deepEqual(calls, [original, "Уточнение в тот же ход"]);
