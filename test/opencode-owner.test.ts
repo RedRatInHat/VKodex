@@ -18,7 +18,7 @@ import { acquireRuntimeLease, prepareProviderDataDirectory } from "../src/deskto
 import { TaskManager } from "../src/bridge/manager.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import type { CodexTasks } from "../src/core/codex-tasks.js";
-import { inspectPilotHost, openPilot, openPilotSet, verifyModelSource } from "../src/opencode/pipe.js";
+import { inspectPilotHost, openPilot, openPilotSet, verifyModelSource, verifyProtocolSource } from "../src/opencode/pipe.js";
 import { CreationJournal } from "../src/opencode/creation-journal.js";
 import { creationTitle } from "../src/opencode/creation.js";
 import { OpenCodeRouter } from "../src/opencode/router.js";
@@ -651,6 +651,13 @@ test("a renewed project keeps its history and linked child across model, creatio
     assert.deepEqual(await lastClient.attach(boundary), boundary);
     assert.deepEqual((await lastClient.read(undefined, true)).models?.ids, ["v1", "v2"]);
 
+    const projectToken = await readFile(path.join(staged.root, "detected"), "utf8");
+    const projectPin = pilotPin.parse(JSON.parse(await readFile(path.join(staged.root, "approval-" + projectToken + ".json"), "utf8")));
+    const inventory = () => verifyProtocolSource(staged.root, pinHash(projectPin), projectToken, auto.pid);
+    const beforeChild = await inventory();
+    assert.equal(beforeChild.registrations.length, 1);
+    await beforeChild.recheckRegistrations();
+
     // The project now owns a separately approved, text-only chat.
     const book = new BridgeStore(db, { applications: [openCodeStorage(true)] });
     const history = new CreationJournal(book, access, target);
@@ -665,6 +672,10 @@ test("a renewed project keeps its history and linked child across model, creatio
     await writeFile(path.join(prior.project, "created.json"), JSON.stringify({ ...target, id: second.sessionID,
       title: creationTitle(ticket.ticket), time: { created: ticket.ticket.at } }));
     const child = await invoke("pair-created", staged.root, String(peerId), db, ticket.ticket.id, String(peerId + 1), String(auto.pid));
+    await assert.rejects(beforeChild.recheckRegistrations(), /Changed OpenCode protocol registrations/u);
+    const withChild = await inventory();
+    assert.equal(withChild.registrations.length, 2);
+    await withChild.recheckRegistrations();
     await assert.rejects(inspectInputs(inputs));
     const childPipe = await openPilot(child.pairing);
     const saved = await (async () => {

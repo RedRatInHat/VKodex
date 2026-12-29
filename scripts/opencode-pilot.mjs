@@ -213,15 +213,13 @@ async function protocolUpdate(prepare, file, directory, peer, hostId) {
     await verifyProjectEntry(root, header.extend({ protocol: z.literal("vkodex.opencode/12") })
       .parse(JSON.parse(Buffer.from(await fs.readProtectedFile(path.join(root, "stage.json"))).toString("utf8"))));
   } else await verifyProjectEntry(root, stage);
-  const approved = await verifyProtocolSource(path.join(root, "private"), pinHash(pin), token, Number(hostId));
-  const children = await verifiedChildren(root, pin, Number(hostId));
-  const all = [approved, ...children];
+  const { registrations, recheckRegistrations } = await verifyProtocolSource(root, pinHash(pin), token, Number(hostId));
   const { inspectBinding, requireIdle } = await import("../dist/src/opencode/inspection.js");
   const { default: Database } = await import("better-sqlite3");
   const snapshot = () => {
     const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2500 });
     try {
-      return db.transaction(() => sha(JSON.stringify(all.map(({ pin: member, revision, recheck }) => {
+      return db.transaction(() => sha(JSON.stringify(registrations.map(({ pin: member, revision, recheck }) => {
         recheck();
         const { target, ownerText, witness } = member;
         const { summary, binding } = inspectBinding(db, target, ownerText, witness.prefixIds, witness.receipt);
@@ -241,6 +239,7 @@ async function protocolUpdate(prepare, file, directory, peer, hostId) {
     const { pluginSha256 } = await publishPlugin(output, loader, false);
     check(stageIdentity(await priorApproval(directory, peer)) === stageIdentity(record));
     await verifyProjectEntry(root, stage);
+    await recheckRegistrations();
     check(snapshot() === checkpoint);
     await json(path.join(output, "prepared.json"), { origin: stageIdentity(record), checkpoint,
       protocol: pilotProtocol, pluginSha256, relaySha256: loader.relaySha256 });
@@ -249,8 +248,9 @@ async function protocolUpdate(prepare, file, directory, peer, hostId) {
   check(current.stage.previousPlugin && current.checkpoint === checkpoint && pinHash(current.pin) === pinHash(pin));
   const plugin = await verifyStageFiles(root, current.stage);
   if (!prepare) await verifyProjectEntry(root, current.stage);
+  await recheckRegistrations();
   check(snapshot() === checkpoint);
-  return { previous: pathToFileURL(priorPath).href, plugin, registrations: all.length, selected: !prepare };
+  return { previous: pathToFileURL(priorPath).href, plugin, registrations: registrations.length, selected: !prepare };
 }
 
 // An optional host ID adds a protected registration check. Neither mode starts

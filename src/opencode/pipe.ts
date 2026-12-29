@@ -200,9 +200,20 @@ export async function verifyInputUpgrade(directory: string, approval: string, ac
 }
 
 // A protocol-only update cannot add a grant or substitute a different root.
-export async function verifyProtocolSource(directory: string, approval: string, activation: string, hostPid: number) {
-  const { pin, revision, recheck } = await verifySource(directory, approval, activation, hostPid, "protocol");
-  return { pin, revision, recheck };
+export async function verifyProtocolSource(root: string, approval: string, activation: string, hostPid: number) {
+  const { pin, revision, recheck } = await verifySource(path.join(root, "private"), approval, activation, hostPid, "protocol");
+  const children = await verifiedChildren(root, pin, hostPid);
+  const registrations = [{ pin, revision, recheck }, ...children];
+  // A saved control can detect revocation, but not a newly paired session.
+  // Check the complete set again immediately before each journal comparison.
+  async function recheckRegistrations() {
+    const current = await verifiedChildren(root, pin, hostPid);
+    if (current.length !== children.length || current.some((child, index) =>
+      child.revision !== children[index]!.revision || pinHash(child.pin) !== pinHash(children[index]!.pin)))
+      throw Error("Changed OpenCode protocol registrations");
+    for (const registration of registrations) registration.recheck();
+  }
+  return { registrations, recheckRegistrations };
 }
 
 // Operator rotations must account for every prior approval. A partial
@@ -220,6 +231,9 @@ export async function verifiedChildren(root: string, parent: Pair["pin"], hostPi
     if (source.revision !== child.control.revision) throw Error("Changed OpenCode child control");
     result.push({ pin: source.pin, revision: source.revision, recheck: source.recheck });
   }
+  const finalIds = await children.ids(true);
+  if (ids.size !== finalIds.size || [...ids].some(id => !finalIds.has(id)))
+    throw Error("Changed OpenCode child registrations");
   return result;
 }
 
