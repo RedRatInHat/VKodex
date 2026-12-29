@@ -5831,6 +5831,62 @@ test("thinking stays separate and follows the newest commentary", async t => {
   assert.ok(s.chat.edits.every(item => !item.view.text.includes("Работа продолжается")));
 });
 
+test("thinking retires the visible indicator before a replacement can use the last VK slot", async t => {
+  const s = setup(t); const binding = s.attach(); const activity = new TaskActivity(s.store, s.now);
+  const bounded = new DeliveryWorker(s.chat, s.store, s.gate, 0, s.now, 2);
+  activity.observe(binding.id, "running", "turn"); await bounded.flush();
+  for (const id of ["first", "second", "third"]) {
+    const old = s.chat.sent.at(-1)!.handle;
+    s.mirror.accept(binding.id, { type: "progress", id, turnId: "turn", text: id });
+    activity.observe(binding.id, "running", "turn");
+    await bounded.flush();
+    assert.deepEqual(s.chat.deletes.at(-1), old);
+    assert.equal(s.chat.sent.at(-1)!.view.text, id);
+    await bounded.flush();
+    assertThinking(s.chat.sent.at(-1)!.view.text, "думаю...");
+    assert.equal(s.chat.sent.length, s.chat.deletes.length * 2 + 1);
+  }
+});
+
+test("thinking cleanup survives a restart with outstanding health readbacks and gives replies priority", async t => {
+  const s = setup(t); const binding = s.attach(); const activity = new TaskActivity(s.store, s.now);
+  activity.observe(binding.id, "running", "turn"); await s.worker.flush();
+  const old = s.chat.sent[0]!.handle;
+  for (let i = 0; i < 10; i++) s.store.enqueue(`health-alert:${i}:failed`, access.ownerId, { text: "Old" });
+  for (const d of s.store.pendingDeliveries()) assert.ok(s.store.sending(d));
+  s.chat.findSent = async () => null;
+  s.store.enqueue("reply", peerId, { text: "Reply" }, binding.id);
+  activity.observe(binding.id, "running", "turn");
+  const worker = new DeliveryWorker(s.chat, s.store, s.gate, 0, s.now, 2);
+  await worker.flush();
+  assert.equal(s.chat.sent.at(-1)!.view.text, "Reply");
+  assert.deepEqual(s.chat.deletes, [old]);
+  assert.equal(s.store.pendingDeliveries("unconfirmed").length, 10);
+});
+
+test("thinking waits for a retrying deletion in its own chat only and coalesces later moves", async t => {
+  const s = setup(t); const binding = s.attach(); const activity = new TaskActivity(s.store, s.now);
+  const other = s.store.ensureBinding({ ...task, threadId: "other" });
+  s.store.setChat(other.id, peerId + 1, 18);
+  activity.observe(binding.id, "running", "turn"); await s.worker.flush();
+  const prior = s.chat.sent[0]!.handle;
+  s.chat.failDeletes = true;
+  for (const id of ["one", "two"]) {
+    s.mirror.accept(binding.id, { type: "progress", id, turnId: "turn", text: id });
+    activity.observe(binding.id, "running", "turn");
+    activity.observe(other.id, "running", "other-turn");
+    await s.worker.flush();
+    assert.equal(s.chat.sent.filter(m => m.peerId === peerId && m.view.activityStatus === "running").length, 1);
+    assert.equal(s.chat.sent.filter(m => m.peerId === peerId + 1).length, 1);
+    assert.ok(s.chat.sent.some(m => m.view.text === id));
+  }
+  s.chat.failDeletes = false;
+  await new DeliveryWorker(s.chat, s.store, s.gate, 0, s.now).flush();
+  assert.deepEqual(s.chat.deletes, [prior]);
+  assert.equal(s.chat.sent.filter(m => m.peerId === peerId && m.view.activityStatus === "running").length, 2);
+  assert.equal(s.store.pendingDeliveries().length, 0);
+});
+
 test("old thinking deletion retries safely without duplicating an ambiguous indicator send", async t => {
   const s = setup(t); const binding = s.attach(); const activity = new TaskActivity(s.store, s.now, 6_000);
   s.chat.lostSendResponse = true;
@@ -5839,6 +5895,7 @@ test("old thinking deletion retries safely without duplicating an ambiguous indi
   s.mirror.accept(binding.id, { type: "progress", id: "comment", turnId: "turn", text: "Progress" });
   activity.observe(binding.id, "running", "turn"); s.chat.failDeletes = true; s.advance(); await s.worker.flush();
   assert.equal(s.chat.sent.filter(item => item.handle.conversationMessageId === oldIndicator.conversationMessageId).length, 1);
+  assert.equal(s.chat.sent.filter(item => item.view.activityStatus === "running").length, 1);
   assert.equal(s.store.pendingDeliveries().filter(item => item.kind === "delete").length, 1);
   s.chat.failDeletes = false; s.advance(); await s.worker.flush();
   assert.deepEqual(s.chat.deletes, [oldIndicator]);
