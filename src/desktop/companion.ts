@@ -124,6 +124,29 @@ class Link {
     throw new TaskNotOpenError(`Не удалось проверить задачу в ${this.client}. Проверь подключение VKodex-Codex. Команда не отправлена.`);
   }
 
+  /** A restart check is strictly observational. It must not load a cold
+   * thread, acquire a writer or infer a turn ID from the owner's status. */
+  async restartProof(task: TaskRef, turnId: string): Promise<(() => boolean) | null> {
+    const owner = await this.loaded(task, 5_000);
+    if (!owner || owner.generation === undefined) return null;
+    const generation = owner.generation;
+    const current = () => this.rpc.currentInitializedSession?.()?.generation === generation;
+    if (!current()) return null;
+    const page = await this.rpc.request("thread/turns/list", {
+      threadId: task.threadId, limit: 20, sortDirection: "desc", itemsView: "summary",
+    }, { timeoutMs: 10_000, expectedGeneration: generation });
+    if (!current() || !Array.isArray(page.data)) return null;
+    const matches = page.data.filter((turn: unknown) => isObject(turn) && turn.id === turnId);
+    if (matches.length !== 1) return null;
+    const turn: unknown = matches[0];
+    if (!isObject(turn)) return null;
+    // A later manual turn does not undo a confirmed completion. Only the
+    // current head can still be running. An interruption stays unresolved.
+    if (turn.status === "completed" || turn.status === "failed" ||
+        (turn.status === "inProgress" && turn === page.data[0] && owner.active)) return current;
+    return null;
+  }
+
   /** Read the owner's live turn only. Never open a cold thread to answer a card. */
   private async questionOwner(task: TaskRef) {
     const owner = await this.loaded(task, 5_000);
@@ -397,6 +420,12 @@ export class CompanionRoutes {
     const stale = link && route.entries.find(entry => entry.link === link);
     if (stale) this.remove(route, stale);
     return undefined;
+  }
+
+  async inspectRestartTurn(task: TaskRef, turnId: string): Promise<(() => boolean) | null> {
+    const link = this.forTask(task);
+    const proof = await link?.restartProof(task, turnId);
+    return proof ? () => this.forTask(task) === link && proof() : null;
   }
 
   async probe(): Promise<boolean> {

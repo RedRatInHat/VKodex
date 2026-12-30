@@ -47,6 +47,8 @@ export interface BridgeRuntimeAdapters {
   /** Read-only exact worker turn proof; 'unknown' must never route to Desktop. */
   readonly inspectManagedRestartTurn?: (task: TaskRef, snapshot: RestartTaskSnapshot) =>
     Promise<"unclaimed" | "active" | "settled" | "unknown">;
+  /** A positive read-only proof must remain valid through intent archival. */
+  readonly inspectNativeRestartTurn?: (task: TaskRef, turnId: string) => Promise<(() => boolean) | null>;
 }
 
 interface MaintenanceJob {
@@ -308,6 +310,7 @@ export class BridgeRuntime {
   private readonly passiveStates: TaskStateTransport | undefined;
   private readonly inspectExternalOwner: BridgeRuntimeAdapters["inspectExternalOwner"];
   private readonly inspectManagedRestartTurn: BridgeRuntimeAdapters["inspectManagedRestartTurn"];
+  private readonly inspectNativeRestartTurn: BridgeRuntimeAdapters["inspectNativeRestartTurn"];
   private readonly startupAdmission: BridgeRuntimeAdapters["startupAdmission"];
 
   constructor(private readonly access: OwnerAccess, private readonly desktop: CodexTasks, chat: BridgeChat, private readonly store: BridgeStore,
@@ -355,6 +358,7 @@ export class BridgeRuntime {
     } : passive;
     this.inspectExternalOwner = adapters.inspectExternalOwner;
     this.inspectManagedRestartTurn = adapters.inspectManagedRestartTurn;
+    this.inspectNativeRestartTurn = adapters.inspectNativeRestartTurn;
     for (const binding of store.bindings()) this.observedTasks.set(binding.id, binding);
     this.gate = new AccessGate(access, store);
     this.files = fileRoot ? new TaskFiles(fileRoot, store, chat, this.gate, inboundFileLimits, stagedFilePilot) : undefined;
@@ -830,7 +834,7 @@ export class BridgeRuntime {
   private restartRecovery: Promise<void> | null = null;
 
   /** V1 retains the explicitly requested continuation behavior. V2 only
-   * reconciles exact managed turns, never authorizing profile acquisition or input. */
+   * reconciles exact owner turns, never authorizing profile acquisition or input. */
   recoverRestartIntent(dataDir: string): Promise<void> {
     if (this.startupAdmission || this.codexStopped) return Promise.resolve();
     if (this.restartRecovery) return this.restartRecovery;
@@ -843,29 +847,34 @@ export class BridgeRuntime {
 
   private async reconcileRestartIntent(dataDir: string, intent: RestartIntent): Promise<void> {
     const pending: RestartTaskSnapshot[] = [];
-    const verified: { snapshot: RestartTaskSnapshot; peerId: number }[] = [];
+    const verified: { snapshot: RestartTaskSnapshot; peerId: number; current?: () => boolean }[] = [];
     const matches = (snapshot: RestartTaskSnapshot, peerId: number): boolean => {
       const binding = this.store.getBinding(snapshot.bindingId);
-      const claim = binding && this.store.managedOwner(binding);
-      return !this.codexStopped && !!binding && binding.attached && binding.peerId === peerId &&
-        sameTask(binding, snapshot) && this.store.streamGeneration(binding.id) === snapshot.generation &&
-        claim?.state === "ready" && claim.ownerEpoch === snapshot.ownerEpoch &&
+      if (this.codexStopped || !binding?.attached || binding.peerId !== peerId ||
+          !sameTask(binding, snapshot) || this.store.streamGeneration(binding.id) !== snapshot.generation) return false;
+      const claim = this.store.managedOwner(binding);
+      // The intent parser accepts either a complete owner tuple or none.
+      if (!snapshot.ownerEpoch) return claim === null;
+      return claim?.state === "ready" && claim.ownerEpoch === snapshot.ownerEpoch &&
         claim.id === snapshot.ownerClaimId && claim.revision === snapshot.ownerClaimRevision;
     };
     for (const snapshot of intent.tasks) {
       const binding = this.store.getBinding(snapshot.bindingId);
-      // Native scalar status cannot identify the captured turn. Keep that work
-      // unresolved, even if a previous synthetic input is marked settled.
-      if (!binding || binding.peerId === null || !snapshot.activeTurnId || !snapshot.ownerEpoch ||
-        !snapshot.ownerClaimId || snapshot.ownerClaimRevision === undefined ||
-        !matches(snapshot, binding.peerId) || !this.inspectManagedRestartTurn) {
+      if (!binding || binding.peerId === null || !snapshot.activeTurnId?.trim() || !matches(snapshot, binding.peerId)) {
         pending.push(snapshot); continue;
       }
       const peerId = binding.peerId;
       try {
-        const proof = await this.inspectManagedRestartTurn(binding, snapshot);
-        if ((proof === "active" || proof === "settled") && matches(snapshot, peerId)) {
-          verified.push({ snapshot, peerId }); continue;
+        if (snapshot.ownerEpoch) {
+          const proof = await this.inspectManagedRestartTurn?.(binding, snapshot);
+          if ((proof === "active" || proof === "settled") && matches(snapshot, peerId)) {
+            verified.push({ snapshot, peerId }); continue;
+          }
+        } else {
+          const current = await this.inspectNativeRestartTurn?.(binding, snapshot.activeTurnId);
+          if (current?.() && matches(snapshot, peerId)) {
+            verified.push({ snapshot, peerId, current }); continue;
+          }
         }
       } catch { /* An unknown original turn never authorizes a replacement. */ }
       pending.push(snapshot);
@@ -874,7 +883,8 @@ export class BridgeRuntime {
     // Pin every local claim through the actual archive write, not only before
     // it. No asynchronous work runs under this brief bridge transaction.
     this.store.atomic(() => {
-      for (const { snapshot, peerId } of verified) if (!matches(snapshot, peerId)) pending.push(snapshot);
+      for (const { snapshot, peerId, current } of verified)
+        if (!matches(snapshot, peerId) || (current && !current())) pending.push(snapshot);
       if (pending.length) throw new Error(`Restart recovery is waiting for ${pending.length} Codex task owner(s)`);
       archiveRestartIntentSync(dataDir, intent);
     });

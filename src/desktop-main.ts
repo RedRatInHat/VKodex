@@ -165,6 +165,7 @@ const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
     applications,
     ...(startupAdmission ? { startupAdmission } : {}),
     inspectExternalOwner: task => inspectThroughOwner(catalog.sourceHome(task), task.threadId),
+    ...(companions && { inspectNativeRestartTurn: (task, turnId) => companions.inspectRestartTurn(task, turnId) }),
     inspectManagedRestartTurn: (task, snapshot) => managedResolver.owns(task)
       ? inspectManagedRestartTurn(managedResolver, task, snapshot)
       : Promise.resolve("unclaimed" as const) }, undefined,

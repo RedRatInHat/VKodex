@@ -192,6 +192,56 @@ test("the goal opt-in is absent on legacy specs and requires a live binding sour
 });
 
 for (const client of [profile, ide]) {
+  test(`reconcile-only reads the captured turn from the same live ${client.client} pair`, async t => {
+    const scoped = { ...task, sourceId: client === ide ? "work" : "" };
+    const calls: string[] = [];
+    let wire = 7;
+    let status = "active";
+    let turns = [{ id: "original", status: "inProgress" }];
+    let reconnect = false;
+    const routes = new CompanionRoutes([client], [{ id: scoped.sourceId, home }], () => ({
+      ...noNetwork(),
+      currentInitializedSession: () => ({ generation: wire, initializeResult: {} }),
+      async request(method, params, options) {
+        calls.push(method);
+        assert.equal(params?.threadId, threadId);
+        assert.ok(!options?.mutating);
+        if (method === "thread/read") return { thread: { id: threadId, status: { type: status } } };
+        assert.equal(method, "thread/turns/list");
+        assert.equal(options?.expectedGeneration, wire);
+        if (reconnect) wire++;
+        return { data: turns };
+      },
+    }));
+    t.after(() => routes.close());
+    const inspect = () => routes.inspectRestartTurn(scoped, "original");
+    assert.equal(await routes.inspectRestartTurn({ ...scoped, sourceId: "unpaired" }, "original"), null);
+    assert.equal(calls.length, 0);
+    const active = await inspect();
+    assert.ok(active);
+    assert.ok(active());
+    assert.deepEqual(calls, ["thread/read", "thread/turns/list"]);
+    wire++;
+    assert.equal(active(), false);
+    status = "idle";
+    assert.equal(await inspect(), null);
+    turns = [{ id: "manual", status: "completed" }];
+    assert.equal(await inspect(), null);
+    turns.push({ id: "original", status: "completed" });
+    assert.ok((await inspect())?.());
+    turns.push({ id: "original", status: "failed" });
+    assert.equal(await inspect(), null);
+    turns = [{ id: "original", status: "interrupted" }];
+    assert.equal(await inspect(), null);
+    turns = [{ id: "original", status: "failed" }];
+    reconnect = true;
+    assert.equal(await inspect(), null);
+    status = "notLoaded";
+    const before = calls.length;
+    assert.equal(await inspect(), null);
+    assert.deepEqual(calls.slice(before), ["thread/read"]);
+  });
+
   test(`one control binding with ordinary routes preserved in ${client.client}`, async t => {
     const dir = mkdtempSync(path.join(home, "vkodex-bound-control-"));
     const file = path.join(dir, "vkodex.sqlite");

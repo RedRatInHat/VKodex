@@ -144,7 +144,7 @@ import { comparablePath } from "../src/desktop/paths.js";
 import { observeTaskState } from "../src/desktop/task-observation.js";
 import { pendingCodexQuestions, asyncQuestionReply, parseAsyncQuestionReply } from "../src/desktop/questions.js";
 import { taskDetails } from "../src/desktop/details.js";
-import { DesktopBridgeRuntime } from "../src/bridge/runtime.js";
+import { DesktopBridgeRuntime, type BridgeRuntimeAdapters } from "../src/bridge/runtime.js";
 import { DesktopTaskStateTransport, TaskStateConnections, type TaskStateTransport } from "../src/desktop/state-transport.js";
 import { BridgeStore } from "../src/bridge/store.js";
 import { TaskMirror } from "../src/bridge/mirror.js";
@@ -373,7 +373,8 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
   passiveStates?: TaskStateTransport,
   prepareRuntime?: (store: BridgeStore, binding: Binding, desktop: ConnectedDesktopTasks) =>
     void | import("../src/core/codex-tasks.js").CodexTasks,
-  startupAdmission?: { readonly kind: "predecessor-maintenance"; readonly fenceId: string; readonly snapshotSha256: string }) {
+  startupAdmission?: BridgeRuntimeAdapters["startupAdmission"],
+  inspectNativeRestartTurn?: BridgeRuntimeAdapters["inspectNativeRestartTurn"]) {
   const access = { ownerId: 101, groupId: 202 }; const peerId = 2_000_000_017;
   const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
   const server = new Server(); const client = new DesktopIpcClient(() => server, 100);
@@ -400,6 +401,7 @@ function runtimeSetup(t: TestContext, healthCheckOverride?: (force: boolean) => 
     ...(passiveStates ? { passiveStates } : {}),
     ...(inspectExternalOwner ? { inspectExternalOwner } : {}),
     ...(inspectManagedRestartTurn ? { inspectManagedRestartTurn } : {}),
+    ...(inspectNativeRestartTurn ? { inspectNativeRestartTurn } : {}),
   };
   const runtime = new DesktopBridgeRuntime(access, tasks, chat, store, adapters,
     () => now, fileRoot, undefined, 60_000, healthCheckOverride);
@@ -1578,6 +1580,46 @@ for (const mutation of ["detached-before-proof", "stream-during-proof", "peer-du
     assert.deepEqual(await readRestartIntent(root), intent);
   });
 }
+
+for (const outcome of ["unchanged", "reconnected", "claimed", "unconfirmed"] as const)
+  test(`reconcile-only mixed restart retains both original identities until archival: ${outcome}`, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-reconcile-both-"));
+    t.after(async () => { await rm(root, { recursive: true, force: true }); });
+    const checks: string[] = [];
+    const s = runtimeSetup(t, undefined, undefined, undefined, undefined, undefined, undefined,
+      async (task, snapshot) => {
+        checks.push("managed:" + task.threadId + ":" + snapshot.activeTurnId);
+        return "settled";
+      }, undefined, undefined, undefined, async (task, turn) => {
+        checks.push("native:" + task.threadId + ":" + turn);
+        if (outcome === "claimed") readyManagedRestartOwner(s.store, s.binding.id, s.binding.threadId, randomUUID());
+        if (outcome === "unconfirmed") return null;
+        let reads = 0;
+        return () => outcome !== "reconnected" || ++reads === 1;
+      });
+    const second = s.store.ensureBinding({ hostId: "local", threadId: "managed", title: "Second", workspace: "/fixture", updatedAt: 1 });
+    s.store.setChat(second.id, s.peerId + 1, 18);
+    readyManagedRestartOwner(s.store, second.id, second.threadId, randomUUID());
+    for (const binding of [s.binding, second]) {
+      s.store.setValue(`task-details:${binding.id}`, { status: "running" });
+      s.store.setValue(`activity:${binding.id}`, { turnId: "turn-" + binding.threadId });
+    }
+    const intent = await captureRestartIntent(s.store, root, 1234, 5000, "reconcile-only");
+    assert.equal(intent.tasks.length, 2);
+    s.runtime.tick = async () => assert.fail("No recovery tick");
+    s.runtime.handle = async () => assert.fail("No restart prompt");
+    s.desktop.inspectTask = async () => assert.fail("No profile reads");
+    if (outcome === "unchanged") {
+      await s.runtime.recoverRestartIntent(root);
+      assert.equal(await readRestartIntent(root), null);
+    } else {
+      await assert.rejects(s.runtime.recoverRestartIntent(root), /waiting for 1 Codex task owner/i);
+      assert.deepEqual(await readRestartIntent(root), intent);
+    }
+    assert.deepEqual(checks.sort(), ["managed:managed:turn-managed", `native:${s.binding.threadId}:turn-${s.binding.threadId}`]);
+    assert.deepEqual(s.follows(), []);
+    assert.equal(s.store.pendingDeliveries().length, 0);
+  });
 
 test("reconcile-only recovery is single-flight and rechecks all claims at archival", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-reconcile-singleflight-"));
