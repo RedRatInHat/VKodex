@@ -5361,14 +5361,16 @@ async function editHistoryFixture(t: import("node:test").TestContext) {
     date: 100, out: 0, text: "Original", attachments: [] };
   const changed = { ...original, update_time: 108, text: "Corrected" };
   const requests: number[][] = [];
+  const queriedPeers: number[] = [];
   let page: Record<string, unknown>[] = [];
   let onQuery: (() => void | Promise<void>) | undefined;
   t.mock.method(vk.api, "callWithRequest", async ({ method, params }: { method: string; params: Record<string, unknown> }) => {
     assert.equal(method, "messages.getByConversationMessageId");
     const ids = params.conversation_message_ids as number[];
     requests.push([...ids]);
+    queriedPeers.push(params.peer_id as number);
     await onQuery?.();
-    const items = page.filter(row => ids.includes(row.conversation_message_id as number));
+    const items = params.peer_id === peerId ? page.filter(row => ids.includes(row.conversation_message_id as number)) : [];
     return { count: items.length, items } as never;
   });
   const inputs: BridgeInput[] = [];
@@ -5389,7 +5391,96 @@ async function editHistoryFixture(t: import("node:test").TestContext) {
     s.store.recover();
     manager = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
   };
-  return { ...s, binding, original, changed, requests, inputs, send, check, restart };
+  return { ...s, binding, original, changed, requests, queriedPeers, inputs, send, check, restart };
+}
+
+async function busyEditHistory(t: import("node:test").TestContext, position: "first" | "last") {
+  const s = await editHistoryFixture(t);
+  const others = Array.from({ length: 53 }, (_, i) => {
+    const other = s.store.ensureBinding({ ...task, threadId: "unrelated-" + i });
+    s.store.setChat(other.id, peerId + i + 1, 18 + i);
+    s.store.setValue(`vk-inbound-cursor:${peerId + i + 1}`, 100);
+    return peerId + i + 1;
+  });
+  const peers = s.store.gatewayPeers().sort((a, b) => position === "first" ? a.peerId - b.peerId : b.peerId - a.peerId);
+  t.mock.method(s.store, "gatewayPeers", () => peers);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const original = { ...s.original, date: Math.floor(now / 1_000) - 20 };
+  const changed = { ...s.changed, date: original.date, update_time: original.date + 10 };
+  const tick = () => { now += 1_000; };
+  return { ...s, original, changed, others, tick };
+}
+
+for (const position of ["first", "last"] as const) {
+  test(`VK history edit catches up a recent prompt ${position} in a slow sweep without starving other chats`, async t => {
+    const s = await busyEditHistory(t, position);
+    await s.send("message_new", s.original);
+    s.store.setValue(`vk-inbound-cursor:${peerId}`, 40);
+    let appliedAt = 0;
+    await s.check([s.changed], () => {
+      if (s.desktop.messageEdits.length && !appliedAt) appliedAt = s.requests.length - 1;
+      s.tick();
+    });
+    assert.deepEqual(s.desktop.messageEdits.map(edit => edit.text), ["Corrected"]);
+    assert.ok(appliedAt > 0 && appliedAt <= 15, `processed after ${appliedAt} seconds`);
+    assert.equal(s.desktop.submissions.length, 1);
+    assert.equal(s.store.getValue(`vk-inbound-cursor:${peerId}`), 41);
+    assert.deepEqual(s.queriedPeers.filter(id => id !== peerId).sort(), s.others);
+    assert.ok(s.requests.length <= 54 + Math.floor(54 / 6));
+  });
+}
+
+test("VK history edit notices a prompt accepted mid-sweep and leaves a newer prompt to normal ingress", async t => {
+  const s = await busyEditHistory(t, "first");
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 40);
+  const page: Record<string, unknown>[] = [];
+  await s.check(page, async () => {
+    s.tick();
+    if (s.requests.length === 2) {
+      await s.send("message_new", s.original);
+      page.push(s.changed, { ...s.original, conversation_message_id: 42, text: "Next" });
+    }
+  });
+  assert.ok(s.queriedPeers.filter(id => id === peerId).length >= 3);
+  assert.equal(s.store.getValue(`vk-inbound-cursor:${peerId}`), 41);
+  assert.deepEqual(s.inputs.map(input => input.text), ["Original"]);
+  assert.equal(s.desktop.messageEdits.length, 0);
+});
+
+test("VK history edit rechecks the binding after a priority read and shares slots between recent chats", async t => {
+  const s = await busyEditHistory(t, "last");
+  await s.send("message_new", s.original);
+  const other = s.others[0]!;
+  await s.manager.handle({ ...s.input("Another", other), eventId: "message:100", vkSentAtMs: s.original.date * 1_000 });
+  await s.check([s.changed], () => {
+    s.tick();
+    if (s.queriedPeers.at(-1) === peerId) {
+      s.store.stopStreaming(s.binding.id);
+      s.store.setAttached(s.binding.id, true);
+    }
+  });
+  assert.ok(s.queriedPeers.indexOf(other) < 15 && s.queriedPeers.indexOf(other) >= 0);
+  assert.ok(s.queriedPeers.indexOf(peerId) < 15 && s.queriedPeers.indexOf(peerId) >= 0);
+  assert.equal(s.queriedPeers.filter(id => id === peerId).length, 1);
+  assert.equal(s.desktop.messageEdits.length, 0);
+});
+
+for (const reason of ["old", "fast", "rate limited", "unconfirmed"] as const) {
+  test(`VK history edit skips extra reads when ${reason}`, async t => {
+    const s = await busyEditHistory(t, "first");
+    await s.send("message_new", reason === "old" ? { ...s.original, date: 100 } : s.original);
+    if (reason === "unconfirmed")
+      s.store.saveEditableRequest(s.binding.id, { ...s.store.editableRequest(s.binding.id)!, mode: "unconfirmed" });
+    await s.check([], () => {
+      if (reason !== "fast") s.tick();
+      if (reason === "rate limited" && s.requests.length === 2)
+        throw new APIError({ error_code: 6, error_msg: "rate limited", request_params: [] });
+    });
+    assert.equal(s.queriedPeers.length, 54);
+    assert.equal(s.desktop.submissions.length, 1);
+    assert.equal(s.desktop.messageEdits.length, 0);
+  });
 }
 
 test("VK history edit diagnoses a failed read without logging the VK response or advancing the cursor", async t => {

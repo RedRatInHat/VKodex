@@ -118,6 +118,34 @@ export async function collectVkFiles(message: unknown): Promise<RemoteAttachment
   return result;
 }
 
+type HistoryPeer = ReturnType<BridgeStore["gatewayPeers"]>[number];
+const LONG_POLL_GRACE_MS = 5_000;
+const RECENT_PROMPT_MS = 180_000;
+
+// A user edit may be visible only in history. Prefer the least recently read
+// fresh prompt, including ones accepted while a long sweep was in flight.
+// This is only a scheduling hint. The read still needs the real cursor and all
+// the usual binding, author, version and operation checks.
+function recentPrompt(store: BridgeStore, peers: readonly HistoryPeer[], lastRead: ReadonlyMap<string, number>, now: number) {
+  let oldest = now - LONG_POLL_GRACE_MS;
+  let next: HistoryPeer | undefined;
+  for (const peer of peers) {
+    const last = lastRead.get(peer.id) ?? 0;
+    if (last > oldest) continue;
+    try {
+      const request = store.editableRequest(peer.id);
+      if (request?.mode !== "start" || !request.turnId || !request.vkSentAtMs || request.inputFiles?.length) continue;
+      const age = now - Math.max(request.vkSentAtMs, (request.vkEditedAt ?? 0) * 1_000);
+      if (age >= LONG_POLL_GRACE_MS && age <= RECENT_PROMPT_MS) {
+        next = peer;
+        oldest = last;
+        if (!last) break;
+      }
+    } catch { /* The normal pass diagnoses malformed records per binding. */ }
+  }
+  return next;
+}
+
 export class DesktopVkGateway implements BridgeChat {
   private userVkPromise: Promise<VK> | undefined;
   private receiveMessage?: (context: MessageContext, current?: () => boolean) => Promise<void>;
@@ -140,14 +168,32 @@ export class DesktopVkGateway implements BridgeChat {
       this.reconcileBusy = true;
       let failed = false;
       try {
-        for (const binding of store.gatewayPeers(access)) {
+        const peers = store.gatewayPeers(access);
+        const lastRead = new Map<string, number>();
+        let ordinaryReads = 0;
+        let nextExtra = Date.now() + LONG_POLL_GRACE_MS;
+        for (let index = 0; index < peers.length;) {
           if (this.reconcileTimer !== timer) return;
+          // One sequential extra slot per six ordinary VK reads, at most once
+          // in five seconds. A busy task cannot displace the rest of the sweep.
+          const now = Date.now();
+          let priority: HistoryPeer | undefined;
+          if (ordinaryReads >= 6 && now >= nextExtra) {
+            const candidate = recentPrompt(store, peers, lastRead, now);
+            if (candidate !== peers[index]) priority = candidate;
+            nextExtra = now + LONG_POLL_GRACE_MS;
+            ordinaryReads = 0;
+          }
+          const binding = priority ?? peers[index++]!;
+          // A revoked or retryable peer must not consume every extra slot.
+          lastRead.set(binding.id, now);
           const current = () => this.reconcileTimer === timer && binding.current();
           if (!current()) continue;
           const peer = binding.peerId;
           const key = `vk-inbound-cursor:${peer}`;
           const baseline = store.getValue<number>(key) ?? store.latestPeerMessage(peer);
           const retryable = store.oldestRetryableMessage(peer);
+          if (priority && retryable !== null) continue;
           const cursor = retryable === null ? baseline : baseline > 0 ? Math.min(baseline, retryable - 1) : retryable - 1;
           // A newly linked chat has no trusted baseline. Never import its old history.
           if (!cursor && retryable === null) continue;
@@ -160,6 +206,7 @@ export class DesktopVkGateway implements BridgeChat {
             const ids = Array.from({ length: target ? 49 : 50 }, (_, index) => cursor + index + 1);
             if (target) ids.unshift(target.messageId);
             stage = "history-read";
+            if (!priority) ordinaryReads++;
             const result = await this.vk.api.messages.getByConversationMessageId({ peer_id: peer, conversation_message_ids: ids });
             if (this.reconcileTimer !== timer) return;
             stage = "dispatch";
@@ -167,10 +214,11 @@ export class DesktopVkGateway implements BridgeChat {
               const id = message.conversation_message_id;
               if (!id || id <= cursor || message.peer_id !== peer) continue;
               // Allow in-flight Long Poll events to enter the same deduplication gate first.
-              if (message.date * 1_000 > Date.now() - 5_000) break;
+              if (message.date * 1_000 > Date.now() - LONG_POLL_GRACE_MS) break;
               if (!current()) break;
               const inboxKey = JSON.stringify([peer, `message:${id}`]);
               if (message.from_id > 0 && !message.action && !message.out && !store.hasInput(inboxKey)) {
+                if (priority) break; // Leave new prompts to Long Poll and the ordinary pass.
                 await this.receiveMessage(this.historyContext(message, "message_new"), current);
                 if (!current() || !store.inputSettled(inboxKey)) break;
                 this.recoveredAt = Date.now();
@@ -192,7 +240,7 @@ export class DesktopVkGateway implements BridgeChat {
               || message.reply_message || hasVkAttachments(message)) continue;
             const updated = message.update_time;
             if (!updated || !Number.isSafeInteger(updated) || updated <= Math.max(message.date, target.vkEditedAt ?? 0)
-              || updated * 1_000 > Date.now() - 5_000) continue;
+              || updated * 1_000 > Date.now() - LONG_POLL_GRACE_MS) continue;
             const edit = store.reconcilableEdit(binding.id, peer, cursor);
             if (edit?.operationId !== target.operationId || edit.turnId !== target.turnId
               || edit.vkEditedAt !== target.vkEditedAt) continue;
@@ -206,6 +254,8 @@ export class DesktopVkGateway implements BridgeChat {
             }
           } catch (error) {
             failed = true;
+            lastRead.set(binding.id, Infinity);
+            if (error instanceof APIError && [6, 9, 29].includes(Number(error.code))) nextExtra = Infinity;
             diagnosticEvent("vk.reconciliation", { stage, outcome: "failure", bindingId: binding.id, ...diagnosticError(error) });
           }
         }
