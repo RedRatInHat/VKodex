@@ -5561,6 +5561,49 @@ test("VK history edit recovers a missing message_edit once behind the cursor, in
   assert.equal(s.desktop.submissions.length, 1);
 });
 
+test("VK history edit reports a missed steer revision once without replacing the running turn", async t => {
+  const s = await busyEditHistory(t, "last");
+  s.desktop.submitReceipt = { mode: "steer", turnId: "active-turn" };
+  await s.send("message_new", s.original);
+  const source = s.store.editableRequest(s.binding.id)!;
+  assert.equal(source.mode, "steer");
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 53);
+  await s.check([{ ...s.changed, from_id: 999 }], s.tick);
+  await s.check([{ ...s.changed, text: s.original.text }], s.tick);
+  assert.equal(s.inputs.length, 1);
+  const refusals = () => s.store.pendingDeliveries().filter(d => d.view.text.includes("заменить только такое уточнение"));
+  const before = s.requests.length;
+  let recoveredAt = 0;
+  await s.check([s.changed], () => {
+    if (s.inputs.length === 2 && !recoveredAt) recoveredAt = s.requests.length - before - 1;
+    s.tick();
+  });
+  assert.equal(refusals().length, 1);
+  assert.ok(recoveredAt > 0 && recoveredAt <= 15);
+  assert.ok(s.requests.length - before <= 54 + Math.floor(54 / 6));
+  s.restart();
+  await s.check([s.changed], s.tick);
+  await s.send("message_edit", s.changed);
+  assert.equal(refusals().length, 1);
+  assert.deepEqual(s.store.editableRequest(s.binding.id), source);
+  assert.equal(s.desktop.submissions.length, 1);
+  assert.equal(s.desktop.stops.length, 0);
+  assert.equal(s.desktop.messageEdits.length, 0);
+});
+
+test("VK history edit drops a steer revision if the receipt changes during the read", async t => {
+  const s = await editHistoryFixture(t);
+  s.desktop.submitReceipt = { mode: "steer", turnId: "active-turn" };
+  await s.send("message_new", s.original);
+  const source = s.store.editableRequest(s.binding.id)!;
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 53);
+  await s.check([s.changed], () => s.store.saveEditableRequest(s.binding.id, { ...source, mode: "start" }));
+  assert.ok(s.requests[0]!.includes(41));
+  assert.equal(s.inputs.length, 1);
+  assert.equal(s.desktop.stops.length, 0);
+  assert.equal(s.desktop.messageEdits.length, 0);
+});
+
 test("VK history edit reports a missed caption change once without downloading or replaying the file", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-caption-"));
   t.after(() => rm(root, { recursive: true, force: true }));

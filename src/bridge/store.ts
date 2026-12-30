@@ -2117,14 +2117,18 @@ export class BridgeStore {
     this.clearExpectedEditedUser(bindingId);
   }
   editableRequest(bindingId: string): EditableVkRequest | null { return this.getValue<EditableVkRequest>(`editable-request:${bindingId}`); }
-  /** A previously accepted standalone VK prompt is the only safe baseline.
-   * Never adopt history on first attachment or infer an edit from duplicate delivery. */
-  reconcilableEdit(bindingId: string, peerId: number, cursor: number): EditableVkRequest | null {
+  /** History can recover a notification for a steer, but only a standalone
+   * start can ever be replaced. TaskManager makes that decision at ingress. */
+  historyEditCandidate(bindingId: string) {
     const saved = this.editableRequest(bindingId);
-    if (!saved || saved.mode !== "start" || !saved.turnId
+    if (!saved || (saved.mode !== "start" && saved.mode !== "steer") || !saved.turnId
       || !saved.vkSentAtMs || !Number.isSafeInteger(saved.vkSentAtMs) || saved.vkSentAtMs < 0
-      || (saved.vkEditedAt !== undefined && (!Number.isSafeInteger(saved.vkEditedAt) || saved.vkEditedAt <= 0))
-      || !Number.isSafeInteger(saved.senderId) || saved.senderId <= 0
+      || (saved.vkEditedAt !== undefined && (!Number.isSafeInteger(saved.vkEditedAt) || saved.vkEditedAt <= 0))) return null;
+    return saved;
+  }
+  reconcilableEdit(bindingId: string, peerId: number, cursor: number): EditableVkRequest | null {
+    const saved = this.historyEditCandidate(bindingId);
+    if (!saved || !Number.isSafeInteger(saved.senderId) || saved.senderId <= 0
       || !Number.isSafeInteger(saved.messageId) || saved.messageId <= 0 || saved.messageId > cursor) return null;
     const binding = this.getBinding(bindingId);
     if (!binding?.attached || binding.paused || binding.peerId !== peerId || this.bindingRepeaterRoute(bindingId)

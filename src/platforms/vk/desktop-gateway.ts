@@ -133,8 +133,8 @@ function recentPrompt(store: BridgeStore, peers: readonly HistoryPeer[], lastRea
     const last = lastRead.get(peer.id) ?? 0;
     if (last > oldest) continue;
     try {
-      const request = store.editableRequest(peer.id);
-      if (request?.mode !== "start" || !request.turnId || !request.vkSentAtMs) continue;
+      const request = store.historyEditCandidate(peer.id);
+      if (!request?.vkSentAtMs) continue;
       const age = now - Math.max(request.vkSentAtMs, (request.vkEditedAt ?? 0) * 1_000);
       if (age >= LONG_POLL_GRACE_MS && age <= RECENT_PROMPT_MS) {
         next = peer;
@@ -240,12 +240,13 @@ export class DesktopVkGateway implements BridgeChat {
               || message.reply_message) continue;
             // A changed caption on a known file prompt can only produce the
             // usual edit refusal. Never adopt a new file on a text-only turn.
-            if (target.inputFiles?.length ? message.text.trim() === target.text : hasVkAttachments(message)) continue;
+            if ((target.inputFiles?.length || target.mode === "steer") && message.text.trim() === target.text) continue;
+            if (!target.inputFiles?.length && hasVkAttachments(message)) continue;
             const updated = message.update_time;
             if (!updated || !Number.isSafeInteger(updated) || updated <= Math.max(message.date, target.vkEditedAt ?? 0)
               || updated * 1_000 > Date.now() - LONG_POLL_GRACE_MS) continue;
             const edit = store.reconcilableEdit(binding.id, peer, cursor);
-            if (edit?.operationId !== target.operationId || edit.turnId !== target.turnId
+            if (edit?.operationId !== target.operationId || edit.mode !== target.mode || edit.turnId !== target.turnId
               || edit.vkEditedAt !== target.vkEditedAt) continue;
             const context = this.historyContext(message, "message_edit");
             const eventId = editEventId(target.messageId, updated, context.text ?? "");
