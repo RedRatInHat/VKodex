@@ -49,7 +49,8 @@ function admitted(body: TextInput) {
 
 async function scenario(t: { after(fn: () => void): void }, dashboard = false, ownerText = false, compact = false, files = false, persistent = false,
   createSession?: NonNullable<ReturnType<OpenCodePilot["connection"]>>["createSession"],
-  first?: "created" | "choose" | "revoked" | "concurrent" | "unapproved") {
+  first?: "created" | "choose" | "revoked" | "concurrent" | "unapproved",
+  existing?: { floor: number | "hidden"; onCheck?: (check: number, messages: unknown[]) => void }) {
   const file = join(mkdtempSync(join(tmpdir(), "pilot-")), "journal.db");
   // Normal receipts follow all synthetic inbound positions. Individual
   // staleReceipt tests explicitly simulate an older response or readback.
@@ -97,7 +98,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   };
   let renewal: OpenCodePilot["renewal"];
   let grant: ConstructorParameters<typeof OpenCodeSession>[6];
-  let position: number | "hidden" = 7;
+  let position: number | "hidden" = existing?.floor ?? 7;
   let onMembers: (() => void) | undefined;
   let loader: BridgeChat["pilotFiles"];
   const chat = {
@@ -109,6 +110,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
     pilotFiles: (input: BridgeInput) => loader!(input),
     pilotMembers: async () => {
       ++flags.memberChecks;
+      existing?.onCheck?.(flags.memberChecks, messages);
       if (first === "concurrent" && flags.memberChecks === 2) messages.push(initial());
       if (first === "revoked" && flags.memberChecks === 2) {
         const journal = openCodeJournal(state.store)!;
@@ -193,7 +195,7 @@ async function scenario(t: { after(fn: () => void): void }, dashboard = false, o
   assert.ok(button);
   await send(2, "", { peerId: 42, eventId: "callback:bind", action: button.action });
   await state.worker.flush();
-  assert.equal(!!openCodeJournal(state.store)!.byPeer(peer), !first || first === "created" || first === "choose");
+  if (!existing) assert.equal(!!openCodeJournal(state.store)!.byPeer(peer), !first || first === "created" || first === "choose");
   assert.equal(state.store.bindings().length, 0);
   return { get state() { return state; }, file, send, vk, edits, inputs, messages, flags, jump(ms = 60000) { clock += ms; },
     onMembers(check: () => void) { onMembers = check; },
@@ -652,6 +654,49 @@ test("a VK member lookup failure while binding or confirming the VK marker leave
     assert.doesNotMatch(s.vk.at(-1)!.view.text, /private diagnostic detail|нужны только владелец/iu);
     assert.deepEqual(openCodeJournal(s.state.store)!.gatewayBindings(), []);
   }
+});
+
+test("first OpenCode binding with a VK marker admits an unchanged existing session once", async t => {
+  const s = await scenario(t, false, true, false, false, false, undefined, undefined, { floor: "hidden" });
+  assert.equal(openCodeJournal(s.state.store)!.byPeer(peer), undefined);
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(openCodeJournal(s.state.store)!.gatewayBindings().length, 1);
+  assert.equal(s.vk.filter(m => m.peerId === peer && m.view.text.startsWith("OpenCode подключён")).length, 1);
+  assert.equal(s.vk.some(m => m.view.text === "do not deliver"), false);
+  assert.equal(s.inputs.length, 0);
+});
+
+for (const floor of [7, "hidden"] as const) test("first OpenCode binding excludes Desktop activity during the final VK check, floor " + floor, async t => {
+  const s = await scenario(t, false, true, false, false, false, undefined, undefined, {
+    floor, onCheck(check, messages) {
+      if (check !== 2) return;
+      messages.push(admitted(prepareText("manual input", selection)));
+    },
+  });
+  assert.equal(s.messages.length, 3);
+  assert.equal(s.vk.some(m => m.peerId === peer), false);
+  assert.equal(openCodeJournal(s.state.store)!.byPeer(peer), undefined);
+  assert.equal(s.inputs.length, 0);
+});
+
+test("first OpenCode binding checks completed Desktop turns after the marker's final membership read", async t => {
+  const s = await scenario(t, false, true, false, false, false, undefined, undefined, { floor: "hidden" });
+  assert.ok(s.vk.some(m => m.peerId === peer && m.view.silent));
+  const checks = s.flags.memberChecks;
+  s.onMembers(() => {
+    if (s.flags.memberChecks !== checks + 2) return;
+    const m = prepareText("manual input", selection), reply = answer("msg_private", "private reply");
+    s.messages.push(admitted(m), { ...reply, info: { ...reply.info, parentID: m.messageID } });
+  });
+  await s.state.router.sync();
+  await s.state.worker.flush();
+  assert.equal(s.messages.length, 4);
+  assert.equal(openCodeJournal(s.state.store)!.byPeer(peer), undefined);
+  assert.equal(s.vk.some(m => m.view.text === "private reply"), false);
+  assert.equal(s.inputs.length, 0);
 });
 
 test("Desktop input during the last VK membership lookup cannot cross a renewed OpenCode boundary", async t => {

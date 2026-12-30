@@ -358,7 +358,7 @@ class SessionRoute {
       if (floor !== await this.chatBoundary()) throw new ChatBoundaryUnavailable();
       // Last async operation, after VK. Do not let Desktop input during
       // audience/cursor checks become the first publication of a new grant.
-      if (prior || boundary.created) await this.confirmIdle(client, boundary);
+      await this.confirmIdle(client, boundary);
       if (client !== this.pilot.connection() || !this.allowed() || this.now() >= until ||
           this.binding()?.id !== b?.id || this.store.peerReserved(this.pilot.peerId)) throw Error("Changed pilot");
       if (floor === "hidden") {
@@ -457,8 +457,10 @@ class SessionRoute {
       if (receipt.peerId !== this.pilot.peerId) throw new ChatBoundaryUnavailable();
       await this.members();
       await this.confirmIdle(p.client, p.boundary);
-      if (!this.pilot.renewal) await this.members();
-      if (p.boundary.created) await this.confirmIdle(p.client, p.boundary);
+      if (!this.pilot.renewal) {
+        await this.members();
+        await this.confirmIdle(p.client, p.boundary);
+      }
       if (!this.markerCurrent(p.key)) throw new ChatBoundaryUnavailable();
       this.activate(p.client, p.boundary, receipt.conversationMessageId);
     } catch (error) {

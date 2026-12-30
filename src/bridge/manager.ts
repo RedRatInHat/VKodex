@@ -300,7 +300,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
         const needsTaskInput = confirmSuggestion || !memberCommand && !isTaskMenuRequest(input) && text !== sessionVerb("questions") && !input.action && input.conversationTitle === undefined
           && (input.editOfMessageId !== undefined || !!input.attachments?.length
             || input.senderId !== this.access.ownerId || !text.startsWith("/") || queuedText !== undefined);
-        if (needsTaskInput && this.beforeTaskInput) {
+        if (needsTaskInput && !input.hasAttachments && this.beforeTaskInput) {
           preparedTask = { binding, generation: this.store.streamGeneration(binding.id) };
           diagnosticEvent("input.prepare", { stage: "prepare", outcome: "start" });
           const started = performance.now();
@@ -1337,9 +1337,9 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     if (previous.messageId !== input.editOfMessageId || previous.senderId !== input.senderId) {
       throw new ActionRejectedError("Отредактировано не последнее отправленное через VK сообщение. Изменение осталось только в VK; контекст Codex не затронут.");
     }
+    if (input.hasAttachments || input.attachmentError || input.attachments?.length) throw new ActionRejectedError("VKodex пока синхронизирует только правку текста. Вложения и контекст Codex не изменены.");
     if (!text) throw new ActionRejectedError("Пустой запрос нельзя передать в Codex. Изменение осталось только в VK.");
     if (text.length > 16_000) throw new ActionRejectedError("Допустим текст до 16000 символов. Изменение осталось только в VK.");
-    if (input.hasAttachments || input.attachmentError || input.attachments?.length) throw new ActionRejectedError("VKodex пока синхронизирует только правку текста. Вложения и контекст Codex не изменены.");
     if (previous.mode === "unconfirmed") throw new ActionRejectedError("Предыдущая правка ещё не подтверждена. Проверь историю в Codex. Новая правка не отправлена.");
     if (previous.vkEditedAt !== undefined && (!input.vkEditedAt || input.vkEditedAt <= previous.vkEditedAt)) {
       if (previous.text === text) return;

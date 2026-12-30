@@ -59,14 +59,25 @@ function editEventId(id: number, updated: number, text: string): string {
   return `message-edit:${id}:${digest}`;
 }
 
-export function hasVkAttachments(message: unknown): boolean {
+// Use the same bounded traversal for the original SDK counts, previews and files.
+function vkMessages(message: unknown) {
   const pending: unknown[] = [message];
-  const visited = new Set<object>();
+  const visited = new Set<Record<string, unknown>>();
   while (pending.length) {
     const node = pending.pop();
     if (!isObject(node) || visited.has(node)) continue;
     visited.add(node);
-    if (visited.size > 100) return true;
+    if (visited.size > 100) return;
+    if (Array.isArray(node.forwards)) pending.push(...node.forwards);
+    if (node.replyMessage) pending.push(node.replyMessage);
+  }
+  return visited;
+}
+
+export function hasVkAttachments(message: unknown): boolean {
+  const messages = vkMessages(message);
+  if (!messages) return true;
+  for (const node of messages) {
     if (Array.isArray(node.attachments) && node.attachments.some(attachment => {
       if (!isObject(attachment) || attachment.type !== "link") return true;
       const url = typeof attachment.url === "string" ? attachment.url : isObject(attachment.link) ? attachment.link.url : undefined;
@@ -74,27 +85,28 @@ export function hasVkAttachments(message: unknown): boolean {
       // in the text; standalone cards and actual files need separate handling.
       return typeof url !== "string" || !url || typeof node.text !== "string" || !node.text.includes(url);
     })) return true;
-    if (Array.isArray(node.forwards)) pending.push(...node.forwards);
-    if (node.replyMessage) pending.push(node.replyMessage);
   }
   return false;
 }
 
 // vk-io silently omits attachment types it does not recognize. Check the
 // original count before allowing either a text prompt or an inline batch.
-function completeVkParts(context: unknown, count: number) {
-  if (!isObject(context) || !isObject(context.payload) || !isObject(context.payload.message)) return false;
-  const raw = context.payload.message.attachments;
-  return raw === undefined ? count === 0 : Array.isArray(raw) && count === raw.length;
+function completeVkParts(context: MessageContext) {
+  const messages = vkMessages(context);
+  if (!messages?.size) return false;
+  for (const node of messages) {
+    if (!isObject(node.payload) || !isObject(node.payload.message) || !Array.isArray(node.attachments)) return false;
+    const raw = node.payload.message.attachments;
+    if (raw === undefined ? node.attachments.length !== 0 : !Array.isArray(raw) || node.attachments.length !== raw.length) return false;
+  }
+  return true;
 }
 
 export async function collectVkFiles(message: unknown): Promise<RemoteAttachment[]> {
-  const pending = [message]; const visited = new Set<object>(); const seen = new Set<string>(); const result: RemoteAttachment[] = [];
-  while (pending.length) {
-    const node = pending.pop();
-    if (!isObject(node) || visited.has(node)) continue;
-    visited.add(node);
-    if (visited.size > 100) throw new ActionRejectedError("Слишком много пересланных сообщений.");
+  const messages = vkMessages(message);
+  if (!messages) throw new ActionRejectedError("Слишком много пересланных сообщений.");
+  const seen = new Set<string>(); const result: RemoteAttachment[] = [];
+  for (const node of messages) {
     for (const value of Array.isArray(node.attachments) ? node.attachments : []) {
       if (!isObject(value)) throw new ActionRejectedError("Не удалось прочитать вложение VK.");
       if (value.type === "link" && !hasVkAttachments({ text: node.text, attachments: [value] })) continue;
@@ -112,8 +124,6 @@ export async function collectVkFiles(message: unknown): Promise<RemoteAttachment
         ...(typeof payload.size === "number" ? { sizeBytes: payload.size } : {}) });
       if (result.length > 10) throw new ActionRejectedError("За одно сообщение можно передать до 10 файлов.");
     }
-    if (Array.isArray(node.forwards)) pending.push(...node.forwards);
-    if (node.replyMessage) pending.push(node.replyMessage);
   }
   return result;
 }
@@ -249,29 +259,35 @@ export class DesktopVkGateway implements BridgeChat {
             if (!target || !current() || result.items.some(m => m.peer_id === peer &&
               m.conversation_message_id > cursor && m.from_id > 0 && !m.out)) continue;
             stage = "edit";
-            const latest = historyRevision(result.items, peer, target.senderId, target, target.vkEditedAt ?? 0);
-            const stale = !latest && prior && target.vkSentAtMs
-              ? historyRevision(result.items, peer, target.senderId, prior, target.vkSentAtMs / 1_000) : undefined;
-            const revision = latest ?? stale;
-            if (!revision) continue;
             const edit = store.reconcilableEdit(binding.id, peer, cursor);
             if (edit?.operationId !== target.operationId || edit.mode !== target.mode || edit.turnId !== target.turnId
               || edit.vkEditedAt !== target.vkEditedAt) continue;
-            const { message, updated } = revision;
+            // A refused revision (e.g. /stop) is settled without changing
+            // vkEditedAt. It must not mask a missed edit of the preceding start.
+            const pending = (source: { messageId: number; vkSentAtMs?: number }, after: number) => {
+              const revision = historyRevision(result.items, peer, target.senderId, source, after);
+              if (!revision) return;
+              const { message, updated } = revision;
+              const context = this.historyContext(message, "message_edit");
+              const eventId = editEventId(message.conversation_message_id, updated, context.text ?? "");
+              const key = JSON.stringify([peer, eventId]);
+              if (store.inputState(key) !== "done") return { message, context, eventId, key };
+            };
+            const latest = pending(target, target.vkEditedAt ?? 0);
+            const stale = !latest && prior && target.vkSentAtMs ? pending(prior, target.vkSentAtMs / 1_000) : undefined;
+            const revision = latest ?? stale;
+            if (!revision || store.hasInput(revision.key)) continue;
+            const { message, context, eventId } = revision;
             if (stale && (!prior || store.precedingStart(binding.id, edit) !== prior
               || createHash("sha256").update(message.text.trim()).digest("hex") === prior.digest)) continue;
             // A changed caption on a known file prompt can only produce the
             // usual edit refusal. Never adopt a new file on a text-only turn.
             if ((target.inputFiles?.length || target.mode === "steer") && message.text.trim() === target.text) continue;
             if (!target.inputFiles?.length && hasVkAttachments(message)) continue;
-            const context = this.historyContext(message, "message_edit");
-            const eventId = editEventId(message.conversation_message_id, updated, context.text ?? "");
-            if (!store.hasInput(JSON.stringify([peer, eventId]))) {
-              // Only the input handler can attest whether the edit was actually applied.
-              if (!stale) diagnosticEvent("vk.reconciliation", { stage, outcome: "start", reason: "revision-recovery",
-                bindingId: binding.id, eventId, operationId: target.operationId, turnId: target.turnId! });
-              await this.receiveMessage(context, current, !!stale);
-            }
+            // Only the input handler can attest whether the edit was actually applied.
+            if (!stale) diagnosticEvent("vk.reconciliation", { stage, outcome: "start", reason: "revision-recovery",
+              bindingId: binding.id, eventId, operationId: target.operationId, turnId: target.turnId! });
+            await this.receiveMessage(context, current, !!stale);
           } catch (error) {
             failed = true;
             lastRead.set(binding.id, Infinity);
@@ -419,27 +435,29 @@ export class DesktopVkGateway implements BridgeChat {
         editOfMessageId: id, text: "" });
       const limit = ingress?.deferredFileLimit;
       const timing = !edited && limit !== undefined ? { vkSentAtMs } : undefined;
-      // Only a live, direct owner event may carry a batch. Defer VK metadata
-      // and downloads until the route has verified its grant and membership.
-      const missing = timing && !completeVkParts(context, context.attachments.length);
+      if (!completeVkParts(context)) return dispatch({ ...timing, eventId, peerId: context.peerId, senderId: context.senderId,
+        ...(edited ? { editOfMessageId: id } : {}), text: "", hasAttachments: true,
+        attachmentError: "Не удалось прочитать все вложения VK. Запрос не отправлен. Пришли фото или документ заново." });
       // Preserve a direct reply address for session commands. Never flatten
       // a reply, a forward or a partially decoded message into a prompt.
       const reply = context.replyMessage?.conversationMessageId;
       // A numbered action depends on an unambiguous direct reply. Older
       // edited messages and forwarded content must not acquire that authority.
       if (!timing && reply && /^\/button\s+\d+$/u.test(context.text?.trim() ?? "") &&
-          (edited || context.updatedAt || context.forwards.length || !completeVkParts(context, 0) || reply >= id))
+          (edited || context.updatedAt || context.forwards.length || context.attachments.length || reply >= id))
         return dispatch({ eventId, peerId: context.peerId, senderId: context.senderId, text: context.text ?? "",
           hasAttachments: true, attachmentError: "Отправь команду ответом на список без вложений, правок и пересылок." });
-      if (timing && !missing && !context.updatedAt && reply && Number.isSafeInteger(reply) && reply > 0 && reply < id &&
+      if (timing && !context.updatedAt && reply && Number.isSafeInteger(reply) && reply > 0 && reply < id &&
           !context.forwards.length && !context.attachments.length && !hasVkAttachments(context))
         return dispatch({ ...timing, eventId, peerId: context.peerId, senderId: context.senderId,
           text: context.text ?? "", replyToMessageId: reply });
-      if (timing && (missing || context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
+      // Only a live, direct owner event may carry a batch. Defer VK metadata
+      // and downloads until the route has verified its grant and membership.
+      if (timing && (context.forwards.length || context.replyMessage || hasVkAttachments(context))) {
         const input: BridgeInput = { ...timing, eventId, peerId: context.peerId, senderId: context.senderId,
           text: context.text ?? "", hasAttachments: true };
         const count = context.attachments.length;
-        if (missing || input.senderId !== this.config.access.ownerId || context.forwards.length || context.replyMessage ||
+        if (input.senderId !== this.config.access.ownerId || context.forwards.length || context.replyMessage ||
             !count || !limit || count > limit || !context.attachments.every(a => ["photo", "doc", "document"].includes(a.type)) ||
             !input.text.trim() || input.text.trimStart().startsWith("/"))
           return dispatch(input);
@@ -468,7 +486,7 @@ export class DesktopVkGateway implements BridgeChat {
       try { attachments = await collectVkFiles(context); }
       catch (error) { attachmentError = error instanceof ActionRejectedError ? error.message : "Не удалось получить вложения из VK. Сообщение не отправлено."; }
       const version = !timing && context.senderId > 0 && !context.replyMessage && !context.forwards.length
-        && !attachmentError && completeVkParts(context, context.attachments.length)
+        && !attachmentError
         && Number.isSafeInteger(context.createdAt) && context.createdAt > 0
         ? { vkSentAtMs: context.createdAt * 1_000, ...(context.updatedAt ? { vkEditedAt: context.updatedAt } : {}) }
         : undefined;

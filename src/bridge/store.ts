@@ -2120,6 +2120,15 @@ export class BridgeStore {
     const prior = this.editableRequest(bindingId);
     this.setValue(`editable-request:${bindingId}`, request);
     if (prior?.operationId === request.operationId) return;
+    // Replacing the current turn changes its operation, not the VK message
+    // that superseded the earlier start. Keep only that notification hint.
+    const preceding = prior && this.precedingStart(bindingId, prior);
+    if (preceding && prior.mode === "unconfirmed" && request.mode === "start" && request.turnId
+      && prior.messageId === request.messageId && prior.senderId === request.senderId
+      && prior.vkSentAtMs === request.vkSentAtMs && !request.inputFiles?.length) {
+      this.precedingStarts.set(bindingId, { ...preceding, successor: request.operationId });
+      return;
+    }
     this.precedingStarts.delete(bindingId);
     if (prior?.mode === "start" && prior.turnId && request.mode === "start" && request.turnId
       && prior.senderId === request.senderId && !prior.inputFiles?.length && !request.inputFiles?.length

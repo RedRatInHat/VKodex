@@ -5395,6 +5395,45 @@ async function editHistoryFixture(t: import("node:test").TestContext, fileRoot?:
   return { ...s, binding, original, changed, requests, queriedPeers, inputs, send, check, restart };
 }
 
+const unrecognizedVkFile = { type: "newvkformat", newvkformat: { id: 22 } };
+
+test("incomplete VK attachments never submit, steer or queue a partial Codex prompt", async t => {
+  const s = await editHistoryFixture(t);
+  const missing = { attachments: [unrecognizedVkFile] };
+  const quoted = { ...s.original, ...missing, conversation_message_id: 7 };
+  const cases = [
+    missing,
+    { ...missing, text: "/queue one" },
+    { reply_message: quoted },
+    { fwd_messages: [{ ...s.original, fwd_messages: [quoted] }] },
+    { text: "/stop", attachments: [unrecognizedVkFile, { type: "link", link: { url: "https://example.org" } }] },
+  ];
+  for (const [index, patch] of cases.entries()) {
+    const message = { ...s.original, conversation_message_id: 41 + index, ...patch };
+    await s.send("message_new", message);
+    await s.send("message_new", message);
+    assert.equal(s.desktop.submissions.length, 0);
+    assert.equal(s.desktop.stops.length, 0);
+    assert.equal(s.store.pendingDeliveries().filter(d => /вложени/iu.test(d.view.text)).length, index + 1);
+    assert.ok(s.inputs.at(-1)?.attachmentError);
+  }
+  assert.equal(s.store.editableRequest(s.binding.id), null);
+});
+
+test("incomplete VK attachments on a recovered prompt or live edit cannot replace a turn", async t => {
+  const s = await editHistoryFixture(t);
+  await s.send("message_new", s.original);
+  await s.send("message_edit", { ...s.changed, attachments: [unrecognizedVkFile] });
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 42);
+  const lost = { ...s.original, conversation_message_id: 43, text: "/queue lost", attachments: [unrecognizedVkFile] };
+  await s.check([lost]);
+  await s.send("message_new", lost);
+  assert.equal(s.desktop.messageEdits.length, 0);
+  assert.equal(s.desktop.submissions.length, 1);
+  assert.equal(s.store.pendingDeliveries().filter(d => /вложени/iu.test(d.view.text)).length, 2);
+  assert.equal(s.store.editableRequest(s.binding.id)?.text, "Original");
+});
+
 async function busyEditHistory(t: import("node:test").TestContext, position: "first" | "last") {
   const s = await editHistoryFixture(t);
   const others = Array.from({ length: 53 }, (_, i) => {
@@ -5606,12 +5645,22 @@ test("VK history edit stops looking back after the recent window", async t => {
   assert.equal(s.inputs.length, 2);
 });
 
-test("VK history edit of both starts corrects the latest prompt first", async t => {
+for (const latest of ["Latest edit", "/stop"]) test("VK history edit of both starts reports the older edit once after " + latest, async t => {
   const s = await consecutiveVkStarts(t);
-  await s.check([{ ...s.changed, text: "/stop" },
-    { ...s.newer, text: "Latest edit", update_time: s.changed.update_time + 1 }]);
+  const page = [{ ...s.changed, text: "/stop" }, { ...s.newer, text: latest, update_time: s.changed.update_time + 1 }];
+  await s.check(page);
   assert.deepEqual(s.inputs.slice(2).map(i => i.editOfMessageId), [43]);
-  assert.deepEqual(s.desktop.messageEdits.map(e => e.text), ["Latest edit"]);
+  const notices = () => s.store.pendingDeliveries().filter(d => d.view.text.includes("не последнее"));
+  assert.equal(notices().length, 0);
+  await s.check(page);
+  assert.deepEqual(s.inputs.slice(2).map(i => i.editOfMessageId), [43, 41]);
+  assert.equal(s.inputs.at(-1)?.text, "");
+  assert.equal(notices().length, 1);
+  await s.check(page);
+  for (const edit of page) await s.send("message_edit", edit);
+  assert.equal(notices().length, 1);
+  assert.deepEqual(s.desktop.messageEdits.map(e => e.text), latest === "/stop" ? [] : [latest]);
+  assert.equal(s.desktop.submissions.length, 2);
   assert.equal(s.desktop.stops.length, 0);
 });
 
