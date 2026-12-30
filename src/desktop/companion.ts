@@ -87,6 +87,10 @@ class Link {
   }
 
   async submit(request: SubmitTaskRequest) {
+    // Companion v1 only checks that turn/start finds an idle thread. A
+    // manual turn could have started and finished since the recovery read.
+    if (request.restartTurnId !== undefined)
+      throw new ActionRejectedError("Автоматическое продолжение пропущено. Клиент не может проверить исходный ход при запуске. Проверь историю в Codex.");
     if (!request.text.trim() && !request.inputFiles?.length)
       throw new ActionRejectedError("Пришли текст или вложение для этой задачи.");
     if (request.text.length > 64_000)
@@ -419,6 +423,17 @@ export class CompanionRoutes {
     if (validThreadId(task.threadId) && route.reader.contains(task.threadId)) return link ?? route.add(task.threadId);
     const stale = link && route.entries.find(entry => entry.link === link);
     if (stale) this.remove(route, stale);
+    return undefined;
+  }
+
+  /** Losing a configured route must not turn a steer or an answer into
+   * follower IPC, which has no server-side check of the expected turn ID. */
+  forInput(task: TaskRef): Link | undefined {
+    const link = this.forTask(task);
+    if (link || task.hostId !== "local") return link;
+    const scope = this.dynamic.get(task.sourceId ?? "");
+    if (scope?.reader.allowed(task.threadId) || this.routes.has(taskKey(task)))
+      throw new ActionRejectedError("Подключение Companion изменилось. Сообщение не отправлено. Проверь привязку в /menu.");
     return undefined;
   }
 

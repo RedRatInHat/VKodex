@@ -305,7 +305,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
   }
 
   async answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>, operationId: string, beforeSend: TaskSendGate): Promise<void> {
-    const link = this.live?.companions?.forTask(task);
+    const link = this.live?.companions?.forInput(task);
     if (link) return link.answerQuestions(task, question, answers, operationId, beforeSend, () => {
       if (this.live?.companions?.forTask(task) !== link) throw new ActionRejectedError("Подключение задачи изменилось. Обнови /questions.");
     });
@@ -783,7 +783,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     }
     const task = await this.catalogTask(request.task);
     if (!task) throw new ActionRejectedError("Задача не найдена в каталоге Codex.");
-    const link = this.live?.companions?.forTask(request.task);
+    const link = this.live?.companions?.forInput(request.task);
     if (link) {
       if (!sameTask(task, request.task)) throw new ActionRejectedError("Источник задачи изменился.");
       return link.submit({ ...request, task });
@@ -799,7 +799,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     const task = await this.catalogTask(request.task);
     if (!task) throw new ActionRejectedError("Задача не найдена в каталоге Codex.");
     const prepared = taskInput(request);
-    const link = this.live?.companions?.forTask(request.task);
+    const link = this.live?.companions?.forInput(request.task);
     if (link) {
       if (!sameTask(task, request.task)) throw new ActionRejectedError("Источник задачи изменился.");
       return link.submit({ ...request, task });

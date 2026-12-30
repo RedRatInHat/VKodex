@@ -64,6 +64,7 @@ export function openBindingReader(
     const target = source.control;
     const exact = target && db.prepare(select + " AND b.thread_id=? AND b.id=? AND b.peer_id=?");
     return {
+      allowed,
       list: () => all.all(...args).filter(allowed),
       contains: (id: string) => allowed(id) && !!one.get(...args, id),
       controls: (id: string, bindingId: string) => !!target && target.threadId === id && target.bindingId === bindingId

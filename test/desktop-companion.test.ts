@@ -242,6 +242,37 @@ for (const client of [profile, ide]) {
     assert.deepEqual(calls.slice(before), ["thread/read"]);
   });
 
+  test(`paired input refuses an unguarded restart before RPC in ${client.client}`, async t => {
+    const calls: string[] = [];
+    const routes = new CompanionRoutes([client], sources, () => ({
+      ...noNetwork(),
+      async request(method) {
+        calls.push(method);
+        if (method === "thread/resume") return {
+          thread: { id: threadId, status: { type: "idle" } }, initialTurnsPage: { data: [] },
+        };
+        if (method === "thread/turns/list") return { data: [{ id: "original", status: "interrupted" }] };
+        if (method === "thread/read") return { thread: { id: threadId, status: { type: "idle" } } };
+        assert.equal(method, "turn/start");
+        return { turn: { id: "new" } };
+      },
+    }));
+    t.after(() => routes.close());
+    const desktop = new ConnectedDesktopTasks({
+      listTasks: async () => [{ ...task, title: "test", workspace: home, updatedAt: 1 }], listProjects: async () => [],
+    }, () => assert.fail("unexpected IPC"), undefined, undefined, undefined, { companions: routes });
+    const old = { task, operationId: "restart", restartTurnId: "original", text: "Continue" };
+    await assert.rejects(desktop.submitWithReceipt(old), ActionRejectedError);
+    await assert.rejects(desktop.submitConnectedWithReceipt(old), ActionRejectedError);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await desktop.submitWithReceipt({ task, operationId: "fresh", text: "Continue" }),
+      { mode: "start", turnId: "new" });
+    assert.deepEqual(calls, ["thread/resume", "turn/start"]);
+    assert.equal(routes.forInput({ ...task, threadId: randomUUID() }), undefined);
+    await routes.close();
+    assert.throws(() => routes.forInput(task), ActionRejectedError);
+  });
+
   test(`one control binding with ordinary routes preserved in ${client.client}`, async t => {
     const dir = mkdtempSync(path.join(home, "vkodex-bound-control-"));
     const file = path.join(dir, "vkodex.sqlite");
@@ -306,6 +337,7 @@ for (const client of [profile, ide]) {
       assert.equal(ordinary.edits, undefined);
       const future = bind(randomUUID(), 49);
       assert.equal(!!routes.forTask(future.ref), client !== ide);
+      assert.equal(routes.forInput(future.ref), routes.forTask(future.ref));
       assert.ok(!routes.forTask(future.ref)?.goals.enabled);
       await assert.rejects(link.goals.snapshot(selected.ref, sibling.id), ActionRejectedError);
       await assert.rejects(link.goals.snapshot(sibling.ref, selected.id), ActionRejectedError);
@@ -670,6 +702,14 @@ for (const client of [profile, ide]) {
     store.stopStreaming(b.id);
     assert.equal(routes.forTask(scoped), undefined);
     assert.equal(await routes.probe(), false);
+    const request = { task: scoped, operationId: "late", text: "Do not send to the next turn" };
+    await assert.rejects(desktop.submitWithReceipt(request), ActionRejectedError);
+    await assert.rejects(desktop.submitConnectedWithReceipt(request), ActionRejectedError);
+    await assert.rejects(desktop.answerQuestions(scoped, {
+      key: "shown", fingerprint: "first", turnId: "original", kind: "async",
+      questions: [{ id: "q", title: "Choice", options: [], secret: false }],
+    }, { q: "yes" }, "answer", async () => assert.fail("unexpected dispatch")), ActionRejectedError);
+    assert.equal(connections, 1);
     store.setAttached(b.id, true);
     assert.equal(await routes.probe(), true);
     assert.equal(connections, 2);
