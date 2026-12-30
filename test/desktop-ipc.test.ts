@@ -7020,6 +7020,38 @@ for (const stage of ["before-stop", "after-stop", "completed", "after-edit", "in
   });
 }
 
+test("losing the owner after an acknowledged edit stop blocks a second stop through inbox recovery", async t => {
+  const { store, binding, server, runtime, access, peerId } = runtimeSetup(t);
+  const target = { turnId: "fixture-turn", turnStartedAtMs: 100, status: "inProgress",
+    params: { clientUserMessageId: "vk-operation", input: [{ type: "text", text: "Old" }] }, items: [] };
+  server.dataState = { id: ref.threadId, hostId: ref.hostId, resumeState: "resumed",
+    threadRuntimeStatus: { type: "active" }, turns: [target] };
+  server.onFollow = () => server.snapshot();
+  server.interruptReply = () => {
+    server.dataState = { ...server.dataState, threadRuntimeStatus: { type: "idle" },
+      turns: [{ ...target, status: "interrupted" }] };
+    server.snapshot();
+    server.onDiscovery = () => { server.ownerId = "other-renderer"; };
+    return "success";
+  };
+  store.saveEditableRequest(binding.id, { messageId: 41, senderId: access.ownerId, mode: "start",
+    turnId: target.turnId, operationId: "vk-operation", text: "Old" });
+  const edit = { peerId, senderId: access.ownerId, eventId: "message-edit:41:1", editOfMessageId: 41,
+    text: "Correction", vkEditedAt: 11 };
+  const receipt = JSON.stringify([peerId, edit.eventId]);
+  await runtime.handle(edit);
+  assert.equal(store.inputState(receipt), "uncertain");
+  assert.equal(store.editableRequest(binding.id)?.mode, "unconfirmed");
+  store.recover();
+  await runtime.handle(edit);
+  await runtime.handle({ ...edit, eventId: "message-edit:41:2", vkEditedAt: 12, text: "Later edit" });
+  assert.equal(store.inputState(receipt), "uncertain");
+  assert.equal(store.editableRequest(binding.id)?.mode, "unconfirmed");
+  assert.equal(store.isReplacedTurn(binding, target.turnId), false);
+  assert.deepEqual(server.received.filter(m => String(m.method).startsWith("thread-follower-"))
+    .map(m => m.method), ["thread-follower-interrupt-turn"]);
+});
+
 test("editing never classifies a transport failure at either write as a preflight refusal", async () => {
   for (const active of [true, false]) {
     const server = new Server();

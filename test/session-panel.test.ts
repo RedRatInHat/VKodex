@@ -61,6 +61,16 @@ test("unsupported, malformed and expired controls cannot become input or echo pr
   assert.equal(checks, 1);
 });
 
+test("a session without question replies directs the user to the live status and the application", () => {
+  const { keyboard, render } = setup();
+  assert.doesNotMatch(render("help").text, /\/questions/u);
+  const reply = keyboard.request({ text: "/questions" });
+  assert.equal(reply.kind, "decline");
+  assert.match(reply.text, /\/status.*приложени/u);
+  assert.deepEqual(keyboard.request({ text: "/QUESTIONS private" }), reply);
+  assert.deepEqual(keyboard.request({ text: "/status" }), { kind: "page", page: "status" });
+});
+
 test("a registered task shows the same active options on its card and help, without issuing hidden actions", () => {
   const { render, commands, keyboard } = setup();
   const help = render("help");

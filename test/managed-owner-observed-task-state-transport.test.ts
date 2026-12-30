@@ -130,6 +130,19 @@ test('restart inspection proves only the exact turn in the captured owner epoch'
   assert.equal(await inspectManagedRestartTurn(observed, task, restart(turnId, { ownerEpoch: '' })), 'unknown');
 });
 
+test('restart inspection never attributes a newer active turn to a stale inProgress entry', async () => {
+  const old = randomUUID(), current = randomUUID();
+  const port = await loopback(socket => socket.write(line({ ...frame('snapshot', 0), state: {
+    ...state(), runtimeStatus: 'active', turns: [
+      { id: old, status: 'inProgress', startedAt: 1, items: [] },
+      { id: current, status: 'inProgress', startedAt: 2, items: [] },
+    ],
+  } })));
+  const observed = resolver(port, () => true);
+  assert.equal(await inspectManagedRestartTurn(observed, task, restart(old)), 'unknown');
+  assert.equal(await inspectManagedRestartTurn(observed, task, restart(current)), 'active');
+});
+
 test('restart inspection recognizes an exact terminal turn without resubmitting it', async () => {
   const turnId = randomUUID();
   const port = await loopback(socket => socket.write(line({ ...frame('snapshot', 0), state: {

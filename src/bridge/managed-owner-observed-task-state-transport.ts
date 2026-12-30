@@ -138,9 +138,11 @@ export async function inspectManagedRestartTurn(observer: ManagedOwnerRouteObser
     const exact = turns.find((turn: unknown) => turn !== null && typeof turn === 'object' &&
       !Array.isArray(turn) && 'id' in turn && turn.id === activeTurnId);
     if (!exact || typeof exact !== 'object' || !('status' in exact)) return 'unknown';
-    return exact.status === 'inProgress' ?
-      stateSnapshot['runtimeStatus'] === 'active' ? 'active' : 'unknown' :
-      ['completed', 'failed'].includes(String(exact.status)) ? 'settled' : 'unknown';
+    if (exact.status === 'completed' || exact.status === 'failed') return 'settled';
+    // Interrupted turns can still say inProgress in history. The current
+    // runtime status only describes the head of the App Server snapshot.
+    return exact.status === 'inProgress' && exact === turns.at(-1) && stateSnapshot['runtimeStatus'] === 'active'
+      ? 'active' : 'unknown';
   } catch { return 'unknown'; }
   finally { transport.close(); }
 }

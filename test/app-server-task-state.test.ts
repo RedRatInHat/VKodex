@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { AppServerUnavailableError, type AppServerEnvelope, type AppServerRequestOptions, type AppServerRpc, type AppServerServerRequestHandler } from "../src/codex/app-server-connection.js";
 import { AppServerTaskStateTransport, observeAppServerTaskState, type AppServerStreamDiagnostic } from "../src/codex/app-server-task-state.js";
 import { TaskMirror } from "../src/bridge/mirror.js";
 import { BridgeStore } from "../src/bridge/store.js";
+import { RolloutTaskHistoryRecovery } from "../src/desktop/history-recovery.js";
 import type { TaskState } from "../src/core/task-state.js";
 
 type JsonObject = Record<string, unknown>;
@@ -148,6 +152,58 @@ test("a live App Server stream emits only acknowledged agent sends, once, includ
     notify(send("new", "Check the result."));
     assert.deepEqual(observeAppServerTaskState(states.at(-1)!, observed.checkpoint, cutoff + 2, options).events, []);
   } finally { stream.close(); transport.close(); }
+});
+
+test("the journal and the live owner deliver the same acknowledged agent message once across restart", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vkodex-mail-restart-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const task = { hostId: "local", threadId: "task", rolloutPath: join(root, "rollout.jsonl") };
+  const call = { id: "shared", server: "codex_app", tool: "send_message_to_thread", status: "completed",
+    arguments: { threadId: "recipient", prompt: "Check the result." },
+    result: { isError: false, content: [{ type: "text", text: '{"threadId":"recipient"}' }] } };
+  const rpc = new FakeRpc();
+  const initial = resume([turn("one", "inProgress", [])]);
+  initial.thread.status.type = "active";
+  rpc.responses.set("thread/resume", [initial]);
+  rpc.responses.set("thread/unsubscribe", [unsubscribed]);
+  const stream = new AppServerTaskStateTransport(rpc);
+  const states: TaskState[] = [];
+  const live = stream.subscribe(task, state => states.push(state), assert.fail);
+  t.after(() => { live.close(); stream.close(); });
+  await live.start();
+  const since = Date.now();
+  const options = { agentMessagesSince: since };
+  const baseline = observeAppServerTaskState(states.at(-1)!, null, since, options);
+  rpc.notify("item/completed", { threadId: "task", turnId: "one", item: { ...call, type: "mcpToolCall" } });
+  const owner = observeAppServerTaskState(states.at(-1)!, baseline.checkpoint, since + 1, options);
+  await writeFile(task.rolloutPath, JSON.stringify({ timestamp: new Date(since + 1).toISOString(), type: "event_msg",
+    payload: { type: "item_completed", thread_id: "task", turn_id: "one", item: { ...call, type: "McpToolCall" } } }) + "\n");
+  const history = await new RolloutTaskHistoryRecovery().pollAgentMessages("binding", task,
+    { scope: "scope", since, rolloutPath: task.rolloutPath }, since + 2);
+  assert.equal(history?.events.length, 1);
+  assert.deepEqual(owner.events, history!.events);
+  const peerId = 2_000_000_017;
+  for (const [first, second] of [[owner, history!], [history!, owner]] as const) {
+    const file = join(root, first === owner ? "owner.sqlite" : "history.sqlite");
+    const original = new BridgeStore(file);
+    try {
+      const binding = original.ensureBinding({ ...task, title: "Task", workspace: root, updatedAt: since });
+      original.setChat(binding.id, peerId, 17);
+      new TaskMirror(original).accept(binding.id, first.events[0]!);
+      const pending = original.pendingDeliveries();
+      assert.deepEqual(pending.map(d => [d.peerId, d.view]), [
+        [peerId, { text: "Агенты · этот чат → recipient\n\nCheck the result.", silent: true }],
+      ]);
+      original.delivered(pending[0]!, { peerId, conversationMessageId: 5 });
+    } finally { original.close(); }
+    const reopened = new BridgeStore(file);
+    try {
+      reopened.recover();
+      const mirror = new TaskMirror(reopened);
+      for (const event of [second.events[0]!, first.events[0]!]) mirror.accept(reopened.byPeer(peerId)!.id, event);
+      assert.deepEqual(reopened.pendingDeliveries(), []);
+    } finally { reopened.close(); }
+  }
 });
 
 test("App Server accepts a new delegation in a running turn without replaying pre-upgrade inputs or tool context", async () => {

@@ -70,6 +70,7 @@ export const sessionCommands: ReadonlySet<string> = new Set([
 const unavailable = new Map([
   [sessionVerbs.stop.command, "Остановить конкретный ход безопасно можно только в приложении."],
   [sessionVerbs.queue.command, "Отложенный запуск после текущего хода не подтверждён. Запрос не поставлен в очередь."],
+  [sessionVerbs.questions.command, "Это подключение не передаёт вопросы в VK. Проверь /status и ответь на вопрос в приложении."],
   [sessionVerbs.openDesktop.command, "Перейди к сессии в приложении. Мост не может подтвердить открытие нужной вкладки."],
   [sessionVerbs.models.command, "Список доступен после подключения выбора модели. Открой его в приложении."],
   [selectCommand, "Для этой беседы выбор модели из VK не включён. Измени модель в приложении или открой /menu."],
