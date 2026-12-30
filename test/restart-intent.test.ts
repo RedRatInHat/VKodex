@@ -7,9 +7,59 @@ import os from "node:os";
 import path from "node:path";
 import DatabaseConstructor from "better-sqlite3";
 import { BridgeStore } from "../src/bridge/store.js";
+import { writeRuntimeProcessState } from "../src/desktop/process-state.js";
+import { acceptRestart, requestRestart, restartProgress, restartTarget } from "../src/desktop/restart-request.js";
 import { archiveRestartIntent, captureRestartIntent, captureRestartIntentFromDatabase, parseRestartIntent, parseRestartRecoveryPolicy, readRestartIntent } from "../src/desktop/restart-intent.js";
 
 const ownerEpoch = "123e4567-e89b-42d3-a456-426614174000";
+
+for (const policy of ["reconcile-only", "resume-interrupted"] as const)
+  test(`cooperative restart requires the original instance and its own completion receipt: ${policy}`, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-instance-"));
+    const store = new BridgeStore(path.join(root, "vkodex.sqlite"));
+    t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+    const self = restartTarget(1000);
+    const publish = (target: typeof self) => writeRuntimeProcessState(root, { ...target, at: target.startedAt, status: "running" });
+    writeRuntimeProcessState(root, { status: "running", pid: process.pid, startedAt: 1000, at: 1000 });
+    await assert.rejects(requestRestart(root, policy, 1200), /No ready/);
+    publish(self);
+    const request = await requestRestart(root, policy, 1200);
+    await assert.rejects(requestRestart(root, policy, 1201), { code: "EEXIST" });
+    const reused = restartTarget(self.startedAt);
+    // Even a recycled PID with the same recorded time cannot consume the command.
+    assert.equal(await acceptRestart(root, reused, 1300), false);
+    publish(reused);
+    assert.equal(await acceptRestart(root, self, 1300), false);
+    assert.equal(await acceptRestart(root, reused, 1300), false);
+    assert.equal(await readRestartIntent(root), null);
+    publish(self);
+    assert.equal(await acceptRestart(root, self, 1300), true);
+    assert.equal(await acceptRestart(root, self, 1301), false);
+    const intent = await readRestartIntent(root);
+    assert.ok(intent);
+    assert.equal(intent.id, self.restartInstance);
+    assert.equal(intent.sourcePid, process.pid);
+    assert.equal(intent.version, policy === "reconcile-only" ? 2 : 1);
+    assert.equal(restartProgress(root, request), null);
+    const next = restartTarget(1600);
+    publish(next);
+    await assert.rejects(requestRestart(root, policy, 1700), /existing restart/);
+    assert.deepEqual(restartProgress(root, request), { next, complete: false });
+    const archived = await archiveRestartIntent(root, intent);
+    assert.deepEqual(restartProgress(root, request), { next, complete: true });
+    await rm(archived);
+    assert.deepEqual(restartProgress(root, request), { next, complete: false });
+  });
+
+test("cooperative restart ignores expired commands without leaving an intent", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-expired-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const self = restartTarget(1000);
+  writeRuntimeProcessState(root, { ...self, at: 1000, status: "running" });
+  await requestRestart(root, "reconcile-only", 1100);
+  assert.equal(await acceptRestart(root, self, 31_101), false);
+  assert.equal(await readRestartIntent(root), null);
+});
 
 test("restart reconciliation policy is versioned and cannot silently downgrade to replay", () => {
   const metadata = { id: "fixture-intent", createdAt: 5000, sourcePid: 1234, tasks: [] };

@@ -5,7 +5,7 @@ import { boundedInteractiveView } from "../../bridge/interactive-view.js";
 import { diagnosticOutput } from "../../lib/console-output.js";
 import type { Logger } from "pino";
 import type { BridgeChat, BridgeInput, HealthCheckResult, HistoryAccess, MessageHandle, ReceiptSearch, View } from "../../bridge/contracts.js";
-import { ChatHistoryDeniedError, ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, VK_MAX_INLINE_BUTTONS, isSharedTaskCallback, suggestionCallback, type VkDocumentRecord } from "../../bridge/contracts.js";
+import { acceptsSender, ChatHistoryDeniedError, ChatRateLimitError, FileUploadPreSaveError, FileUploadRejectedError, FileUploadStorageFullError, VK_MAX_INLINE_BUTTONS, isSharedTaskCallback, suggestionCallback, type VkDocumentRecord } from "../../bridge/contracts.js";
 import type { DesktopBridgeConfig } from "../../bridge/config.js";
 import { ActionRejectedError, UncertainActionError } from "../../core/codex-tasks.js";
 import { isObject } from "../../desktop/ipc-client.js";
@@ -237,6 +237,7 @@ export class DesktopVkGateway implements BridgeChat {
             const result = await this.vk.api.messages.getByConversationMessageId({ peer_id: peer, conversation_message_ids: ids });
             if (this.reconcileTimer !== timer) return;
             stage = "dispatch";
+            const accepted = (senderId: number) => acceptsSender({ peerId: peer, senderId }, this.config.access);
             for (const message of result.items.sort((a, b) => a.conversation_message_id! - b.conversation_message_id!)) {
               const id = message.conversation_message_id;
               if (!id || id <= cursor || message.peer_id !== peer) continue;
@@ -244,7 +245,8 @@ export class DesktopVkGateway implements BridgeChat {
               if (message.date * 1_000 > Date.now() - LONG_POLL_GRACE_MS) break;
               if (!current()) break;
               const inboxKey = JSON.stringify([peer, `message:${id}`]);
-              if (message.from_id > 0 && !message.action && !message.out && !store.hasInput(inboxKey)) {
+              const incoming = !message.action && !message.out && accepted(message.from_id);
+              if (incoming && !store.hasInput(inboxKey)) {
                 if (priority) break; // Leave new prompts to Long Poll and the ordinary pass.
                 await this.receiveMessage(this.historyContext(message, "message_new"), current);
                 if (!current() || !store.inputSettled(inboxKey)) break;
@@ -253,11 +255,11 @@ export class DesktopVkGateway implements BridgeChat {
               }
               // A Long Poll handler may still be preparing an attachment or
               // waiting for Codex. Do not checkpoint past that VK message yet.
-              if (message.from_id > 0 && !message.action && !message.out && !store.inputSettled(inboxKey)) break;
+              if (incoming && !store.inputSettled(inboxKey)) break;
               store.setValue(key, id);
             }
             if (!target || !current() || result.items.some(m => m.peer_id === peer &&
-              m.conversation_message_id > cursor && m.from_id > 0 && !m.out)) continue;
+              m.conversation_message_id > cursor && accepted(m.from_id) && !m.out)) continue;
             stage = "edit";
             const edit = store.reconcilableEdit(binding.id, peer, cursor);
             if (edit?.operationId !== target.operationId || edit.mode !== target.mode || edit.turnId !== target.turnId

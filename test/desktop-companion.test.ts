@@ -217,23 +217,27 @@ for (const client of [profile, ide]) {
     const inspect = () => routes.inspectRestartTurn(scoped, "original");
     assert.equal(await routes.inspectRestartTurn({ ...scoped, sourceId: "unpaired" }, "original"), null);
     assert.equal(calls.length, 0);
-    const active = await inspect();
-    assert.ok(active);
-    assert.ok(active());
+    assert.equal(await inspect(), null);
     assert.deepEqual(calls, ["thread/read", "thread/turns/list"]);
-    wire++;
-    assert.equal(active(), false);
+    // The original can be interrupted without changing the owner session.
+    turns = [{ id: "original", status: "interrupted" }];
+    assert.equal(await inspect(), null);
     status = "idle";
+    turns = [{ id: "original", status: "inProgress" }];
     assert.equal(await inspect(), null);
     turns = [{ id: "manual", status: "completed" }];
     assert.equal(await inspect(), null);
     turns.push({ id: "original", status: "completed" });
-    assert.ok((await inspect())?.());
+    const completed = await inspect();
+    assert.ok(completed?.());
+    wire++;
+    assert.equal(completed!(), false);
     turns.push({ id: "original", status: "failed" });
     assert.equal(await inspect(), null);
     turns = [{ id: "original", status: "interrupted" }];
     assert.equal(await inspect(), null);
     turns = [{ id: "original", status: "failed" }];
+    assert.ok((await inspect())?.());
     reconnect = true;
     assert.equal(await inspect(), null);
     status = "notLoaded";
@@ -336,6 +340,17 @@ for (const client of [profile, ide]) {
       assert.equal(ordinary.goals.enabled, false);
       assert.equal(ordinary.edits, undefined);
       const future = bind(randomUUID(), 49);
+      const adapter = new ConnectedDesktopTasks({
+        listTasks: async () => assert.fail("unselected edits must fail before discovery"), listProjects: async () => [],
+      }, () => assert.fail("unexpected IPC fallback"), undefined, undefined, undefined, { companions: routes });
+      assert.equal(adapter.controlRestrictions(selected.ref), undefined);
+      const refuseEdit = async (ref: typeof selected.ref) => {
+        assert.equal(adapter.controlRestrictions(ref)?.editLastUserTurn, false);
+        await assert.rejects(adapter.editLastUserTurn({ task: ref, operationId: "a", expectedOperationId: "a",
+          expectedTurnId: "turn", text: "Change" }), /не включена/u);
+      };
+      await refuseEdit(sibling.ref);
+      await refuseEdit(future.ref);
       assert.equal(!!routes.forTask(future.ref), client !== ide);
       assert.equal(routes.forInput(future.ref), routes.forTask(future.ref));
       assert.ok(!routes.forTask(future.ref)?.goals.enabled);
@@ -363,6 +378,7 @@ for (const client of [profile, ide]) {
       assert.equal(reservations, 0);
       store.setChat(selected.id, peer, 47);
       store.setPaused(selected.id, true);
+      await refuseEdit(selected.ref);
       assert.throws(() => controlBindingSource(file, home, threadId, peer));
       assert.equal(routes.forTask(selected.ref), undefined);
       store.setPaused(selected.id, false);

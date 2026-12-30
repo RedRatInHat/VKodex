@@ -835,10 +835,10 @@ export class BridgeRuntime {
 
   /** V1 retains the explicitly requested continuation behavior. V2 only
    * reconciles exact owner turns, never authorizing profile acquisition or input. */
-  recoverRestartIntent(dataDir: string): Promise<void> {
+  recoverRestartIntent(dataDir: string, expected?: Pick<RestartIntent, "id" | "version">): Promise<void> {
     if (this.startupAdmission || this.codexStopped) return Promise.resolve();
     if (this.restartRecovery) return this.restartRecovery;
-    const work = this.recoverRestartIntentOnce(dataDir);
+    const work = this.recoverRestartIntentOnce(dataDir, expected);
     this.restartRecovery = work;
     void work.then(() => { if (this.restartRecovery === work) this.restartRecovery = null; },
       () => { if (this.restartRecovery === work) this.restartRecovery = null; });
@@ -890,9 +890,10 @@ export class BridgeRuntime {
     });
   }
 
-  private async recoverRestartIntentOnce(dataDir: string): Promise<void> {
+  private async recoverRestartIntentOnce(dataDir: string, expected?: Pick<RestartIntent, "id" | "version">): Promise<void> {
     const intent = await readRestartIntent(dataDir);
     if (!intent || this.codexStopped) return;
+    if (expected && (intent.id !== expected.id || intent.version !== expected.version)) return;
     // This branch precedes recovery's tick/profile inspection. Runtime startup
     // has its own maintenance; this is not a whole-process ingress fence.
     if (intent.version === 2) return this.reconcileRestartIntent(dataDir, intent);

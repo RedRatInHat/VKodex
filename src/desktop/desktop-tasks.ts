@@ -878,12 +878,20 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     return this.live?.companions?.forTask(task) === link ? result : null;
   }
 
+  controlRestrictions(task: TaskRef) {
+    if (this.live?.companions?.allowsEdit(task) === false) return { editLastUserTurn: false } as const;
+    return undefined;
+  }
+
   async editLastUserTurn(request: EditLastUserTurnRequest): Promise<EditLastUserTurnResult> {
     if (request.inputFiles?.length || !request.expectedOperationId || !request.expectedTurnId)
       throw new ActionRejectedError("Можно заменить только подтверждённый текстовый запрос без вложений.");
+    const companions = this.live?.companions;
+    if (companions?.allowsEdit(request.task) === false)
+      throw new ActionRejectedError("Замена запроса для этой беседы не включена. Правка осталась в VK.");
     const prepared = taskInput(request);
     const task = await this.pairedCatalogTask(request.task).catch(rejectUnavailableEditRead);
-    const link = this.live?.companions?.forTask(task);
+    const link = companions?.forInput(task);
     if (link?.edits) {
       return link.edits.replace(request, prepared.text, () => {
         if (this.live?.companions?.forTask(task) !== link)
@@ -893,6 +901,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     // Discovery can fail even when ordinary messages work via Companion.
     // Only a failure before BOTH native writes can safely release the VK edit.
     let writeAttempted = false;
+    let interrupted = false;
     return this.follow(task, async (subscription, client) => {
       const owner = subscription.owner!;
       if (task.rolloutPath && (!subscription.task.rolloutPath || !sameRolloutSource(task.rolloutPath, subscription.task.rolloutPath)))
@@ -911,6 +920,8 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         const turns = turnsFromState(state);
         const latest = turns.at(-1);
         if (!sameHistory(turns) || !latest || latest.turnId !== request.expectedTurnId) {
+          if (interrupted)
+            throw new UncertainActionError("Запрос остановки принят, но это уже не последний запрос задачи. Замена не отправлена. Проверь историю в Codex.");
           throw new ActionRejectedError("Это уже не последний запрос задачи. Замена не отправлена.");
         }
         if (!standaloneInput(latest, request.expectedOperationId))
@@ -947,6 +958,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
             throw new ActionRejectedError("Эта версия Codex не поддерживает адресную остановку хода. Правка осталась только в VK.");
           throw error;
         }
+        interrupted = true;
         const stopDeadline = Date.now() + 3_000;
         while (currentTarget().status === "inProgress" && Date.now() < stopDeadline)
           await new Promise(resolve => setTimeout(resolve, 50));
@@ -1009,6 +1021,10 @@ export class ConnectedDesktopTasks implements DesktopTasks {
       } while (Date.now() < deadline);
       return { turnId: null, operationId: null };
     }).catch(error => {
+      // A successful interrupt is already an effect. A later precondition
+      // failure must not restore a replayable edit in the bridge journal.
+      if (interrupted && (error instanceof ActionRejectedError || error instanceof TaskNotOpenError))
+        throw new UncertainActionError("Запрос остановки принят. Замена хода не подтверждена. Проверь историю в Codex. Повтора из VK не будет.");
       if (writeAttempted) throw error;
       return rejectUnavailableEditRead(error);
     });

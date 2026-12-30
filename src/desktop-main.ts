@@ -21,6 +21,8 @@ import { createDiagnosticLog, type DiagnosticLog } from "./desktop/diagnostic-lo
 import { prepareRunDiagnosticDirectory } from "./desktop/diagnostic-private-directory.js";
 import { installDiagnosticSink } from "./bridge/diagnostics.js";
 import { writeRuntimeProcessState } from "./desktop/process-state.js";
+import { acceptRestart, restartTarget } from "./desktop/restart-request.js";
+import { readRestartIntent } from "./desktop/restart-intent.js";
 import { DesktopVkGateway } from "./platforms/vk/desktop-gateway.js";
 import { DesktopTaskStateTransport } from "./desktop/state-transport.js";
 import { CompanionRoutes } from "./desktop/companion.js";
@@ -174,9 +176,13 @@ const runtime = new BridgeRuntime(config.access, tasks, gateway, store,
 const startedAt = Date.now();
 let exitReason = "process_exit";
 let stopping = false;
+let stopPoll: NodeJS.Timeout | undefined;
+let recoveryRetry: NodeJS.Timeout | undefined;
 const shutdown = async (): Promise<void> => {
   if (stopping) return;
   stopping = true;
+  clearInterval(stopPoll);
+  clearTimeout(recoveryRetry);
   clearInterval(diagnosticStatusTimer);
   clearInterval(suggestionCleanupTimer);
   logger.info({ reason: exitReason }, "VKodex desktop bridge is stopping");
@@ -227,14 +233,37 @@ try {
   // A controlled bridge restart leaves a one-shot intent next to the private
   // database. Recover it only after VK and the task streams are live; the
   // durable inbox event ID makes a second startup idempotent.
-  await runtime.recoverRestartIntent(config.dataDir).catch(error => {
-    logger.warn({ error: formatFatalDetail(error) }, "VKodex restart recovery is waiting for a task owner");
-    const retry = setTimeout(() => {
-      void runtime.recoverRestartIntent(config.dataDir).catch(retryError =>
-        logger.warn({ error: formatFatalDetail(retryError) }, "VKodex restart recovery retry is still waiting"));
-    }, 30_000);
-    retry.unref();
-  });
+  const recover = async (retry?: { id: string; version: 1 | 2 }) => {
+    if (stopping) return;
+    const intent = retry ?? await readRestartIntent(config.dataDir).catch(() => null);
+    try { await runtime.recoverRestartIntent(config.dataDir, intent ?? undefined); }
+    catch (error) {
+      if (!retry) logger.warn({ error: formatFatalDetail(error) }, "VKodex restart recovery is waiting for a task owner");
+      // A long native turn may still be active on the first retry. Keep
+      // observing only this exact v2 intent. Never loop automatic input.
+      if (intent && !stopping && (!retry || intent.version === 2))
+        recoveryRetry = setTimeout(() => void recover({ id: intent.id, version: intent.version }), retry ? 120_000 : 30_000).unref();
+    }
+  };
+  await recover();
+  if (!stopping) {
+    const self = restartTarget(startedAt);
+    let checking = false;
+    stopPoll = setInterval(async () => {
+      if (checking || stopping) return;
+      checking = true;
+      try {
+        if (await acceptRestart(config.dataDir, self)) {
+          exitReason = "controlled_restart";
+          await shutdown();
+        }
+      } catch (error) {
+        clearInterval(stopPoll);
+        logger.warn({ error: formatFatalDetail(error) }, "Controlled restart failed, check the restart journal");
+      } finally { checking = false; }
+    }, 1_000).unref();
+    writeRuntimeProcessState(config.dataDir, { ...self, status: "running", at: Date.now() });
+  }
   logger.info("VKodex desktop bridge and VK Long Poll are ready");
 } catch (error) {
   exitReason = "startup_error";

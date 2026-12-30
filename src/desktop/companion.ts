@@ -144,10 +144,9 @@ class Link {
     if (matches.length !== 1) return null;
     const turn: unknown = matches[0];
     if (!isObject(turn)) return null;
-    // A later manual turn does not undo a confirmed completion. Only the
-    // current head can still be running. An interruption stays unresolved.
-    if (turn.status === "completed" || turn.status === "failed" ||
-        (turn.status === "inProgress" && turn === page.data[0] && owner.active)) return current;
+    // A live head can be interrupted on this same connection while another
+    // task is being checked. Only terminal evidence survives that interval.
+    if (turn.status === "completed" || turn.status === "failed") return current;
     return null;
   }
 
@@ -294,6 +293,7 @@ export type CompanionSource = Pick<CodexSourceConfig, "home" | "owner"> & { read
 type Probe = { task: TaskRef; link: Link };
 type DynamicRoute = {
   reader: ReturnType<typeof openBindingReader>;
+  scopedEdit?: (threadId: string) => boolean;
   entries: Probe[];
   add: (id: string) => Link;
 };
@@ -368,7 +368,10 @@ export class CompanionRoutes {
         };
         if (profile.bindingSource && database) {
           const reader = openBindingReader(profile.bindingSource, profile.home, database, profile.threads);
-          const route = { reader, entries, add };
+          const control = profile.bindingSource.control;
+          const route = { reader, entries, add, ...(control && {
+            scopedEdit: (id: string) => profile.allowLastTextEdit === true && reader.controls(id, control.bindingId),
+          }) };
           this.dynamic.set(source.id, route);
           this.refresh(route);
         } else {
@@ -435,6 +438,13 @@ export class CompanionRoutes {
     if (scope?.reader.allowed(task.threadId) || this.routes.has(taskKey(task)))
       throw new ActionRejectedError("Подключение Companion изменилось. Сообщение не отправлено. Проверь привязку в /menu.");
     return undefined;
+  }
+
+  /** A control pin applies to the whole local source, including future tasks
+   * outside a fixed list. A missing link is never a grant to use legacy IPC. */
+  allowsEdit(task: TaskRef): boolean {
+    const scoped = task.hostId === "local" && this.dynamic.get(task.sourceId ?? "")?.scopedEdit;
+    return !scoped || (!this.closed && scoped(task.threadId));
   }
 
   async inspectRestartTurn(task: TaskRef, turnId: string): Promise<(() => boolean) | null> {

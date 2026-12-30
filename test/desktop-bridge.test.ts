@@ -1014,15 +1014,15 @@ test("VK edit without a distinct confirmed replacement keeps the old answer and 
   }
 });
 
-for (const when of ["before write", "during reservation", "after reservation"] as const) {
-  test(`a newer VK input takes precedence over a prepared edit only before dispatch: ${when}`, async t => {
+for (const senderId of [access.ownerId, -access.groupId - 1]) for (const when of ["before write", "during reservation", "after reservation"] as const) {
+  test(`a newer VK input takes precedence over a prepared edit only before dispatch: ${when}, sender ${senderId}`, async t => {
     const s = setup(t);
     if (when === "during reservation") s.store.initializeApplications([{ key: "opencode" }]);
     const binding = s.attach();
     const original = { eventId: "message:99", peerId, senderId: access.ownerId, text: "Old request" };
     await s.manager.handle(original);
     const edit = { ...original, eventId: "message-edit:99:2", text: "Correction", editOfMessageId: 99, vkEditedAt: 2 };
-    const next = { ...original, eventId: "message:100", text: "Newer request" };
+    const next = { ...original, senderId, eventId: "message:100", text: "Newer request" };
     s.desktop.submitReceipt = { mode: "start", turnId: "next-turn" };
     let queued: Promise<void> | undefined;
     let writes = 0;
@@ -1073,11 +1073,14 @@ test("the edit guard considers only pending VK messages for the same conversatio
     s.store.receiveInput({ ...input, eventId: "message-edit:102:3", editOfMessageId: 102 });
     s.store.receiveInput({ ...input, eventId: "message:103" });
     s.store.finishInput(JSON.stringify([peerId, "message:103"]));
-    assert.equal(s.store.hasNewerPendingMessage(peerId, 99), false);
+    for (const [index, senderId] of [0, access.groupId, -access.groupId].entries()) {
+      s.store.receiveInput({ ...input, eventId: `message:${104 + index}`, senderId });
+    }
+    assert.equal(s.store.hasNewerPendingMessage(peerId, 99, access), false);
     const later = { ...input, senderId: access.ownerId + 1, eventId: "message:100" };
     s.store.receiveInput(later, 1);
-    assert.equal(s.store.hasNewerPendingMessage(peerId, 99), true);
-    assert.equal(s.store.hasNewerPendingMessage(peerId, 100), false);
+    assert.equal(s.store.hasNewerPendingMessage(peerId, 99, access), true);
+    assert.equal(s.store.hasNewerPendingMessage(peerId, 100, access), false);
   }
 });
 
@@ -5641,6 +5644,21 @@ test("VK history edit traces one recovery into the matching input without treati
   assert.equal(s.requests.length, 3);
 });
 
+test("VK history recovers another community's newer input ahead of a missed edit without echoing the bot", async t => {
+  const s = await editHistoryFixture(t);
+  await s.send("message_new", s.original);
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 41);
+  const incoming = { ...s.original, conversation_message_id: 43, from_id: -access.groupId - 1, text: "Another request" };
+  await s.check([s.changed, { ...s.original, conversation_message_id: 42, from_id: -access.groupId }, incoming]);
+  assert.deepEqual(s.desktop.submissions.map(r => r.text), [s.original.text, incoming.text]);
+  assert.equal(s.desktop.messageEdits.length, 0);
+  assert.equal(s.store.getValue(`vk-inbound-cursor:${peerId}`), 43);
+  s.restart();
+  await s.check([s.changed, incoming]);
+  assert.equal(s.desktop.submissions.length, 2);
+  assert.equal(s.desktop.messageEdits.length, 0);
+});
+
 test("VK history edit recovers a missing message_edit once behind the cursor, including across restart", async t => {
   const s = await editHistoryFixture(t);
   await s.send("message_new", s.original);
@@ -6061,6 +6079,44 @@ test("desktop user messages are labeled; accepted VK input is not echoed", async
   s.mirror.accept(binding.id, { type: "user", id: "desktop-user", turnId: "turn", text: "From desktop" });
   await s.worker.flush();
   assert.deepEqual(s.chat.sent.map(item => item.view), [{ text: "## user request\n\nFrom desktop", silent: true }]);
+});
+
+test("legacy native mail can recover a matching receipt without publishing old fragments", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  const prefix = `agent-communication:${binding.id}:agent-mail:old:`;
+  s.store.enqueue(prefix + "0", peerId, { text: "first part" }, binding.id, false, "t");
+  const pending = s.store.pendingDeliveries()[0]!;
+  assert.ok(s.store.sending(pending));
+  await s.chat.send(peerId, pending.view, pending.id);
+  s.store.enqueue(prefix + "1", peerId, { text: "unchecked" }, binding.id, false, "t");
+  s.store.recover();
+  await s.worker.flush();
+  assert.deepEqual(s.store.pendingDeliveries().map(d => d.key), [prefix + "1"]);
+  assert.equal(s.chat.sendAttempts.length, 1);
+  assert.equal(s.chat.edits.length, 0);
+});
+
+test("native mail is screened before splitting or enqueue, including replay and final-only mode", async t => {
+  const s = setup(t);
+  const binding = s.attach();
+  const mail = (id: string, text: string) => ({ type: "agentCommunication", id, turnId: "turn", text } as const);
+  const blocked = ["api_key=TEST_SENTINEL", "D:\\data\\entry", "C:/Users/example", "/home/example",
+    "[VKodex · служебное]", "Bearer TEST_SENTINEL"].map((body, index) =>
+    mail("hidden-" + index, "a".repeat(37) + " " + body + " trailing text"));
+  const publicMail = mail("public", "Агенты · /root/qa → /root\n\nГотово");
+  for (const mode of ["normal", "replayed", "quiet"]) {
+    const mirror = new TaskMirror(s.store, 40);
+    if (mode !== "normal") s.store.recover();
+    if (mode === "quiet") s.store.setBindingDisplayMode(binding.id, "final-only");
+    for (const event of blocked) {
+      mirror.accept(binding.id, event);
+      assert.equal(s.store.hasEvent(binding.id, event.id), true);
+    }
+    mirror.accept(binding.id, mode === "quiet" ? mail("quiet", "Hidden") : publicMail);
+    await s.worker.flush();
+    assert.deepEqual(s.chat.sent.map(m => m.view.text), [publicMail.text]);
+  }
 });
 
 test("every long user-message fragment is labeled and restart does not resend it", async t => {

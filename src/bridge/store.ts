@@ -10,7 +10,7 @@ import { ActionRejectedError } from "../core/codex-tasks.js";
 import { keyboardFingerprint } from "./interactive-view.js";
 import { taskKey, type DesktopTask, type LastTurnEditProof, type PromptRejectionContext, type TaskCreationUpdate, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BindingDisplayMode, BindingRepeaterRoute, BridgeInput, Button, Delivery, HistoryAccess, HistoryAddress, ManagerAction, MessageHandle, NewTaskDraft, OwnerAccess, ReceiptConflict, TaskTransferRecord, View } from "./contracts.js";
-import { VK_MAX_INLINE_BUTTONS } from "./contracts.js";
+import { acceptsSender, VK_MAX_INLINE_BUTTONS } from "./contracts.js";
 import { diagnosticEvent } from "./diagnostics.js";
 import { comparablePath } from "../core/paths.js";
 import type { LocalInputFile } from "../domain/models.js";
@@ -1160,7 +1160,7 @@ export class BridgeStore {
     const receipt = this.inputReceipt(key);
     return receipt && this.inputs.currentReceipt(receipt) ? receipt : null;
   }
-  hasNewerPendingMessage(peerId: number, messageId: number): boolean {
+  hasNewerPendingMessage(peerId: number, messageId: number, access: OwnerAccess): boolean {
     // An edit can hold the conversation lane while Long Poll journals the
     // next prompt. Compare VK positions, not receipt time or insertion order.
     const keys = this.db.prepare(`SELECT id FROM bridge_inbox
@@ -1170,7 +1170,7 @@ export class BridgeStore {
       const position = messagePosition(JSON.parse(key)[1]);
       if (!Number.isSafeInteger(position) || position <= messageId) return false;
       const receipt = this.currentInputReceipt(key);
-      return !!receipt && receipt.peerId === peerId && receipt.senderId > 0 && !receipt.blocked;
+      return !!receipt && receipt.peerId === peerId && acceptsSender(receipt, access) && !receipt.blocked;
     });
   }
   reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {

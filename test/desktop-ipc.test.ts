@@ -1581,6 +1581,18 @@ for (const mutation of ["detached-before-proof", "stream-during-proof", "peer-du
   });
 }
 
+test("reconcile-only retries never switch journals or enter the resume-interrupted path", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-reconcile-pinned-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const s = runtimeSetup(t);
+  const intent = await captureRestartIntent(s.store, root, 1234);
+  s.runtime.tick = async () => assert.fail("No recovery tick");
+  s.runtime.handle = async () => assert.fail("No restart prompt");
+  await s.runtime.recoverRestartIntent(root, { id: intent.id, version: 2 });
+  await s.runtime.recoverRestartIntent(root, { id: randomUUID(), version: 1 });
+  assert.deepEqual(await readRestartIntent(root), intent);
+});
+
 for (const outcome of ["unchanged", "reconnected", "claimed", "unconfirmed"] as const)
   test(`reconcile-only mixed restart retains both original identities until archival: ${outcome}`, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-reconcile-both-"));
@@ -7002,7 +7014,7 @@ for (const stage of ["before-stop", "after-stop", "completed", "after-edit", "in
       expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" });
     const sent = stage === "after-edit" || stage === "input-after-edit";
     if (sent) assert.deepEqual(await result, { turnId: null, operationId: null });
-    else await assert.rejects(result, ActionRejectedError);
+    else await assert.rejects(result, stage === "after-stop" ? UncertainActionError : ActionRejectedError);
     assert.equal(server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, stage === "after-stop" ? 1 : 0);
     assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, sent ? 1 : 0);
   });
@@ -7050,10 +7062,10 @@ test("editing reports explicit stop and edit version refusals without falling ba
     const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
     const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
       () => new DesktopIpcClient(() => server, 100));
-    const expected = stage === "stop" ? /остановку/ : stage === "edit" ? /замену запроса/ : /ход остановлен/;
+    const expected = stage === "stop" ? /остановку/ : stage === "edit" ? /замену запроса/ : /остановки принят/;
     await assert.rejects(adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
       expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" }),
-      error => error instanceof ActionRejectedError && expected.test(error.message));
+      error => error instanceof (stage === "edit-after-stop" ? UncertainActionError : ActionRejectedError) && expected.test(error.message));
     const writes = server.received.filter(m => m.type === "request" && String(m.method).startsWith("thread-follower-"));
     assert.deepEqual(writes.map(m => m.method), stage === "stop" ? [stop] : active ? [stop, edit] : [edit]);
   }
@@ -7087,7 +7099,7 @@ test("editing an active turn requires observed termination and renewed authority
         };
       } });
     if (shape === "stopped") assert.equal((await result).turnId, "replacement-turn");
-    else await assert.rejects(result, ActionRejectedError);
+    else await assert.rejects(result, shape === "before-stop" ? ActionRejectedError : UncertainActionError);
     assert.equal(server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, shape === "before-stop" ? 0 : 1);
     assert.equal(server.received.filter(message => message.method === "thread-follower-edit-last-user-turn").length, shape === "stopped" ? 1 : 0);
   }
@@ -7151,7 +7163,7 @@ test("editing refuses if another turn becomes latest while the old turn is being
     () => new DesktopIpcClient(() => server, 100));
   await assert.rejects(adapter.editLastUserTurn({ task: ref, operationId: "vk-operation",
     expectedOperationId: "vk-operation", expectedTurnId: "fixture-turn", text: "Corrected" }),
-  /не последний запрос/u);
+    error => error instanceof UncertainActionError && /не последний запрос/u.test(error.message));
   assert.equal(server.received.filter(message => message.method === "thread-follower-interrupt-turn").length, 1);
   assert.equal(server.received.some(message => message.method === "thread-follower-edit-last-user-turn"), false);
 });

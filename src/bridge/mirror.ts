@@ -2,15 +2,25 @@ import { createHash } from "node:crypto";
 import { taskKey, type TaskEvent } from "../core/codex-tasks.js";
 import { codexProgressText } from "../core/codex-progress.js";
 import { comparablePath } from "../core/paths.js";
+import { protectedText } from "../lib/text.js";
 import { sessionOutput, sessionProgress } from "./session-output.js";
 import { BridgeStore } from "./store.js";
-import { MENU_BUTTON, type Binding } from "./contracts.js";
+import { MENU_BUTTON, SCREENED_AGENT_MAIL, type Binding } from "./contracts.js";
 import type { TaskObservation } from "../core/task-observation.js";
 import { TaskSuggestions } from "./suggestions.js";
 
 const USER_REQUEST_PREFIX = "## user request\n\n";
 const LATE_USER_REQUEST_PREFIX = "Вход этого хода:\n\n";
 const MENU_FOOTER = "\n\nМеню задачи:";
+
+// Agent mail can also arrive via an owner snapshot, bypassing the rollout
+// parser. Check the entire envelope before a split can separate a key from
+// its value. Preserve agent labels such as /root/qa and normal public URLs.
+function privateAgentMail(text: string): boolean {
+  return protectedText(text) || /\[VKodex\s*·\s*служебное\]|<codex_delegation>|file:\/\//iu.test(text)
+    || /(?:^|[^\p{L}\p{N}_])(?:[a-z]:[\\/]|\\\\[^\\\s]+\\|\/(?:home|Users|private|var|tmp|mnt|etc)\/)/iu.test(text);
+}
+
 export const MIRROR_ORDERING_GRACE_MS = 2_000;
 interface MirrorEpoch { taskKey: string; generation: number; rolloutPath?: string; }
 interface DeferredMirror extends MirrorEpoch { firstSeenAt: number; events: TaskEvent[]; }
@@ -202,7 +212,8 @@ export class TaskMirror {
       // a crash and is being observed again during recovery.
       if (event.type === "final") this.store.retireTurnCommentary(binding.id, event.turnId);
       if (!this.store.rememberEvent(binding.id, event.id)) return;
-      if (event.type === "agentCommunication" && this.store.bindingDisplayMode(bindingId) === "final-only") return;
+      if (event.type === "agentCommunication" &&
+          (this.store.bindingDisplayMode(bindingId) === "final-only" || privateAgentMail(event.text))) return;
       if (event.type === "final") {
         const normalize = (text: string): string => text.replace(/\r\n?/gu, "\n").trimEnd();
         const content = normalize(event.text);
@@ -248,7 +259,7 @@ export class TaskMirror {
           return suggestion ? [MENU_BUTTON, suggestion] : [MENU_BUTTON];
         } : undefined,
       });
-      const deliveryType = event.type === "agentCommunication" ? "agent-communication" : event.type === "message" ? "message" : "event";
+      const deliveryType = event.type === "agentCommunication" ? SCREENED_AGENT_MAIL : event.type === "message" ? "message" : "event";
       views.forEach((view, index) => {
         this.store.enqueue(`${deliveryType}:${binding.id}:${event.id}:${index}`, peerId, view, binding.id, false, event.turnId);
       });

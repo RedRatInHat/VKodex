@@ -8,6 +8,8 @@ export interface RuntimeProcessState {
   readonly pid: number;
   readonly at: number;
   readonly startedAt: number;
+  /** Present only on a ready bridge that can stop itself under both leases. */
+  readonly restartInstance?: string;
   readonly exitCode?: number;
   readonly reason?: string;
 }

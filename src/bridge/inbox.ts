@@ -1,15 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { ApplicationRegistry } from "./applications.js";
-import { isSharedTaskCallback, MENU_BUTTON, type Binding, type BridgeInput, type OwnerAccess, type View } from "./contracts.js";
+import { acceptsSender, isSharedTaskCallback, MENU_BUTTON, type Binding, type BridgeInput, type OwnerAccess, type View } from "./contracts.js";
 import { diagnosticEvent, diagnosticScope } from "./diagnostics.js";
 import { InputBatcher } from "./input-batcher.js";
 import type { IngressReceipt } from "./input-route.js";
 import type { BridgeStore } from "./store.js";
 
-export function acceptsSender(input: BridgeInput, access: OwnerAccess) {
-  return input.peerId === access.ownerId ? input.senderId === access.ownerId
-    : input.senderId !== access.groupId && input.senderId !== -access.groupId;
-}
+export { acceptsSender };
 
 export function replyToManager(store: BridgeStore, access: OwnerAccess, input: BridgeInput, view: View) {
   store.enqueue(`reply:${input.peerId}:${input.eventId}`, access.ownerId, view.buttons ? view : { ...view, buttons: [MENU_BUTTON] });

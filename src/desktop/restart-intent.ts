@@ -103,9 +103,8 @@ function withRestartIntentLock<T>(dataDir: string, work: () => T): T {
 }
 
 async function writeRestartIntent(tasks: readonly RestartTaskSnapshot[], dataDir: string, sourcePid: number, now: number,
-  recoveryPolicy: RestartRecoveryPolicy): Promise<RestartIntent> {
+  recoveryPolicy: RestartRecoveryPolicy, id: string = randomUUID()): Promise<RestartIntent> {
   if (recoveryPolicy !== "resume-interrupted" && recoveryPolicy !== "reconcile-only") throw new Error("Invalid restart recovery policy");
-  const id = randomUUID();
   const intent = parseRestartIntent({ id, createdAt: now, sourcePid, tasks,
     ...(recoveryPolicy === "reconcile-only" ? { version: 2, recoveryPolicy } : { version: 1 }) });
   const destination = restartIntentPath(dataDir);
@@ -114,6 +113,7 @@ async function writeRestartIntent(tasks: readonly RestartTaskSnapshot[], dataDir
   try {
     withRestartIntentLock(dataDir, () => {
       if (existsSync(destination)) throw new Error("An unconsumed restart intent already exists");
+      if (existsSync(path.join(dataDir, `restart-intent.completed-${id}.json`))) throw new Error("Restart intent already completed");
       renameSync(temporary, destination);
     });
   }
@@ -163,7 +163,7 @@ interface RestartSnapshotRow {
 
 /** Read one committed SQLite snapshot without opening BridgeStore or running migrations. */
 export async function captureRestartIntentFromDatabase(filename: string, dataDir: string, sourcePid: number, now = Date.now(),
-  recoveryPolicy: RestartRecoveryPolicy = "resume-interrupted"): Promise<RestartIntent> {
+  recoveryPolicy: RestartRecoveryPolicy = "resume-interrupted", requestId?: string): Promise<RestartIntent> {
   const db = new DatabaseConstructor(filename, { readonly: true, fileMustExist: true, timeout: 5_000 });
   let tasks: RestartTaskSnapshot[];
   try {
@@ -198,7 +198,7 @@ export async function captureRestartIntentFromDatabase(filename: string, dataDir
       });
     }).deferred();
   } finally { db.close(); }
-  return writeRestartIntent(tasks, dataDir, sourcePid, now, recoveryPolicy);
+  return writeRestartIntent(tasks, dataDir, sourcePid, now, recoveryPolicy, requestId);
 }
 
 export function archiveRestartIntentSync(dataDir: string, intent: RestartIntent): string {

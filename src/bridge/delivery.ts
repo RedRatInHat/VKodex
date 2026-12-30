@@ -1,5 +1,5 @@
 import type { BridgeChat, Delivery, MessageHandle, OwnerAccess } from "./contracts.js";
-import { ChatHistoryDeniedError, ChatRateLimitError } from "./contracts.js";
+import { ChatHistoryDeniedError, ChatRateLimitError, SCREENED_AGENT_MAIL } from "./contracts.js";
 import { BridgeStore } from "./store.js";
 import { ApplicationRegistry, type ApplicationConnection } from "./applications.js";
 import { checkSessionAudience, MembershipUnavailable } from "./session-audience.js";
@@ -273,6 +273,12 @@ export class DeliveryWorker {
         continue;
       }
       if (delivery.firstView && !delivery.handle && this.store.readbackConflict(delivery)) continue;
+      // Old native mail was split without screening the entire envelope.
+      // Preserve pending fragments. Only a lookup for an identical first
+      // attempt is safe: it cannot cause present() to send or edit.
+      if (delivery.key.startsWith("agent-communication:") && !delivery.key.startsWith(SCREENED_AGENT_MAIL + ":") &&
+          (!delivery.firstView || delivery.handle || delivery.kind !== "send" ||
+            JSON.stringify(delivery.firstView) !== JSON.stringify(delivery.view))) continue;
       if (this.suppressed(delivery)) { this.store.skipPresentation(delivery); continue; }
       if (this.store.readbackDenial(delivery, this.gate.access)) {
         this.store.skipDeniedIndicatorCleanup(delivery, this.gate.access);

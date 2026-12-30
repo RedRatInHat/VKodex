@@ -122,6 +122,17 @@ export interface BridgeChat {
 
 export interface OwnerAccess { readonly ownerId: number; readonly groupId: number }
 
+/** Only a whole, screened envelope can create deliveries in this namespace. */
+export const SCREENED_AGENT_MAIL = "agent-communication:screened-v1";
+
+/** Shared by live ingress, history reconciliation and pre-dispatch edit guards.
+ * Other communities can be senders in a VK conversation (negative IDs). */
+export function acceptsSender(input: Pick<BridgeInput, "peerId" | "senderId">, access: OwnerAccess): boolean {
+  if (!Number.isSafeInteger(input.senderId) || input.senderId === 0) return false;
+  return input.peerId === access.ownerId ? input.senderId === access.ownerId
+    : Math.abs(input.senderId) !== access.groupId;
+}
+
 export const RESTART_EVENT_PREFIX = "restart-recovery:";
 
 export interface BridgeInput {
