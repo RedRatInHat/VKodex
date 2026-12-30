@@ -122,7 +122,11 @@ export interface BridgeChat {
 
 export interface OwnerAccess { readonly ownerId: number; readonly groupId: number }
 
+export const RESTART_EVENT_PREFIX = "restart-recovery:";
+
 export interface BridgeInput {
+  /** Internal restart event only. Keep the precondition across durable inbox replay. */
+  readonly restartTurnId?: string;
   readonly mergedEventIds?: readonly string[];
   /** Original VK message time in milliseconds. OpenCode uses zero when no valid date was supplied. */
   readonly vkSentAtMs?: number;

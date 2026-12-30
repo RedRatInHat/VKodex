@@ -169,10 +169,10 @@ export class AppServerProfileOwner {
     return null;
   }
 
-  async inspectTask(task: TaskRef): Promise<TaskDetails> {
+  async inspectTask(task: TaskRef, purpose?: "restart"): Promise<TaskDetails> {
     this.assertOwner(task);
     // Diagnostics must not acquire a writer or alter the shared subscription.
-    return this.executor.inspectTask(task);
+    return this.executor.inspectTask(task, purpose);
   }
   answerQuestions(task: TaskRef, question: CodexQuestions, answers: Readonly<Record<string, string>>,
     operationId: string, beforeSend: TaskSendGate): Promise<void> {

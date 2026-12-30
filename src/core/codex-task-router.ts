@@ -47,7 +47,7 @@ export interface CodexTaskOwner {
     Promise<import("./codex-tasks.js").QueuedInputHistoryScan>;
   findQueuedSubmission?(task: TaskRef, operationId: string): Promise<string | null>;
   findQueuedSubmissionOutcome?(task: TaskRef, operationId: string): Promise<QueuedSubmissionOutcome | null>;
-  inspectTask(task: TaskRef): Promise<TaskDetails>;
+  inspectTask(task: TaskRef, purpose?: "restart"): Promise<TaskDetails>;
   archiveTask(task: TaskRef): Promise<void>;
   archiveRetryReady(task: TaskRef): Promise<boolean>;
 }
@@ -121,6 +121,8 @@ export class RoutedCodexTasks implements CodexTasks {
   async submit(request: SubmitTaskRequest): Promise<void> { await this.submitWithReceipt(request); }
   async submitWithReceipt(request: SubmitTaskRequest): Promise<SubmitTaskReceipt> {
     const owner = this.owner(request.task);
+    if (request.restartTurnId !== undefined && owner?.routingPolicy === "exclusive")
+      throw new ActionRejectedError("Управление задачей изменилось. Автоматическое продолжение отменено.");
     diagnosticEvent("route.selected", { operationId: request.operationId, threadId: request.task.threadId,
       sourceId: request.task.sourceId ?? "", route: !owner ? "base" : owner.routingPolicy === "exclusive" ? "exclusive-owner" : "profile-owner" });
     if (!owner && this.nativeOnly(request.task)) {
@@ -256,17 +258,17 @@ export class RoutedCodexTasks implements CodexTasks {
     if (!this.base.answerQuestions) throw new ActionRejectedError("Ответы на вопросы Codex недоступны.");
     return this.base.answerQuestions(task, question, answers, operationId, beforeSend);
   }
-  async inspectTask(task: TaskRef): Promise<TaskDetails> {
-    const owner = this.owner(task); if (!owner) return this.base.inspectTask(task);
+  async inspectTask(task: TaskRef, purpose?: "restart"): Promise<TaskDetails> {
+    const owner = this.owner(task); if (!owner) return this.base.inspectTask(task, purpose);
     try {
-      const details = await owner.inspectTask(task);
+      const details = await owner.inspectTask(task, purpose);
       // `notLoaded` from the configured profile connection does not make an
       // externally open task unavailable. The connected desktop adapter can
       // still read the active client's authoritative state without taking its
       // writer, which is exactly the fallback used for an ownership rejection.
-      return owner.routingPolicy !== "exclusive" && details.status === "unavailable" ? this.base.inspectTask(task) : details;
+      return owner.routingPolicy !== "exclusive" && details.status === "unavailable" ? this.base.inspectTask(task, purpose) : details;
     }
-    catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.inspectTask(task); }
+    catch (error) { if (owner.routingPolicy === "exclusive" || !(error instanceof TaskOwnedByClientError)) throw error; return this.base.inspectTask(task, purpose); }
   }
   async selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void> {
     const owner = this.owner(task);

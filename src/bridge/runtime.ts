@@ -17,7 +17,7 @@ import { BridgeHealthMonitor, HISTORICAL_QUEUE_ACK_AGE_MS, QUEUE_OBSERVATION_INT
 import { predecessorExitObservationSummary } from "../desktop/predecessor-exit-observation.js";
 import { predecessorMaintenanceRestorationSummary } from "../desktop/predecessor-maintenance.js";
 import type { BridgeHealthSnapshot } from "./contracts.js";
-import { MENU_BUTTON } from "./contracts.js";
+import { MENU_BUTTON, RESTART_EVENT_PREFIX } from "./contracts.js";
 import { taskFailureText } from "./panels.js";
 import { systemLoadText } from "./system-load.js";
 import { archiveRestartIntent, archiveRestartIntentSync, readRestartIntent, type RestartIntent, type RestartTaskSnapshot } from "../desktop/restart-intent.js";
@@ -894,7 +894,7 @@ export class BridgeRuntime {
       const binding = this.store.getBinding(snapshot.bindingId);
       if (!binding || !binding.attached || binding.peerId === null || !sameTask(binding, snapshot)
         || this.store.streamGeneration(binding.id) !== snapshot.generation) continue;
-      const eventId = `restart-recovery:${intent.id}:${binding.id}`;
+      const eventId = `${RESTART_EVENT_PREFIX}${intent.id}:${binding.id}`;
       const inputKey = JSON.stringify([binding.peerId, eventId]);
       if (this.store.inputSettled(inputKey)) continue;
       // A managed worker belongs to its captured epoch, not the Desktop owner.
@@ -921,11 +921,15 @@ export class BridgeRuntime {
       // A live Desktop/VS Code owner kept its turn through the bridge restart.
       // Do not resume that task through the profile writer or send a duplicate
       // continuation while the owner is still working.
-      try { if (await this.inspectExternalOwner?.(binding) === "active") continue; }
+      try {
+        const external = await this.inspectExternalOwner?.(binding);
+        if (external === "active") continue;
+        if (external === "systemError") { pending.push(snapshot); continue; }
+      }
       catch { pending.push(snapshot); continue; }
       let details: TaskDetails | null = null;
       for (let attempt = 0; attempt < 30 && !this.codexStopped; attempt++) {
-        try { details = await this.desktop.inspectTask(binding); break; }
+        try { details = await this.desktop.inspectTask(binding, "restart"); break; }
         catch { await new Promise(resolve => setTimeout(resolve, 1_000)); }
       }
       if (!details || this.codexStopped) { pending.push(snapshot); continue; }
@@ -936,11 +940,22 @@ export class BridgeRuntime {
         if (details.status === "unavailable") pending.push(snapshot);
         continue;
       }
-      await this.handle({ eventId, peerId: binding.peerId, senderId: this.access.ownerId,
+      // Both owner reads can yield to a manual turn or a change of route.
+      // A captured activity marker identifies the target but never proves
+      // that it is still the last interrupted turn in the client.
+      const current = this.store.byPeer(binding.peerId);
+      if (!current?.attached || current.id !== binding.id || !sameTask(current, snapshot) ||
+        this.store.streamGeneration(binding.id) !== snapshot.generation) continue;
+      if (this.store.managedOwner(current)) { pending.push(snapshot); continue; }
+      if (!snapshot.activeTurnId?.trim() || !details.interruptedTurnId) {
+        this.store.enqueue(`restart-unverified:${intent.id}:${binding.id}`, binding.peerId, {
+          text: "Не удалось сверить номер прерванного хода. Автоматическое продолжение пропущено. Проверь задачу в Codex.",
+        }, binding.id);
+        continue;
+      }
+      if (details.interruptedTurnId !== snapshot.activeTurnId) continue;
+      await this.handle({ eventId, peerId: binding.peerId, senderId: this.access.ownerId, restartTurnId: snapshot.activeTurnId,
         text: "Продолжи работу, прерванную техническим перезапуском VKodex. Проверь текущее состояние задачи и файлов, не повторяй уже завершённые действия и продолжи с ближайшего незавершённого шага." });
-      this.store.enqueue(`restart-recovery-note:${intent.id}:${binding.id}`, binding.peerId, {
-        text: "VKodex восстановил эту задачу после контролируемого перезапуска и отправил один запрос на продолжение.", silent: true,
-      }, binding.id);
     }
     // Earlier proofs cannot authorize archiving the whole intent after a
     // later task's asynchronous inspection changed their owner claims.

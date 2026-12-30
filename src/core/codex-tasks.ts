@@ -110,6 +110,8 @@ export interface SubmitTaskRequest {
   readonly operationId: string;
   readonly task: TaskRef;
   readonly text: string;
+  /** Controlled restart only. Start after this exact interruption, never steer. */
+  readonly restartTurnId?: string;
   /** A complete relay dispatch contract, not an ordinary task prompt. */
   readonly repeaterTransport?: true;
   readonly author?: { readonly id: number; readonly name: string };
@@ -166,6 +168,8 @@ export interface DesktopModel {
 }
 
 export interface TaskDetails {
+  /** Present only on explicit recovery inspection of the latest native turn. */
+  readonly interruptedTurnId?: string;
   readonly title?: string | null;
   readonly failure?: "usageLimit" | "serverOverloaded" | "systemError";
   readonly status: "running" | "idle" | "failed" | "interrupted" | "approval" | "unavailable";
@@ -453,7 +457,7 @@ export interface CodexTasks {
    * This revokes legacy admission without claiming that the previous writer exited. */
   requireNativeExecution?(task: TaskRef): void;
   executionDrainDiagnostic?(task: TaskRef): ExecutionDrainDiagnostic | null;
-  inspectTask(task: TaskRef): Promise<TaskDetails>;
+  inspectTask(task: TaskRef, purpose?: "restart"): Promise<TaskDetails>;
   listModels(task?: TaskRef): Promise<readonly DesktopModel[]>;
   selectModel(task: TaskRef, model: string, effort: string, assertCurrent?: () => void): Promise<void>;
   renameTask(task: TaskRef, title: string): Promise<TaskRenameResult>;

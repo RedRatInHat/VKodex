@@ -166,7 +166,23 @@ export class AppServerTaskExecutor {
 
   /** Read-only inspection also works without our own writer/subscription.
    * A stored thread is not proof that this connection owns its execution. */
-  async inspectTask(task: TaskRef): Promise<TaskDetails> {
+  // thread/read reports idle for both completed and interrupted turns. Only
+  // recovery needs the extra read. Never search past a newer turn for a match.
+  private async restartHead(threadId: string, generation: number | undefined) {
+    const page = await this.rpc.request("thread/turns/list", {
+      threadId, limit: 1, sortDirection: "desc", itemsView: "summary",
+    }, generation === undefined ? {} : { expectedGeneration: generation });
+    // Companion v1 overrides the requested page size with 20, newest first.
+    const last: unknown = Array.isArray(page.data) ? page.data[0] : null;
+    if (!isObject(last) || typeof last.id !== "string" || !last.id.trim() ||
+      (generation !== undefined && generation !== this.rpc.currentInitializedSession?.()?.generation))
+      return { status: "unavailable" as const };
+    if (last.status === "interrupted") return { status: "interrupted" as const, interruptedTurnId: last.id };
+    if (last.status === "completed" || last.status === "failed") return { status: "idle" as const };
+    return { status: "unavailable" as const };
+  }
+
+  async inspectTask(task: TaskRef, purpose?: "restart"): Promise<TaskDetails> {
     const loaded = this.loaded.get(taskKey(task));
     try {
       const response = await this.rpc.request("thread/read", { threadId: task.threadId, includeTurns: false });
@@ -184,9 +200,11 @@ export class AppServerTaskExecutor {
         : "idle" as const;
       const model = idOf(thread.model) ?? loaded?.model ?? null;
       const effort = Object.hasOwn(thread, "reasoningEffort") ? idOf(thread.reasoningEffort) : loaded?.effort ?? null;
+      const recovery = purpose === "restart" && status === "idle"
+        ? await this.restartHead(task.threadId, this.rpc.currentInitializedSession?.()?.generation) : undefined;
       return {
         title: typeof thread.name === "string" && thread.name ? thread.name : null,
-        status, workspace: typeof thread.cwd === "string" && thread.cwd ? thread.cwd : null,
+        status, ...recovery, workspace: typeof thread.cwd === "string" && thread.cwd ? thread.cwd : null,
         model, effort, nextModel: model, nextEffort: effort, context: null,
         ...(status === "failed" ? { failure: "systemError" as const } : {}),
       };
@@ -222,6 +240,14 @@ export class AppServerTaskExecutor {
     const options = { mutating: true, assertBeforeWrite, ...session };
     assertBeforeWrite();
     try {
+      if (request.restartTurnId !== undefined) {
+        if (loaded.activeTurnId || !request.restartTurnId.trim())
+          throw new ActionRejectedError("Ход изменился. Автоматическое продолжение отменено.");
+        const head = await this.restartHead(request.task.threadId, generation);
+        assertBeforeWrite();
+        if (head.status !== "interrupted" || head.interruptedTurnId !== request.restartTurnId)
+          throw new ActionRejectedError("Прежний прерванный ход не подтверждён. Автоматическое продолжение отменено.");
+      }
       if (loaded.activeTurnId) {
         const result = await this.rpc.request("turn/steer", {
           threadId: request.task.threadId, clientUserMessageId: request.operationId,
@@ -234,7 +260,7 @@ export class AppServerTaskExecutor {
       // A primary can start while VK checks membership without delivering
       // turn/started. Native turn/start can then append to that manual turn
       // and acknowledge its ID. Steer already carries expectedTurnId.
-      if (request.beforeSend) {
+      if (request.beforeSend || request.restartTurnId !== undefined) {
         const { thread } = await this.rpc.request("thread/read",
           { threadId: request.task.threadId, includeTurns: false }, session);
         assertBeforeWrite();

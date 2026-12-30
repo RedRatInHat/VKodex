@@ -1407,6 +1407,53 @@ test("idle native observation stays connected and is never recorded as a VK writ
   assert.ok([...s.sent, ...s.store.pendingDeliveries()].some(item => item.view.text.includes("From Desktop")));
 });
 
+for (const scenario of ["exact", "new-interruption", "missing-id", "rebound", "refused", "manual-start"] as const)
+test(`restart recovery fences the captured turn and reports only a confirmed start: ${scenario}`, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-owner-recovery-"));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  const s = runtimeSetup(t, undefined, undefined, async () => "idle");
+  s.store.setValue(`task-details:${s.binding.id}`, { status: "running" });
+  if (scenario !== "missing-id") s.store.setValue(`activity:${s.binding.id}`, { turnId: "fixture-turn" });
+  const intent = await captureRestartIntent(s.store, root, 1234);
+  s.server.dataState = state([], "interrupted");
+  s.desktop.inspectTask = async (_task, purpose) => {
+    const details = taskDetails(s.server.dataState, purpose);
+    if (scenario === "rebound") s.store.setValue(`stream-generation:${s.binding.id}`, intent.tasks[0]!.generation + 1);
+    if (scenario === "manual-start") s.server.dataState = state();
+    if (scenario === "new-interruption") return { ...details, interruptedTurnId: "new-turn" };
+    return details;
+  };
+  // Use a separate command connection, as in Desktop. Its owner snapshot may
+  // have advanced since inspection, even when the binding has not changed.
+  const command = new Server();
+  command.rejectStart = scenario === "refused";
+  const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+  const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+    () => new DesktopIpcClient(() => command, 100));
+  s.desktop.submitWithReceipt = input => {
+    command.dataState = s.server.dataState;
+    return adapter.submitWithReceipt(input);
+  };
+  await s.runtime.recoverRestartIntent(root);
+  await s.runtime.recoverRestartIntent(root);
+  assert.equal(await readRestartIntent(root), null);
+  assert.deepEqual(command.received.filter(m => m.method === "thread-follower-start-turn" || m.method === "thread-follower-steer-turn")
+    .map(m => m.method), ["exact", "refused"].includes(scenario) ? ["thread-follower-start-turn"] : []);
+  const notices = [...s.sent, ...s.store.pendingDeliveries()].filter(x => x.view.text.includes("Codex подтвердил новый ход"));
+  assert.equal(notices.length, scenario === "exact" ? 1 : 0);
+});
+
+test("restart inbox replay cannot turn an old unguarded continuation into a normal prompt", async t => {
+  const s = runtimeSetup(t);
+  const input = { eventId: `restart-recovery:legacy:${s.binding.id}`, peerId: s.peerId, senderId: s.access.ownerId, text: "Continue" };
+  s.store.receiveInput(input);
+  let writes = 0;
+  s.desktop.submitWithReceipt = async () => { writes++; return { mode: "start", turnId: "unexpected" }; };
+  await s.runtime.handle({ ...input, restartTurnId: "now-known" });
+  assert.equal(writes, 0);
+  assert.equal(s.store.inputSettled(JSON.stringify([s.peerId, input.eventId])), true);
+});
+
 test("restart recovery does not resume a turn still active in a UI owner", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-owner-recovery-"));
   t.after(async () => { await rm(root, { recursive: true, force: true }); });
@@ -6605,6 +6652,20 @@ test("native observation recovery rechecks the catalog after the missing-owner p
     { launcher: { canOpenNativeObservation: () => true, open: async () => { opens++; } } });
   assert.equal(await adapter.openNativeObservation(task, () => {}), "unsupported");
   assert.equal(opens, 0);
+});
+
+test("the Desktop owner must still show the exact interruption before a restart write", async () => {
+  for (const [status, id] of [["interrupted", "later"], ["inProgress", "fixture-turn"], ["completed", "fixture-turn"], ["interrupted", "fixture-turn"]] as const) {
+    const server = new Server(); server.dataState = state([], status);
+    const task = { ...ref, title: "Fixture", workspace: "/fixture", updatedAt: 1 };
+    const adapter = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] }, () => new DesktopIpcClient(() => server, 50));
+    const submit = adapter.submitWithReceipt({ operationId: "restore", task: ref, text: "Continue", restartTurnId: id });
+    const expected = status === "interrupted" && id === "fixture-turn";
+    if (expected) assert.deepEqual(await submit, { mode: "start", turnId: "next-turn" });
+    else await assert.rejects(submit, ActionRejectedError);
+    assert.deepEqual(server.received.filter(m => m.method === "thread-follower-steer-turn" || m.method === "thread-follower-start-turn")
+      .map(m => m.method), expected ? ["thread-follower-start-turn"] : []);
+  }
 });
 
 test("an idle or unloaded task starts the next turn through its owner with inherited settings", async () => {

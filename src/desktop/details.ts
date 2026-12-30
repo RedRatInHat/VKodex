@@ -5,7 +5,7 @@ import { activeTurnsFromState, inProgressState, turnsFromState } from "./project
 
 const string = (value: unknown): string | null => typeof value === "string" && value.trim() ? value : null;
 
-export function taskDetails(state: IpcObject): TaskDetails {
+export function taskDetails(state: IpcObject, purpose?: "restart"): TaskDetails {
   const turns = turnsFromState(state);
   const activeTurns = activeTurnsFromState(state);
   const runtimeStatus = isObject(state.threadRuntimeStatus) ? state.threadRuntimeStatus.type : undefined;
@@ -31,8 +31,10 @@ export function taskDetails(state: IpcObject): TaskDetails {
   const errorInfo = typeof error?.errorInfo === "string" ? error.errorInfo : typeof error?.codexErrorInfo === "string" ? error.codexErrorInfo : null;
   const failure = errorInfo === "usageLimitExceeded" ? "usageLimit" as const
     : errorInfo === "server_overloaded" || errorInfo === "serverOverloaded" ? "serverOverloaded" as const : "systemError" as const;
+  const interruptedTurnId = purpose === "restart" && turn?.status === "interrupted" ? string(turn.turnId) : null;
   return {
     title: string(state.title),
+    ...(interruptedTurnId ? { interruptedTurnId } : {}),
     ...(systemError ? { failure } : {}),
     status: systemError ? "failed" : Array.isArray(state.requests) && state.requests.length > 0 ? "approval" : running ? "running" : !idleKnown ? "unavailable" : turn?.status === "failed" ? "failed" : turn?.status === "interrupted" ? "interrupted" : "idle",
     workspace: string(state.cwd),

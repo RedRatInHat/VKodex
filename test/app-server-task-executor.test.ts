@@ -9,6 +9,7 @@ type JsonObject = Record<string, unknown>;
 
 class FakeRpc implements AppServerRpc {
   runtimeStatus: string | null = null;
+  headPage?: JsonObject[];
   readonly requests: { method: string; params: JsonObject; options: AppServerRequestOptions }[] = [];
   private readonly listeners = new Set<(notification: AppServerEnvelope) => void>();
   private readonly disconnectListeners = new Set<(error: Error) => void>();
@@ -53,6 +54,7 @@ class FakeRpc implements AppServerRpc {
     };
     if (method === "thread/settings/update" && this.modelUpdatePlan.length) throw this.modelUpdatePlan.shift()!;
     if (method === "thread/list") return { data: this.descendants.map(id => ({ id })), nextCursor: null };
+    if (method === "thread/turns/list" && this.headPage) return { data: this.headPage, nextCursor: null };
     if (method === "thread/turns/list" && this.unloadedDescendantStatus === "empty" && params.threadId !== "task") {
       return { data: [], nextCursor: null };
     }
@@ -97,6 +99,39 @@ class FakeRpc implements AppServerRpc {
 const task = { hostId: "local", threadId: "task", sourceId: "profile" };
 const request = (beforeSend?: () => Promise<void>): SubmitTaskRequest => ({
   operationId: "operation-1", task, text: "Continue", ...(beforeSend ? { beforeSend } : {}),
+});
+
+test("restart inspection distinguishes the last interruption from idle without extra ordinary reads", async t => {
+  const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+  t.after(() => executor.close());
+  rpc.headPage = [{ id: "old-turn", status: "interrupted" },
+    ...Array.from({ length: 19 }, (_, i) => ({ id: `older-${i}`, status: "completed" }))];
+  assert.equal((await executor.inspectTask(task)).status, "idle");
+  assert.deepEqual(rpc.requests.map(x => x.method), ["thread/read"]);
+  const inspected = await executor.inspectTask(task, "restart");
+  assert.equal(inspected.status, "interrupted");
+  assert.equal(inspected.interruptedTurnId, "old-turn");
+  assert.deepEqual(rpc.requests.at(-1)?.params, { threadId: task.threadId, limit: 1, sortDirection: "desc", itemsView: "summary" });
+  assert.deepEqual(await executor.submitWithReceipt({ ...request(), restartTurnId: "old-turn" }),
+    { mode: "start", turnId: "started-turn" });
+  assert.deepEqual(rpc.requests.slice(-3).map(x => x.method), ["thread/turns/list", "thread/read", "turn/start"]);
+});
+
+test("restart checks the current head after authorization and never steers a manual turn", async t => {
+  for (const scenario of ["changed", "completed", "failed", "missing", "unknown", "active", "became-active"]) {
+    const rpc = new FakeRpc(); const executor = new AppServerTaskExecutor(rpc);
+    t.after(() => executor.close());
+    rpc.headPage = [{ id: "old-turn", status: "interrupted" }];
+    if (scenario === "active") rpc.activeTurnId = "manual";
+    const input = request(async () => {
+      if (scenario === "changed") rpc.headPage = [{ id: "later-turn", status: "interrupted" }, ...rpc.headPage!];
+      else if (scenario === "missing") rpc.headPage = [];
+      else if (scenario === "became-active") rpc.runtimeStatus = "active";
+      else if (scenario !== "active") rpc.headPage = [{ id: "old-turn", status: scenario }];
+    });
+    await assert.rejects(executor.submitWithReceipt({ ...input, restartTurnId: "old-turn" }), ActionRejectedError, scenario);
+    assert.equal(rpc.requests.some(x => x.method.startsWith("turn/") || x.method === "thread/queue/add"), false, scenario);
+  }
 });
 
 test("App Server executor starts an idle turn and steers only the confirmed active turn", async () => {

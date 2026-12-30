@@ -290,12 +290,12 @@ export class ConnectedDesktopTasks implements DesktopTasks {
     } finally { subscription.close(); client.close(); }
   }
 
-  async inspectTask(task: TaskRef) {
+  async inspectTask(task: TaskRef, purpose?: "restart") {
     const creating = this.live?.creator?.details(task);
     if (creating) return creating;
     const link = this.live?.companions?.forTask(task);
-    if (link) return link.executor.inspectTask(task);
-    return this.follow(task, async subscription => taskDetails(subscription.current!));
+    if (link) return link.executor.inspectTask(task, purpose);
+    return this.follow(task, async subscription => taskDetails(subscription.current!, purpose));
   }
 
   async pendingQuestions(task: TaskRef): Promise<readonly CodexQuestions[]> {
@@ -829,6 +829,11 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         const assertConnected = await request.beforeSend?.();
         assertConnected?.();
         return await this.withReadySubmission(subscription, allowEmpty, request.beforeSend, async (mode, owner) => {
+          if (request.restartTurnId !== undefined) {
+            const latest = taskDetails(subscription.current!, "restart");
+            if (mode !== "start" || latest.status !== "interrupted" || latest.interruptedTurnId !== request.restartTurnId)
+              throw new ActionRejectedError("Прежний прерванный ход не подтверждён. Автоматическое продолжение отменено.");
+          }
           inputSent = true;
           if (mode === "start") {
             const reply = await client.request("thread-follower-start-turn", 2, {

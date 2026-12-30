@@ -5,7 +5,7 @@ import { acceptsSender, BridgeInbox, replyToManager } from "./inbox.js";
 import { ApplicationRegistry, type ApplicationInput, type InputScheduling } from "./applications.js";
 import { ActionRejectedError, ModelUnavailableForAccountError, DesktopUnavailableError, TaskNotOpenError, UncertainActionError, sameTask, taskCapabilities, type DesktopProject, type DesktopSource, type DesktopTask, type CodexTasks, type TaskRef } from "../core/codex-tasks.js";
 import type { Binding, BridgeChat, BridgeHealthSnapshot, BridgeInput, Button, DraftAction, ManagerAction, NewTaskDraft, OwnerAccess, TaskListFilter, View } from "./contracts.js";
-import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, suggestionCallback, typedButton } from "./contracts.js";
+import { isSharedTaskCallback, isTaskMenuRequest, MENU_BUTTON, RESTART_EVENT_PREFIX, suggestionCallback, typedButton } from "./contracts.js";
 import { ensureConversation } from "./conversation.js";
 import { TaskSuggestions } from "./suggestions.js";
 import { readbackCode, resumeNativeReadback } from "./delivery-readback.js";
@@ -152,6 +152,7 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
   }
 
   canBatch(input: BridgeInput): boolean {
+    if (input.restartTurnId !== undefined || input.eventId.startsWith(RESTART_EVENT_PREFIX)) return false;
     const binding = this.store.byPeer(input.peerId);
     return !!binding?.attached && !this.store.bindingRepeaterRoute(binding.id);
   }
@@ -247,9 +248,20 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       if (input.action && input.senderId !== this.access.ownerId && !isSharedTaskCallback(input, this.store)) { finish(); return; }
       if (!input.action && input.senderId !== this.access.ownerId && /^\/buttons?(?:\s|$)/u.test(text)) { finish(); return; }
       if (managerPeer && input.editOfMessageId !== undefined) { finish(); return; }
+      // A legacy recovery saved without its turn ID is not an ordinary prompt.
+      const restart = input.eventId.startsWith(RESTART_EVENT_PREFIX);
+      if (restart || input.restartTurnId !== undefined) {
+        if (!restart || managerPeer || input.senderId !== this.access.ownerId || !input.restartTurnId?.trim()
+          || input.mergedEventIds || input.action || input.attachments?.length || input.editOfMessageId !== undefined
+          || text.startsWith("/") || input.conversationTitle !== undefined)
+          throw new ActionRejectedError("Не удалось сверить прерванный ход. Автоматическое продолжение отменено.");
+      }
       if (!managerPeer) {
         let binding = this.store.byPeer(input.peerId);
         if (!binding) { this.inactiveInput(input, null); finish(); return; }
+        if (restart && (binding.paused || this.store.managedOwner(binding) || this.store.bindingRepeaterRoute(binding.id)
+          || this.store.transferBlocksInput(binding.id) || !input.eventId.endsWith(`:${binding.id}`)))
+          throw new ActionRejectedError("Маршрут задачи изменился. Автоматическое продолжение отменено.");
         if (binding.paused) {
           await this.gate.clearLegacyPause(input.peerId, binding.id);
           this.assertInputRoute(input);
@@ -303,6 +315,12 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
             throw error;
           }
           this.assertInputRoute(input);
+        }
+        if (restart) {
+          // Never consume a pending panel or a question as the owner.
+          assertInputReady();
+          await this.submitPrompt(binding, input, text, "send", assertInputReady);
+          finish(); return;
         }
         if (edit) {
           assertInputReady();
@@ -1212,12 +1230,15 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
     diagnosticEvent("input.journal", { stage: "dispatch", outcome: "start" });
     const assertDestination = () => {
       assertReady();
+      if (input.restartTurnId !== undefined && (this.store.managedOwner(binding) || repeaterRoute))
+        throw new ActionRejectedError("Маршрут задачи изменился. Автоматическое продолжение отменено.");
       if (!current() || this.store.transferBlocksInput(binding.id))
         throw new ActionRejectedError("Беседа отключена или начат перенос во время подготовки запроса. Сообщение не отправлено.");
       if (JSON.stringify(this.store.bindingRepeaterRoute(binding.id)) !== JSON.stringify(repeaterRoute))
         throw new ActionRejectedError("Маршрут ретранслятора изменился во время подготовки. Сообщение не отправлено.");
     };
     const request = { task: binding, operationId, text: dispatchText,
+      ...(input.restartTurnId !== undefined ? { restartTurnId: input.restartTurnId } : {}),
       ...(repeaterRoute ? { repeaterTransport: true as const } : {}), ...(author ? { author } : {}), ...prepared,
       ...(nativeQueue ? { queueWithoutLiveConnection: true as const } : {}), beforeSend: async () => {
       assertDestination();
@@ -1250,7 +1271,11 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       // Ancillary local writes cannot trigger another lookup or rewrite a
       // committed acknowledgement as an ambiguous submission.
       try {
-        if (!direct) {
+        if (input.restartTurnId && turnId && turnId !== input.restartTurnId && (!direct || result.receipt?.mode === "start")) {
+          this.store.enqueue(`restart-recovery-note:${input.eventId.slice(RESTART_EVENT_PREFIX.length)}`, input.peerId, {
+            text: "После перезапуска VKodex отправил один запрос на продолжение. Codex подтвердил новый ход.", silent: true,
+          }, binding.id);
+        } else if (!direct) {
           if (notify) this.store.enqueue(`accepted-after-timeout:${input.peerId}:${input.eventId}`, input.peerId, {
             text: turnId ? "Codex принял запрос. Подтверждение задержалось. Ожидаю результат без повторной отправки."
               : "Codex принял запрос в очередь. Подтверждение задержалось. Ожидаю результат без повторной отправки.", silent: true,
