@@ -106,6 +106,7 @@ export class BridgeRuntime {
   /** Next position in the stable binding order for a detached-rollout poll. */
   private historyPollCursor = 0;
   private activeHistoryPollCursor = 0;
+  private activeMailPollCursor = 0;
   private lastPassiveAttempt?: string;
   /** Native resume of a large task may take minutes; it must not hold the health/update loop. */
   private readonly connecting = new Map<string, Promise<void>>();
@@ -1497,18 +1498,23 @@ export class BridgeRuntime {
   private scheduleRolloutFallbacks(bindings: readonly Binding[]): void {
     const candidates = bindings.filter(binding => binding.attached && binding.peerId !== null
       && !!binding.rolloutPath && (this.enabledFallbacks.has(binding.id) || this.historyRecovery.pollAgentMessages));
-    if (!candidates.length) { this.historyPollCursor = this.activeHistoryPollCursor = 0; return; }
+    if (!candidates.length) { this.historyPollCursor = this.activeHistoryPollCursor = this.activeMailPollCursor = 0; return; }
     const active = [...this.maintenance.values()].filter(job => job.phase === "history").length;
     const slots = Math.max(0, MAX_CONCURRENT_ROLLOUT_FALLBACK_POLLS - active);
     if (!slots) return;
+    const mail: Array<() => void> = [];
+    const onFree = () => { mail.shift()?.(); };
+    const historyKey = (binding: Binding, generation: number) =>
+      `history:${JSON.stringify([binding.id, taskKey(binding), generation])}`;
     const schedule = (binding: Binding): boolean => {
-      const generation = this.store.streamGeneration(binding.id);
-      const key = `history:${JSON.stringify([binding.id, taskKey(binding), generation])}`;
+      const key = historyKey(binding, this.store.streamGeneration(binding.id));
       if (this.maintenance.has(key)) return false;
       this.background(key, "history", async () => {
         if (this.enabledFallbacks.has(binding.id)) await this.mirrorRolloutFallback(binding);
         await this.mirrorAgentMessages(binding);
       }, binding.id);
+      const job = this.maintenance.get(key);
+      if (job) void job.work.then(onFree, onFree);
       return true;
     };
     // A missing native listener can leave the rollout as the only live feed.
@@ -1531,6 +1537,27 @@ export class BridgeRuntime {
       if (!schedule(candidates[index]!)) continue;
       scheduled++;
       this.historyPollCursor = (index + 1) % candidates.length;
+    }
+
+    // A native stream may publish a final while the preceding agent reply is
+    // only in the rollout. Reuse slots as this wave finishes, without taking
+    // any reads away from the regular rotation or waiting on a slow reader.
+    if (!this.historyRecovery.pollAgentMessages || !scheduled) return;
+    const live = candidates.filter(b => !this.enabledFallbacks.has(b.id) && this.isObservingActiveTurn(b.id));
+    const first = this.activeMailPollCursor;
+    for (let offset = 0; offset < live.length && mail.length < Math.min(2, scheduled); offset++) {
+      const index = (first + offset) % live.length;
+      const binding = live[index]!;
+      const generation = this.store.streamGeneration(binding.id);
+      const key = historyKey(binding, generation);
+      if (this.maintenance.has(key)) continue;
+      this.activeMailPollCursor = (index + 1) % live.length;
+      mail.push(() => this.background(key, "history", async () => {
+        const current = this.store.getBinding(binding.id);
+        if (!current?.attached || current.peerId !== binding.peerId || !sameTask(current, binding)
+          || this.store.streamGeneration(binding.id) !== generation) return;
+        await this.mirrorAgentMessages(current);
+      }, binding.id));
     }
   }
 

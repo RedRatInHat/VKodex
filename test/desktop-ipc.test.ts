@@ -3418,6 +3418,62 @@ test("rollout fallback polls no more than four detached tasks at once and rotate
   }
 });
 
+test("active native chats pick up agent replies before the next final during a long history rotation", async t => {
+  const listeners = new Map<string, (snapshot: IpcObject, initial: boolean) => void>();
+  const passive: TaskStateTransport = {
+    readOnly: true,
+    subscribe(task, onState) {
+      return { task, readOnly: true, start: async () => {
+        listeners.set(task.threadId, onState);
+        onState({ ...state(), id: task.threadId }, true);
+      }, verifyOwner: async () => {}, close() {} };
+    }, close() {},
+  };
+  const replies = new Set<string>(), polled: string[] = [];
+  const history: TaskHistoryRecovery = {
+    enable() {}, disable() {}, async poll() { return null; },
+    async pollAgentMessages(id, task, checkpoint) {
+      polled.push(id);
+      if (!replies.delete(id)) return null;
+      return { checkpoint, events: [{ type: "agentCommunication", id: "agent-mail:" + id,
+        turnId: "fixture-turn", text: "Reply for " + task.threadId }] };
+    },
+  };
+  const s = runtimeSetup(t, undefined, undefined, undefined, undefined, history, undefined, undefined, passive);
+  const tasks = Array.from({ length: 52 }, (_, i) => ({ ...ref, threadId: `native-${i}`, title: "Chat",
+    workspace: "/fixture", updatedAt: i, rolloutPath: `C:/fixture/${i}.jsonl` }));
+  tasks.forEach((task, i) => s.store.setChat(s.store.ensureBinding(task).id, s.peerId + i + 1, i + 18));
+  // Pick the end of the actual rotation, independent of random binding IDs.
+  const all = s.store.bindings().filter(b => b.rolloutPath);
+  const live = all.slice(-2);
+  for (const b of all.slice(0, -2)) s.store.setValue("task-stream-mode:" + b.id, "detached");
+  s.desktop.listTasks = async () => tasks.filter(task => live.some(b => b.threadId === task.threadId));
+  await tickAndObserveDelivery(s.runtime);
+  for (const b of live) {
+    assert.ok(listeners.has(b.threadId));
+    replies.add(b.id);
+  }
+  // Two connected turns stay busy throughout one 52 / 4 history rotation.
+  // Prioritising them must not displace any of the ordinary reads.
+  for (let i = 1; i < 13; i++) {
+    s.advance(1_000);
+    await tickAndObserveDelivery(s.runtime);
+    if (i === 1) assert.equal(replies.size, 0);
+  }
+  assert.equal(new Set(polled).size, all.length);
+  for (const b of live) listeners.get(b.threadId)!({ ...state([
+    { type: "userMessage", id: "prompt", content: [{ type: "inputText", text: "Request" }] },
+    { type: "agentMessage", id: "done", phase: "final_answer", text: "Final for " + b.threadId },
+  ], "completed"), id: b.threadId }, false);
+  s.advance(1_000);
+  await tickAndObserveDelivery(s.runtime);
+  for (const b of live) {
+    const messages = s.sent.filter(x => x.peerId === b.peerId).map(x => x.view.text.split("\n")[0])
+      .filter(text => text === "Reply for " + b.threadId || text === "Final for " + b.threadId);
+    assert.deepEqual(messages, ["Reply for " + b.threadId, "Final for " + b.threadId]);
+  }
+});
+
 test("busy fallback chats share a fast rotation without starving passive history or agent messages", async t => {
   const polls: string[] = [], mail: string[] = [];
   const history: TaskHistoryRecovery = {
