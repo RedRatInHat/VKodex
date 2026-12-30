@@ -1160,6 +1160,19 @@ export class BridgeStore {
     const receipt = this.inputReceipt(key);
     return receipt && this.inputs.currentReceipt(receipt) ? receipt : null;
   }
+  hasNewerPendingMessage(peerId: number, messageId: number): boolean {
+    // An edit can hold the conversation lane while Long Poll journals the
+    // next prompt. Compare VK positions, not receipt time or insertion order.
+    const keys = this.db.prepare(`SELECT id FROM bridge_inbox
+      WHERE state IN ('received','retryable','processing','preparing','sending') AND id LIKE ?`)
+      .pluck().all(`[${peerId},"message:%`) as string[];
+    return keys.some(key => {
+      const position = messagePosition(JSON.parse(key)[1]);
+      if (!Number.isSafeInteger(position) || position <= messageId) return false;
+      const receipt = this.currentInputReceipt(key);
+      return !!receipt && receipt.peerId === peerId && receipt.senderId > 0 && !receipt.blocked;
+    });
+  }
   reportInactive(input: BridgeInput, key: string, access: OwnerAccess): boolean {
     const receipt = this.inputReceipt(key);
     if (!receipt || receipt.provider === "codex" || receipt.provider === "unbound") return true;

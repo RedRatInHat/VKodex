@@ -1014,6 +1014,73 @@ test("VK edit without a distinct confirmed replacement keeps the old answer and 
   }
 });
 
+for (const when of ["before write", "during reservation", "after reservation"] as const) {
+  test(`a newer VK input takes precedence over a prepared edit only before dispatch: ${when}`, async t => {
+    const s = setup(t);
+    if (when === "during reservation") s.store.initializeApplications([{ key: "opencode" }]);
+    const binding = s.attach();
+    const original = { eventId: "message:99", peerId, senderId: access.ownerId, text: "Old request" };
+    await s.manager.handle(original);
+    const edit = { ...original, eventId: "message-edit:99:2", text: "Correction", editOfMessageId: 99, vkEditedAt: 2 };
+    const next = { ...original, eventId: "message:100", text: "Newer request" };
+    s.desktop.submitReceipt = { mode: "start", turnId: "next-turn" };
+    let queued: Promise<void> | undefined;
+    let writes = 0;
+    s.desktop.editLastUserTurn = async request => {
+      const guard = await request.beforeSend!();
+      if (when === "before write") queued = s.manager.handle(next);
+      guard?.();
+      if (when === "during reservation") queued = s.manager.handle(next);
+      const operationId = randomUUID();
+      request.nativeEdit!.reserve({
+        operationId, threadId: binding.threadId, bindingId: binding.id, sourceId: binding.sourceId ?? "",
+        expectedOperationId: request.expectedOperationId, expectedTurnId: request.expectedTurnId,
+        rollout: randomUUID(), generation: randomUUID(),
+        inputDigest: createHash("sha256").update(desktopTaskInput(request).text).digest("hex"),
+      });
+      writes++;
+      if (when === "after reservation") queued = s.manager.handle(next);
+      return { operationId, turnId: randomUUID() };
+    };
+    await s.manager.handle(edit);
+    assert.ok(queued);
+    await queued;
+    await s.manager.handle(edit);
+    await s.manager.handle(next);
+    assert.equal(writes, when === "after reservation" ? 1 : 0);
+    await s.worker.flush();
+    assert.equal(s.chat.sent.filter(m => m.view.text.includes("В беседе уже есть новое сообщение")).length,
+      when === "after reservation" ? 0 : 1);
+    assert.deepEqual(s.desktop.submissions.map(r => r.text), [original.text, next.text]);
+    assert.equal(s.store.editableRequest(binding.id)?.messageId, 100);
+    assert.equal(s.store.isReplacedTurn(binding, "submitted-turn"), when === "after reservation");
+    assert.deepEqual(s.store.pendingEditReceipts(), []);
+    for (const event of [edit, next]) assert.equal(s.store.inputState(JSON.stringify([peerId, event.eventId])), "done");
+  });
+}
+
+test("the edit guard considers only pending VK messages for the same conversation and binding", t => {
+  for (const durable of [false, true]) {
+    const s = setup(t);
+    if (durable) s.store.initializeApplications([{ key: "opencode" }]);
+    const binding = s.attach();
+    const input = { peerId, senderId: access.ownerId, eventId: "message:101", text: "Prior route" };
+    s.store.receiveInput(input);
+    s.store.stopStreaming(binding.id);
+    s.store.setAttached(binding.id, true);
+    s.store.receiveInput({ ...input, peerId: peerId + 1 });
+    s.store.receiveInput({ ...input, eventId: "message:98" });
+    s.store.receiveInput({ ...input, eventId: "message-edit:102:3", editOfMessageId: 102 });
+    s.store.receiveInput({ ...input, eventId: "message:103" });
+    s.store.finishInput(JSON.stringify([peerId, "message:103"]));
+    assert.equal(s.store.hasNewerPendingMessage(peerId, 99), false);
+    const later = { ...input, senderId: access.ownerId + 1, eventId: "message:100" };
+    s.store.receiveInput(later, 1);
+    assert.equal(s.store.hasNewerPendingMessage(peerId, 99), true);
+    assert.equal(s.store.hasNewerPendingMessage(peerId, 100), false);
+  }
+});
+
 test("paired VK edits reconcile after a lost response only for the unchanged binding and revision", async t => {
   for (const scenario of ["stable", "later manual turn", "rotated", "different operation", "different text", "newer input",
     "cancelled", "wrong original", "old reservation", "wrong turn", "cancelled after rotation"]) {

@@ -1377,6 +1377,8 @@ class BridgeCommands implements ApplicationInput, InputScheduling {
       if (!matches("unconfirmed") || this.store.transferBlocksInput(binding.id) || this.store.bindingRepeaterRoute(binding.id))
         throw new ActionRejectedError("Привязка задачи изменилась. Замена запроса остановлена.");
       assertReady();
+      if (this.store.hasNewerPendingMessage(input.peerId, previous.messageId))
+        throw new ActionRejectedError("В беседе уже есть новое сообщение. Правка прежнего запроса осталась только в VK.");
     };
     let reserved: ReturnType<BridgeStore["reserveEditReceipt"]> | undefined;
     const request = {
