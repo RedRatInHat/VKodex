@@ -291,6 +291,11 @@ export class BridgeStore {
   private readonly enabledApplications = new Set<string>();
   private readonly writingActivity = new Set<string>();
   private readonly journals = new Map<string, ApplicationJournal>();
+  // A missed edit of the preceding prompt can only generate a notice.
+  // Remember no prompt text and never restore this hint as an editable request.
+  private readonly precedingStarts = new Map<string, {
+    successor: string; messageId: number; vkSentAtMs: number; digest: string;
+  }>();
   private inputs: InputJournal;
   private applicationsInitialized = false;
   private get codexRows() { return this.inputs.durable ? "provider='codex'" : "1"; }
@@ -2111,8 +2116,25 @@ export class BridgeStore {
   clearEditReceipt(operationId: string): void {
     this.db.prepare("DELETE FROM bridge_values WHERE key=?").run(`pending-paired-edit:${operationId}`);
   }
-  saveEditableRequest(bindingId: string, request: EditableVkRequest): void { this.setValue(`editable-request:${bindingId}`, request); }
+  saveEditableRequest(bindingId: string, request: EditableVkRequest): void {
+    const prior = this.editableRequest(bindingId);
+    this.setValue(`editable-request:${bindingId}`, request);
+    if (prior?.operationId === request.operationId) return;
+    this.precedingStarts.delete(bindingId);
+    if (prior?.mode === "start" && prior.turnId && request.mode === "start" && request.turnId
+      && prior.senderId === request.senderId && !prior.inputFiles?.length && !request.inputFiles?.length
+      && Number.isSafeInteger(prior.messageId) && prior.messageId > 0 && prior.messageId < request.messageId
+      && prior.vkSentAtMs && request.vkSentAtMs && prior.vkSentAtMs <= request.vkSentAtMs) {
+      this.precedingStarts.set(bindingId, { successor: request.operationId, messageId: prior.messageId,
+        vkSentAtMs: prior.vkSentAtMs, digest: createHash("sha256").update(prior.text.trim()).digest("hex") });
+    }
+  }
+  precedingStart(bindingId: string, target: EditableVkRequest) {
+    const prior = this.precedingStarts.get(bindingId);
+    return prior?.successor === target.operationId ? prior : undefined;
+  }
   clearEditableRequest(bindingId: string): void {
+    this.precedingStarts.delete(bindingId);
     this.setValue(`editable-request:${bindingId}`, null);
     this.clearExpectedEditedUser(bindingId);
   }

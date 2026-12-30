@@ -5561,6 +5561,74 @@ test("VK history edit recovers a missing message_edit once behind the cursor, in
   assert.equal(s.desktop.submissions.length, 1);
 });
 
+async function consecutiveVkStarts(t: import("node:test").TestContext) {
+  const s = await editHistoryFixture(t);
+  const date = Math.floor(Date.now() / 1_000) - 60;
+  const original = { ...s.original, date };
+  const newer = { ...original, conversation_message_id: 43, date: date + 10, text: "Second" };
+  await s.send("message_new", original);
+  s.desktop.submitReceipt = { mode: "start", turnId: "second-turn" };
+  await s.send("message_new", newer);
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 45);
+  return { ...s, original, newer, changed: { ...original, update_time: date + 21, text: "Edited first" } };
+}
+
+test("VK history edit of the previous start only reports a refusal, once even with late Long Poll", async t => {
+  const s = await consecutiveVkStarts(t);
+  const current = s.store.editableRequest(s.binding.id);
+  await s.check([s.changed, s.newer]);
+  const notices = () => s.store.pendingDeliveries().filter(d => d.view.text.includes("не последнее"));
+  assert.equal(notices().length, 1);
+  assert.equal(s.requests.length, 1);
+  assert.equal(s.requests[0]!.length, 50);
+  assert.ok([41, 43, 46].every(id => s.requests[0]!.includes(id)));
+  assert.equal(s.inputs.at(-1)?.editOfMessageId, 41);
+  assert.equal(s.inputs.at(-1)?.text, "");
+  await s.check([s.changed, s.newer]);
+  await s.send("message_edit", s.changed);
+  assert.equal(notices().length, 1);
+  assert.deepEqual(s.store.editableRequest(s.binding.id), current);
+  assert.equal(s.desktop.submissions.length, 2);
+  assert.equal(s.desktop.stops.length, 0);
+  assert.equal(s.desktop.messageEdits.length, 0);
+  await s.check([s.changed, { ...s.newer, text: "New revision", update_time: s.changed.update_time + 1 }]);
+  assert.deepEqual(s.desktop.messageEdits.map(e => e.expectedTurnId), ["second-turn"]);
+  assert.equal(notices().length, 1);
+});
+
+test("VK history edit stops looking back after the recent window", async t => {
+  const s = await consecutiveVkStarts(t);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 240_000);
+  await s.check([s.changed, s.newer]);
+  assert.ok(!s.requests[0]!.includes(41));
+  assert.ok(s.requests[0]!.includes(43));
+  assert.equal(s.inputs.length, 2);
+});
+
+test("VK history edit of both starts corrects the latest prompt first", async t => {
+  const s = await consecutiveVkStarts(t);
+  await s.check([{ ...s.changed, text: "/stop" },
+    { ...s.newer, text: "Latest edit", update_time: s.changed.update_time + 1 }]);
+  assert.deepEqual(s.inputs.slice(2).map(i => i.editOfMessageId), [43]);
+  assert.deepEqual(s.desktop.messageEdits.map(e => e.text), ["Latest edit"]);
+  assert.equal(s.desktop.stops.length, 0);
+});
+
+test("VK history edit of the previous start skips ambiguous data and an invalidated binding", async t => {
+  const s = await consecutiveVkStarts(t);
+  for (const patch of [{ from_id: 999 }, { date: s.original.date + 1 }, { text: s.original.text },
+    { update_time: s.newer.date }, { attachments: [{ type: "photo" }] }]) {
+    await s.check([{ ...s.changed, ...patch }, s.newer]);
+  }
+  await s.check([s.changed, s.changed, s.newer]);
+  await s.check([s.changed, s.newer], () => s.store.stopStreaming(s.binding.id));
+  assert.equal(s.inputs.length, 2);
+  assert.equal(s.desktop.submissions.length, 2);
+  assert.equal(s.desktop.stops.length, 0);
+  assert.equal(s.desktop.messageEdits.length, 0);
+});
+
 test("VK history edit reports a missed steer revision once without replacing the running turn", async t => {
   const s = await busyEditHistory(t, "last");
   s.desktop.submitReceipt = { mode: "steer", turnId: "active-turn" };

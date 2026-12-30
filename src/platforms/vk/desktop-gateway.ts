@@ -122,6 +122,20 @@ type HistoryPeer = ReturnType<BridgeStore["gatewayPeers"]>[number];
 const LONG_POLL_GRACE_MS = 5_000;
 const RECENT_PROMPT_MS = 180_000;
 
+function historyRevision(items: Objects.MessagesMessage[], peer: number, sender: number,
+  source: { messageId: number; vkSentAtMs?: number }, after: number) {
+  const matches = items.filter(m => m.conversation_message_id === source.messageId);
+  const message = matches[0];
+  if (!message || matches.length !== 1 || message.peer_id !== peer || message.from_id !== sender
+    || message.date * 1_000 !== source.vkSentAtMs || message.out || message.deleted || message.action
+    || typeof message.text !== "string" || !message.text.trim() || message.payload || message.fwd_messages?.length
+    || message.reply_message) return;
+  const updated = message.update_time;
+  if (!updated || !Number.isSafeInteger(updated) || updated <= Math.max(message.date, after)
+    || updated * 1_000 > Date.now() - LONG_POLL_GRACE_MS) return;
+  return { message, updated };
+}
+
 // A user edit may be visible only in history. Prefer the least recently read
 // fresh prompt, including ones accepted while a long sweep was in flight.
 // This is only a scheduling hint. The read still needs the real cursor and all
@@ -148,7 +162,7 @@ function recentPrompt(store: BridgeStore, peers: readonly HistoryPeer[], lastRea
 
 export class DesktopVkGateway implements BridgeChat {
   private userVkPromise: Promise<VK> | undefined;
-  private receiveMessage?: (context: MessageContext, current?: () => boolean) => Promise<void>;
+  private receiveMessage?: (context: MessageContext, current?: () => boolean, noticeOnly?: boolean) => Promise<void>;
   private reconcileTimer: ReturnType<typeof setInterval> | undefined;
   private reconcileBusy = false;
   private reconcileCheckedAt = 0;
@@ -203,8 +217,11 @@ export class DesktopVkGateway implements BridgeChat {
             // Share the existing VK read budget. A changed message keeps its
             // original ID, even after the cursor has moved past the bot reply.
             const target = store.reconcilableEdit(binding.id, peer, cursor);
-            const ids = Array.from({ length: target ? 49 : 50 }, (_, index) => cursor + index + 1);
-            if (target) ids.unshift(target.messageId);
+            const prior = target?.vkSentAtMs && now - target.vkSentAtMs <= RECENT_PROMPT_MS
+              ? store.precedingStart(binding.id, target) : undefined;
+            const ids = target ? [target.messageId] : [];
+            if (prior) ids.push(prior.messageId);
+            for (let id = cursor + 1; ids.length < 50; id++) ids.push(id);
             stage = "history-read";
             if (!priority) ordinaryReads++;
             const result = await this.vk.api.messages.getByConversationMessageId({ peer_id: peer, conversation_message_ids: ids });
@@ -232,29 +249,28 @@ export class DesktopVkGateway implements BridgeChat {
             if (!target || !current() || result.items.some(m => m.peer_id === peer &&
               m.conversation_message_id > cursor && m.from_id > 0 && !m.out)) continue;
             stage = "edit";
-            const matches = result.items.filter(m => m.conversation_message_id === target.messageId);
-            const message = matches[0];
-            if (!message || matches.length !== 1 || message.peer_id !== peer || message.from_id !== target.senderId
-              || message.date * 1_000 !== target.vkSentAtMs || message.out || message.deleted || message.action
-              || typeof message.text !== "string" || !message.text.trim() || message.payload || message.fwd_messages?.length
-              || message.reply_message) continue;
+            const latest = historyRevision(result.items, peer, target.senderId, target, target.vkEditedAt ?? 0);
+            const stale = !latest && prior && target.vkSentAtMs
+              ? historyRevision(result.items, peer, target.senderId, prior, target.vkSentAtMs / 1_000) : undefined;
+            const revision = latest ?? stale;
+            if (!revision) continue;
+            const edit = store.reconcilableEdit(binding.id, peer, cursor);
+            if (edit?.operationId !== target.operationId || edit.mode !== target.mode || edit.turnId !== target.turnId
+              || edit.vkEditedAt !== target.vkEditedAt) continue;
+            const { message, updated } = revision;
+            if (stale && (!prior || store.precedingStart(binding.id, edit) !== prior
+              || createHash("sha256").update(message.text.trim()).digest("hex") === prior.digest)) continue;
             // A changed caption on a known file prompt can only produce the
             // usual edit refusal. Never adopt a new file on a text-only turn.
             if ((target.inputFiles?.length || target.mode === "steer") && message.text.trim() === target.text) continue;
             if (!target.inputFiles?.length && hasVkAttachments(message)) continue;
-            const updated = message.update_time;
-            if (!updated || !Number.isSafeInteger(updated) || updated <= Math.max(message.date, target.vkEditedAt ?? 0)
-              || updated * 1_000 > Date.now() - LONG_POLL_GRACE_MS) continue;
-            const edit = store.reconcilableEdit(binding.id, peer, cursor);
-            if (edit?.operationId !== target.operationId || edit.mode !== target.mode || edit.turnId !== target.turnId
-              || edit.vkEditedAt !== target.vkEditedAt) continue;
             const context = this.historyContext(message, "message_edit");
-            const eventId = editEventId(target.messageId, updated, context.text ?? "");
+            const eventId = editEventId(message.conversation_message_id, updated, context.text ?? "");
             if (!store.hasInput(JSON.stringify([peer, eventId]))) {
               // Only the input handler can attest whether the edit was actually applied.
-              diagnosticEvent("vk.reconciliation", { stage, outcome: "start", reason: "revision-recovery",
+              if (!stale) diagnosticEvent("vk.reconciliation", { stage, outcome: "start", reason: "revision-recovery",
                 bindingId: binding.id, eventId, operationId: target.operationId, turnId: target.turnId! });
-              await this.receiveMessage(context, current);
+              await this.receiveMessage(context, current, !!stale);
             }
           } catch (error) {
             failed = true;
@@ -372,7 +388,7 @@ export class DesktopVkGateway implements BridgeChat {
     actions?: Pick<BridgeStore, "scopedAction" | "prepareIngress">): Promise<void> {
     // Membership service messages are irrelevant: a linked task chat accepts
     // prompts from every sender except the community itself.
-    this.receiveMessage = async (context: MessageContext, current?: () => boolean) => {
+    this.receiveMessage = async (context: MessageContext, current?: () => boolean, noticeOnly = false) => {
       // History reads may outlive the binding while VK resolves names or files.
       // The final check and entry into the durable inbox must be synchronous.
       let ingress: IngressReceipt | undefined;
@@ -397,6 +413,10 @@ export class DesktopVkGateway implements BridgeChat {
       const vkSentAtMs = Number.isSafeInteger(context.createdAt) ? context.createdAt * 1_000 : 0;
       ingress = actions?.prepareIngress({ eventId, peerId: context.peerId, senderId: context.senderId,
         ...(!edited ? { vkSentAtMs } : {}) });
+      // Use the normal edit deduplication key, but never put superseded text
+      // into the inbox, even if the binding changes while the input is queued.
+      if (edited && noticeOnly) return dispatch({ eventId, peerId: context.peerId, senderId: context.senderId,
+        editOfMessageId: id, text: "" });
       const limit = ingress?.deferredFileLimit;
       const timing = !edited && limit !== undefined ? { vkSentAtMs } : undefined;
       // Only a live, direct owner event may carry a batch. Defer VK metadata
