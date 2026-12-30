@@ -2121,7 +2121,7 @@ export class BridgeStore {
    * Never adopt history on first attachment or infer an edit from duplicate delivery. */
   reconcilableEdit(bindingId: string, peerId: number, cursor: number): EditableVkRequest | null {
     const saved = this.editableRequest(bindingId);
-    if (!saved || saved.mode !== "start" || !saved.turnId || saved.inputFiles?.length
+    if (!saved || saved.mode !== "start" || !saved.turnId
       || !saved.vkSentAtMs || !Number.isSafeInteger(saved.vkSentAtMs) || saved.vkSentAtMs < 0
       || (saved.vkEditedAt !== undefined && (!Number.isSafeInteger(saved.vkEditedAt) || saved.vkEditedAt <= 0))
       || !Number.isSafeInteger(saved.senderId) || saved.senderId <= 0

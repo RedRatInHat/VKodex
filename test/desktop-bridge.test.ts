@@ -5349,7 +5349,7 @@ test("VK reconciliation recovers an unseen message once using the shared inbox g
   assert.equal(inputs.length, 1);
 });
 
-async function editHistoryFixture(t: import("node:test").TestContext) {
+async function editHistoryFixture(t: import("node:test").TestContext, fileRoot?: string) {
   const s = setup(t); const binding = s.attach();
   const vk = new VK({ token: "fixture-token" });
   t.mock.method(vk.updates, "startPolling", async () => {});
@@ -5374,7 +5374,8 @@ async function editHistoryFixture(t: import("node:test").TestContext) {
     return { count: items.length, items } as never;
   });
   const inputs: BridgeInput[] = [];
-  let manager = s.manager;
+  const files = fileRoot ? new TaskFiles(fileRoot, s.store, s.chat, s.gate) : undefined;
+  let manager = files ? new TaskManager(access, s.desktop, s.chat, s.store, s.gate, files) : s.manager;
   await gateway.start(async input => { inputs.push(input); await manager.handle(input); }, s.store);
   const send = async (type: "message_new" | "message_edit", message: Record<string, unknown>) => {
     await vk.updates.handleWebhookUpdate({ type, group_id: access.groupId, event_id: "fixture-" + type, v: "5.199",
@@ -5389,7 +5390,7 @@ async function editHistoryFixture(t: import("node:test").TestContext) {
   };
   const restart = () => {
     s.store.recover();
-    manager = new TaskManager(access, s.desktop, s.chat, s.store, s.gate);
+    manager = new TaskManager(access, s.desktop, s.chat, s.store, s.gate, files);
   };
   return { ...s, binding, original, changed, requests, queriedPeers, inputs, send, check, restart };
 }
@@ -5558,6 +5559,42 @@ test("VK history edit recovers a missing message_edit once behind the cursor, in
   assert.equal(edits[0]!.eventId, edits[1]!.eventId);
   assert.equal(s.desktop.messageEdits.length, 1);
   assert.equal(s.desktop.submissions.length, 1);
+});
+
+test("VK history edit reports a missed caption change once without downloading or replaying the file", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-caption-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const s = await editHistoryFixture(t, root);
+  const download = t.mock.method(globalThis, "fetch", async () => new Response("fixture bytes"));
+  const attachments = [{ type: "doc", doc: { id: 2, owner_id: 101, date: 100, ext: "csv",
+    title: "control.csv", size: 13, url: "https://sun1.userapi.com/doc" } }];
+  await s.send("message_new", { ...s.original, attachments });
+  const source = s.store.editableRequest(s.binding.id)!;
+  assert.equal(source.inputFiles?.length, 1);
+  s.store.setValue(`vk-inbound-cursor:${peerId}`, 53);
+  const revision = { ...s.changed, attachments };
+  await s.check([{ ...revision, from_id: 999 }]);
+  await s.check([{ ...revision, text: s.original.text }]);
+  assert.equal(s.inputs.length, 1);
+  await s.check([revision]);
+  assert.equal(s.inputs.length, 2);
+  assert.equal(s.inputs[1]!.editOfMessageId, 41);
+  assert.equal(s.inputs[1]!.hasAttachments, true);
+  assert.equal(s.inputs[1]!.attachments, undefined);
+  const refusals = () => s.store.pendingDeliveries().filter(d => d.view.text.includes("Вложения и контекст Codex не изменены"));
+  assert.equal(refusals().length, 1);
+  s.restart();
+  await s.check([revision]);
+  await s.send("message_edit", revision);
+  assert.equal(refusals().length, 1);
+  // Removing the document cannot turn the original into an editable text prompt.
+  await s.check([{ ...s.changed, update_time: 112, text: "No document" }]);
+  assert.ok(s.store.pendingDeliveries().some(d => d.view.text.includes("У исходного запроса были вложения")));
+  assert.deepEqual(s.store.editableRequest(s.binding.id), source);
+  assert.equal(download.mock.callCount(), 1);
+  assert.equal(s.desktop.submissions.length, 1);
+  assert.equal(s.desktop.stops.length, 0);
+  assert.equal(s.desktop.messageEdits.length, 0);
 });
 
 test("VK history edit discards a stale VK response when a newer live edit arrives during the read", async t => {
@@ -8781,6 +8818,7 @@ test("VK queues a prompt and photo in a single Codex request", async t => {
   const s = setup(t); const binding = s.attach();
   s.desktop.details = { ...s.desktop.details, status: "running" };
   const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-queue-photo-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const files = new TaskFiles(root, s.store, s.chat, s.gate);
   const manager = new TaskManager(access, s.desktop, s.chat, s.store, s.gate, files);
   const vk = new VK({ token: "fixture-token" }); t.mock.method(vk.updates, "startPolling", async () => {});

@@ -134,7 +134,7 @@ function recentPrompt(store: BridgeStore, peers: readonly HistoryPeer[], lastRea
     if (last > oldest) continue;
     try {
       const request = store.editableRequest(peer.id);
-      if (request?.mode !== "start" || !request.turnId || !request.vkSentAtMs || request.inputFiles?.length) continue;
+      if (request?.mode !== "start" || !request.turnId || !request.vkSentAtMs) continue;
       const age = now - Math.max(request.vkSentAtMs, (request.vkEditedAt ?? 0) * 1_000);
       if (age >= LONG_POLL_GRACE_MS && age <= RECENT_PROMPT_MS) {
         next = peer;
@@ -237,7 +237,10 @@ export class DesktopVkGateway implements BridgeChat {
             if (!message || matches.length !== 1 || message.peer_id !== peer || message.from_id !== target.senderId
               || message.date * 1_000 !== target.vkSentAtMs || message.out || message.deleted || message.action
               || typeof message.text !== "string" || !message.text.trim() || message.payload || message.fwd_messages?.length
-              || message.reply_message || hasVkAttachments(message)) continue;
+              || message.reply_message) continue;
+            // A changed caption on a known file prompt can only produce the
+            // usual edit refusal. Never adopt a new file on a text-only turn.
+            if (target.inputFiles?.length ? message.text.trim() === target.text : hasVkAttachments(message)) continue;
             const updated = message.update_time;
             if (!updated || !Number.isSafeInteger(updated) || updated <= Math.max(message.date, target.vkEditedAt ?? 0)
               || updated * 1_000 > Date.now() - LONG_POLL_GRACE_MS) continue;
@@ -444,7 +447,7 @@ export class DesktopVkGateway implements BridgeChat {
       try { attachments = await collectVkFiles(context); }
       catch (error) { attachmentError = error instanceof ActionRejectedError ? error.message : "Не удалось получить вложения из VK. Сообщение не отправлено."; }
       const version = !timing && context.senderId > 0 && !context.replyMessage && !context.forwards.length
-        && !attachments.length && !attachmentError && completeVkParts(context, context.attachments.length)
+        && !attachmentError && completeVkParts(context, context.attachments.length)
         && Number.isSafeInteger(context.createdAt) && context.createdAt > 0
         ? { vkSentAtMs: context.createdAt * 1_000, ...(context.updatedAt ? { vkEditedAt: context.updatedAt } : {}) }
         : undefined;
