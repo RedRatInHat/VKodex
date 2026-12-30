@@ -13,7 +13,7 @@ import { MultiDesktopCatalog } from "../src/desktop/multi-catalog.js";
 import { ActionRejectedError, DesktopRequestRejectedError, DesktopUnavailableError, TransferPageTooLargeError, TaskNotOpenError, UncertainActionError, TransferConflictError, ProjectAssignmentUnconfirmedError, type DesktopTask, type DesktopTaskCreator, type TransferTaskRequest } from "../src/desktop/contracts.js";
 import { ConnectedDesktopTasks, submissionMode } from "../src/desktop/desktop-tasks.js";
 import { CompanionRoutes } from "../src/desktop/companion.js";
-import { controlBindingSource, openBindingReader } from "../src/desktop/companion-bindings.js";
+import { bindingSource, controlBindingSource, openBindingReader } from "../src/desktop/companion-bindings.js";
 
 test("transfer project assignment uses the native source namespace, not display inference", async () => {
   const sourceTask = { hostId: "local", threadId: "scoped-project-task", sourceId: "work" };
@@ -7777,6 +7777,61 @@ test("async answers use Codex's question-reply envelope and never start a new tu
   assert.equal(p.clientUserMessageId, "async-op");
   assert.deepEqual(parseAsyncQuestionReply(p.input), [{ questionItemId: questionId, question: "Question?", answer: "Yes" }]);
   assert.equal(server.received.some(m => m.method === "thread-follower-start-turn"), false);
+});
+
+test("a new task outside a control profile cannot steer or resume a different owner turn", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "vkodex-control-input-"));
+  const file = path.join(home, "vkodex.sqlite");
+  const store = new BridgeStore(file);
+  t.after(async () => { store.close(); await rm(home, { recursive: true }); });
+  store.assertOwner(101, 202);
+  store.assertPrimaryHome(os.tmpdir());
+  const { sourceId } = bindingSource(file, home);
+  const bind = (chat: number) => {
+    const task = { ...ref, sourceId, threadId: randomUUID(), title: "Work", workspace: home, updatedAt: 1,
+      rolloutPath: path.join(home, "sessions", chat + ".jsonl") };
+    store.setChat(store.ensureBinding(task).id, 2_000_000_000 + chat, chat);
+    return task;
+  };
+  const selected = bind(14);
+  const routes = new CompanionRoutes([{ protocol: 1, home, client: "VS Code", port: 18889,
+    token: randomBytes(32).toString("base64url"), threads: [selected.threadId], allowGoalResume: true,
+    bindingSource: controlBindingSource(file, home, selected.threadId, 2_000_000_014) }], [{ id: sourceId, home }],
+    () => ({ async start() { assert.fail("unexpected connection"); }, async request() { assert.fail("unexpected RPC"); },
+      onNotification: () => () => {}, onServerRequest() {}, async close() {} }), file);
+  try {
+    const task = bind(15);
+    assert.equal(routes.forTask(task), undefined);
+    for (const kind of ["steer", "answer", "restart", "start"] as const) await t.test(kind, async () => {
+      const server = new Server();
+      const items = kind === "answer" ? [{ type: "agentMessage", id: "async-q", delivery: "async", text: "", questions: [{ title: "Question?" }] }] : [];
+      server.dataState = { ...state(items, kind === "restart" ? "interrupted" : kind === "start" ? "completed" : "inProgress"),
+        id: task.threadId, rolloutPath: task.rolloutPath };
+      server.onFollow = () => server.snapshot(11, server.ownerId, task.threadId);
+      const desktop = new ConnectedDesktopTasks({ listTasks: async () => [task], listProjects: async () => [] },
+        () => new DesktopIpcClient(() => server, 100), undefined, undefined, undefined, { companions: routes });
+      // The owner has moved on but its next snapshot has not reached the follower.
+      const beforeSend = async () => {
+        server.dataState = { ...task, id: task.threadId, turns: [{ turnId: "manual", turnStartedAtMs: 200,
+          status: kind === "restart" ? "completed" : "inProgress", items: [] }] };
+      };
+      const input = { task, text: "One prompt", operationId: "op" };
+      if (kind === "start") {
+        assert.deepEqual(await desktop.submitWithReceipt(input), { mode: "start", turnId: "next-turn" });
+        return;
+      }
+      const refused = (err: unknown) => err instanceof ActionRejectedError && /Companion/u.test(err.message);
+      if (kind === "answer") {
+        const question = pendingCodexQuestions(server.dataState)[0]!;
+        await assert.rejects(desktop.answerQuestions(task, question, { [question.questions[0]!.id]: "Yes" }, "reply", beforeSend), refused);
+      } else if (kind === "restart") {
+        await assert.rejects(desktop.submitWithReceipt({ ...input, restartTurnId: "fixture-turn", beforeSend }), refused);
+      } else {
+        await assert.rejects(desktop.submitConnectedWithReceipt({ ...input, beforeSend }), refused);
+      }
+      assert.equal(server.received.some(m => m.method === "thread-follower-steer-turn" || m.method === "thread-follower-start-turn"), false);
+    });
+  } finally { await routes.close(); }
 });
 
 test("closed or changed native questions cannot become ordinary prompts", async () => {

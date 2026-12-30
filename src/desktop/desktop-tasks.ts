@@ -336,6 +336,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         }
         throw new UncertainActionError();
       }
+      this.live?.companions?.assertFollowerTurnInputAllowed(task);
       const text = asyncQuestionReply(current.questions.map(q => ({ questionItemId: q.id, question: q.title, answer: answers[q.id]! })));
       const reply = await client.request("thread-follower-steer-turn", 1, {
         conversationId: task.threadId, clientUserMessageId: operationId,
@@ -809,6 +810,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
 
   private async submitLive(request: SubmitTaskRequest, task: TaskRef, prepared: PreparedTaskInput,
     allowEmpty = false, allowLaunch = true): Promise<SubmitTaskReceipt> {
+    if (request.restartTurnId !== undefined) this.live?.companions?.assertFollowerTurnInputAllowed(request.task);
     let opened = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       let connection: Awaited<ReturnType<ConnectedDesktopTasks["connect"]>> | undefined;
@@ -829,6 +831,7 @@ export class ConnectedDesktopTasks implements DesktopTasks {
         const assertConnected = await request.beforeSend?.();
         assertConnected?.();
         return await this.withReadySubmission(subscription, allowEmpty, request.beforeSend, async (mode, owner) => {
+          if (mode === "steer") this.live?.companions?.assertFollowerTurnInputAllowed(request.task);
           if (request.restartTurnId !== undefined) {
             const latest = taskDetails(subscription.current!, "restart");
             if (mode !== "start" || latest.status !== "interrupted" || latest.interruptedTurnId !== request.restartTurnId)

@@ -440,6 +440,13 @@ export class CompanionRoutes {
     return undefined;
   }
 
+  /** A bound source can have a fixed list. Outside it, follower IPC can
+   * start an explicit prompt but cannot enforce an expected turn or head. */
+  assertFollowerTurnInputAllowed(task: TaskRef): void {
+    if (task.hostId === "local" && this.dynamic.has(task.sourceId ?? ""))
+      throw new ActionRejectedError("Чат вне списка Companion. Нельзя подтвердить нужный ход. Сообщение не отправлено. Продолжи в Desktop или VS Code.");
+  }
+
   /** A control pin applies to the whole local source, including future tasks
    * outside a fixed list. A missing link is never a grant to use legacy IPC. */
   allowsEdit(task: TaskRef): boolean {
