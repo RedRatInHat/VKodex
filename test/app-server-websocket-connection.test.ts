@@ -14,7 +14,7 @@ import { canonicalDetachedProfileHome, createDetachedProfileConnection, createPi
 
 type JsonObject = Record<string, unknown>;
 
-async function fixture(response: (value: JsonObject) => JsonObject = () => ({ ok: true })) {
+async function fixture(response: (value: JsonObject) => JsonObject = () => ({ ok: true }), pageBytes = 0) {
   const token = "isolated-test-capability";
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0, maxPayload: 1024 * 1024,
     verifyClient: (info: { req: IncomingMessage }) =>
@@ -35,8 +35,14 @@ async function fixture(response: (value: JsonObject) => JsonObject = () => ({ ok
       if (typeof value.method === "string") methods.push(value.method);
       if (value.id === undefined) return;
       if (value.method === "hang") return;
-      socket.send(JSON.stringify({ id: value.id, result: value.method === "initialize"
-        ? { serverInfo: { name: "isolated-ws" } } : response(value) }));
+      const reply = JSON.stringify({ id: value.id, result: value.method === "initialize"
+        ? { serverInfo: { name: "isolated-ws" } } : response(value) });
+      if (pageBytes && value.method === "vkodex/v1/thread/turns/list") {
+        // JSON whitespace exercises both byte limits without retaining a huge parsed object.
+        const frame = Buffer.alloc(pageBytes, 0x20);
+        frame.write(reply);
+        socket.send(frame, { binary: false });
+      } else socket.send(reply);
     });
   });
   return {
@@ -48,6 +54,22 @@ async function fixture(response: (value: JsonObject) => JsonObject = () => ({ ok
     },
   };
 }
+
+test("only the local companion accepts a full history page above 128 MiB", async () => {
+  const native = await fixture(() => ({ data: [{ id: "latest" }] }), 129 * 1024 * 1024);
+  const ordinary = createAppServerWebSocketConnection(native.url, native.token, 30_000);
+  const companion = createAppServerWebSocketConnection(native.url, native.token, 30_000, undefined, true);
+  const method = "vkodex/v1/thread/turns/list";
+  try {
+    await assert.rejects(ordinary.request(method, {}), AppServerUnavailableError);
+    assert.deepEqual(await companion.request(method, {}), { data: [{ id: "latest" }] });
+    assert.deepEqual(await companion.request("thread/read", {}), { data: [{ id: "latest" }] });
+    assert.equal(native.connections, 2);
+  } finally {
+    await Promise.all([ordinary.close(), companion.close()]);
+    await native.close();
+  }
+});
 
 test("authenticated WebSocket App Server client reconnects without closing the server", async () => {
   const native = await fixture();

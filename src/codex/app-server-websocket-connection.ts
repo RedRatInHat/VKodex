@@ -4,9 +4,10 @@ import WebSocket, { type RawData } from "ws";
 import { AppServerConnection, type AppServerWireEndpoint } from "./app-server-connection.js";
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
-// Companion v1 sends a fixed window of 20 full turns including embedded images.
-// Keep the ordinary RPC and outbound caps unchanged.
-const COMPANION_INBOUND_BYTES = 128 * 1024 * 1024;
+// Companion v1 fixes the window at 20 full turns, even if the client requests
+// fewer. Long development sessions can exceed 128 MiB on every reconnect.
+// Allow headroom only for local companion reads. Keep writes and ordinary RPC at 64 MiB.
+const COMPANION_INBOUND_BYTES = 192 * 1024 * 1024;
 const textFrame = (frame: RawData): Buffer => Array.isArray(frame) ? Buffer.concat(frame)
   : frame instanceof ArrayBuffer ? Buffer.from(frame) : frame;
 
