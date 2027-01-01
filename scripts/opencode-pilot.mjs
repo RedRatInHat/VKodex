@@ -399,7 +399,23 @@ async function pairRenewal(directory, peer, previous, file, evidence) {
     old.witness.selection.model.providerID, old.witness.selection.model.modelID, { old, renewal });
 }
 
-async function prepare(parent, hostId, appId, { previous, nextStart } = {}, existingProject, projectID, sessionID, prefix) {
+// A desktop that already cached the project can miss the first plugin
+// installation. Carry only the challenge and scope of a *never loaded*
+// registration. A commissioned plugin must use the renewal path.
+async function prepareProjectRestart(parent, directory) {
+  const root = await external(directory);
+  const file = name => path.join(root, name);
+  const prior = header.parse(JSON.parse(Buffer.from(await fs.readProtectedFile(file("stage.json"))).toString("utf8")));
+  const scope = projectScope.parse(prior.existing);
+  check(!prior.renewalOf && path.basename(root) === safeName(prior.source) &&
+    directoryId(scope.directory) === scope.directoryId && await exists(file("stopped")));
+  for (const name of ["detected", "private", "next-start.json", "renewal"]) check(!await exists(file(name)));
+  await verifyProjectEntry(root, prior);
+  return prepare(parent, String(prior.host.pid), String(prior.app.pid), { unpaired: prior, nextStart: true },
+    scope.directory, scope.projectID, scope.sessionID, scope.prefixIds.join(","));
+}
+
+async function prepare(parent, hostId, appId, { previous, nextStart, unpaired } = {}, existingProject, projectID, sessionID, prefix) {
   const dir = await external(parent);
   let existing;
   if (previous) {
@@ -423,10 +439,13 @@ async function prepare(parent, hostId, appId, { previous, nextStart } = {}, exis
   }));
   check(host && app && host.pid !== app.pid);
   const expected = nextStart ? await inspectPilotHost(host.pid) : undefined;
-  if (expected) check(previous && expected.app.pid === app.pid && expected.app.birthTicks === app.birthTicks &&
+  if (unpaired) check(unpaired.host.birthTicks === host.birthTicks && unpaired.app.birthTicks === app.birthTicks &&
+    unpaired.existing.directoryId === existing.directoryId);
+  if (expected) check((previous || unpaired) && expected.app.pid === app.pid && expected.app.birthTicks === app.birthTicks &&
     expected.host.birthTicks === host.birthTicks);
-  const source = previous?.ownerText.source ?? randomUUID();
+  const source = previous?.ownerText.source ?? unpaired?.source ?? randomUUID();
   const root = path.join(dir, safeName(source));
+  if (unpaired) check(!await exists(root));
   if (previous) {
     const rel = path.relative(previous.target.directory, root);
     check(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
@@ -452,7 +471,7 @@ async function prepare(parent, hostId, appId, { previous, nextStart } = {}, exis
 
 // Only the local operator can designate the next Desktop. The plugin cannot
 // select itself. A process observation grants no rights to use the session.
-async function armRenewal(directory, hostId, appId) {
+async function armNextStart(command, directory, hostId, appId) {
   const root = await external(directory);
   check(/^opencode-pilot-[a-f0-9-]{36}$/.test(path.basename(root)) &&
     [hostId, appId].every(v => /^[1-9]\d{0,8}$/.test(v)));
@@ -461,7 +480,11 @@ async function armRenewal(directory, hostId, appId) {
   const pending = header.extend({ programs: z.object({ host: z.string(), app: z.string() }).strict() })
     .parse(JSON.parse(Buffer.from(await fs.readProtectedFile(file("next-start.json"))).toString("utf8")));
   const { programs, ...prior } = pending;
-  check(prior.renewalOf && prior.existing && path.basename(root) === safeName(prior.source) &&
+  if (command === "arm-project") {
+    check(!prior.renewalOf);
+    projectScope.parse(prior.existing);
+  } else check(prior.renewalOf);
+  check(prior.existing && path.basename(root) === safeName(prior.source) &&
     directoryId(prior.existing.directory) === prior.existing.directoryId);
   const original = await readWindowsProcessIdentityAsync(prior.host.pid);
   check(!original || original.birthTicks !== prior.host.birthTicks);
@@ -607,6 +630,7 @@ async function installChild(root, parent, candidate, host, app, verify) {
 try {
   const [command, ...args] = process.argv.slice(2);
   check((["prepare-protocol", "check-protocol"].includes(command) && args.length === 4) ||
+    (command === "prepare-project-restart" && args.length === 2) ||
     (command === "prepare-project" && args.length === 7) || (command === "pair-created" && [6, 7].includes(args.length)) ||
     (["prepare-renewal", "pair-renewal"].includes(command) && args.length === 5) ||
     (command === "inspect-models" && [5, 6].includes(args.length)) ||
@@ -617,7 +641,7 @@ try {
     (command === "prepare-inputs" && args.length === 7) ||
     (["inspect-inputs", "pair-inputs", "activate-inputs"].includes(command) && args.length === 5) ||
     (command === "prepare-renewal" && args.length === 6 && args[5] === "--next-start") ||
-    (["arm-renewal", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
+    (["arm-renewal", "arm-project", "prepare", "trace", "inspect"].includes(command) && args.length === 3) || (command === "pair" && [6, 7].includes(args.length)) ||
     (["pair-owner-model", "pair-owner-capabilities"].includes(command) && [9, 10].includes(args.length)) ||
     (["pair-owner", "pair-owner-compact", "pair-owner-files", "pair-owner-create"].includes(command) && [8, 9].includes(args.length)) || (["stop", "prepare-data"].includes(command) && args.length === 1));
   let request;
@@ -636,7 +660,8 @@ try {
     : request && command.startsWith("prepare-") ? await prepareAccess(request, ...args)
     : request ? await pairAccess(request, command.startsWith("activate-"), ...args)
     : command === "prepare-renewal" ? await prepare(...args.slice(0, 3), { previous: await expired(args[3], args[4]), nextStart: args[5] === "--next-start" })
-    : command === "arm-renewal" ? await armRenewal(...args)
+    : command === "prepare-project-restart" ? await prepareProjectRestart(...args)
+    : ["arm-renewal", "arm-project"].includes(command) ? await armNextStart(command, ...args)
     : command === "pair-renewal" ? await pairRenewal(...args)
     : ["prepare", "prepare-project"].includes(command) ? await prepare(...args.slice(0, 3), undefined, ...args.slice(3)) : await activate(command, ...args);
   console.log(JSON.stringify(result));

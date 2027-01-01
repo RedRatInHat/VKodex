@@ -500,6 +500,51 @@ async function ready(pipe: Pick<Awaited<ReturnType<typeof openPilot>>, "pilot">)
   return connection;
 }
 
+test("a never-loaded project can keep one completed witness across the first Desktop restart",
+  { skip: process.platform !== "win32", timeout: 90_000 }, async t => {
+    // Node runs after hooks in registration order. On Windows the relay
+    // holds its working directory until the host disposes it.
+    const first = projectHost(t);
+    const fresh = projectHost(t);
+    const tmp = await mkdtemp(path.join(realpathSync.native(tmpdir()), "vkoc-first-start-"));
+    t.after(() => rm(tmp, { recursive: true, force: true, maxRetries: 5 }));
+    const project = await mkdtemp(path.join(tmp, "git-"));
+    const next = await mkdtemp(path.join(tmp, "next-"));
+    const config = path.join(project, "opencode.json");
+    const projectID = "b".repeat(40);
+    const stage = await invoke("prepare-project", tmp, String(first.pid), String(process.pid),
+      project, projectID, "ses_Restart", "msg_original,msg_cancelled");
+    const prepare = () => invoke("prepare-project-restart", next, stage.root);
+    await writeFile(config, await readFile(stage.config));
+    await assert.rejects(prepare());
+    await invoke("stop", stage.root);
+    const marker = path.join(stage.root, "detected");
+    await writeFile(marker, "seen");
+    await assert.rejects(prepare());
+    await rm(marker);
+    const pending = await prepare();
+    assert.equal(pending.prompt, stage.prompt);
+    assert.equal(pending.answer, stage.answer);
+    assert.equal(pending.project, project);
+    assert.notEqual(pending.root, stage.root);
+    const arm = (command = "arm-project") => invoke(command, pending.root, String(fresh.pid), String(process.pid));
+    await assert.rejects(arm());
+    await first.stop();
+    await assert.rejects(arm());
+    await writeFile(config, await readFile(pending.config));
+    await assert.rejects(arm("arm-renewal"));
+    assert.equal(await fresh.load({ ...pending, projectID }), true);
+    assert.equal((await arm()).host, fresh.pid);
+    await assert.rejects(arm());
+    for (let i = 0; i < 60 && !(await readdir(pending.root)).includes("detected"); i++) await delay(100);
+    assert.ok(!(await readdir(pending.root)).includes("private"));
+    const pair = await invoke("pair-owner-model", pending.root, String(peerId), "ses_Restart", "build", "qa", "v1", "42", "101", "v1,v2");
+    const link = await openPilot(pair.pairing);
+    try {
+      assert.deepEqual((await (await ready(link)).attach()).ids, ["msg_original", "msg_cancelled", "msg_a", "msg_b"]);
+    } finally { await link.close(); }
+  });
+
 test("a renewed project keeps its history and linked child across model, creation and input upgrades",
   { skip: process.platform !== "win32", timeout: 240_000 }, async t => {
     const parent = realpathSync.native(tmpdir());
@@ -545,6 +590,7 @@ test("a renewed project keeps its history and linked child across model, creatio
     await invoke("stop", revoked.root);
     await assert.rejects(arm(replacement.pid, process.pid, revoked.root));
     await writeFile(config, await readFile(stage.config));
+    await assert.rejects(invoke("arm-project", stage.root, String(replacement.pid), String(process.pid)));
     for (const name of ["detected", "stage.json", "private"]) assert.ok(!(await readdir(stage.root)).includes(name));
     const result = await arm(replacement.pid);
     assert.equal(result.host, replacement.pid);
