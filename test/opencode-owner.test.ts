@@ -85,6 +85,26 @@ test("a project renewal checks the exact prefix, capabilities and pending work a
   assert.throws(() => journal.renew(b, grant, 11));
 });
 
+test("prepare-project can target the VKodex checkout but stages everything outside it",
+  { skip: process.platform !== "win32", timeout: 45_000 }, async t => {
+    const project = realpathSync.native(process.cwd());
+    const parent = await mkdtemp(path.join(realpathSync.native(tmpdir()), "vkoc-registration-"));
+    t.after(() => rm(parent, { recursive: true, force: true }));
+    const prepare = (stage: string, target: string) => invoke("prepare-project", stage,
+      String(process.pid), String(process.ppid), target, "a".repeat(40), sessionID, "msg_old,msg_old_answer");
+    await assert.rejects(prepare(project, parent));
+    await assert.rejects(prepare(parent, parent));
+    await assert.rejects(prepare(parent, path.join(project, "scripts")));
+    assert.deepEqual(await readdir(parent), []);
+    const result = await prepare(parent, project);
+    assert.equal(result.project, project);
+    assert.equal(path.dirname(result.root), parent);
+    assert.equal(result.config, path.join(result.root, "plugin-fragment.json"));
+    const registration = JSON.parse(await readFile(path.join(result.root, "stage.json"), "utf8"));
+    assert.deepEqual(registration.existing.prefixIds, ["msg_old", "msg_old_answer"]);
+    assert.equal(registration.existing.sessionID, sessionID);
+  });
+
 for (const mode of ["owner-text", "compact", "existing-project", "model", "files", "combined", "renewal", "renewal-project-model", "renewal-compact", "renewal-files"])
   test("local approval through the real relay: " + mode,
   { skip: process.platform !== "win32", timeout: 75_000 }, async t => {

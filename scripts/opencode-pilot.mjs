@@ -53,14 +53,16 @@ function markers(source) {
   return { prompt: ask(answer), answer, replies, inputs: replies.slice(0, 2).map(ask), manual: ask(replies[2]) };
 }
 
-async function external(directory) {
+async function checkedDirectory(directory, { allowCheckoutRoot = false } = {}) {
   check(process.platform === "win32" && /^[A-Za-z]:[\\/]/.test(directory));
   const root = await realpath(directory);
   check(!path.relative(directory, root) && path.dirname(root) !== root && (await lstat(root)).isDirectory());
   const rel = path.relative(await realpath(base), root);
-  check(rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+  check((allowCheckoutRoot && rel === "") || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
   return root;
 }
+
+const external = directory => checkedDirectory(directory);
 
 // No child of a loaded plugin may import code from a later checkout build.
 // SQLite is imported by a separate claim reader, never used in the relay.
@@ -407,7 +409,9 @@ async function prepare(parent, hostId, appId, { previous, nextStart } = {}, exis
       directoryId: directoryId(target.directory), prefixIds: previous.witness.prefixIds ?? [] });
   }
   if (existingProject !== undefined) {
-    const directory = await external(existingProject);
+    // An existing session can belong to VKodex itself. Only read the
+    // project identity here. The registration and fragment stay external.
+    const directory = await checkedDirectory(existingProject, { allowCheckoutRoot: true });
     const rel = path.relative(directory, dir);
     check(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
     existing = projectScope.parse({ directory, directoryId: directoryId(directory), projectID, sessionID,
