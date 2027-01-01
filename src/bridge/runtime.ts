@@ -1408,12 +1408,10 @@ export class BridgeRuntime {
   private prepareBindingObservation(binding: Binding): void {
     if (binding.attached && binding.peerId !== null) {
       const key = "agent-mail-cursor:" + binding.id;
-      const scope = this.agentMessageScope(binding);
+      const scope = this.store.agentMessageScope(binding);
       const mail = this.store.getValue<AgentMessageCheckpoint>(key);
       if (mail?.scope !== scope) {
-        const since = this.now();
-        this.store.setValue(key, { scope, since, delegationsSince: since,
-          rolloutPath: binding.rolloutPath ? comparablePath(binding.rolloutPath) : "" } satisfies AgentMessageCheckpoint);
+        this.store.startAgentMessages(binding, scope, this.now());
       } else if (mail.delegationsSince === undefined) {
         // Older bridges already scanned these inputs without recording their IDs.
         // Preserve pending outgoing calls and the cursor across the upgrade.
@@ -1421,9 +1419,8 @@ export class BridgeRuntime {
       }
     } else this.historyRecovery.forgetAgentMessages?.(binding.id);
     const previousTask = this.observedTasks.get(binding.id);
-    if (previousTask && !sameTask(previousTask, binding)) {
-      // Transfer changes the task behind a stable VK binding. An in-memory
-      // fallback boundary from the source must never be reused for the fork.
+    if (previousTask && (!sameTask(previousTask, binding) || previousTask.peerId !== binding.peerId)) {
+      // Neither a fork nor a replacement VK conversation inherits a fallback.
       this.disableRolloutFallback(previousTask);
       this.releasedIdle.delete(binding.id);
       this.demanded.delete(binding.id);
@@ -1441,21 +1438,17 @@ export class BridgeRuntime {
     }
   }
 
-  private agentMessageScope(binding: Binding): string {
-    return JSON.stringify([taskKey(binding), binding.peerId, this.store.streamGeneration(binding.id)]);
-  }
-
   private async mirrorAgentMessages(binding: Binding): Promise<void> {
     if (!binding.rolloutPath || !this.historyRecovery.pollAgentMessages) return;
     const key = "agent-mail-cursor:" + binding.id;
     const checkpoint = this.store.getValue<AgentMessageCheckpoint>(key);
-    if (!checkpoint || checkpoint.scope !== this.agentMessageScope(binding)) return;
+    if (!checkpoint || checkpoint.scope !== this.store.agentMessageScope(binding)) return;
     const result = await this.historyRecovery.pollAgentMessages(binding.id, binding, checkpoint, this.now());
     if (!result || this.codexStopped) return;
     const readPath = binding.rolloutPath;
     this.store.atomic(() => {
       const current = this.store.getBinding(binding.id);
-      if (!current?.attached || this.agentMessageScope(current) !== checkpoint.scope || !sameRolloutPath(current.rolloutPath ?? "", readPath)) return;
+      if (!current?.attached || this.store.agentMessageScope(current) !== checkpoint.scope || !sameRolloutPath(current.rolloutPath ?? "", readPath)) return;
       for (const event of result.events) this.mirror.accept(binding.id, event);
       this.store.setValue(key, result.checkpoint);
     });
@@ -1704,7 +1697,7 @@ export class BridgeRuntime {
           if (!currentGeneration() || !this.connections.matches(binding.id, task) || !current?.attached || !sameTask(current, task)) return;
           this.store.atomic(() => {
             const mail = this.store.getValue<AgentMessageCheckpoint>("agent-mail-cursor:" + binding.id);
-            const mailOptions = mail?.scope === this.agentMessageScope(current)
+            const mailOptions = mail?.scope === this.store.agentMessageScope(current)
               ? { agentMessagesSince: mail.since, delegationsSince: mail.delegationsSince ?? this.startedAt }
               : { agentMessagesSince: this.now() };
             if (this.startupAdmission) {

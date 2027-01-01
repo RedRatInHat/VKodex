@@ -15,6 +15,7 @@ import { diagnosticEvent } from "./diagnostics.js";
 import { comparablePath } from "../core/paths.js";
 import type { LocalInputFile } from "../domain/models.js";
 import type { TaskObservationCheckpoint } from "../core/task-observation.js";
+import type { AgentMessageCheckpoint } from "../core/task-history.js";
 
 /** @internal Keep the per-tick transfer scan on the indexed key prefix. */
 export const TRANSFER_SCAN_SQL = "SELECT value FROM bridge_values WHERE key GLOB 'transfer:*'";
@@ -778,7 +779,7 @@ export class BridgeStore {
   setChat(id: string, peerId: number, chatId: number): void {
     this.atomic(() => {
       const current = this.getBinding(id);
-      if (current?.peerId != null && current.peerId !== peerId) this.retireStream(current);
+      if (current?.peerId != null && current.peerId !== peerId) this.retireStream(current, "replace");
       this.db.prepare("UPDATE bridge_bindings SET peer_id = ?, chat_id = ?, chat_state = 'ready' WHERE id = ?").run(peerId, chatId, id);
     });
   }
@@ -935,30 +936,51 @@ export class BridgeStore {
     });
   }
 
-  stopStreaming(id: string): void {
+  agentMessageScope(binding: Binding, generation = this.streamGeneration(binding.id)): string {
+    return JSON.stringify([taskKey(binding), binding.peerId, generation]);
+  }
+
+  startAgentMessages(binding: Binding, scope: string, since: number): void {
+    this.setValue("agent-mail-cursor:" + binding.id, { scope, since, delegationsSince: since,
+      rolloutPath: binding.rolloutPath ? comparablePath(binding.rolloutPath) : "" } satisfies AgentMessageCheckpoint);
+  }
+
+  stopStreaming(id: string, now = Date.now()): void {
     this.atomic(() => {
       const binding = this.getBinding(id);
       if (!binding) return;
       this.db.prepare("UPDATE bridge_bindings SET attached = 0, paused = 0 WHERE id = ?").run(id);
-      this.retireStream(binding);
+      this.retireStream(binding, "detach", now);
     });
   }
 
-  /** The VK destination ends here. A verified transfer, unlike a disconnect
-   * or peer replacement, has its own handoff for accepted file jobs. */
-  private retireStream(binding: Binding): void {
+  /** Retire writers and file jobs on every disconnect. Only replacement ends
+   * the text subscription's history. Task transfers have a separate handoff. */
+  private retireStream(binding: Binding, reason: "detach" | "replace", now = Date.now()): void {
     const { id, peerId } = binding;
     const generation = this.streamGeneration(id);
     this.clearEditableRequest(id);
-    this.setValue("agent-mail-cursor:" + id, null);
+    const mailKey = "agent-mail-cursor:" + id;
+    const projectionKey = `projection:${id}`;
+    if (reason === "detach" && peerId !== null) {
+      // Preserve the last confirmed read, including semantic deduplication.
+      // A chat may detach before its first successful subscription.
+      if (binding.attached && !this.getValue(projectionKey))
+        this.setValue(projectionKey, { since: now, lastObservedAt: now, activeAtAttach: [], seen: {} } satisfies TaskObservationCheckpoint);
+      const mail = this.getValue<AgentMessageCheckpoint>(mailKey);
+      const scope = this.agentMessageScope(binding, generation + 1);
+      if (mail?.scope === this.agentMessageScope(binding, generation)) {
+        this.setValue(mailKey, { ...mail, scope });
+      } else if (binding.attached) this.startAgentMessages(binding, scope, now);
+    } else {
+      this.setValue(mailKey, null);
+      this.setValue(projectionKey, null);
+      if (peerId !== null) this.retireDestinationReceipts(binding);
+    }
     this.setValue(`observation-handoff:${id}`, null);
     // Retain delivery IDs and handles, but never retry a cancelled send or edit.
     this.db.prepare("UPDATE bridge_delivery SET delivered_revision = revision WHERE binding_id = ? OR peer_id = ?").run(id, peerId);
-    // A passive observation can close before the first VK chat exists.
-    // Only an actual destination has receipts to retire from future streams.
-    if (peerId !== null) this.retireDestinationReceipts(binding);
     this.setValue(`file-terminal-turns:${id}`, null);
-    this.setValue(`projection:${id}`, null);
     this.setValue(`task-stream-mode:${id}`, null);
     this.setValue(`task-lease:${id}`, null);
     this.setValue(`stream-generation:${id}`, generation + 1);

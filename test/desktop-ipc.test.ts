@@ -447,6 +447,75 @@ test("a live Desktop snapshot and the journal deliver sent and received agent me
   assert.equal(s.store.pendingDeliveries().filter(d => d.view.text.includes("Reports done.")).length, 1);
 });
 
+test("same-chat resume mirrors a complete local turn once, even after losing the subscription", async t => {
+  const snapshot: IpcObject = { ...ref, id: ref.threadId, turns: [] };
+  const transport = new FakeStateTransport(snapshot);
+  const s = runtimeSetup(t, undefined, transport);
+  const id = s.binding.id;
+  await tickAndObserveDelivery(s.runtime);
+  const old = s.store.streamGeneration(id);
+  s.store.stopStreaming(id);
+  snapshot.turns = [{ turnId: "manual", turnStartedAtMs: 101_000, status: "completed", items: [
+    { id: "input", type: "userMessage", content: [{ type: "text", text: "local calculation" }] },
+    { id: "mail", type: "collabAgentToolCall", status: "completed", tool: "sendInput",
+      senderThreadId: ref.threadId, receiverThreadIds: ["qa"], prompt: "local assignment", completedAtMs: 101_500 },
+    { id: "answer", type: "agentMessage", phase: "final_answer", text: "local result" },
+  ] }];
+  s.advance(2_000);
+  await tickAndObserveDelivery(s.runtime);
+  const count = (fragment: string) => s.sent.filter(msg => msg.view.text.includes(fragment)).length;
+  assert.equal(count("local"), 0);
+  assert.equal(s.store.streamGeneration(id), old + 1);
+  for (let i = 0; i < 2; ++i) {
+    s.store.setAttached(id, true);
+    s.advance();
+    await tickAndObserveDelivery(s.runtime);
+    for (const text of ["local calculation", "local assignment", "local result"]) assert.equal(count(text), 1, text);
+    s.store.stopStreaming(id);
+    await tickAndObserveDelivery(s.runtime);
+  }
+  assert.equal(transport.subscriptions, 3);
+  assert.ok(!s.server.received.some(e => /thread-follower-(?:start|steer)-turn/u.test(String(e.method))));
+});
+
+test("same-chat detach before first subscription survives restart and excludes unlinked history", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "vkodex-sync-"));
+  t.after(() => rm(root, { recursive: true }));
+  const db = path.join(root, "test.sqlite");
+  const first = new BridgeStore(db);
+  const { id } = first.ensureBinding({ ...ref, title: "Fixture", workspace: root, updatedAt: 1 });
+  first.setChat(id, 2_000_000_017, 17);
+  first.stopStreaming(id, 100_000);
+  first.stopStreaming(id, 103_000);
+  first.close();
+  const reopened = new BridgeStore(db);
+  try {
+    reopened.setAttached(id, true);
+    const previous = reopened.getValue<import("../src/core/task-observation.js").TaskObservationCheckpoint>("projection:" + id);
+    const turns = [99_000, 101_000, 102_000].map(at => ({ turnId: String(at), turnStartedAtMs: at,
+      status: "completed", items: [{ id: "a" + at, type: "agentMessage", phase: "final_answer", text: String(at) }] }));
+    const result = projectSnapshot({ id: ref.threadId, turns }, previous, 105_000);
+    assert.deepEqual(result.events.filter(e => e.type === "final").map(e => e.text), ["101000", "102000"]);
+    assert.equal(reopened.getValue<{ since: number }>("agent-mail-cursor:" + id)?.since, 100_000);
+  } finally { reopened.close(); }
+});
+
+test("new peer after detach cannot inherit text, mail or accepted turns from the original chat", async t => {
+  const s = runtimeSetup(t);
+  const { id } = s.binding;
+  s.store.recordOperation("before", s.binding, "inbox", id);
+  s.store.finishOperation("before", "accepted");
+  s.store.rememberAcceptedTurn(id, "active", "before");
+  s.store.stopStreaming(id, 100_000);
+  assert.equal(s.store.deliveryTurns(id).length, 1);
+  s.store.setChat(id, s.peerId + 1, 18);
+  s.store.setAttached(id, true);
+  assert.equal(s.store.getValue("projection:" + id), null);
+  assert.equal(s.store.getValue("agent-mail-cursor:" + id), null);
+  assert.equal(s.store.deliveryTurns(id).length, 0);
+  assert.ok(s.store.isRetiredTurn(s.store.getBinding(id)!, "active"));
+});
+
 test("upgrading an agent mail cursor skips historical delegations but keeps pending sends", async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "vkodex-mail-upgrade-"));
   const rolloutPath = path.join(directory, "rollout.jsonl");
